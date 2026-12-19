@@ -18,9 +18,11 @@ impl Reg {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cond {
+    O = 0x0, No = 0x1,
     E = 0x4, Ne = 0x5,
     L = 0xC, Le = 0xE, G = 0xF, Ge = 0xD,
     B = 0x2, Be = 0x6, A = 0x7, Ae = 0x3,
+    P = 0xA, Np = 0xB,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,11 +44,12 @@ pub struct X86Asm {
     labels: Vec<Option<usize>>,
     fixups: Vec<Fixup>,
     pub reloc_calls: Vec<(usize, String)>,
+    dup_label_err: Option<String>,
 }
 
 impl X86Asm {
     pub fn new() -> Self {
-        Self { code: Vec::with_capacity(4096), labels: Vec::new(), fixups: Vec::new(), reloc_calls: Vec::new() }
+        Self { code: Vec::with_capacity(4096), labels: Vec::new(), fixups: Vec::new(), reloc_calls: Vec::new(), dup_label_err: None }
     }
 
     pub fn new_label(&mut self) -> usize {
@@ -56,6 +59,9 @@ impl X86Asm {
     }
 
     pub fn bind_label(&mut self, id: usize) {
+        if self.labels[id].is_some() && self.dup_label_err.is_none() {
+            self.dup_label_err = Some(format!("F03: label {} bound more than once", id));
+        }
         self.labels[id] = Some(self.code.len());
     }
 
@@ -66,6 +72,9 @@ impl X86Asm {
     }
 
     pub fn finalize(&mut self) -> Result<(), String> {
+        if let Some(err) = &self.dup_label_err {
+            return Err(err.clone());
+        }
         for fx in &self.fixups {
             let target = self.labels[fx.label].ok_or_else(|| format!("unbound label {}", fx.label))?;
             let rel = (target as isize) - ((fx.pos + 4) as isize);
@@ -230,6 +239,7 @@ impl X86Asm {
 
     pub fn add_rr32(&mut self, dst: Reg, src: Reg) { self.alu_rr(0x01, dst, src, false); }
     pub fn sub_rr32(&mut self, dst: Reg, src: Reg) { self.alu_rr(0x29, dst, src, false); }
+    pub fn cmp_rr32(&mut self, a: Reg, b: Reg)     { self.alu_rr(0x39, a, b, false); }
 
     fn alu_rr(&mut self, op: u8, dst: Reg, src: Reg, w64: bool) {
         self.rex(w64, src.hi(), 0, dst.hi());
@@ -296,6 +306,13 @@ impl X86Asm {
         if dst.hi() != 0 || src.hi() != 0 { self.rex(false, src.hi(), 0, dst.hi()); }
         self.emit(0x89);
         self.emit(0xC0 | (src.lo() << 3) | dst.lo());
+    }
+
+    /// Sign-extend 32-bit `src` to 64-bit `dst`: `movsxd dst, src32` (`REX.W 63 /r`)
+    pub fn movsxd(&mut self, dst: Reg, src: Reg) {
+        self.rex(true, dst.hi(), 0, src.hi());
+        self.emit(0x63);
+        self.emit(0xC0 | (dst.lo() << 3) | src.lo());
     }
 
     /// Fused memory-operand hardware CRC32C: `crc32 dst64, qword ptr [base + disp]`
@@ -502,6 +519,20 @@ impl X86Asm {
         self.emit(0x0F); self.emit(0x2E);
         self.emit(0xC0 | ((a & 7) << 3) | (b & 7));
     }
+    /// F24: IEEE-754 double-precision `ucomisd xmm_a, xmm_b` (`66 0F 2E /r`)
+    pub fn ucomisd(&mut self, a: u8, b: u8) {
+        self.emit(0x66);
+        self.rex(false, (a >> 3) & 1, 0, (b >> 3) & 1);
+        self.emit(0x0F); self.emit(0x2E);
+        self.emit(0xC0 | ((a & 7) << 3) | (b & 7));
+    }
+    /// F21: Emit external `call rel32` with recorded symbol relocation!
+    pub fn call_extern(&mut self, sym: &str) {
+        self.emit(0xE8);
+        let pos = self.code.len();
+        self.emit_i32(0);
+        self.reloc_calls.push((pos, sym.to_string()));
+    }
     pub fn cvtsi2ss64(&mut self, dst_x: u8, src: Reg) {
         self.emit(0xF3);
         self.rex(true, (dst_x >> 3) & 1, 0, src.hi());
@@ -513,6 +544,37 @@ impl X86Asm {
         self.rex(true, dst.hi(), 0, (src_x >> 3) & 1);
         self.emit(0x0F); self.emit(0x2C);
         self.emit(0xC0 | (dst.lo() << 3) | (src_x & 7));
+    }
+    /// R3-5: Exact FP64/FP32 conversions
+    pub fn cvtss2sd(&mut self, dst_x: u8, src_x: u8) {
+        self.emit(0xF3);
+        self.rex(false, (dst_x >> 3) & 1, 0, (src_x >> 3) & 1);
+        self.emit(0x0F); self.emit(0x5A);
+        self.emit(0xC0 | ((dst_x & 7) << 3) | (src_x & 7));
+    }
+    pub fn cvtsd2ss(&mut self, dst_x: u8, src_x: u8) {
+        self.emit(0xF2);
+        self.rex(false, (dst_x >> 3) & 1, 0, (src_x >> 3) & 1);
+        self.emit(0x0F); self.emit(0x5A);
+        self.emit(0xC0 | ((dst_x & 7) << 3) | (src_x & 7));
+    }
+    pub fn cvtsi2sd64(&mut self, dst_x: u8, src: Reg) {
+        self.emit(0xF2);
+        self.rex(true, (dst_x >> 3) & 1, 0, src.hi());
+        self.emit(0x0F); self.emit(0x2A);
+        self.emit(0xC0 | ((dst_x & 7) << 3) | src.lo());
+    }
+    pub fn cvttsd2si64(&mut self, dst: Reg, src_x: u8) {
+        self.emit(0xF2);
+        self.rex(true, dst.hi(), 0, (src_x >> 3) & 1);
+        self.emit(0x0F); self.emit(0x2C);
+        self.emit(0xC0 | (dst.lo() << 3) | (src_x & 7));
+    }
+    /// R3-5: Scalar FMA `vfmadd231ss xmm_dst, xmm_src1, xmm_src2` (`VEX.LIG.66.0F38.W0 B9 /r`)
+    pub fn vfmadd231ss(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex3(2, 1, false, false, dst, src1, 0, src2);
+        self.emit(0xB9);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
     }
 
     // ---- AVX2 (3-byte VEX `C4`) & AVX-512 (4-byte EVEX `62`) Vector Instructions ----
@@ -582,18 +644,35 @@ impl X86Asm {
         self.emit(0xC0 | (dst.lo() << 3) | (k & 7));
     }
 
-    /// `vmovups zmm{k}{z}, [base + idx*4 + disp]` (EVEX.512.0F.W0 10 /r)
-    pub fn vmovps_load_sib_disp_zmm(&mut self, zmm: u8, base: Reg, idx: Reg, disp: i32, aligned64: bool, opmask: u8, zeroing: bool) {
+    /// F16: Parameterized SIB scale (`1|2|4|8`) ZMM vector load/store!
+    pub fn vmov_load_sib_scale_zmm(&mut self, zmm: u8, base: Reg, idx: Reg, scale: u8, disp: i32, aligned64: bool, opmask: u8, zeroing: bool) -> Result<(), String> {
+        if !matches!(scale, 1 | 2 | 4 | 8) {
+            return Err(format!("invalid x86 SIB scale {}", scale));
+        }
         self.evex(1, 0, 2, false, zmm, 0, idx as u8, base as u8, opmask, zeroing);
         self.emit(if aligned64 { 0x28 } else { 0x10 });
-        self.emit_evex_mem_sib(zmm & 7, base, idx, 4, disp, 64);
+        self.emit_evex_mem_sib(zmm & 7, base, idx, scale, disp, 64);
+        Ok(())
+    }
+
+    pub fn vmov_store_sib_scale_zmm(&mut self, base: Reg, idx: Reg, scale: u8, disp: i32, zmm: u8, aligned64: bool, opmask: u8) -> Result<(), String> {
+        if !matches!(scale, 1 | 2 | 4 | 8) {
+            return Err(format!("invalid x86 SIB scale {}", scale));
+        }
+        self.evex(1, 0, 2, false, zmm, 0, idx as u8, base as u8, opmask, false);
+        self.emit(if aligned64 { 0x29 } else { 0x11 });
+        self.emit_evex_mem_sib(zmm & 7, base, idx, scale, disp, 64);
+        Ok(())
+    }
+
+    /// `vmovups zmm{k}{z}, [base + idx*4 + disp]` (EVEX.512.0F.W0 10 /r)
+    pub fn vmovps_load_sib_disp_zmm(&mut self, zmm: u8, base: Reg, idx: Reg, disp: i32, aligned64: bool, opmask: u8, zeroing: bool) {
+        let _ = self.vmov_load_sib_scale_zmm(zmm, base, idx, 4, disp, aligned64, opmask, zeroing);
     }
 
     /// `vmovups [base + idx*4 + disp]{k}, zmm` (EVEX.512.0F.W0 11 /r)
     pub fn vmovps_store_sib_disp_zmm(&mut self, base: Reg, idx: Reg, disp: i32, zmm: u8, aligned64: bool, opmask: u8) {
-        self.evex(1, 0, 2, false, zmm, 0, idx as u8, base as u8, opmask, false);
-        self.emit(if aligned64 { 0x29 } else { 0x11 });
-        self.emit_evex_mem_sib(zmm & 7, base, idx, 4, disp, 64);
+        let _ = self.vmov_store_sib_scale_zmm(base, idx, 4, disp, zmm, aligned64, opmask);
     }
 
     fn emit_evex_mem_sib(&mut self, reg_field: u8, base: Reg, idx: Reg, scale: u8, disp: i32, scale_n: i32) {
@@ -720,15 +799,41 @@ impl X86Asm {
 
     // ---- AVX2 256-bit VEX Equivalents (for `--cpu avx2` / EPYC 50.55) ----
 
-    pub fn vmovups_load_sib_disp_ymm(&mut self, ymm: u8, base: Reg, idx: Reg, disp: i32) {
+    pub fn vmov_load_sib_scale_ymm(&mut self, ymm: u8, base: Reg, idx: Reg, scale: u8, disp: i32) -> Result<(), String> {
+        if !matches!(scale, 1 | 2 | 4 | 8) {
+            return Err(format!("invalid x86 SIB scale {}", scale));
+        }
         self.vex3(1, 0, true, false, ymm, 0, idx as u8, base as u8);
         self.emit(0x10);
-        self.emit_mem_sib(ymm & 7, base, idx, 4, disp);
+        self.emit_mem_sib(ymm & 7, base, idx, scale, disp);
+        Ok(())
     }
-    pub fn vmovups_store_sib_disp_ymm(&mut self, base: Reg, idx: Reg, disp: i32, ymm: u8) {
+    pub fn vmov_store_sib_scale_ymm(&mut self, base: Reg, idx: Reg, scale: u8, disp: i32, ymm: u8) -> Result<(), String> {
+        if !matches!(scale, 1 | 2 | 4 | 8) {
+            return Err(format!("invalid x86 SIB scale {}", scale));
+        }
         self.vex3(1, 0, true, false, ymm, 0, idx as u8, base as u8);
         self.emit(0x11);
-        self.emit_mem_sib(ymm & 7, base, idx, 4, disp);
+        self.emit_mem_sib(ymm & 7, base, idx, scale, disp);
+        Ok(())
+    }
+    pub fn vmovups_load_sib_disp_ymm(&mut self, ymm: u8, base: Reg, idx: Reg, disp: i32) {
+        let _ = self.vmov_load_sib_scale_ymm(ymm, base, idx, 4, disp);
+    }
+    pub fn vmovups_store_sib_disp_ymm(&mut self, base: Reg, idx: Reg, disp: i32, ymm: u8) {
+        let _ = self.vmov_store_sib_scale_ymm(base, idx, 4, disp, ymm);
+    }
+    /// F17: AVX2 integer 32-bit YMM ops (`vpaddd` 0xFE, `vpsubd` 0xFA, `vpand` 0xDB, `vpor` 0xEB, `vpxor` 0xEF)
+    pub fn vpi32_bin_ymm(&mut self, opcode: u8, dst: u8, src1: u8, src2: u8) {
+        self.vex3(1, 1, true, false, dst, src1, 0, src2);
+        self.emit(opcode);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+    /// F17: AVX2 `vpmulld ymm, ymm1, ymm2` (VEX.256.66.0F38.WIG 40 /r)
+    pub fn vpmulld_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex3(2, 1, true, false, dst, src1, 0, src2);
+        self.emit(0x40);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
     }
     pub fn vmovups_load_sib_ymm(&mut self, ymm: u8, base: Reg, idx: Reg) {
         self.vmovups_load_sib_disp_ymm(ymm, base, idx, 0);
@@ -806,6 +911,41 @@ impl X86Asm {
         self.vaddps_xmm(dst_xmm, dst_xmm, tmp_xmm);
         self.vhaddps_xmm(dst_xmm, dst_xmm, dst_xmm);
         self.vhaddps_xmm(dst_xmm, dst_xmm, dst_xmm);
+    }
+    pub fn vmaxps_xmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex3(1, 0, false, false, dst, src1, 0, src2);
+        self.emit(0x5F);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+    pub fn vshufps_xmm(&mut self, dst: u8, src1: u8, src2: u8, imm8: u8) {
+        self.vex3(1, 0, false, false, dst, src1, 0, src2);
+        self.emit(0xC6);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+        self.emit(imm8);
+    }
+    /// F18: Horizontal max of 16-lane `f32` ZMM (`src_zmm`) into `xmm_dst`
+    pub fn hmax_f32_zmm(&mut self, dst_xmm: u8, src_zmm: u8, tmp_xmm: u8) {
+        self.vextractf32x4(dst_xmm, src_zmm, 0);
+        self.vextractf32x4(tmp_xmm, src_zmm, 1);
+        self.vmaxps_xmm(dst_xmm, dst_xmm, tmp_xmm);
+        self.vextractf32x4(tmp_xmm, src_zmm, 2);
+        self.vmaxps_xmm(dst_xmm, dst_xmm, tmp_xmm);
+        self.vextractf32x4(tmp_xmm, src_zmm, 3);
+        self.vmaxps_xmm(dst_xmm, dst_xmm, tmp_xmm);
+        self.vshufps_xmm(tmp_xmm, dst_xmm, dst_xmm, 0x4E); // swap high/low 64b
+        self.vmaxps_xmm(dst_xmm, dst_xmm, tmp_xmm);
+        self.vshufps_xmm(tmp_xmm, dst_xmm, dst_xmm, 0xB1); // swap adjacent 32b
+        self.vmaxps_xmm(dst_xmm, dst_xmm, tmp_xmm);
+    }
+    /// F18: Horizontal max of 8-lane `f32` YMM (`src_ymm`) into `xmm_dst`
+    pub fn hmax_f32_ymm(&mut self, dst_xmm: u8, src_ymm: u8, tmp_xmm: u8) {
+        self.vextractf128(dst_xmm, src_ymm, 0);
+        self.vextractf128(tmp_xmm, src_ymm, 1);
+        self.vmaxps_xmm(dst_xmm, dst_xmm, tmp_xmm);
+        self.vshufps_xmm(tmp_xmm, dst_xmm, dst_xmm, 0x4E);
+        self.vmaxps_xmm(dst_xmm, dst_xmm, tmp_xmm);
+        self.vshufps_xmm(tmp_xmm, dst_xmm, dst_xmm, 0xB1);
+        self.vmaxps_xmm(dst_xmm, dst_xmm, tmp_xmm);
     }
     /// Horizontal sum of 8-lane `f32` YMM (`src_ymm`) into `xmm_dst`
     pub fn hsum_f32_ymm(&mut self, dst_xmm: u8, src_ymm: u8, tmp_xmm: u8) {

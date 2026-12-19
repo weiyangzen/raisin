@@ -14,7 +14,9 @@
     "L5",
     "L6",
     "L7",
-    "L8"
+    "L8",
+    "L9",
+    "L10"
   ],
   "blueprints": [
     {
@@ -56,7 +58,8 @@
     "raisin_static_prover_ssa_opt",
     "raisintt_better_lean_kernel",
     "raisin_zero_hashmap_flat_pipeline",
-    "raisin_zero_copy_frontend_coalesce"
+    "raisin_zero_copy_frontend_coalesce",
+    "raisin_ngp_r3_sound_prover_and_tt"
   ],
   "boundaries": {
     "platform_root": "platform",

@@ -83,13 +83,30 @@ fn optimize_fn(f: &mut MirFn, _level: OptLevel, stats: &mut OptStats) {
                 _ => {}
             }
 
+            // F42: Kill any copy_map entry whose source is redefined by `inst`!
+            if let Some(def_r) = opt_inst_dst(&inst) {
+                let di = def_r as usize;
+                if di < const_ints.len() { const_ints[di] = None; }
+                if di < copy_map.len() { copy_map[di] = None; }
+                for &ti in &touched {
+                    if copy_map.get(ti).copied().flatten() == Some(def_r) {
+                        copy_map[ti] = None;
+                    }
+                }
+            }
+
             match inst {
                 MirInst::ConstInt { dst, ty, val } => {
                     let di = dst as usize;
-                    const_ints[di] = Some((ty, val));
+                    let norm_val = match ty {
+                        PrimType::U8 => val & 0xFF,
+                        PrimType::I32 | PrimType::U32 => val & 0xFFFF_FFFF,
+                        _ => val,
+                    };
+                    const_ints[di] = Some((ty, norm_val));
                     copy_map[di] = None;
                     touched.push(di);
-                    out.push(MirInst::ConstInt { dst, ty, val });
+                    out.push(MirInst::ConstInt { dst, ty, val: norm_val });
                 }
                 MirInst::Copy { dst, src, ty } => {
                     let di = dst as usize;
@@ -119,7 +136,13 @@ fn optimize_fn(f: &mut MirFn, _level: OptLevel, stats: &mut OptStats) {
                             out.push(MirInst::ConstInt { dst, ty, val: folded });
                             continue;
                         }
-                    } else if let Some((_, rv)) = rc {
+                    } else if let Some((_, raw_rv)) = rc {
+                        // F03: Normalize constant to operation width before algebraic strength-reduction!
+                        let (rv, bit_w) = match ty {
+                            PrimType::U8 => (raw_rv & 0xFF, 8u32),
+                            PrimType::I32 | PrimType::U32 => (raw_rv & 0xFFFF_FFFF, 32u32),
+                            _ => (raw_rv, 64u32),
+                        };
                         match op {
                             BinOp::Add | BinOp::AddWrap | BinOp::Sub | BinOp::SubWrap | BinOp::BitOr | BinOp::BitXor if rv == 0 => {
                                 stats.strength_reduced += 1;
@@ -139,7 +162,7 @@ fn optimize_fn(f: &mut MirFn, _level: OptLevel, stats: &mut OptStats) {
                                 out.push(MirInst::Copy { dst, src: lhs, ty: MirType::Prim(ty) });
                                 continue;
                             }
-                            BinOp::Mul | BinOp::MulWrap if ty.is_int() && rv.is_power_of_two() && rv > 1 => {
+                            BinOp::Mul | BinOp::MulWrap if ty.is_int() && rv.is_power_of_two() && rv > 1 && rv.trailing_zeros() < bit_w => {
                                 let sh = nregs as VReg; nregs += 1;
                                 f.vreg_types.push(MirType::Prim(ty));
                                 is_named.push(false);
@@ -151,7 +174,7 @@ fn optimize_fn(f: &mut MirFn, _level: OptLevel, stats: &mut OptStats) {
                                 out.push(MirInst::Binary { dst, op: BinOp::Shl, lhs, rhs: sh, ty, no_overflow_proven });
                                 continue;
                             }
-                            BinOp::Div if ty.is_int() && !ty.is_signed() && rv.is_power_of_two() && rv > 1 => {
+                            BinOp::Div if ty.is_int() && !ty.is_signed() && rv.is_power_of_two() && rv > 1 && rv.trailing_zeros() < bit_w => {
                                 let sh = nregs as VReg; nregs += 1;
                                 f.vreg_types.push(MirType::Prim(ty));
                                 is_named.push(false);
@@ -163,7 +186,7 @@ fn optimize_fn(f: &mut MirFn, _level: OptLevel, stats: &mut OptStats) {
                                 out.push(MirInst::Binary { dst, op: BinOp::Shr, lhs, rhs: sh, ty, no_overflow_proven: true });
                                 continue;
                             }
-                            BinOp::Rem if ty.is_int() && !ty.is_signed() && rv.is_power_of_two() && rv > 1 => {
+                            BinOp::Rem if ty.is_int() && !ty.is_signed() && rv.is_power_of_two() && rv > 1 && rv.trailing_zeros() < bit_w => {
                                 let mk = nregs as VReg; nregs += 1;
                                 f.vreg_types.push(MirType::Prim(ty));
                                 is_named.push(false);
@@ -213,7 +236,7 @@ fn optimize_fn(f: &mut MirFn, _level: OptLevel, stats: &mut OptStats) {
     //   4. `x` is not read as `rhs` of `Binary` or operand of `Load`/`Cast`/`Const` when coalescing in-place.
     coalesce_single_def_copies(f, nregs, &is_named, stats);
 
-    // Pass 3: Zero-HashSet Flat `Vec<bool>` Dead Code Elimination
+    // Pass 3: Zero-HashSet Flat `Vec<bool>` Dead Code Elimination (F42: Pure ∧ Total only — never DCE trapping Div/Rem!)
     let used = collect_used_vregs_flat(f, nregs);
     for bb in &mut f.blocks {
         let before = bb.insts.len();
@@ -222,15 +245,18 @@ fn optimize_fn(f: &mut MirFn, _level: OptLevel, stats: &mut OptStats) {
             | MirInst::ConstFloat { dst, .. }
             | MirInst::ConstBool { dst, .. }
             | MirInst::Unary { dst, .. }
-            | MirInst::Binary { dst, .. }
             | MirInst::Cast { dst, .. }
-            | MirInst::SliceLen { dst, .. }
             | MirInst::SimdBroadcast { dst, .. }
             | MirInst::SimdBin { dst, .. }
             | MirInst::SimdFma { dst, .. }
             | MirInst::SimdUnary { dst, .. }
             | MirInst::SimdReduce { dst, .. }
             | MirInst::SimdSelect { dst, .. } => used[*dst as usize],
+            MirInst::SliceLen { .. } => true, // R3-9/F42: SliceLen may trap on stale arena handle; never DCE!
+            MirInst::Binary { dst, op, no_overflow_proven, .. } => {
+                let may_trap = matches!(op, BinOp::Div | BinOp::Rem) && !*no_overflow_proven;
+                may_trap || used[*dst as usize]
+            }
             MirInst::Copy { dst, .. } => used[*dst as usize] || is_named[*dst as usize],
             _ => true,
         });
@@ -238,10 +264,24 @@ fn optimize_fn(f: &mut MirFn, _level: OptLevel, stats: &mut OptStats) {
     }
 }
 
+fn opt_inst_dst(inst: &MirInst) -> Option<VReg> {
+    match inst {
+        MirInst::ConstInt { dst, .. } | MirInst::ConstFloat { dst, .. } | MirInst::ConstBool { dst, .. }
+        | MirInst::Copy { dst, .. } | MirInst::Unary { dst, .. } | MirInst::Binary { dst, .. }
+        | MirInst::Cast { dst, .. } | MirInst::SliceLen { dst, .. } | MirInst::Load { dst, .. }
+        | MirInst::SimdBroadcast { dst, .. } | MirInst::SimdLoad { dst, .. } | MirInst::SimdBin { dst, .. }
+        | MirInst::SimdFma { dst, .. } | MirInst::SimdUnary { dst, .. } | MirInst::SimdReduce { dst, .. }
+        | MirInst::SimdSelect { dst, .. } | MirInst::Crc32c { dst, .. }
+        | MirInst::ArenaInit { dst, .. } | MirInst::ArenaAllocSlice { dst, .. } | MirInst::ArenaAllocTable { dst, .. } => Some(*dst),
+        MirInst::Call { dst, .. } => *dst,
+        _ => None,
+    }
+}
+
 fn fold_int_bin(op: BinOp, a: u64, b: u64, ty: PrimType) -> Option<u64> {
     if !ty.is_int() { return None; }
     let mask = match ty { PrimType::U8 => 0xFF, PrimType::I32 | PrimType::U32 => 0xFFFF_FFFF, _ => u64::MAX };
-    let sm = if matches!(ty, PrimType::I32 | PrimType::U32) { 31 } else { 63 };
+    let sm = match ty { PrimType::U8 => 7, PrimType::I32 | PrimType::U32 => 31, _ => 63 };
     let (a, b) = (a & mask, b & mask);
     let r = match op {
         BinOp::Add | BinOp::AddWrap => a.wrapping_add(b),
@@ -251,7 +291,11 @@ fn fold_int_bin(op: BinOp, a: u64, b: u64, ty: PrimType) -> Option<u64> {
         BinOp::BitOr => a | b,
         BinOp::BitXor => a ^ b,
         BinOp::Shl => a.wrapping_shl((b & sm) as u32),
-        BinOp::Shr if !ty.is_signed() => a.wrapping_shr((b & sm) as u32),
+        BinOp::Shr => match ty {
+            PrimType::I32 => ((a as i32).wrapping_shr((b & 31) as u32)) as u32 as u64,
+            PrimType::I64 => ((a as i64).wrapping_shr((b & 63) as u32)) as u64,
+            _ => a.wrapping_shr((b & sm) as u32),
+        },
         _ => return None,
     };
     Some(r & mask)

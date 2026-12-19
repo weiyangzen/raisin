@@ -1,0 +1,262 @@
+{
+  "host": {
+    "hostname": "sansha-desktop",
+    "cpu_model": "AMD EPYC 7B12 64-Core Processor",
+    "cpu_flag": "avx2",
+    "tag": "ngp_r3_5055"
+  },
+  "b1_compile": {
+    "small_300loc": {
+      "raisin_inc_ms": 2.821,
+      "raisin_o0_ms": 3.835,
+      "raisin_o3_ms": 4.963,
+      "rustc_o0_ms": 126.213,
+      "rustc_o3_ms": 145.858,
+      "gcc_o0_ms": 70.188,
+      "gcc_o3_ms": 116.733,
+      "speedup_vs_rustc_o0": 32.91,
+      "speedup_vs_rattle_10x_goal": 3.29,
+      "speedup_vs_rattle_100ms_inc": 35.45,
+      "elf_exit_code": 6,
+      "xray": {
+        "cache_hit": false,
+        "lex_us": 140,
+        "parse_us": 539,
+        "mir_us": 516,
+        "prove_us": 349,
+        "opt_us": 210,
+        "codegen_us": 359,
+        "elf_us": 116,
+        "total_us": 2346,
+        "code_bytes": 6597,
+        "out_bytes": 10709,
+        "static_proven_ops": 0,
+        "total_mem_ops": 0,
+        "strength_reduced": 0,
+        "vectorized_loops": 0
+      }
+    },
+    "med_2000loc": {
+      "raisin_inc_ms": 2.821,
+      "raisin_o0_ms": 14.557,
+      "raisin_o3_ms": 16.582,
+      "rustc_o0_ms": 207.967,
+      "rustc_o3_ms": 241.878,
+      "gcc_o0_ms": 206.786,
+      "gcc_o3_ms": 480.714,
+      "speedup_vs_rustc_o0": 14.29,
+      "speedup_vs_rattle_10x_goal": 1.43,
+      "speedup_vs_rattle_100ms_inc": 35.45,
+      "elf_exit_code": 64,
+      "xray": {
+        "cache_hit": false,
+        "lex_us": 405,
+        "parse_us": 1338,
+        "mir_us": 1987,
+        "prove_us": 1009,
+        "opt_us": 1051,
+        "codegen_us": 1022,
+        "elf_us": 221,
+        "total_us": 7358,
+        "code_bytes": 48977,
+        "out_bytes": 53089,
+        "static_proven_ops": 0,
+        "total_mem_ops": 0,
+        "strength_reduced": 0,
+        "vectorized_loops": 0
+      }
+    }
+  },
+  "exec": {
+    "b2_physics": {
+      "parity_max_err": 0.0,
+      "raisin_us": 1659.47,
+      "rust_aos_us": 3979.2,
+      "c_aos_us": 3505.44,
+      "c_soa_us": 2164.54,
+      "raisin_bw_gbs": 90.99,
+      "arith_intensity": 0.1667
+    },
+    "b3_checksum": {
+      "crc32c_hex": "45394b16",
+      "raisin_4k_us": 0.264,
+      "rust_sw_4k_us": 32.215,
+      "c_hw_4k_us": 0.461,
+      "libdeflate_4k_us": 0.317,
+      "raisin_4m_us": 210.37,
+      "rust_sw_4m_us": 32969.61,
+      "c_hw_4m_us": 477.55,
+      "libdeflate_4m_us": 318.85,
+      "raisin_4m_bw_gbs": 19.94
+    },
+    "b4_arena_4k": {
+      "hash_hex": "741369df",
+      "raisin_arena_us": 1.266,
+      "rust_alloc_us": 1.348,
+      "c_malloc_us": 1.293,
+      "c_arena_us": 1.269
+    },
+    "b5_raytrace": {
+      "parity_max_err": 0.000183,
+      "raisin_us": 667.93,
+      "rust_aos_us": 2225.8,
+      "c_aos_us": 2260.55,
+      "c_soa_us": 822.37,
+      "raisin_bw_gbs": 62.8,
+      "arith_intensity": 0.65
+    },
+    "b6_exprc": {
+      "acc_hex": "7889e9b3a46adc87",
+      "raisin_us": 248.39,
+      "rust_us": 90.05,
+      "c_us": 109.57
+    }
+  },
+  "b7_proof": {
+    "theorems": 1000,
+    "threads": 16,
+    "raisintt_kernel_ms": 2.899,
+    "raisintt_wall_ms": 10.654,
+    "lean4_wall_ms": null,
+    "speedup_vs_lean4": null,
+    "detail": {
+      "checked": 1000,
+      "passed": 1000,
+      "failed": 0,
+      "elapsed_us": 2899,
+      "threads": 16,
+      "lean_error": "[Errno 2] No such file or directory: 'lean'"
+    }
+  },
+  "workload_compile_xray": {
+    "b2_physics": {
+      "cache_hit": false,
+      "lex_us": 22,
+      "parse_us": 48,
+      "mir_us": 45,
+      "prove_us": 168,
+      "opt_us": 12,
+      "codegen_us": 81,
+      "elf_us": 91,
+      "total_us": 492,
+      "code_bytes": 585,
+      "out_bytes": 1168,
+      "static_proven_ops": 9,
+      "total_mem_ops": 9,
+      "strength_reduced": 0,
+      "vectorized_loops": 1
+    },
+    "b3_checksum": {
+      "cache_hit": false,
+      "lex_us": 15,
+      "parse_us": 25,
+      "mir_us": 38,
+      "prove_us": 125,
+      "opt_us": 9,
+      "codegen_us": 77,
+      "elf_us": 44,
+      "total_us": 352,
+      "code_bytes": 682,
+      "out_bytes": 1304,
+      "static_proven_ops": 2,
+      "total_mem_ops": 2,
+      "strength_reduced": 0,
+      "vectorized_loops": 0
+    },
+    "b4_arena_lz": {
+      "cache_hit": false,
+      "lex_us": 13,
+      "parse_us": 22,
+      "mir_us": 19,
+      "prove_us": 128,
+      "opt_us": 7,
+      "codegen_us": 35,
+      "elf_us": 43,
+      "total_us": 281,
+      "code_bytes": 351,
+      "out_bytes": 928,
+      "static_proven_ops": 3,
+      "total_mem_ops": 3,
+      "strength_reduced": 0,
+      "vectorized_loops": 0
+    },
+    "b5_raytrace": {
+      "cache_hit": false,
+      "lex_us": 25,
+      "parse_us": 34,
+      "mir_us": 52,
+      "prove_us": 184,
+      "opt_us": 12,
+      "codegen_us": 86,
+      "elf_us": 70,
+      "total_us": 487,
+      "code_bytes": 479,
+      "out_bytes": 1056,
+      "static_proven_ops": 5,
+      "total_mem_ops": 5,
+      "strength_reduced": 0,
+      "vectorized_loops": 1
+    },
+    "b6_exprc": {
+      "cache_hit": false,
+      "lex_us": 21,
+      "parse_us": 38,
+      "mir_us": 47,
+      "prove_us": 341,
+      "opt_us": 15,
+      "codegen_us": 103,
+      "elf_us": 73,
+      "total_us": 661,
+      "code_bytes": 327,
+      "out_bytes": 896,
+      "static_proven_ops": 2,
+      "total_mem_ops": 2,
+      "strength_reduced": 0,
+      "vectorized_loops": 0
+    }
+  },
+  "disasm_xray": {
+    "b2_physics": {
+      "insts": 118,
+      "stack_spills": 27,
+      "spill_pct": 22.9,
+      "simd_ops": 37,
+      "branches": 9
+    },
+    "b3_checksum": {
+      "insts": 145,
+      "stack_spills": 44,
+      "spill_pct": 30.3,
+      "simd_ops": 0,
+      "branches": 13
+    },
+    "b4_arena_lz": {
+      "insts": 86,
+      "stack_spills": 28,
+      "spill_pct": 32.6,
+      "simd_ops": 0,
+      "branches": 10
+    },
+    "b5_raytrace": {
+      "insts": 103,
+      "stack_spills": 34,
+      "spill_pct": 33.0,
+      "simd_ops": 17,
+      "branches": 7
+    },
+    "b6_exprc": {
+      "insts": 77,
+      "stack_spills": 22,
+      "spill_pct": 28.6,
+      "simd_ops": 0,
+      "branches": 14
+    }
+  },
+  "perf_xray": {
+    "b2": {},
+    "b3": {},
+    "b4": {},
+    "b5": {},
+    "b6": {}
+  }
+}

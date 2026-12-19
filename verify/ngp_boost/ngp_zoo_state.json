@@ -1,0 +1,235 @@
+{
+  "schema": "b3ehive.ngp_zoo.v1",
+  "config": {
+    "zoo_size": 6,
+    "min_zoo": 3,
+    "curr_zoo_budget": 6,
+    "probe_ratio": {
+      "good": 3,
+      "bad": 1,
+      "weird": 1
+    },
+    "good_accel_mult": 3.0,
+    "bad_inhibit_mult": 0.0,
+    "grace_rounds": 2,
+    "subprime_tol": 0.1,
+    "catastrophe_tol": 0.25
+  },
+  "anchor_sha": "48087ea",
+  "round": 3,
+  "best_leader_id": "r2_w1_typed_hit_obligation_coverage_oracle",
+  "best_score": 100.0,
+  "subprime_overtakes": 1,
+  "pool": [
+    {
+      "id": "r2_w1_typed_hit_obligation_coverage_oracle",
+      "role": "good",
+      "lineage": "generated_lean_coverage_oracle_bridge",
+      "mechanism": "typed_cell_obligation_hit_and_preserves_inv_plus_exhaustive_8machine_completeness",
+      "tags": [
+        "typed_coverage",
+        "f38",
+        "subprime_overtake",
+        "122_cells",
+        "8_machines"
+      ],
+      "score": 100.0,
+      "oracle_passed": true,
+      "notes": "TypedCoverage.lean: 122 unique CellObligation proofs (84 Hit∧PreservesInv + 38 ¬Hit) + exhaustive ∀c per machine + master_cross_machine_soundness; 237 Lean theorems, 0 sorry, standard axioms only",
+      "catastrophe": false,
+      "regressed": false,
+      "round_added": 2,
+      "origin_role": "weird",
+      "grace_left": 1,
+      "advantage": 0.752772,
+      "step_mult": 3.0,
+      "status": "promoted_from_weird_3x"
+    },
+    {
+      "id": "r3_g3_lean_derived_metatheory_byte_stack_concrete_pipeline",
+      "role": "good",
+      "lineage": "lean_r3_derived_sr_real_stack_concrete_pipe",
+      "mechanism": "derived_weakening_and_substitution_closed_envwf_iswhnf_cache_real_byte_stack_abi_concrete_4stage_pipeline_mirtv_subst",
+      "tags": [
+        "lean4",
+        "derived_subst",
+        "envwf",
+        "real_stack_abi",
+        "concrete_pipeline",
+        "sensitivity_counterexamples"
+      ],
+      "score": 96.4,
+      "oracle_passed": true,
+      "notes": "Closed R3-6, R3-9, R3-10, R3-11: derived raisin_weakening_insert & raisin_subst_preserves (removed assumed SubstPreserves), closed EnvWF + badEnv_not_wf + reducible_not_cache_sound, removed MirTV proof-boolean bypass & implemented real substRegStmt copyProp, removed X86 ghost savedCallee restore & proved real 8-byte stack x86_prologue_epilogue_abi_preserved + x86_missing_epilogue_corrupts_rbx, concretely instantiated all 4 stages in concrete_pipeline_e2e_soundness + pipe_stage3_cannot_self_init",
+      "catastrophe": false,
+      "regressed": false,
+      "round_added": 3,
+      "origin_role": "good",
+      "grace_left": 0,
+      "advantage": 0.533457,
+      "step_mult": 3.0,
+      "status": "good_accelerated_3x"
+    },
+    {
+      "id": "r3_g2_x86_reloc_overflow_width_cast_simd",
+      "role": "good",
+      "lineage": "x86_r3_abi_reloc_simd_soundness",
+      "mechanism": "clean_leaf_gpr_pool_elf_rela_text_plt32_width_aware_cmp_u8_unary_shift_exact_casts_pre_scale_arena_overflow_avx2_fma",
+      "tags": [
+        "x86_64",
+        "elf64_rela",
+        "avx512",
+        "avx2_fma",
+        "overflow_guard",
+        "leaf_regs"
+      ],
+      "score": 93.8,
+      "oracle_passed": true,
+      "notes": "Closed R3-4, R3-5: removed R8/R9/R11 scratch clobbers from LEAF_GPR_POOL, added ELF64 .rela.text R_X86_64_PLT32 external relocations + exec unresolved-extern rejection, fixed fused branch cmp width & U8 unary/shift masking, exact Cast lowering, SIMD width checks, scalar vfmadd231ss AVX2 tail, pre-scale ArenaAllocSlice overflow checks, exact iv+%1 loop recognizers",
+      "catastrophe": false,
+      "regressed": false,
+      "round_added": 3,
+      "origin_role": "good",
+      "grace_left": 0,
+      "advantage": 0.43687,
+      "step_mult": 3.0,
+      "status": "good_accelerated_3x"
+    },
+    {
+      "id": "r2_g3_lean_8_machines_counterexample_free",
+      "role": "good",
+      "lineage": "lean_multihop_state_machines",
+      "mechanism": "all_8_executable_star_machines_closed_tt_arena_mirtv_counterexamples_x86_pipeline_refinement",
+      "tags": [
+        "lean4",
+        "8_machines",
+        "x86_cfg",
+        "pipeline_lts",
+        "opt_ssa",
+        "mirtv"
+      ],
+      "score": 93.4,
+      "oracle_passed": true,
+      "notes": "Closed all 3 Turn-1 Lean counterexamples (TT1Step.bvBinLit, Arena raw cursor & handle mem, MirTV pure-total guard); added OptSSA, X86CFG, PipelineRefinement; 0 sorry",
+      "catastrophe": false,
+      "regressed": false,
+      "round_added": 2,
+      "origin_role": "good",
+      "grace_left": 0,
+      "advantage": 0.524659,
+      "step_mult": 3.0,
+      "status": "good_accelerated_3x"
+    },
+    {
+      "id": "r3_g1_rust_frontend_prover_opt_tt_hardening",
+      "role": "good",
+      "lineage": "rust_r3_prover_mir_tt_soundness",
+      "mechanism": "finite_widening_reset_convergence_stale_guard_kill_width_aware_u8_contracts_super_source_dbm_mir_typing_default_tt",
+      "tags": [
+        "mir_typing",
+        "prover_contracts",
+        "super_source_dbm",
+        "opt_ssa",
+        "raisintt",
+        "mutations_56"
+      ],
+      "score": 91.5,
+      "oracle_passed": true,
+      "notes": "Closed R3-1, R3-2, R3-3, R3-6, R3-7: finite reset convergence, stale guard kill on operand redef, width-aware U8/U32/U64 arithmetic, real callee pre/postcondition enforcement, all-node super-source Bellman-Ford in prover & RaisinTT, strict MIR typing/lowering, fail-closed M48 + 56/56 mutations killed",
+      "catastrophe": false,
+      "regressed": false,
+      "round_added": 3,
+      "origin_role": "good",
+      "grace_left": 0,
+      "advantage": 0.351428,
+      "step_mult": 3.0,
+      "status": "good_accelerated_3x"
+    },
+    {
+      "id": "r3_w1_schema_v3_kernel_bijection_classify_iff_135cells",
+      "role": "weird",
+      "lineage": "schema_v3_kernel_bijection_and_classify_iff_oracle",
+      "mechanism": "kernel_rfl_manifest_bijection_4field_metadata_equality_8_classify_iff_theorems_strict_bool_135_cells_192_axiom_audits",
+      "tags": [
+        "schema_v3",
+        "manifest_bijection",
+        "classify_iff",
+        "135_cells",
+        "40_unreachable",
+        "314_pub_theorems"
+      ],
+      "score": 100.0,
+      "oracle_passed": true,
+      "notes": "Closed R3-8 completely: 135 unique typed CellObligation proofs (95 reachable + 40 unreachable) across all 8 machines, 8/8 Lean kernel rfl manifest bijection + 4-field metadata checks, 8/8 classify_<M>_iff semantic equivalences, 8/8 init_implies_inv, 24 core R3 theorems, 192 total axiom audits strictly within {propext, Classical.choice, Quot.sound}, 0 sorry, 314 public (381 total) Lean theorems",
+      "catastrophe": false,
+      "regressed": false,
+      "round_added": 3,
+      "origin_role": "weird",
+      "grace_left": 2,
+      "advantage": 0.667193,
+      "step_mult": 1.0,
+      "status": "weird_trial"
+    }
+  ],
+  "inhibited_lineages": {
+    "vacuous_true_stub_coverage": {
+      "round": 1,
+      "candidate_id": "r1_b1_syntactic_stub_coverage",
+      "score": 12.0,
+      "advantage": -1.996073,
+      "reason": "rejected_by_lean_coverage_oracle_and_negative_control_boundary"
+    },
+    "untyped_check_only_coverage_oracle": {
+      "round": 2,
+      "candidate_id": "r2_b1_untyped_check_only_oracle",
+      "score": 21.0,
+      "advantage": -1.977669,
+      "reason": "rejected_by_f38_schema_v2_typed_cell_obligation_gate"
+    },
+    "rust_cfg_prover_tt_hardening": {
+      "round": 2,
+      "candidate_id": "r1_g1_rust_prover_tt_fixes",
+      "score": 63.48,
+      "advantage": 0.612259,
+      "reason": "catastrophe_evicted"
+    },
+    "lean_multihop_state_machines": {
+      "round": 2,
+      "candidate_id": "r1_g2_anti_cartesian_machines_lean",
+      "score": 61.2,
+      "advantage": 0.496738,
+      "reason": "catastrophe_evicted"
+    },
+    "raisintt_17ctor_equiv_subject_reduction": {
+      "round": 2,
+      "candidate_id": "r1_g3_tt_kernel_full_equiv_sr",
+      "score": 59.8,
+      "advantage": 0.425805,
+      "reason": "catastrophe_evicted"
+    },
+    "generated_lean_coverage_oracle_bridge": {
+      "round": 2,
+      "candidate_id": "r1_w1_verified_witness_json_bridge",
+      "score": 60.5,
+      "advantage": 0.461272,
+      "reason": "catastrophe_evicted"
+    },
+    "r2_assumed_metatheory_and_ghost_abi": {
+      "round": 3,
+      "candidate_id": "r3_b1_assumed_subst_ghost_ret_unchecked_manifest",
+      "score": 28.5,
+      "advantage": -1.988949,
+      "reason": "inhibited_by_r3_derived_metatheory_real_stack_and_schema_v3_manifest_bijection_gate"
+    }
+  },
+  "last_contrastive_hint": {
+    "push_toward": [
+      "clean_leaf_gpr_pool_elf_rela_text_plt32_width_aware_cmp_u8_unary_shift_exact_casts_pre_scale_arena_overflow_avx2_fma",
+      "derived_weakening_and_substitution_closed_envwf_iswhnf_cache_real_byte_stack_abi_concrete_4stage_pipeline_mirtv_subst",
+      "finite_widening_reset_convergence_stale_guard_kill_width_aware_u8_contracts_super_source_dbm_mir_typing_default_tt"
+    ],
+    "push_away_from": [
+      "assumed_subst_preserves_ghost_callee_restore_unverified_classifier_and_truthy_json_bool"
+    ]
+  }
+}

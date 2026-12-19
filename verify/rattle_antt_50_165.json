@@ -1,0 +1,55 @@
+{
+  "source_repo": "https://github.com/anthropics/rattle",
+  "license": "Apache-2.0",
+  "host_live_measured": "sansha-165 (AMD Ryzen 9 7945HX, 16C/32T Zen 4, 92 GiB RAM, Linux x86-64)",
+  "antt_live_build": {
+    "command": "cargo build --release --offline -p antt (fat LTO, codegen-units=1, overflow-checks=true)",
+    "build_time_s": 514.4,
+    "binary_size_mb": 55.0,
+    "external_crate_deps": ["libc", "mimalloc", "serde_json", "num-bigint"],
+    "empty_core_startup_ms": 2.353
+  },
+  "antt_b7_1000_theorems_live_50_165": {
+    "theorems": 1000,
+    "flags": "--no-cache",
+    "core_j1_ms": 30.373,
+    "core_j8_ms": 21.353,
+    "core_j16_ms": 22.889,
+    "surface_j1_ms": 164.878,
+    "surface_j8_ms": 141.542,
+    "surface_j16_ms": 141.043,
+    "best_core_ms": 21.353,
+    "best_surface_ms": 141.043
+  },
+  "rattle_published_upstream": {
+    "citation_files": [
+      "rattle/README.md",
+      "rattle/docs/THREAT_MODEL.md",
+      "rattle/compiler/backend/refinement/README.md",
+      "rattle/examples/zlib/README.md",
+      "rattle/examples/zlib/benchmark/README.md",
+      "rattle/examples/zlib/plots/decompression.svg",
+      "rattle/examples/ray_tracer/README.md",
+      "antt/bench/README.md"
+    ],
+    "bootstrap_hours_12c_32gib": "4-6h (45m incremental compiler rebuild)",
+    "first_stdlib_logic_build_min_12c": 5.0,
+    "compile_target_vs_rustc_o0": "10x faster debug goal",
+    "compile_target_incremental_ms": 100.0,
+    "zlib_warm_decompression_mib_s_zen5": 1880.0,
+    "zlib_warm_vs_libdeflate_decode": 1.56,
+    "zlib_warm_vs_libdeflate_level6": 2.10,
+    "zlib_fresh_4k_vs_libdeflate_level6": 0.21,
+    "zlib_fresh_4k_vs_libdeflate_decode": 0.36,
+    "ray_tracer_large_vs_embree": "0.9x-1.0x (BVH build 4x-5x slower)",
+    "ray_tracer_small_vs_embree": "1.2x-1.6x slower",
+    "known_tcb_and_limits": [
+      "Frontend (source -> MIR) is trusted (known silent miscompilations in THREAT_MODEL.md)",
+      "rattle build --unproved drops all safety (even safe code can corrupt memory)",
+      "Backend refinement theorem allows stack overflow abort at any call",
+      "AnTT kernel & elaborator are new and not line-by-line human audited; Aeneas proof of antt-core not published in repo",
+      "No unified surface effect system; contracts require duplicate AnTT twins",
+      "Fresh 4KiB small-payload cliff (0.21x-0.36x libdeflate) due to per-call heap state allocation"
+    ]
+  }
+}

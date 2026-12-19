@@ -1,0 +1,55 @@
+{
+  "round": 1,
+  "candidates": [
+    {
+      "id": "r1_g1_rust_prover_tt_fixes",
+      "role": "good",
+      "lineage": "rust_cfg_prover_tt_hardening",
+      "mechanism": "cfg_meet_fixpoint_bellman_ford_4corner_mul_tt_checked_nat_env_gen",
+      "tags": ["prover", "cfg_meet", "dbm", "raisintt", "ref_eval"],
+      "score": 63.48,
+      "oracle_passed": true,
+      "notes": "Fixed F01-F14 in prover.rs, mir.rs, ref_eval.rs, kernel.rs; 36/36 mutations killed"
+    },
+    {
+      "id": "r1_g2_anti_cartesian_machines_lean",
+      "role": "good",
+      "lineage": "lean_multihop_state_machines",
+      "mechanism": "executable_finite_width_star_machines_cfg_arena_provlease_dbm",
+      "tags": ["lean4", "star_trace", "anti_cartesian", "impossibility"],
+      "score": 61.20,
+      "oracle_passed": true,
+      "notes": "StateMachines.lean + TableLayout F29 + CallGraphStar F32; 5 machines, 84 theorems, 0 sorry"
+    },
+    {
+      "id": "r1_g3_tt_kernel_full_equiv_sr",
+      "role": "good",
+      "lineage": "raisintt_17ctor_equiv_subject_reduction",
+      "mechanism": "full_17ctor_bijection_shift_subst_app_let_multistep_sr",
+      "tags": ["lean4", "raisintt", "subject_reduction", "debruijn"],
+      "score": 59.80,
+      "oracle_passed": true,
+      "notes": "LeanEquivSuperset.lean full 17 constructors, shift/subst, TTMultiStep SR, env_gen cache"
+    },
+    {
+      "id": "r1_b1_syntactic_stub_coverage",
+      "role": "bad",
+      "lineage": "vacuous_true_stub_coverage",
+      "mechanism": "syntactic_string_check_without_lean_kernel_or_star_impossibility",
+      "tags": ["stub", "vacuous", "single_step_only"],
+      "score": 12.0,
+      "oracle_passed": false,
+      "reason": "rejected_by_lean_coverage_oracle_and_negative_control_boundary"
+    },
+    {
+      "id": "r1_w1_verified_witness_json_bridge",
+      "role": "weird",
+      "lineage": "generated_lean_coverage_oracle_bridge",
+      "mechanism": "json_to_generated_lean_kernel_axiom_auditor_backbone",
+      "tags": ["coverage_oracle", "axiom_audit", "cross_linker", "non_greedy"],
+      "score": 60.50,
+      "oracle_passed": true,
+      "notes": "60 cells (40 reachable + 20 unreachable) kernel-checked via generated CoverageOracle.lean; grace=2 to overtake on 8-machine closure"
+    }
+  ]
+}

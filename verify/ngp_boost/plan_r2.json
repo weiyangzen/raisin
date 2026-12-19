@@ -1,0 +1,69 @@
+{
+  "schema": "b3ehive.ngp_plan.v1",
+  "round": 2,
+  "zoo_size_cap": 6,
+  "counts": {
+    "good": 3,
+    "bad": 1,
+    "weird": 1
+  },
+  "contrastive_hint": {
+    "push_toward": [
+      "cfg_meet_fixpoint_bellman_ford_4corner_mul_tt_checked_nat_env_gen",
+      "executable_finite_width_star_machines_cfg_arena_provlease_dbm",
+      "full_17ctor_bijection_shift_subst_app_let_multistep_sr"
+    ],
+    "push_away_from": [
+      "syntactic_string_check_without_lean_kernel_or_star_impossibility"
+    ]
+  },
+  "inhibited_lineages": [
+    "vacuous_true_stub_coverage"
+  ],
+  "slots": [
+    {
+      "slot_id": "r2_slot_1",
+      "role": "good",
+      "policy": "accelerate_3x",
+      "step_mult": 3.0,
+      "parent_id": "r1_g1_rust_prover_tt_fixes",
+      "directive": "leader_exploit_3x_accelerate"
+    },
+    {
+      "slot_id": "r2_slot_2",
+      "role": "good",
+      "policy": "accelerate_3x",
+      "step_mult": 3.0,
+      "parent_id": "r1_g2_anti_cartesian_machines_lean",
+      "directive": "runnerup_or_soup_recombination_3x"
+    },
+    {
+      "slot_id": "r2_slot_3",
+      "role": "good",
+      "policy": "accelerate_3x",
+      "step_mult": 3.0,
+      "parent_id": "r1_w1_verified_witness_json_bridge",
+      "directive": "contrastive_extrapolation_winners_minus_losers_3x"
+    },
+    {
+      "slot_id": "r2_slot_4",
+      "role": "bad",
+      "policy": "inhibit_negative_control",
+      "step_mult": 0.0,
+      "parent_id": "anchor",
+      "directive": "suppress_and_record_negative_boundary_for_contrastive_repulsion",
+      "do_not_retry_without_new_evidence": [
+        "vacuous_true_stub_coverage"
+      ]
+    },
+    {
+      "slot_id": "r2_slot_5",
+      "role": "weird",
+      "policy": "non_greedy_trial",
+      "step_mult": 1.0,
+      "grace_rounds": 2,
+      "parent_id": "r1_w1_verified_witness_json_bridge",
+      "directive": "high_mechanism_distance_subprime_exploration_with_grace"
+    }
+  ]
+}

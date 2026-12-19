@@ -3,6 +3,7 @@ module b2_physics;
 struct Vec3 { x: f32, y: f32, z: f32 }
 struct Particle { pos: Vec3, vel: Vec3, mass: f32 }
 
+@fast_math
 @export("raisin_b2_physics_step")
 fn physics_step(n: u64, dt: f32, p: inout Table<Particle>) -> void
     effect(pure)

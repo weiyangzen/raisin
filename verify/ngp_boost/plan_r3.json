@@ -1,0 +1,84 @@
+{
+  "schema": "b3ehive.ngp_plan.v1",
+  "round": 3,
+  "zoo_size_cap": 6,
+  "counts": {
+    "good": 3,
+    "bad": 1,
+    "weird": 1
+  },
+  "contrastive_hint": {
+    "push_toward": [
+      "all_8_executable_star_machines_closed_tt_arena_mirtv_counterexamples_x86_pipeline_refinement",
+      "post_fixpoint_kill_on_def_union_regions_lifo_lease_wrap_bounds_opt_ssa_dce_monotonic_tt",
+      "simd_bounds_sib_scale_avx2_int_hmax_arena_cap_trap_ucomisd_pf_nan_disjoint_halfopen",
+      "typed_cell_obligation_hit_and_preserves_inv_plus_exhaustive_8machine_completeness"
+    ],
+    "push_away_from": [
+      "cfg_meet_fixpoint_bellman_ford_4corner_mul_tt_checked_nat_env_gen",
+      "executable_finite_width_star_machines_cfg_arena_provlease_dbm",
+      "full_17ctor_bijection_shift_subst_app_let_multistep_sr",
+      "json_rows_sharing_untyped_hash_check_without_cell_obligation_type",
+      "json_to_generated_lean_kernel_axiom_auditor_backbone"
+    ]
+  },
+  "inhibited_lineages": [
+    "generated_lean_coverage_oracle_bridge",
+    "lean_multihop_state_machines",
+    "raisintt_17ctor_equiv_subject_reduction",
+    "rust_cfg_prover_tt_hardening",
+    "untyped_check_only_coverage_oracle",
+    "vacuous_true_stub_coverage"
+  ],
+  "slots": [
+    {
+      "slot_id": "r3_slot_1",
+      "role": "good",
+      "policy": "accelerate_3x",
+      "step_mult": 3.0,
+      "parent_id": "r2_g2_x86_backend_f15_f25_soundness",
+      "directive": "leader_exploit_3x_accelerate"
+    },
+    {
+      "slot_id": "r3_slot_2",
+      "role": "good",
+      "policy": "accelerate_3x",
+      "step_mult": 3.0,
+      "parent_id": "r2_g2_x86_backend_f15_f25_soundness",
+      "directive": "runnerup_or_soup_recombination_3x"
+    },
+    {
+      "slot_id": "r3_slot_3",
+      "role": "good",
+      "policy": "accelerate_3x",
+      "step_mult": 3.0,
+      "parent_id": "r2_g2_x86_backend_f15_f25_soundness",
+      "directive": "contrastive_extrapolation_winners_minus_losers_3x"
+    },
+    {
+      "slot_id": "r3_slot_4",
+      "role": "bad",
+      "policy": "inhibit_negative_control",
+      "step_mult": 0.0,
+      "parent_id": "anchor",
+      "directive": "suppress_and_record_negative_boundary_for_contrastive_repulsion",
+      "do_not_retry_without_new_evidence": [
+        "generated_lean_coverage_oracle_bridge",
+        "lean_multihop_state_machines",
+        "raisintt_17ctor_equiv_subject_reduction",
+        "rust_cfg_prover_tt_hardening",
+        "untyped_check_only_coverage_oracle",
+        "vacuous_true_stub_coverage"
+      ]
+    },
+    {
+      "slot_id": "r3_slot_5",
+      "role": "weird",
+      "policy": "non_greedy_trial",
+      "step_mult": 1.0,
+      "grace_rounds": 2,
+      "parent_id": "anchor",
+      "directive": "high_mechanism_distance_subprime_exploration_with_grace"
+    }
+  ]
+}

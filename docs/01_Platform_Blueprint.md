@@ -72,3 +72,15 @@ budget_enforcement: empirical
   - estimate_basis: measured platform/raisin_core + platform/raisin_prove_opt (~3,400 LOC) + fast flat scope/interner + safe copy-coalescing pass (~350 delta LOC)
   - capability: raisin_zero_copy_frontend_coalesce
   - canon: [C-NGP-EXP, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [PLT-006] NGP-Boost R1–R3 Ring-0 Frontend, Interprocedural Prover, and `RaisinTT` Soundness Hardening (`F01`–`F10`, `P0-1`, `P0-3`–`P0-6`): duplicate decl rejection, checked contracts/casts/conditions/indices/`.len`, lexical `lease` LIFO return unwinding + balanced-stack check, interprocedural cross-param arena reset & duplicate `inout` alias rejection, exact `RefEval` IEEE-754/physical-64B parity, full 128-bit DBM proposition reification, and unified compact-node super-source Bellman-Ford DBM parity across `prover.rs` & `kernel.rs`
+  - layer: L9
+  - depends_on: [top#M-004, PLT-005, PLT-003]
+  - owned_paths: platform/raisin_core/, platform/raisin_prove_opt/, platform/raisin_tt/, verify/gates/PLT-006.sh
+  - oracle: verify/gates/PLT-006.sh
+  - tier: T2
+  - budget: loc<4800
+  - est_loc: 3900
+  - estimate_basis: incremental soundness hardening delta across platform/raisin_core (~1,150 LOC), platform/raisin_prove_opt (~1,650 LOC), platform/raisin_tt (~1,050 LOC), and gate script (~50 LOC)
+  - capability: raisin_ngp_r3_sound_prover_and_tt
+  - canon: [C-NGP-EXP, C-VURO-CORE, C-RATTLE-GAP]

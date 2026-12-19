@@ -1,0 +1,55 @@
+{
+  "round": 2,
+  "candidates": [
+    {
+      "id": "r2_g1_rust_prover_opt_tt_edge_fixes",
+      "role": "good",
+      "lineage": "rust_cfg_prover_tt_hardening",
+      "mechanism": "post_fixpoint_kill_on_def_union_regions_lifo_lease_wrap_bounds_opt_ssa_dce_monotonic_tt",
+      "tags": ["prover", "opt_ssa", "raisintt", "ref_eval", "mutations_48"],
+      "score": 87.50,
+      "oracle_passed": true,
+      "notes": "Fixed F01.a, F01.b, F02, F03, F04, F05, F05.a, F06, F07, F11.a, F13, F14, F27.a, F32, F36, F42; 48/48 mutations killed including live Lean 4.29 F36 witness"
+    },
+    {
+      "id": "r2_g2_x86_backend_f15_f25_soundness",
+      "role": "good",
+      "lineage": "x86_backend_abi_simd_hardening",
+      "mechanism": "simd_bounds_sib_scale_avx2_int_hmax_arena_cap_trap_ucomisd_pf_nan_disjoint_halfopen",
+      "tags": ["x86_64", "avx512", "avx2", "sysv_abi", "nan_pf"],
+      "score": 89.20,
+      "oracle_passed": true,
+      "notes": "Fixed F15, F15.a, F16, F17, F17.a, F18, F19, F20, F21, F22, F24, F24.a, F25 in asm_x86.rs & lower_x86.rs; 4/4 backend unit tests pass"
+    },
+    {
+      "id": "r2_g3_lean_8_machines_counterexample_free",
+      "role": "good",
+      "lineage": "lean_multihop_state_machines",
+      "mechanism": "all_8_executable_star_machines_closed_tt_arena_mirtv_counterexamples_x86_pipeline_refinement",
+      "tags": ["lean4", "8_machines", "x86_cfg", "pipeline_lts", "opt_ssa", "mirtv"],
+      "score": 93.40,
+      "oracle_passed": true,
+      "notes": "Closed all 3 Turn-1 Lean counterexamples (TT1Step.bvBinLit, Arena raw cursor & handle mem, MirTV pure-total guard); added OptSSA, X86CFG, PipelineRefinement; 0 sorry"
+    },
+    {
+      "id": "r2_b1_untyped_check_only_oracle",
+      "role": "bad",
+      "lineage": "untyped_check_only_coverage_oracle",
+      "mechanism": "json_rows_sharing_untyped_hash_check_without_cell_obligation_type",
+      "tags": ["untyped_check", "theorem_reuse", "f38_violation"],
+      "score": 21.0,
+      "oracle_passed": false,
+      "reason": "rejected_by_f38_schema_v2_typed_cell_obligation_gate"
+    },
+    {
+      "id": "r2_w1_typed_hit_obligation_coverage_oracle",
+      "role": "weird",
+      "lineage": "generated_lean_coverage_oracle_bridge",
+      "mechanism": "typed_cell_obligation_hit_and_preserves_inv_plus_exhaustive_8machine_completeness",
+      "tags": ["typed_coverage", "f38", "subprime_overtake", "122_cells", "8_machines"],
+      "score": 100.0,
+      "oracle_passed": true,
+      "notes": "TypedCoverage.lean: 122 unique CellObligation proofs (84 Hit∧PreservesInv + 38 ¬Hit) + exhaustive ∀c per machine + master_cross_machine_soundness; 237 Lean theorems, 0 sorry, standard axioms only"
+    }
+  ]
+}

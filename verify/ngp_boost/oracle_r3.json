@@ -1,0 +1,125 @@
+{
+  "oracle_version": "v3_round3",
+  "oracle_passed": true,
+  "composite_score": 100.0,
+  "axis1_soundness_mutations": 25.0,
+  "axis2_linear_coverage": 25.0,
+  "axis3_multihop_depth": 25.0,
+  "axis4_spec_fidelity": 25.0,
+  "mutation_count": 80,
+  "lean_public_theorem_count": 354,
+  "lean_total_theorem_count": 442,
+  "coverage": {
+    "status": "PASS",
+    "schema_version": 3,
+    "round": 3,
+    "typed_obligations_verified": 142,
+    "total_cells": 142,
+    "reachable_cells": 101,
+    "unreachable_cells": 41,
+    "unique_verified_theorems": 142,
+    "manifest_bijection_machines_verified": 8,
+    "classifier_iff_theorems_verified": 8,
+    "init_implies_inv_theorems_verified": 8,
+    "core_round3_theorems_verified": 46,
+    "total_axiom_audits": 221,
+    "machines_covered": 8,
+    "machines": {
+      "CFGProver": {
+        "reachable": 13,
+        "unreachable": 5,
+        "total": 18
+      },
+      "Arena": {
+        "reachable": 16,
+        "unreachable": 5,
+        "total": 21
+      },
+      "ProvLease": {
+        "reachable": 16,
+        "unreachable": 6,
+        "total": 22
+      },
+      "DBM": {
+        "reachable": 8,
+        "unreachable": 4,
+        "total": 12
+      },
+      "OptSSA": {
+        "reachable": 8,
+        "unreachable": 4,
+        "total": 12
+      },
+      "TTKernel": {
+        "reachable": 13,
+        "unreachable": 6,
+        "total": 19
+      },
+      "X86CFG": {
+        "reachable": 18,
+        "unreachable": 7,
+        "total": 25
+      },
+      "Pipeline": {
+        "reachable": 9,
+        "unreachable": 4,
+        "total": 13
+      }
+    },
+    "axioms_clean": true
+  },
+  "multihop_found": [
+    "cfg_star_preserves_wf",
+    "arena_star_zero_uaf_after_reset",
+    "prov_star_inout_call_always_disjoint",
+    "dbm_star_closure_sound",
+    "law4_callgraph_star_effect_safe",
+    "tt_multistep_subject_reduction",
+    "opt_ssa_star_refines",
+    "x86_cfg_star_refines_mir",
+    "x86_prologue_epilogue_abi_preserved",
+    "pipeline_end_to_end_star_refinement",
+    "concrete_pipeline_e2e_soundness",
+    "master_cross_machine_soundness"
+  ],
+  "fidelity_found": [
+    "law1_dup_field_path_impossible",
+    "law1_overlapping_column_offsets_impossible",
+    "law1_empty_field_path_and_unpadded_bytes_impossible",
+    "law1_bogus_field_or_extra_bytes_impossible",
+    "cfg_redef_out_of_width_rejected",
+    "arena_overlapping_initial_not_wf",
+    "arena_foreign_handle_rejected",
+    "arena_unaligned_base_0x1004_traps_at_cap64",
+    "prov_alloc_u64_overflow_rejected",
+    "dbm_neg_cycle_implies_unsat",
+    "dbm_disconnected_neg_cycle_detected",
+    "dbm_decide_entailed_has_sat",
+    "dbm_decide_entailed_sound",
+    "dbm_step_query_entailed_sound",
+    "badEnv_not_wf",
+    "natLit_ty_not_wf",
+    "proofless_theorem_not_wf",
+    "tt_env_natlit_ty_impossible",
+    "tt_f13_bad_decl_and_beta_rejected",
+    "tt_reachable_user_decls_have_checked_bodies",
+    "evalBvOp_toNat_eq_bvOpSpec",
+    "raisin_weakening_insert",
+    "raisin_subst_preserves",
+    "reducible_not_cache_sound",
+    "opt_copy_prop_actually_rewrites_uses",
+    "x86_cfg_step_preserves_rsp_coherence",
+    "x86_rsp_coherence_reachable",
+    "x86_missing_epilogue_corrupts_rbx",
+    "x86_masked_store_no_inactive_write",
+    "x86_masked_store_inactive_byte_mem_preserved",
+    "x86_f12_wrap_and_carry_sound",
+    "x86_f11_counterexamples_closed",
+    "concrete_corrupt_spill_breaks_refinement",
+    "runCX86Fuel_eq_runCMirFuel",
+    "pipe_corrupt_spill_triggers_unmatched_trap",
+    "pipe_exec_verified_implies_obs_eq",
+    "pipe_stage3_cannot_self_init",
+    "cross_machine_invariant_transfer"
+  ]
+}

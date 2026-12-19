@@ -5,7 +5,7 @@ pub mod batch;
 pub mod kernel;
 
 pub use batch::{check_batch_parallel, export_to_lean4, generate_benchmark_suite, BatchResult, BvAst, ObligationKind, ProofObligation};
-pub use kernel::{eval_bv_op, mask_bv, verify_dbm_goal, Arena, BvOp, Decl, Level, NatOp, Term, TermId};
+pub use kernel::{check_dbm_goal, eval_bv_op, mask_bv, verify_dbm_goal, Arena, BvOp, DbmCheckVerdict, Decl, Level, NatOp, Term, TermId};
 
 #[cfg(test)]
 mod tests {
@@ -50,8 +50,18 @@ mod tests {
 
         // False DBM: i - n <= 0 does NOT entail i - n <= -1
         let bad_dbm = a.mk(Term::DbmProof { goal_lhs_sub_rhs: -1, hyps: vec![(0, 1, 0)], goal_a: 0, goal_b: 1 });
-        let prop = a.mk(Term::Sort(0));
-        assert!(a.check_decl("bad_dbm".into(), prop, bad_dbm, true).is_err());
+        let prop_tight = a.mk_dbm_goal_prop(&[(0, 1, 0)], 0, 1, -1);
+        assert!(a.check_decl("bad_dbm".into(), prop_tight, bad_dbm, true).is_err());
+        // F08: Valid proof of x0 - x1 <= 0 CANNOT be substituted for x0 - x1 <= -1 OR a different graph!
+        let valid_dbm_0 = a.mk(Term::DbmProof { goal_lhs_sub_rhs: 0, hyps: vec![(0, 1, 0)], goal_a: 0, goal_b: 1 });
+        assert!(a.check_decl("subst_tighter_bound".into(), prop_tight, valid_dbm_0, true).is_err());
+        let prop_other_graph = a.mk_dbm_goal_prop(&[(0, 1, 5)], 0, 1, 0);
+        assert!(a.check_decl("subst_other_graph".into(), prop_other_graph, valid_dbm_0, true).is_err());
+        let prop_exact = a.mk_dbm_goal_prop(&[(0, 1, 0)], 0, 1, 0);
+        assert!(a.check_decl("valid_dbm_exact".into(), prop_exact, valid_dbm_0, true).is_ok());
+        // R3-7: Inconsistent negative-cycle DBM MUST be rejected (not treated as Entailed!)
+        assert_eq!(check_dbm_goal(&[(2, 3, -1), (3, 2, -1)], 0, 0, 0), DbmCheckVerdict::Inconsistent);
+        assert!(!verify_dbm_goal(&[(2, 3, -1), (3, 2, -1)], 0, 0, 0));
     }
 
     #[test]

@@ -494,15 +494,34 @@ impl<'a> Parser<'a> {
             TokenKind::IntLit => {
                 self.bump();
                 let s = self.text(t);
-                let (val, suffix) = parse_int_and_suffix(s);
-                Some(self.arena.push_expr(ExprKind::IntLit { value: val, suffix }, sp))
+                match parse_int_and_suffix(s) {
+                    Some((val, suffix)) => Some(self.arena.push_expr(ExprKind::IntLit { value: val, suffix }, sp)),
+                    None => {
+                        self.errs.push(Diagnostic::err(
+                            "E_INT_LIT_OVERFLOW",
+                            format!("integer literal '{}' overflows 64-bit unsigned magnitude", s),
+                            sp,
+                        ));
+                        Some(self.arena.push_expr(ExprKind::IntLit { value: 0, suffix: None }, sp))
+                    }
+                }
             }
             TokenKind::FloatLit => {
                 self.bump();
                 let s = self.text(t);
                 let is_f32 = s.ends_with("f32");
                 let clean = s.trim_end_matches("f32").trim_end_matches("f64").replace('_', "");
-                let value = clean.parse::<f64>().unwrap_or(0.0);
+                let value = match clean.parse::<f64>() {
+                    Ok(v) if v.is_finite() => v,
+                    _ => {
+                        self.errs.push(Diagnostic::err(
+                            "E_FLOAT_LIT_INVALID",
+                            format!("invalid or non-finite float literal '{}'", s),
+                            sp,
+                        ));
+                        0.0
+                    }
+                };
                 Some(self.arena.push_expr(ExprKind::FloatLit { value, is_f32 }, sp))
             }
             TokenKind::KwTrue => { self.bump(); Some(self.arena.push_expr(ExprKind::BoolLit(true), sp)) }
@@ -618,11 +637,11 @@ fn parse_u64_lit(s: &str) -> Option<u64> {
     }
 }
 
-fn parse_int_and_suffix(s: &str) -> (u64, Option<String>) {
+fn parse_int_and_suffix(s: &str) -> Option<(u64, Option<String>)> {
     for suf in ["u64", "i64", "u32", "i32", "u8"] {
         if let Some(num) = s.strip_suffix(suf) {
-            return (parse_u64_lit(num).unwrap_or(0), Some(suf.to_string()));
+            return parse_u64_lit(num).map(|v| (v, Some(suf.to_string())));
         }
     }
-    (parse_u64_lit(s).unwrap_or(0), None)
+    parse_u64_lit(s).map(|v| (v, None))
 }

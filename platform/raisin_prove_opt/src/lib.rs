@@ -95,8 +95,12 @@ fn f(a: inout MutSlice<u32>, b: inout MutSlice<u32>) -> void
 fn caller() -> void effect(mem) {
     let x = get();
     let y = get();
-    disjoint_check(x, y);
-    f(x, y);
+    if x.len >= 1 {
+        if y.len >= 1 {
+            disjoint_check(x, y);
+            f(x, y);
+        }
+    }
 }
 "#;
         let mut mir = compile_to_mir(src).unwrap();

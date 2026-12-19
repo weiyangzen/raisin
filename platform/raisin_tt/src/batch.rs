@@ -142,7 +142,7 @@ fn check_one(arena: &mut Arena, ob: &ProofObligation) -> Result<(), String> {
                 goal_a: *goal_a,
                 goal_b: *goal_b,
             });
-            let prop = arena.mk(Term::Sort(0));
+            let prop = arena.mk_dbm_goal_prop(hyps, *goal_a, *goal_b, *goal_c);
             arena.check_decl(ob.name.clone(), prop, pf, true)
         }
     }

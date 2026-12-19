@@ -1,0 +1,55 @@
+{
+  "round": 3,
+  "candidates": [
+    {
+      "id": "r3_g1_rust_frontend_prover_opt_tt_hardening",
+      "role": "good",
+      "lineage": "rust_r3_prover_mir_tt_soundness",
+      "mechanism": "finite_widening_reset_convergence_stale_guard_kill_width_aware_u8_contracts_super_source_dbm_mir_typing_default_tt",
+      "tags": ["mir_typing", "prover_contracts", "super_source_dbm", "opt_ssa", "raisintt", "mutations_56"],
+      "score": 91.50,
+      "oracle_passed": true,
+      "notes": "Closed R3-1, R3-2, R3-3, R3-6, R3-7: finite reset convergence, stale guard kill on operand redef, width-aware U8/U32/U64 arithmetic, real callee pre/postcondition enforcement, all-node super-source Bellman-Ford in prover & RaisinTT, strict MIR typing/lowering, fail-closed M48 + 56/56 mutations killed"
+    },
+    {
+      "id": "r3_g2_x86_reloc_overflow_width_cast_simd",
+      "role": "good",
+      "lineage": "x86_r3_abi_reloc_simd_soundness",
+      "mechanism": "clean_leaf_gpr_pool_elf_rela_text_plt32_width_aware_cmp_u8_unary_shift_exact_casts_pre_scale_arena_overflow_avx2_fma",
+      "tags": ["x86_64", "elf64_rela", "avx512", "avx2_fma", "overflow_guard", "leaf_regs"],
+      "score": 93.80,
+      "oracle_passed": true,
+      "notes": "Closed R3-4, R3-5: removed R8/R9/R11 scratch clobbers from LEAF_GPR_POOL, added ELF64 .rela.text R_X86_64_PLT32 external relocations + exec unresolved-extern rejection, fixed fused branch cmp width & U8 unary/shift masking, exact Cast lowering, SIMD width checks, scalar vfmadd231ss AVX2 tail, pre-scale ArenaAllocSlice overflow checks, exact iv+%1 loop recognizers"
+    },
+    {
+      "id": "r3_g3_lean_derived_metatheory_byte_stack_concrete_pipeline",
+      "role": "good",
+      "lineage": "lean_r3_derived_sr_real_stack_concrete_pipe",
+      "mechanism": "derived_weakening_and_substitution_closed_envwf_iswhnf_cache_real_byte_stack_abi_concrete_4stage_pipeline_mirtv_subst",
+      "tags": ["lean4", "derived_subst", "envwf", "real_stack_abi", "concrete_pipeline", "sensitivity_counterexamples"],
+      "score": 96.40,
+      "oracle_passed": true,
+      "notes": "Closed R3-6, R3-9, R3-10, R3-11: derived raisin_weakening_insert & raisin_subst_preserves (removed assumed SubstPreserves), closed EnvWF + badEnv_not_wf + reducible_not_cache_sound, removed MirTV proof-boolean bypass & implemented real substRegStmt copyProp, removed X86 ghost savedCallee restore & proved real 8-byte stack x86_prologue_epilogue_abi_preserved + x86_missing_epilogue_corrupts_rbx, concretely instantiated all 4 stages in concrete_pipeline_e2e_soundness + pipe_stage3_cannot_self_init"
+    },
+    {
+      "id": "r3_b1_assumed_subst_ghost_ret_unchecked_manifest",
+      "role": "bad",
+      "lineage": "r2_assumed_metatheory_and_ghost_abi",
+      "mechanism": "assumed_subst_preserves_ghost_callee_restore_unverified_classifier_and_truthy_json_bool",
+      "tags": ["assumed_subst", "ghost_abi", "unverified_classifier", "r3_negative_control"],
+      "score": 28.50,
+      "oracle_passed": false,
+      "reason": "inhibited_by_r3_derived_metatheory_real_stack_and_schema_v3_manifest_bijection_gate"
+    },
+    {
+      "id": "r3_w1_schema_v3_kernel_bijection_classify_iff_135cells",
+      "role": "weird",
+      "lineage": "schema_v3_kernel_bijection_and_classify_iff_oracle",
+      "mechanism": "kernel_rfl_manifest_bijection_4field_metadata_equality_8_classify_iff_theorems_strict_bool_135_cells_192_axiom_audits",
+      "tags": ["schema_v3", "manifest_bijection", "classify_iff", "135_cells", "40_unreachable", "314_pub_theorems"],
+      "score": 100.0,
+      "oracle_passed": true,
+      "notes": "Closed R3-8 completely: 135 unique typed CellObligation proofs (95 reachable + 40 unreachable) across all 8 machines, 8/8 Lean kernel rfl manifest bijection + 4-field metadata checks, 8/8 classify_<M>_iff semantic equivalences, 8/8 init_implies_inv, 24 core R3 theorems, 192 total axiom audits strictly within {propext, Classical.choice, Quot.sound}, 0 sorry, 314 public (381 total) Lean theorems"
+    }
+  ]
+}

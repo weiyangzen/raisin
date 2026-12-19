@@ -69,3 +69,14 @@ DECIDE iteration_loop=ngp_experimental_discipline because Cycle 1->2->3 uses loc
   - est_loc: 680
   - estimate_basis: Cycle 3 grill audit (~80 LOC) + receipt/xray (~320 LOC) + gate (~50 LOC) + final README.md (~230 LOC)
   - canon: [C-NGP-EXP, C-LEARN-OPT, C-RATTLE-GAP, C-VURO-CORE]
+
+- [x] [M-005] NGP-Boost Rounds 1–3 Closure (`F01`–`F15` + Turn-5 `P0-1`..`P0-8`, Full Anti-Cartesian Linear Coverage & 8 Multi-Hop State Machines, Live Anthropic `AnTT` + Dual-Host Silicon Benchmarks, Verified Single Unified Per-Column Medal Grand Table, and Public `weiyangzen/raisin` Release)
+  - layer: L10
+  - depends_on: [M-004, plt#PLT-006, x86#X86-005, ver#VER-004]
+  - owned_paths: verify/rattle_antt_50_165.json, verify/bench_ngp_r3_50_165.json, verify/bench_ngp_r3_50_55.json, verify/GRAND_TABLE_NGP_R3.md, verify/ngp_boost/, verify/gates/M-005.sh, README.md
+  - oracle: verify/gates/M-005.sh
+  - tier: T3
+  - budget: loc<4800
+  - est_loc: 950
+  - estimate_basis: NGP-Boost R1-R3 ledger/oracle JSONs (~420 LOC) + live AnTT & dual-host benchmark JSONs (~310 LOC) + verified unified Grand Table & updated README (~170 LOC) + gate script (~50 LOC)
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-VURO-CORE]

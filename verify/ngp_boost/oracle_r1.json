@@ -1,0 +1,58 @@
+{
+  "oracle_passed": true,
+  "composite_score": 63.48,
+  "axis1_soundness_mutations": 18.75,
+  "axis2_linear_coverage": 14.73,
+  "axis3_multihop_depth": 15.0,
+  "axis4_spec_fidelity": 15.0,
+  "mutation_count": 36,
+  "lean_theorem_count": 84,
+  "coverage": {
+    "status": "PASS",
+    "round": 1,
+    "total_cells": 60,
+    "reachable_cells": 40,
+    "unreachable_cells": 20,
+    "unique_verified_theorems": 42,
+    "machines_covered": 5,
+    "machines": {
+      "CFGProver": {
+        "reachable": 9,
+        "unreachable": 6
+      },
+      "Arena": {
+        "reachable": 10,
+        "unreachable": 5
+      },
+      "ProvLease": {
+        "reachable": 6,
+        "unreachable": 5
+      },
+      "DBM": {
+        "reachable": 4,
+        "unreachable": 2
+      },
+      "TTKernel": {
+        "reachable": 11,
+        "unreachable": 2
+      }
+    },
+    "axioms_clean": true
+  },
+  "multihop_found": [
+    "cfg_star_preserves_wf",
+    "arena_star_zero_uaf_after_reset",
+    "prov_star_inout_call_always_disjoint",
+    "dbm_star_closure_sound",
+    "law4_callgraph_star_effect_safe",
+    "tt_multistep_subject_reduction"
+  ],
+  "fidelity_found": [
+    "law1_table_layout_excludes_recursive",
+    "cfg_interval_mul_4corner_sound",
+    "cfg_strict_div_excludes_trap",
+    "tt_invalid_bv_width_rejected",
+    "tt_nat_overflow_stays_symbolic",
+    "tt_whnf_cache_gen_sound"
+  ]
+}

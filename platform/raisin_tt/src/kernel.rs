@@ -61,21 +61,60 @@ pub struct Decl {
     pub is_theorem: bool,
 }
 
-/// Arena-allocated, hash-consed term store with O(1) structural interning and WHNF cache.
-#[derive(Debug, Clone, Default)]
+/// Arena-allocated, hash-consed term store with O(1) structural interning and env-gen WHNF cache.
+/// R3-6: `terms`, `env`, and `env_gen` are strictly private so callers can NEVER bypass monotonic `check_decl`!
+#[derive(Debug, Clone)]
 pub struct Arena {
-    pub terms: Vec<Term>,
+    terms: Vec<Term>,
     intern: HashMap<Term, TermId>,
     whnf_cache: HashMap<TermId, TermId>,
-    pub env: HashMap<String, Decl>,
+    /// F11: Environment generation bumped on every declaration insertion to invalidate stale WHNF entries.
+    env_gen: u64,
+    env: HashMap<String, Decl>,
+}
+
+impl Default for Arena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// F09: Validate supported BitVec widths (`32` or `64` only).
+#[inline]
+pub fn validate_bv_width(width: u8) -> Result<&'static str, String> {
+    match width {
+        32 => Ok("BitVec32"),
+        64 => Ok("BitVec64"),
+        _ => Err(format!("unsupported BitVec width {} (only 32 and 64 supported)", width)),
+    }
+}
+
+/// R3-7: Explicit DBM decision verdict distinguishing Entailed, NotEntailed, Inconsistent, and Overflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbmCheckVerdict {
+    Entailed,
+    NotEntailed,
+    Inconsistent,
+    UnknownOverflow,
 }
 
 impl Arena {
     pub fn new() -> Self {
-        let mut a = Self::default();
+        let mut a = Self {
+            terms: Vec::new(),
+            intern: HashMap::new(),
+            whnf_cache: HashMap::new(),
+            env_gen: 0,
+            env: HashMap::new(),
+        };
         // Pre-seed builtin core types matching Lean 4 `Init`:
         let type0 = a.mk(Term::Sort(1));
-        for builtin in ["Nat", "Bool", "BitVec32", "BitVec64"] {
+        let prop = a.mk(Term::Sort(0));
+        // F08: Register full reified DBM proposition signature:
+        //   `Int`, `DbmGraph`, `ZPos : Nat -> Int`, `ZNeg : Nat -> Int`,
+        //   `DbmNil : DbmGraph`, `DbmCons : Nat -> Nat -> Int -> DbmGraph -> DbmGraph`,
+        //   `DbmEntails : DbmGraph -> Nat -> Nat -> Int -> Prop`
+        for builtin in ["Nat", "Int", "DbmGraph", "Bool", "BitVec32", "BitVec64"] {
             a.env.insert(builtin.to_string(), Decl {
                 name: builtin.to_string(),
                 ty: type0,
@@ -83,7 +122,76 @@ impl Arena {
                 is_theorem: false,
             });
         }
+        let nat = a.mk(Term::Const("Nat".into()));
+        let int_ty = a.mk(Term::Const("Int".into()));
+        let graph_ty = a.mk(Term::Const("DbmGraph".into()));
+        let nat_to_int = a.mk(Term::Pi { dom: nat, body: int_ty });
+        let nat2_to_int = a.mk(Term::Pi { dom: nat, body: nat_to_int });
+        for ctor in ["ZPos", "ZNeg"] {
+            a.env.insert(ctor.to_string(), Decl { name: ctor.to_string(), ty: nat2_to_int, val: None, is_theorem: false });
+        }
+        a.env.insert("DbmNil".to_string(), Decl { name: "DbmNil".to_string(), ty: graph_ty, val: None, is_theorem: false });
+        let g_to_g = a.mk(Term::Pi { dom: graph_ty, body: graph_ty });
+        let i_to_g = a.mk(Term::Pi { dom: int_ty, body: g_to_g });
+        let n_i_g = a.mk(Term::Pi { dom: nat, body: i_to_g });
+        let cons_ty = a.mk(Term::Pi { dom: nat, body: n_i_g });
+        a.env.insert("DbmCons".to_string(), Decl { name: "DbmCons".to_string(), ty: cons_ty, val: None, is_theorem: false });
+        let e1 = a.mk(Term::Pi { dom: int_ty, body: prop });
+        let e2 = a.mk(Term::Pi { dom: nat, body: e1 });
+        let e3 = a.mk(Term::Pi { dom: nat, body: e2 });
+        let dbm_ty = a.mk(Term::Pi { dom: graph_ty, body: e3 });
+        a.env.insert("DbmEntails".to_string(), Decl {
+            name: "DbmEntails".to_string(),
+            ty: dbm_ty,
+            val: None,
+            is_theorem: false,
+        });
         a
+    }
+
+    #[inline]
+    pub fn env_gen(&self) -> u64 { self.env_gen }
+
+    #[inline]
+    pub fn decl_count(&self) -> usize { self.env.len() }
+
+    #[inline]
+    pub fn get_decl(&self, name: &str) -> Option<&Decl> { self.env.get(name) }
+
+    /// Canonical lossless signed 128-bit integer term encoding (`ZPos hi lo` / `ZNeg hi lo`).
+    fn mk_signed_int(&mut self, v: i128) -> TermId {
+        let ctor_name = if v >= 0 { "ZPos" } else { "ZNeg" };
+        let mag = v.unsigned_abs();
+        let hi = self.mk(Term::NatLit((mag >> 64) as u64));
+        let lo = self.mk(Term::NatLit(mag as u64));
+        let ctor = self.mk(Term::Const(ctor_name.into()));
+        let a1 = self.mk(Term::App { fun: ctor, arg: hi });
+        self.mk(Term::App { fun: a1, arg: lo })
+    }
+
+    /// Reify the complete DBM judgment `DbmEntails hyps goal_a goal_b goal_c : Prop` (F08).
+    /// Encodes the exact hypothesis edge list AND the exact target bound `goal_c` losslessly so no proof
+    /// of one DBM judgment can ever be substituted for a distinct graph or tighter bound!
+    pub fn mk_dbm_goal_prop(&mut self, hyps: &[(u32, u32, i128)], goal_a: u32, goal_b: u32, goal_c: i128) -> TermId {
+        let mut graph = self.mk(Term::Const("DbmNil".into()));
+        let cons = self.mk(Term::Const("DbmCons".into()));
+        for &(u, v, c) in hyps.iter().rev() {
+            let tu = self.mk(Term::NatLit(u as u64));
+            let tv = self.mk(Term::NatLit(v as u64));
+            let tc = self.mk_signed_int(c);
+            let a1 = self.mk(Term::App { fun: cons, arg: tu });
+            let a2 = self.mk(Term::App { fun: a1, arg: tv });
+            let a3 = self.mk(Term::App { fun: a2, arg: tc });
+            graph = self.mk(Term::App { fun: a3, arg: graph });
+        }
+        let head = self.mk(Term::Const("DbmEntails".into()));
+        let na = self.mk(Term::NatLit(goal_a as u64));
+        let nb = self.mk(Term::NatLit(goal_b as u64));
+        let nc = self.mk_signed_int(goal_c);
+        let app1 = self.mk(Term::App { fun: head, arg: graph });
+        let app2 = self.mk(Term::App { fun: app1, arg: na });
+        let app3 = self.mk(Term::App { fun: app2, arg: nb });
+        self.mk(Term::App { fun: app3, arg: nc })
     }
 
     #[inline]
@@ -107,7 +215,9 @@ impl Arena {
         match self.get(id).clone() {
             Term::Var(k) => {
                 if k >= cutoff {
-                    let nk = (k as i32 + delta) as u32;
+                    let nk = (k as i64).checked_add(delta as i64)
+                        .and_then(|v| u32::try_from(v).ok())
+                        .expect("de Bruijn shift index underflow/overflow");
                     self.mk(Term::Var(nk))
                 } else {
                     id
@@ -279,23 +389,37 @@ impl Arena {
             Term::NatBin { op, lhs, rhs } => {
                 let lw = self.whnf(lhs);
                 let rw = self.whnf(rhs);
+                // F10: Checked Nat reduction — NEVER saturate on u64 overflow; keep symbolic instead!
                 if let (Term::NatLit(a), Term::NatLit(b)) = (self.get(lw).clone(), self.get(rw).clone()) {
-                    let v = match op {
-                        NatOp::Add => a.saturating_add(b),
-                        NatOp::Sub => a.saturating_sub(b),
-                        NatOp::Mul => a.saturating_mul(b),
+                    let res_opt = match op {
+                        NatOp::Add => a.checked_add(b),
+                        NatOp::Sub => Some(a.saturating_sub(b)), // Lean `Nat.sub` truncates at 0
+                        NatOp::Mul => a.checked_mul(b),
                     };
-                    self.mk(Term::NatLit(v))
+                    if let Some(v) = res_opt {
+                        self.mk(Term::NatLit(v))
+                    } else {
+                        self.mk(Term::NatBin { op, lhs: lw, rhs: rw })
+                    }
                 } else {
                     self.mk(Term::NatBin { op, lhs: lw, rhs: rw })
                 }
             }
             Term::BvBin { width, op, lhs, rhs } => {
+                if validate_bv_width(width).is_err() {
+                    return id;
+                }
                 let lw = self.whnf(lhs);
                 let rw = self.whnf(rhs);
-                if let (Term::BvLit { val: a, .. }, Term::BvLit { val: b, .. }) = (self.get(lw).clone(), self.get(rw).clone()) {
-                    let v = eval_bv_op(width, op, a, b);
-                    self.mk(Term::BvLit { width, val: v })
+                if let (Term::BvLit { width: w1, val: a }, Term::BvLit { width: w2, val: b }) =
+                    (self.get(lw).clone(), self.get(rw).clone())
+                {
+                    if w1 == width && w2 == width {
+                        let v = eval_bv_op(width, op, a, b);
+                        self.mk(Term::BvLit { width, val: v })
+                    } else {
+                        self.mk(Term::BvBin { width, op, lhs: lw, rhs: rw })
+                    }
                 } else {
                     self.mk(Term::BvBin { width, op, lhs: lw, rhs: rw })
                 }
@@ -341,7 +465,10 @@ impl Arena {
     /// Infer type in local context `ctx` (index 0 = innermost variable type, unshifted).
     pub fn infer_type(&mut self, ctx: &[TermId], id: TermId) -> Result<TermId, String> {
         match self.get(id).clone() {
-            Term::Sort(u) => Ok(self.mk(Term::Sort(u + 1))),
+            Term::Sort(u) => {
+                let next_u = u.checked_add(1).ok_or_else(|| "universe level overflow".to_string())?;
+                Ok(self.mk(Term::Sort(next_u)))
+            }
             Term::Var(k) => {
                 let idx = k as usize;
                 if idx >= ctx.len() {
@@ -394,6 +521,12 @@ impl Arena {
                 Ok(self.subst(body, 0, arg))
             }
             Term::Let { ty, val, body } => {
+                // F12: Verify that the `let` type annotation `ty` itself has a `Sort` type!
+                let ty_sort = self.infer_type(ctx, ty)?;
+                let ty_sw = self.whnf(ty_sort);
+                if !matches!(self.get(ty_sw), Term::Sort(_)) {
+                    return Err("let type annotation is not a Sort".into());
+                }
                 let vt = self.infer_type(ctx, val)?;
                 if !self.is_def_eq(vt, ty) {
                     return Err("let value type mismatch".into());
@@ -412,11 +545,12 @@ impl Arena {
                 Ok(nat)
             }
             Term::BvLit { width, .. } => {
-                let nm = if width == 32 { "BitVec32" } else { "BitVec64" };
+                // F09: Reject invalid BitVec widths (0, 33, etc.) before typing!
+                let nm = validate_bv_width(width)?;
                 Ok(self.mk(Term::Const(nm.into())))
             }
             Term::BvBin { width, lhs, rhs, .. } => {
-                let nm = if width == 32 { "BitVec32" } else { "BitVec64" };
+                let nm = validate_bv_width(width)?;
                 let bv = self.mk(Term::Const(nm.into()));
                 let lt = self.infer_type(ctx, lhs)?;
                 let rt = self.infer_type(ctx, rhs)?;
@@ -461,17 +595,18 @@ impl Arena {
                 }
                 Ok(self.mk(Term::Eq { ty: ty1, lhs: a, rhs: c }))
             }
-            // Conservative Superset Rule 1: `dbm_decide` certified linear-difference checker
+            // Conservative Superset Rule 1: `dbm_decide` certified linear-difference checker (F08/R3-6/R3-7)
             Term::DbmProof { goal_lhs_sub_rhs, hyps, goal_a, goal_b } => {
-                if verify_dbm_goal(&hyps, goal_a, goal_b, goal_lhs_sub_rhs) {
-                    Ok(self.mk(Term::Sort(0)))
-                } else {
-                    Err("dbm_decide failed: goal not entailed by difference-bound hypotheses".into())
+                match check_dbm_goal(&hyps, goal_a, goal_b, goal_lhs_sub_rhs) {
+                    DbmCheckVerdict::Entailed => Ok(self.mk_dbm_goal_prop(&hyps, goal_a, goal_b, goal_lhs_sub_rhs)),
+                    DbmCheckVerdict::Inconsistent => Err("dbm_decide failed: inconsistent difference-bound hypotheses (negative cycle)".into()),
+                    DbmCheckVerdict::UnknownOverflow => Err("dbm_decide failed: bound overflow".into()),
+                    DbmCheckVerdict::NotEntailed => Err("dbm_decide failed: goal not entailed by difference-bound hypotheses".into()),
                 }
             }
             // Conservative Superset Rule 2: `bv_norm` algebraic + exact normalizer
             Term::BvNormProof { width, lhs, rhs } => {
-                let nm = if width == 32 { "BitVec32" } else { "BitVec64" };
+                let nm = validate_bv_width(width)?;
                 let bv = self.mk(Term::Const(nm.into()));
                 let lt = self.infer_type(ctx, lhs)?;
                 let rt = self.infer_type(ctx, rhs)?;
@@ -488,6 +623,10 @@ impl Arena {
     }
 
     pub fn check_decl(&mut self, name: String, ty: TermId, val: TermId, is_theorem: bool) -> Result<(), String> {
+        // F11.a: Monotonic immutable declaration environment — reject duplicate or builtin replacement!
+        if self.env.contains_key(&name) {
+            return Err(format!("declaration '{}' already exists in monotonic environment", name));
+        }
         let ty_sort = self.infer_type(&[], ty)?;
         let sw = self.whnf(ty_sort);
         if !matches!(self.get(sw), Term::Sort(_)) {
@@ -498,17 +637,20 @@ impl Arena {
             return Err(format!("declaration '{}' proof/value does not match declared type", name));
         }
         self.env.insert(name.clone(), Decl { name, ty, val: Some(val), is_theorem });
+        // F11: Bump env generation & invalidate WHNF cache so newly-defined constants unfold properly!
+        self.env_gen += 1;
+        self.whnf_cache.clear();
         Ok(())
     }
 
     /// Sound algebraic normalizer for `BitVec 32/64` (matches Lean 4 `bv_decide` / `BitVec` laws!).
     pub fn bv_norm_equiv(&mut self, width: u8, a: TermId, b: TermId) -> bool {
+        if validate_bv_width(width).is_err() {
+            return false;
+        }
         let na = self.normalize_bv(width, a);
         let nb = self.normalize_bv(width, b);
-        if na == nb { return true; }
-        // Fast exact check over free variables if <= 2 distinct free vars using algebraic canonicalization
-        // (strictly sound rewrite rules proved in LeanEquivSuperset.lean — NEVER unsound random testing!).
-        false
+        na == nb
     }
 
     fn normalize_bv(&mut self, width: u8, id: TermId) -> TermId {
@@ -579,13 +721,17 @@ impl Arena {
                     }
                     BvOp::Shl | BvOp::Shr => {
                         if rv == Some(0) { return l; }
-                        // Nested shift folding: `(x << k1) << k2 == x << (k1 + k2)` when k1 + k2 < bw
-                        if let (Some(k2), Term::BvBin { width: bw2, op: op2, lhs: inner, rhs: r2 }) = (rv, self.get(l).clone()) {
+                        // Nested shift folding (F27.a): normalize each count mod bw and use checked_add!
+                        if let (Some(k2_raw), Term::BvBin { width: bw2, op: op2, lhs: inner, rhs: r2 }) = (rv, self.get(l).clone()) {
                             if op2 == op && bw2 == bw {
-                                if let Term::BvLit { val: k1, .. } = self.get(r2).clone() {
-                                    if k1 + k2 < bw as u64 {
-                                        let ks = self.mk(Term::BvLit { width: bw, val: k1 + k2 });
-                                        return self.mk(Term::BvBin { width: bw, op, lhs: inner, rhs: ks });
+                                if let Term::BvLit { val: k1_raw, .. } = self.get(r2).clone() {
+                                    let k1 = k1_raw % (bw as u64);
+                                    let k2 = k2_raw % (bw as u64);
+                                    if let Some(ksum) = k1.checked_add(k2) {
+                                        if ksum < bw as u64 {
+                                            let ks = self.mk(Term::BvLit { width: bw, val: ksum });
+                                            return self.mk(Term::BvBin { width: bw, op, lhs: inner, rhs: ks });
+                                        }
                                     }
                                 }
                             }
@@ -624,32 +770,90 @@ pub fn eval_bv_op(width: u8, op: BvOp, a: u64, b: u64) -> u64 {
     mask_bv(width, r)
 }
 
-/// Sound Floyd-Warshall / Bellman-Ford shortest-path DBM decision procedure:
-/// Returns true iff `hyps` (`a_i - b_i <= c_i`) mathematically entail `goal_a - goal_b <= goal_c`.
-pub fn verify_dbm_goal(hyps: &[(u32, u32, i128)], goal_a: u32, goal_b: u32, goal_c: i128) -> bool {
-    let max_node = hyps.iter().flat_map(|&(a, b, _)| [a, b]).chain([goal_a, goal_b]).max().unwrap_or(0) as usize;
-    let n = max_node + 1;
-    if n > 128 { return false; }
-    let inf = i128::MAX / 8;
-    let mut dist = vec![vec![inf; n]; n];
-    for i in 0..n { dist[i][i] = 0; }
-    for &(a, b, c) in hyps {
-        let (u, v) = (a as usize, b as usize);
-        if c < dist[u][v] { dist[u][v] = c; }
+/// R3-7 + F10: Unified compact-node all-node super-source + single-source backward Bellman-Ford DBM
+/// decision procedure matching `prover.rs` (`proves_diff_verdict`) AND `StateMachines.lean`
+/// (`dbmDecideQuery`) 1:1 on node domain (`distinct_nodes.len() <= 128`), bound domain (`|x| <= 2^100`),
+/// and intermediate overflow semantics! NEVER treats an inconsistent graph as Entailed!
+pub fn check_dbm_goal(hyps: &[(u32, u32, i128)], goal_a: u32, goal_b: u32, goal_c: i128) -> DbmCheckVerdict {
+    const MAX_DBM_NODES: usize = 128;
+    const MAX_ABS_BOUND: i128 = 1i128 << 100;
+    let in_range = |x: i128| (-MAX_ABS_BOUND..=MAX_ABS_BOUND).contains(&x);
+    if !in_range(goal_c) { return DbmCheckVerdict::UnknownOverflow; }
+    for &(_, _, c) in hyps {
+        if !in_range(c) { return DbmCheckVerdict::UnknownOverflow; }
     }
-    for k in 0..n {
-        for i in 0..n {
-            if dist[i][k] == inf { continue; }
-            for j in 0..n {
-                if dist[k][j] == inf { continue; }
-                let nd = dist[i][k].saturating_add(dist[k][j]);
-                if nd < dist[i][j] { dist[i][j] = nd; }
+
+    let mut nodes: Vec<u32> = Vec::new();
+    let mut node_idx: HashMap<u32, usize> = HashMap::new();
+    let mut add_node = |v: u32| -> usize {
+        if let Some(&i) = node_idx.get(&v) {
+            i
+        } else {
+            let i = nodes.len();
+            nodes.push(v);
+            node_idx.insert(v, i);
+            i
+        }
+    };
+    let src = add_node(goal_a);
+    let dst = add_node(goal_b);
+    let mut edges: Vec<(usize, usize, i128)> = Vec::with_capacity(hyps.len());
+    for &(u, v, w) in hyps {
+        let ui = add_node(u);
+        let vi = add_node(v);
+        edges.push((ui, vi, w));
+    }
+    let n = nodes.len();
+    if n > MAX_DBM_NODES { return DbmCheckVerdict::UnknownOverflow; }
+
+    // Phase 1: All-node super-source backward Bellman-Ford (`n` rounds + 1 fixpoint check)
+    let mut cyc_dist: Vec<i128> = vec![0i128; n];
+    for _ in 0..n {
+        let mut changed = false;
+        for &(u, v, w) in &edges {
+            let Some(nd) = cyc_dist[v].checked_add(w) else { return DbmCheckVerdict::UnknownOverflow; };
+            if !in_range(nd) { return DbmCheckVerdict::UnknownOverflow; }
+            if nd < cyc_dist[u] {
+                cyc_dist[u] = nd;
+                changed = true;
             }
         }
+        if !changed { break; }
     }
-    // Check for inconsistent hypotheses (negative cycle) OR direct entailment dist[a][b] <= goal_c
-    for i in 0..n {
-        if dist[i][i] < 0 { return true; }
+    for &(u, v, w) in &edges {
+        let Some(nd) = cyc_dist[v].checked_add(w) else { return DbmCheckVerdict::UnknownOverflow; };
+        if !in_range(nd) { return DbmCheckVerdict::UnknownOverflow; }
+        if nd < cyc_dist[u] {
+            return DbmCheckVerdict::Inconsistent;
+        }
     }
-    dist[goal_a as usize][goal_b as usize] <= goal_c
+
+    if goal_a == goal_b {
+        return if 0 <= goal_c { DbmCheckVerdict::Entailed } else { DbmCheckVerdict::NotEntailed };
+    }
+
+    // Phase 2: Backward single-source shortest path from `dst` (`goal_b`) to `src` (`goal_a`) (`n` rounds)
+    let mut dist: Vec<Option<i128>> = vec![None; n];
+    dist[dst] = Some(0);
+    for _ in 0..n {
+        let mut changed = false;
+        for &(u, v, w) in &edges {
+            let Some(dv) = dist[v] else { continue; };
+            let Some(nd) = dv.checked_add(w) else { return DbmCheckVerdict::UnknownOverflow; };
+            if !in_range(nd) { return DbmCheckVerdict::UnknownOverflow; }
+            if dist[u].map_or(true, |cur| nd < cur) {
+                dist[u] = Some(nd);
+                changed = true;
+            }
+        }
+        if !changed { break; }
+    }
+    match dist[src] {
+        Some(best) if best <= goal_c => DbmCheckVerdict::Entailed,
+        _ => DbmCheckVerdict::NotEntailed,
+    }
+}
+
+pub fn verify_dbm_goal(hyps: &[(u32, u32, i128)], goal_a: u32, goal_b: u32, goal_c: i128) -> bool {
+    check_dbm_goal(hyps, goal_a, goal_b, goal_c) == DbmCheckVerdict::Entailed
 }

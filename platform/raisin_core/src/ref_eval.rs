@@ -21,19 +21,36 @@ pub enum Val {
     Arena { id: usize },
 }
 
+#[derive(Debug, Clone)]
+pub struct ArenaState {
+    /// Physical base address (aligned or unaligned; F07 exact correspondence with x86 native lowering).
+    pub base_addr: u64,
+    pub cap: u64,
+    pub cursor: u64,
+    pub gen: u64,
+    pub bufs: Vec<usize>,
+}
+
 #[derive(Debug, Default)]
 pub struct EvalHeap {
     /// Each buffer is a list of columns; each column is a raw byte Vec.
     pub bufs: Vec<Vec<Vec<u8>>>,
-    /// Arena live buffers & generation tracking for runtime sanity checking.
+    /// F13: Per-buffer owning `(arena_id, alloc_gen)` for strict use-after-reset detection!
+    pub buf_arena_tag: Vec<Option<(usize, u64)>>,
+    /// F13: Full arena state (capacity, 64B-aligned cursor, monotonic generation, live buffers).
+    pub arenas: Vec<ArenaState>,
+    /// Legacy alias list kept synchronized for inspection.
     pub arena_bufs: Vec<Vec<usize>>,
+    /// F13/R3-3: Active LIFO lease stack recording leased arena IDs!
+    pub lease_stack: Vec<Vec<usize>>,
 }
 
 impl EvalHeap {
     pub fn alloc_slice(&mut self, elem: PrimType, len: u64) -> Val {
         let id = self.bufs.len();
-        let bytes = (len as usize) * (elem.byte_size() as usize);
+        let bytes = (len as usize).saturating_mul(elem.byte_size() as usize);
         self.bufs.push(vec![vec![0u8; bytes]]);
+        self.buf_arena_tag.push(None);
         Val::Buf { id, len, cols: 1 }
     }
 
@@ -41,23 +58,80 @@ impl EvalHeap {
         let len = (data.len() / elem.byte_size().max(1) as usize) as u64;
         let id = self.bufs.len();
         self.bufs.push(vec![data]);
+        self.buf_arena_tag.push(None);
         Val::Buf { id, len, cols: 1 }
     }
 
     pub fn alloc_table(&mut self, layout: &SoaLayout, len: u64) -> Val {
         let id = self.bufs.len();
         let cols: Vec<Vec<u8>> = layout.columns.iter()
-            .map(|c| vec![0u8; (len as usize) * (c.elem.byte_size() as usize)])
+            .map(|c| vec![0u8; (len as usize).saturating_mul(c.elem.byte_size() as usize)])
             .collect();
         let col_count = cols.len() as u32;
         self.bufs.push(cols);
+        self.buf_arena_tag.push(None);
         Val::Buf { id, len, cols: col_count }
     }
 
-    pub fn new_arena(&mut self) -> Val {
-        let id = self.arena_bufs.len();
+    pub fn new_arena_with_cap(&mut self, cap: u64) -> Val {
+        let id = self.arenas.len();
+        self.arenas.push(ArenaState { base_addr: 0, cap, cursor: 0, gen: 0, bufs: Vec::new() });
         self.arena_bufs.push(Vec::new());
         Val::Arena { id }
+    }
+
+    pub fn new_arena_with_base(&mut self, base_addr: u64, cap: u64) -> Val {
+        let id = self.arenas.len();
+        self.arenas.push(ArenaState { base_addr, cap, cursor: 0, gen: 0, bufs: Vec::new() });
+        self.arena_bufs.push(Vec::new());
+        Val::Arena { id }
+    }
+
+    pub fn new_arena(&mut self) -> Val {
+        self.new_arena_with_cap(64 * 1024 * 1024)
+    }
+
+    /// F07/F13: Checked physical-address 64B-aligned arena allocation matching `lower_x86.rs` bit-for-bit!
+    pub fn arena_alloc_bytes(&mut self, aid: usize, raw_bytes: u64) -> Result<u64, String> {
+        let ar = self.arenas.get_mut(aid).ok_or_else(|| format!("invalid arena id {}", aid))?;
+        let raw_ptr = ar.base_addr.checked_add(ar.cursor).ok_or("arena base+cursor overflow")?;
+        let aligned_ptr = raw_ptr.checked_add(63).ok_or("arena cursor alignment overflow")? & !63u64;
+        let aligned_cursor = aligned_ptr - ar.base_addr;
+        let next = aligned_cursor.checked_add(raw_bytes).ok_or("arena allocation size overflow")?;
+        let _end_ptr = ar.base_addr.checked_add(next).ok_or("arena end pointer overflow")?;
+        if next > ar.cap {
+            return Err(format!("arena capacity exceeded: need {} > cap {}", next, ar.cap));
+        }
+        ar.cursor = next;
+        Ok(ar.gen)
+    }
+
+    /// F13: Reset invalidates all prior handles by incrementing generation & zeroing cursor.
+    /// Rejects reset while arena is leased!
+    pub fn reset_arena(&mut self, aid: usize) -> Result<(), String> {
+        if self.lease_stack.iter().any(|frame| frame.contains(&aid)) {
+            return Err(format!("cannot reset leased arena {}", aid));
+        }
+        let ar = self.arenas.get_mut(aid).ok_or_else(|| format!("invalid arena id {}", aid))?;
+        ar.gen = ar.gen.checked_add(1).ok_or("arena generation overflow")?;
+        ar.cursor = 0;
+        ar.bufs.clear();
+        if let Some(v) = self.arena_bufs.get_mut(aid) { v.clear(); }
+        Ok(())
+    }
+
+    /// F13/R3-3: Reject unknown buffer IDs AND handles invalidated by `arena.reset()`.
+    pub fn check_buf_live(&self, bid: usize) -> Result<(), String> {
+        if bid >= self.bufs.len() {
+            return Err(format!("invalid/unknown buffer id {}", bid));
+        }
+        if let Some(Some((aid, tag_gen))) = self.buf_arena_tag.get(bid) {
+            let ar = self.arenas.get(*aid).ok_or("invalid owning arena")?;
+            if ar.gen != *tag_gen {
+                return Err(format!("use-after-reset on arena {} handle (tag gen {} != live gen {})", aid, tag_gen, ar.gen));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -108,7 +182,8 @@ fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &[Val], heap: &mut Eva
                     regs[*dst as usize] = eval_cast(&regs[*src as usize], *from, *to);
                 }
                 MirInst::SliceLen { dst, slice } => {
-                    if let Val::Buf { len, .. } = regs[*slice as usize] {
+                    if let Val::Buf { id, len, .. } = regs[*slice as usize] {
+                        heap.check_buf_live(id)?;
                         regs[*dst as usize] = Val::Int(len);
                     } else {
                         return Err("SliceLen on non-buffer".into());
@@ -117,18 +192,22 @@ fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &[Val], heap: &mut Eva
                 MirInst::Load { dst, base, index, elem, col, .. } => {
                     let idx = as_u64(&regs[*index as usize]) as usize;
                     let Val::Buf { id, len, .. } = regs[*base as usize] else { return Err("Load on non-buf".into()); };
+                    heap.check_buf_live(id)?;
                     if (idx as u64) >= len { return Err(format!("OOB Load idx={} len={}", idx, len)); }
                     let ci = col.unwrap_or(0) as usize;
-                    let bytes = &heap.bufs[id][ci];
-                    regs[*dst as usize] = read_prim(bytes, idx, *elem);
+                    let bytes = heap.bufs.get(id).and_then(|b| b.get(ci))
+                        .ok_or_else(|| format!("invalid buffer/column ({}, {}) on Load", id, ci))?;
+                    regs[*dst as usize] = read_prim(bytes, idx, *elem)?;
                 }
                 MirInst::Store { base, index, val, elem, col, .. } => {
                     let idx = as_u64(&regs[*index as usize]) as usize;
                     let Val::Buf { id, len, .. } = regs[*base as usize] else { return Err("Store on non-buf".into()); };
+                    heap.check_buf_live(id)?;
                     if (idx as u64) >= len { return Err(format!("OOB Store idx={} len={}", idx, len)); }
                     let ci = col.unwrap_or(0) as usize;
-                    let bytes = &mut heap.bufs[id][ci];
-                    write_prim(bytes, idx, *elem, &regs[*val as usize]);
+                    let bytes = heap.bufs.get_mut(id).and_then(|b| b.get_mut(ci))
+                        .ok_or_else(|| format!("invalid buffer/column ({}, {}) on Store", id, ci))?;
+                    write_prim(bytes, idx, *elem, &regs[*val as usize])?;
                 }
                 MirInst::SimdBroadcast { dst, scalar, ty } => {
                     let n = ty.lanes as usize;
@@ -143,32 +222,48 @@ fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &[Val], heap: &mut Eva
                 MirInst::SimdLoad { dst, base, index, col, ty, .. } => {
                     let idx = as_u64(&regs[*index as usize]) as usize;
                     let Val::Buf { id, len, .. } = regs[*base as usize] else { return Err("SimdLoad on non-buf".into()); };
+                    heap.check_buf_live(id)?;
                     let n = ty.lanes as usize;
-                    if (idx + n) as u64 > len { return Err(format!("OOB SimdLoad idx={} lanes={} len={}", idx, n, len)); }
+                    let end = idx.checked_add(n).ok_or("SimdLoad index overflow")?;
+                    if (end as u64) > len { return Err(format!("OOB SimdLoad idx={} lanes={} len={}", idx, n, len)); }
                     let ci = col.unwrap_or(0) as usize;
-                    let bytes = &heap.bufs[id][ci];
+                    let bytes = heap.bufs.get(id).and_then(|b| b.get(ci))
+                        .ok_or_else(|| format!("invalid buffer/column ({}, {}) on SimdLoad", id, ci))?;
+                    let eb = ty.elem.byte_size() as usize;
+                    let byte_end = end.checked_mul(eb).ok_or("SimdLoad byte offset overflow")?;
+                    if byte_end > bytes.len() { return Err(format!("SimdLoad byte OOB {} > {}", byte_end, bytes.len())); }
                     regs[*dst as usize] = match ty.elem {
-                        PrimType::F32 => Val::SimdF32((0..n).map(|k| read_f32(bytes, idx + k)).collect()),
-                        PrimType::F64 => Val::SimdF64((0..n).map(|k| read_f64(bytes, idx + k)).collect()),
-                        PrimType::I32 | PrimType::U32 => Val::SimdU32((0..n).map(|k| read_u32(bytes, idx + k)).collect()),
-                        PrimType::I64 | PrimType::U64 => Val::SimdU64((0..n).map(|k| read_u64(bytes, idx + k)).collect()),
-                        _ => Val::SimdU8(bytes[idx..idx + n].to_vec()),
+                        PrimType::F32 => Val::SimdF32((0..n).map(|k| read_f32(bytes, idx + k)).collect::<Result<_, _>>()?),
+                        PrimType::F64 => Val::SimdF64((0..n).map(|k| read_f64(bytes, idx + k)).collect::<Result<_, _>>()?),
+                        PrimType::I32 | PrimType::U32 => Val::SimdU32((0..n).map(|k| read_u32(bytes, idx + k)).collect::<Result<_, _>>()?),
+                        PrimType::I64 | PrimType::U64 => Val::SimdU64((0..n).map(|k| read_u64(bytes, idx + k)).collect::<Result<_, _>>()?),
+                        PrimType::U8 => Val::SimdU8(bytes.get(idx..end).ok_or("SimdLoad u8 OOB")?.to_vec()),
+                        _ => return Err(format!("unsupported SimdLoad element type {:?}", ty.elem)),
                     };
                 }
                 MirInst::SimdStore { base, index, val, col, ty, .. } => {
                     let idx = as_u64(&regs[*index as usize]) as usize;
                     let Val::Buf { id, len, .. } = regs[*base as usize] else { return Err("SimdStore on non-buf".into()); };
+                    heap.check_buf_live(id)?;
                     let n = ty.lanes as usize;
-                    if (idx + n) as u64 > len { return Err(format!("OOB SimdStore idx={} lanes={} len={}", idx, n, len)); }
+                    let end = idx.checked_add(n).ok_or("SimdStore index overflow")?;
+                    if (end as u64) > len { return Err(format!("OOB SimdStore idx={} lanes={} len={}", idx, n, len)); }
                     let ci = col.unwrap_or(0) as usize;
-                    let bytes = &mut heap.bufs[id][ci];
-                    match &regs[*val as usize] {
-                        Val::SimdF32(v) => for k in 0..n { write_f32(bytes, idx + k, v[k]); },
-                        Val::SimdF64(v) => for k in 0..n { write_f64(bytes, idx + k, v[k]); },
-                        Val::SimdU32(v) => for k in 0..n { write_u32(bytes, idx + k, v[k]); },
-                        Val::SimdU64(v) => for k in 0..n { write_u64(bytes, idx + k, v[k]); },
-                        Val::SimdU8(v) => bytes[idx..idx + n].copy_from_slice(&v[..n]),
-                        _ => return Err("SimdStore type mismatch".into()),
+                    let bytes = heap.bufs.get_mut(id).and_then(|b| b.get_mut(ci))
+                        .ok_or_else(|| format!("invalid buffer/column ({}, {}) on SimdStore", id, ci))?;
+                    let eb = ty.elem.byte_size() as usize;
+                    let byte_end = end.checked_mul(eb).ok_or("SimdStore byte offset overflow")?;
+                    if byte_end > bytes.len() { return Err(format!("SimdStore byte OOB {} > {}", byte_end, bytes.len())); }
+                    match (ty.elem, &regs[*val as usize]) {
+                        (PrimType::F32, Val::SimdF32(v)) if v.len() == n => for k in 0..n { write_f32(bytes, idx + k, v[k])?; },
+                        (PrimType::F64, Val::SimdF64(v)) if v.len() == n => for k in 0..n { write_f64(bytes, idx + k, v[k])?; },
+                        (PrimType::I32 | PrimType::U32, Val::SimdU32(v)) if v.len() == n => for k in 0..n { write_u32(bytes, idx + k, v[k])?; },
+                        (PrimType::I64 | PrimType::U64, Val::SimdU64(v)) if v.len() == n => for k in 0..n { write_u64(bytes, idx + k, v[k])?; },
+                        (PrimType::U8, Val::SimdU8(v)) if v.len() == n => {
+                            let dst_slice = bytes.get_mut(idx..end).ok_or("SimdStore u8 byte OOB")?;
+                            dst_slice.copy_from_slice(&v[..n]);
+                        }
+                        _ => return Err("SimdStore element type or lane-count mismatch".into()),
                     }
                 }
                 MirInst::SimdBin { dst, op, lhs, rhs, .. } => {
@@ -193,21 +288,26 @@ fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &[Val], heap: &mut Eva
                     };
                 }
                 MirInst::SimdReduce { dst, op, src, .. } => {
+                    // F05: Exact bit-for-bit reduction tree matching x86 `hsum_f32_ymm`/`hsum_f32_zmm` & `hmax_f32_*`!
                     regs[*dst as usize] = match (*op, &regs[*src as usize]) {
-                        (SimdOp::HSum, Val::SimdF32(v)) => Val::F32(v.iter().copied().sum()),
+                        (SimdOp::HSum, Val::SimdF32(v)) => Val::F32(hsum_f32_exact(v)),
                         (SimdOp::HSum, Val::SimdF64(v)) => Val::F64(v.iter().copied().sum()),
                         (SimdOp::HSum, Val::SimdU32(v)) => Val::Int(v.iter().fold(0u32, |a, &b| a.wrapping_add(b)) as u64),
                         (SimdOp::HSum, Val::SimdU64(v)) => Val::Int(v.iter().fold(0u64, |a, &b| a.wrapping_add(b))),
-                        (SimdOp::HMax, Val::SimdF32(v)) => Val::F32(v.iter().copied().fold(f32::NEG_INFINITY, |a, b| if a > b { a } else { b })),
+                        (SimdOp::HMax, Val::SimdF32(v)) => Val::F32(hmax_f32_exact(v)),
                         _ => return Err("SimdReduce mismatch".into()),
                     };
                 }
                 MirInst::SimdSelect { dst, mask, a, b, .. } => {
                     let m = as_u64(&regs[*mask as usize]);
                     regs[*dst as usize] = match (&regs[*a as usize], &regs[*b as usize]) {
-                        (Val::SimdF32(va), Val::SimdF32(vb)) => Val::SimdF32((0..va.len()).map(|i| if (m >> i) & 1 != 0 { va[i] } else { vb[i] }).collect()),
-                        (Val::SimdU32(va), Val::SimdU32(vb)) => Val::SimdU32((0..va.len()).map(|i| if (m >> i) & 1 != 0 { va[i] } else { vb[i] }).collect()),
-                        _ => return Err("SimdSelect mismatch".into()),
+                        (Val::SimdF32(va), Val::SimdF32(vb)) if va.len() == vb.len() => {
+                            Val::SimdF32((0..va.len()).map(|i| if (m >> i) & 1 != 0 { va[i] } else { vb[i] }).collect())
+                        }
+                        (Val::SimdU32(va), Val::SimdU32(vb)) if va.len() == vb.len() => {
+                            Val::SimdU32((0..va.len()).map(|i| if (m >> i) & 1 != 0 { va[i] } else { vb[i] }).collect())
+                        }
+                        _ => return Err("SimdSelect type or lane-count mismatch".into()),
                     };
                 }
                 MirInst::Crc32c { dst, acc, val, is_u64 } => {
@@ -216,30 +316,84 @@ fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &[Val], heap: &mut Eva
                     let res = if *is_u64 { crc32c_sw_u64(c, v) } else { crc32c_sw_u8(c, v as u8) };
                     regs[*dst as usize] = Val::Int(res as u64);
                 }
-                MirInst::ArenaInit { dst, .. } => regs[*dst as usize] = heap.new_arena(),
+                MirInst::ArenaInit { dst, cap_bytes, .. } => {
+                    let cap = as_u64(&regs[*cap_bytes as usize]);
+                    regs[*dst as usize] = heap.new_arena_with_cap(cap);
+                }
                 MirInst::ArenaAllocSlice { dst, arena, elem, len, .. } => {
                     let n = as_u64(&regs[*len as usize]);
+                    let raw = n.checked_mul(elem.byte_size() as u64).ok_or("ArenaAllocSlice byte overflow")?;
+                    let Val::Arena { id: aid } = regs[*arena as usize] else { return Err("ArenaAllocSlice on non-arena".into()); };
+                    let gen = heap.arena_alloc_bytes(aid, raw)?;
                     let v = heap.alloc_slice(*elem, n);
-                    if let (Val::Arena { id: aid }, Val::Buf { id: bid, .. }) = (&regs[*arena as usize], &v) {
-                        heap.arena_bufs[*aid].push(*bid);
+                    if let Val::Buf { id: bid, .. } = v {
+                        heap.buf_arena_tag[bid] = Some((aid, gen));
+                        heap.arenas[aid].bufs.push(bid);
+                        heap.arena_bufs[aid].push(bid);
                     }
                     regs[*dst as usize] = v;
                 }
                 MirInst::ArenaAllocTable { dst, arena, struct_name, len, .. } => {
                     let n = as_u64(&regs[*len as usize]);
                     let layout = module.structs.get(struct_name).ok_or("missing table layout")?;
+                    let Val::Arena { id: aid } = regs[*arena as usize] else { return Err("ArenaAllocTable on non-arena".into()); };
+                    let mut total_bytes = 0u64;
+                    for c in &layout.columns {
+                        let cb = n.checked_mul(c.elem.byte_size() as u64).ok_or("ArenaAllocTable col overflow")?;
+                        let aligned_cb = cb.checked_add(63).ok_or("ArenaAllocTable align overflow")? & !63u64;
+                        total_bytes = total_bytes.checked_add(aligned_cb).ok_or("ArenaAllocTable total overflow")?;
+                    }
+                    let gen = heap.arena_alloc_bytes(aid, total_bytes)?;
                     let v = heap.alloc_table(layout, n);
-                    if let (Val::Arena { id: aid }, Val::Buf { id: bid, .. }) = (&regs[*arena as usize], &v) {
-                        heap.arena_bufs[*aid].push(*bid);
+                    if let Val::Buf { id: bid, .. } = v {
+                        heap.buf_arena_tag[bid] = Some((aid, gen));
+                        heap.arenas[aid].bufs.push(bid);
+                        heap.arena_bufs[aid].push(bid);
                     }
                     regs[*dst as usize] = v;
                 }
-                MirInst::ArenaReset { .. } | MirInst::DisjointCheck { .. }
-                | MirInst::LeaseEnter { .. } | MirInst::LeaseExit { .. }
-                | MirInst::LoopHint { .. } => {}
+                MirInst::ArenaReset { arena, .. } => {
+                    let Val::Arena { id: aid } = regs[*arena as usize] else { return Err("ArenaReset on non-arena".into()); };
+                    heap.reset_arena(aid)?;
+                }
+                MirInst::DisjointCheck { a, b, .. } => {
+                    if let (Val::Buf { id: id1, .. }, Val::Buf { id: id2, .. }) = (&regs[*a as usize], &regs[*b as usize]) {
+                        heap.check_buf_live(*id1)?;
+                        heap.check_buf_live(*id2)?;
+                        if id1 == id2 {
+                            return Err("DisjointCheck trap: aliasing buffers".into());
+                        }
+                    }
+                }
+                MirInst::LeaseEnter { targets, .. } => {
+                    let mut frame = Vec::new();
+                    for &t in targets {
+                        match regs[t as usize] {
+                            Val::Arena { id } => frame.push(id),
+                            Val::Buf { id, .. } => {
+                                heap.check_buf_live(id)?;
+                                if let Some(Some((aid, _))) = heap.buf_arena_tag.get(id) {
+                                    frame.push(*aid);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    heap.lease_stack.push(frame);
+                }
+                MirInst::LeaseExit { .. } => {
+                    if heap.lease_stack.pop().is_none() {
+                        return Err("LeaseExit underflow".into());
+                    }
+                }
+                MirInst::LoopHint { .. } => {}
                 MirInst::Call { dst, callee, args, .. } => {
                     let call_args: Vec<Val> = args.iter().map(|r| regs[*r as usize].clone()).collect();
+                    for a in &call_args {
+                        if let Val::Buf { id, .. } = a { heap.check_buf_live(*id)?; }
+                    }
                     let r = eval_fn_depth(module, callee, &call_args, heap, depth + 1)?;
+                    if let Val::Buf { id, .. } = &r { heap.check_buf_live(*id)?; }
                     if let Some(d) = dst { regs[*d as usize] = r; }
                 }
             }
@@ -250,7 +404,11 @@ fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &[Val], heap: &mut Eva
                 let take = match regs[*cond as usize] { Val::Bool(b) => b, Val::Int(i) => i != 0, _ => false };
                 bb = if take { *then_bb as usize } else { *else_bb as usize };
             }
-            MirTerm::Return(r) => return Ok(r.map(|x| regs[x as usize].clone()).unwrap_or(Val::Void)),
+            MirTerm::Return(r) => {
+                let rv = r.map(|x| regs[x as usize].clone()).unwrap_or(Val::Void);
+                if let Val::Buf { id, .. } = &rv { heap.check_buf_live(*id)?; }
+                return Ok(rv);
+            }
             MirTerm::Trap(msg) => return Err(format!("trap: {}", msg)),
         }
     }
@@ -333,22 +491,34 @@ fn eval_binary(op: BinOp, l: &Val, r: &Val, ty: PrimType) -> Result<Val, String>
         return Ok(Val::Bool(if op == BinOp::And { a && b } else { a || b }));
     }
     let (a, b) = (mask_int(as_u64(l), ty), mask_int(as_u64(r), ty));
-    let shift_mask = if matches!(ty, PrimType::I32 | PrimType::U32) { 31 } else { 63 };
+    let shift_mask = match ty {
+        PrimType::U8 => 7,
+        PrimType::I32 | PrimType::U32 => 31,
+        _ => 63,
+    };
     let res = match op {
         BinOp::Add | BinOp::AddWrap => Val::Int(mask_int(a.wrapping_add(b), ty)),
         BinOp::Sub | BinOp::SubWrap => Val::Int(mask_int(a.wrapping_sub(b), ty)),
         BinOp::Mul | BinOp::MulWrap => Val::Int(mask_int(a.wrapping_mul(b), ty)),
         BinOp::Div => {
             if b == 0 { return Err("division by zero".into()); }
-            if ty == PrimType::I32 { Val::Int(((a as i32).wrapping_div(b as i32)) as u32 as u64) }
-            else if ty == PrimType::I64 { Val::Int(((a as i64).wrapping_div(b as i64)) as u64) }
-            else { Val::Int(mask_int(a / b, ty)) }
+            if ty == PrimType::I32 {
+                if (a as i32) == i32::MIN && (b as i32) == -1 { return Err("i32 signed division overflow".into()); }
+                Val::Int(((a as i32).wrapping_div(b as i32)) as u32 as u64)
+            } else if ty == PrimType::I64 {
+                if (a as i64) == i64::MIN && (b as i64) == -1 { return Err("i64 signed division overflow".into()); }
+                Val::Int(((a as i64).wrapping_div(b as i64)) as u64)
+            } else { Val::Int(mask_int(a / b, ty)) }
         }
         BinOp::Rem => {
             if b == 0 { return Err("rem by zero".into()); }
-            if ty == PrimType::I32 { Val::Int(((a as i32).wrapping_rem(b as i32)) as u32 as u64) }
-            else if ty == PrimType::I64 { Val::Int(((a as i64).wrapping_rem(b as i64)) as u64) }
-            else { Val::Int(mask_int(a % b, ty)) }
+            if ty == PrimType::I32 {
+                if (a as i32) == i32::MIN && (b as i32) == -1 { return Err("i32 signed rem overflow".into()); }
+                Val::Int(((a as i32).wrapping_rem(b as i32)) as u32 as u64)
+            } else if ty == PrimType::I64 {
+                if (a as i64) == i64::MIN && (b as i64) == -1 { return Err("i64 signed rem overflow".into()); }
+                Val::Int(((a as i64).wrapping_rem(b as i64)) as u64)
+            } else { Val::Int(mask_int(a % b, ty)) }
         }
         BinOp::BitAnd => Val::Int(mask_int(a & b, ty)),
         BinOp::BitOr => Val::Int(mask_int(a | b, ty)),
@@ -371,15 +541,80 @@ fn eval_binary(op: BinOp, l: &Val, r: &Val, ty: PrimType) -> Result<Val, String>
 }
 
 fn eval_cast(v: &Val, from: PrimType, to: PrimType) -> Val {
+    // F05: Identity casts FIRST, then exact bit-for-bit agreement with x86 cvttss2si64/cvttsd2si64 + movsxd!
+    if from == to {
+        return match to {
+            PrimType::F32 => Val::F32(as_f32(v)),
+            PrimType::F64 => Val::F64(as_f64(v)),
+            PrimType::Bool => Val::Bool(as_u64(v) != 0),
+            PrimType::Void => Val::Void,
+            _ => Val::Int(mask_int(as_u64(v), to)),
+        };
+    }
+    let float_to_i64_x86 = |x: f64| -> u64 {
+        if x.is_nan() || x < (i64::MIN as f64) || x >= 9223372036854775808.0_f64 {
+            i64::MIN as u64
+        } else {
+            (x as i64) as u64
+        }
+    };
     match (from, to) {
         (PrimType::F32, PrimType::F64) => Val::F64(as_f32(v) as f64),
         (PrimType::F64, PrimType::F32) => Val::F32(as_f64(v) as f32),
-        (PrimType::F32, _) => Val::Int(mask_int((as_f32(v) as i64) as u64, to)),
-        (PrimType::F64, _) => Val::Int(mask_int((as_f64(v) as i64) as u64, to)),
-        (_, PrimType::F32) => Val::F32(if from.is_signed() { (as_u64(v) as i64) as f32 } else { as_u64(v) as f32 }),
-        (_, PrimType::F64) => Val::F64(if from.is_signed() { (as_u64(v) as i64) as f64 } else { as_u64(v) as f64 }),
-        (PrimType::I32, PrimType::I64) => Val::Int(((as_u64(v) as i32) as i64) as u64),
+        (PrimType::F32, _) => Val::Int(mask_int(float_to_i64_x86(as_f32(v) as f64), to)),
+        (PrimType::F64, _) => Val::Int(mask_int(float_to_i64_x86(as_f64(v)), to)),
+        (PrimType::I32, PrimType::F32) => Val::F32((as_u64(v) as u32 as i32) as f32),
+        (PrimType::I32, PrimType::F64) => Val::F64((as_u64(v) as u32 as i32) as f64),
+        (PrimType::I64, PrimType::F32) => Val::F32((as_u64(v) as i64) as f32),
+        (PrimType::I64, PrimType::F64) => Val::F64((as_u64(v) as i64) as f64),
+        (_, PrimType::F32) => Val::F32(mask_int(as_u64(v), from) as f32),
+        (_, PrimType::F64) => Val::F64(mask_int(as_u64(v), from) as f64),
+        (PrimType::I32, PrimType::I64 | PrimType::U64) => Val::Int(((as_u64(v) as u32 as i32) as i64) as u64),
+        (f_ty, PrimType::Bool) if f_ty.is_int() => Val::Bool(mask_int(as_u64(v), from) != 0),
         _ => Val::Int(mask_int(as_u64(v), to)),
+    }
+}
+
+/// F05: Exact horizontal sum order matching x86 `hsum_f32_ymm` (8-lane) and `hsum_f32_zmm` (16-lane).
+fn hsum_f32_exact(v: &[f32]) -> f32 {
+    if v.len() == 8 {
+        let t = [v[0] + v[4], v[1] + v[5], v[2] + v[6], v[3] + v[7]];
+        (t[0] + t[1]) + (t[2] + t[3])
+    } else if v.len() == 16 {
+        let mut t = [v[0], v[1], v[2], v[3]];
+        for q in 1..4 {
+            for j in 0..4 {
+                t[j] += v[q * 4 + j];
+            }
+        }
+        (t[0] + t[1]) + (t[2] + t[3])
+    } else {
+        v.iter().copied().sum()
+    }
+}
+
+/// F05: Exact horizontal max order matching x86 `hmax_f32_ymm` (8-lane) and `hmax_f32_zmm` (16-lane).
+fn hmax_f32_exact(v: &[f32]) -> f32 {
+    if v.len() == 8 {
+        let t = [
+            fast_max_f32(v[0], v[4]), fast_max_f32(v[1], v[5]),
+            fast_max_f32(v[2], v[6]), fast_max_f32(v[3], v[7]),
+        ];
+        let p0 = fast_max_f32(t[0], t[2]);
+        let p1 = fast_max_f32(t[1], t[3]);
+        fast_max_f32(p0, p1)
+    } else if v.len() == 16 {
+        let mut t = [v[0], v[1], v[2], v[3]];
+        for q in 1..4 {
+            for j in 0..4 {
+                t[j] = fast_max_f32(t[j], v[q * 4 + j]);
+            }
+        }
+        let p0 = fast_max_f32(t[0], t[2]);
+        let p1 = fast_max_f32(t[1], t[3]);
+        fast_max_f32(p0, p1)
+    } else {
+        v.iter().copied().fold(f32::NEG_INFINITY, fast_max_f32)
     }
 }
 
@@ -396,7 +631,7 @@ fn ieee_max_f32(a: f32, b: f32) -> f32 {
 
 fn eval_simd_bin(op: SimdOp, l: &Val, r: &Val) -> Result<Val, String> {
     match (l, r) {
-        (Val::SimdF32(a), Val::SimdF32(b)) => Ok(match op {
+        (Val::SimdF32(a), Val::SimdF32(b)) if a.len() == b.len() => Ok(match op {
             SimdOp::Add => Val::SimdF32(a.iter().zip(b).map(|(x, y)| x + y).collect()),
             SimdOp::Sub => Val::SimdF32(a.iter().zip(b).map(|(x, y)| x - y).collect()),
             SimdOp::Mul => Val::SimdF32(a.iter().zip(b).map(|(x, y)| x * y).collect()),
@@ -415,7 +650,7 @@ fn eval_simd_bin(op: SimdOp, l: &Val, r: &Val) -> Result<Val, String> {
             }
             _ => return Err("unsupported f32 simd op".into()),
         }),
-        (Val::SimdU32(a), Val::SimdU32(b)) => Ok(match op {
+        (Val::SimdU32(a), Val::SimdU32(b)) if a.len() == b.len() => Ok(match op {
             SimdOp::Add => Val::SimdU32(a.iter().zip(b).map(|(x, y)| x.wrapping_add(*y)).collect()),
             SimdOp::Sub => Val::SimdU32(a.iter().zip(b).map(|(x, y)| x.wrapping_sub(*y)).collect()),
             SimdOp::Mul => Val::SimdU32(a.iter().zip(b).map(|(x, y)| x.wrapping_mul(*y)).collect()),
@@ -424,7 +659,7 @@ fn eval_simd_bin(op: SimdOp, l: &Val, r: &Val) -> Result<Val, String> {
             SimdOp::BitXor => Val::SimdU32(a.iter().zip(b).map(|(x, y)| x ^ y).collect()),
             _ => return Err("unsupported u32 simd op".into()),
         }),
-        (Val::SimdU64(a), Val::SimdU64(b)) => Ok(match op {
+        (Val::SimdU64(a), Val::SimdU64(b)) if a.len() == b.len() => Ok(match op {
             SimdOp::Add => Val::SimdU64(a.iter().zip(b).map(|(x, y)| x.wrapping_add(*y)).collect()),
             SimdOp::Sub => Val::SimdU64(a.iter().zip(b).map(|(x, y)| x.wrapping_sub(*y)).collect()),
             SimdOp::BitAnd => Val::SimdU64(a.iter().zip(b).map(|(x, y)| x & y).collect()),
@@ -436,34 +671,58 @@ fn eval_simd_bin(op: SimdOp, l: &Val, r: &Val) -> Result<Val, String> {
     }
 }
 
-fn read_u32(b: &[u8], idx: usize) -> u32 { u32::from_le_bytes(b[idx*4..idx*4+4].try_into().unwrap()) }
-fn read_u64(b: &[u8], idx: usize) -> u64 { u64::from_le_bytes(b[idx*8..idx*8+8].try_into().unwrap()) }
-fn read_f32(b: &[u8], idx: usize) -> f32 { f32::from_bits(read_u32(b, idx)) }
-fn read_f64(b: &[u8], idx: usize) -> f64 { f64::from_bits(read_u64(b, idx)) }
-fn write_u32(b: &mut [u8], idx: usize, v: u32) { b[idx*4..idx*4+4].copy_from_slice(&v.to_le_bytes()); }
-fn write_u64(b: &mut [u8], idx: usize, v: u64) { b[idx*8..idx*8+8].copy_from_slice(&v.to_le_bytes()); }
-fn write_f32(b: &mut [u8], idx: usize, v: f32) { write_u32(b, idx, v.to_bits()); }
-fn write_f64(b: &mut [u8], idx: usize, v: f64) { write_u64(b, idx, v.to_bits()); }
-
-fn read_prim(b: &[u8], idx: usize, ty: PrimType) -> Val {
-    match ty {
-        PrimType::U8 => Val::Int(b[idx] as u64),
-        PrimType::Bool => Val::Bool(b[idx] != 0),
-        PrimType::I32 | PrimType::U32 => Val::Int(read_u32(b, idx) as u64),
-        PrimType::I64 | PrimType::U64 => Val::Int(read_u64(b, idx)),
-        PrimType::F32 => Val::F32(read_f32(b, idx)),
-        PrimType::F64 => Val::F64(read_f64(b, idx)),
-        PrimType::Void => Val::Void,
-    }
+fn checked_slice<'a>(b: &'a [u8], idx: usize, sz: usize) -> Result<&'a [u8], String> {
+    let off = idx.checked_mul(sz).ok_or("byte offset mul overflow")?;
+    let end = off.checked_add(sz).ok_or("byte offset add overflow")?;
+    b.get(off..end).ok_or_else(|| format!("byte read OOB {}..{} > {}", off, end, b.len()))
+}
+fn checked_slice_mut<'a>(b: &'a mut [u8], idx: usize, sz: usize) -> Result<&'a mut [u8], String> {
+    let off = idx.checked_mul(sz).ok_or("byte offset mul overflow")?;
+    let end = off.checked_add(sz).ok_or("byte offset add overflow")?;
+    let blen = b.len();
+    b.get_mut(off..end).ok_or_else(|| format!("byte write OOB {}..{} > {}", off, end, blen))
 }
 
-fn write_prim(b: &mut [u8], idx: usize, ty: PrimType, val: &Val) {
+fn read_u32(b: &[u8], idx: usize) -> Result<u32, String> {
+    let s = checked_slice(b, idx, 4)?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+fn read_u64(b: &[u8], idx: usize) -> Result<u64, String> {
+    let s = checked_slice(b, idx, 8)?;
+    Ok(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+}
+fn read_f32(b: &[u8], idx: usize) -> Result<f32, String> { Ok(f32::from_bits(read_u32(b, idx)?)) }
+fn read_f64(b: &[u8], idx: usize) -> Result<f64, String> { Ok(f64::from_bits(read_u64(b, idx)?)) }
+fn write_u32(b: &mut [u8], idx: usize, v: u32) -> Result<(), String> {
+    checked_slice_mut(b, idx, 4)?.copy_from_slice(&v.to_le_bytes());
+    Ok(())
+}
+fn write_u64(b: &mut [u8], idx: usize, v: u64) -> Result<(), String> {
+    checked_slice_mut(b, idx, 8)?.copy_from_slice(&v.to_le_bytes());
+    Ok(())
+}
+fn write_f32(b: &mut [u8], idx: usize, v: f32) -> Result<(), String> { write_u32(b, idx, v.to_bits()) }
+fn write_f64(b: &mut [u8], idx: usize, v: f64) -> Result<(), String> { write_u64(b, idx, v.to_bits()) }
+
+fn read_prim(b: &[u8], idx: usize, ty: PrimType) -> Result<Val, String> {
+    Ok(match ty {
+        PrimType::U8 => Val::Int(checked_slice(b, idx, 1)?[0] as u64),
+        PrimType::Bool => Val::Bool(checked_slice(b, idx, 1)?[0] != 0),
+        PrimType::I32 | PrimType::U32 => Val::Int(read_u32(b, idx)? as u64),
+        PrimType::I64 | PrimType::U64 => Val::Int(read_u64(b, idx)?),
+        PrimType::F32 => Val::F32(read_f32(b, idx)?),
+        PrimType::F64 => Val::F64(read_f64(b, idx)?),
+        PrimType::Void => Val::Void,
+    })
+}
+
+fn write_prim(b: &mut [u8], idx: usize, ty: PrimType, val: &Val) -> Result<(), String> {
     match ty {
-        PrimType::U8 | PrimType::Bool => b[idx] = as_u64(val) as u8,
+        PrimType::U8 | PrimType::Bool => { checked_slice_mut(b, idx, 1)?[0] = as_u64(val) as u8; Ok(()) }
         PrimType::I32 | PrimType::U32 => write_u32(b, idx, as_u64(val) as u32),
         PrimType::I64 | PrimType::U64 => write_u64(b, idx, as_u64(val)),
         PrimType::F32 => write_f32(b, idx, as_f32(val)),
         PrimType::F64 => write_f64(b, idx, as_f64(val)),
-        PrimType::Void => {}
+        PrimType::Void => Ok(()),
     }
 }

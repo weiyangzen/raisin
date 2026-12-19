@@ -56,3 +56,14 @@ budget_enforcement: empirical
   - est_loc: 4100
   - estimate_basis: measured targets/x86_backend/raisin_x86 (~3,450 LOC) + CMOV profitability cost model (~80) + 64-bit const LICM & inverted loop latch (~280) + 2x AVX2 unroll (~290)
   - canon: [C-NGP-EXP, C-LEARN-OPT, C-LEARN-ELF]
+
+- [x] [X86-005] NGP-Boost R1–R3 Native x86-64/AVX-512/AVX2 Soundness & Pure-Leaf 11-GPR Pool (`P0-2`–`P0-5`, `F05`–`F07`): loop-carried recurrence & live-out rejection in `detect_f32_vector_loop`, backend operand/ABI/label-uniqueness/`SliceLen` validation, physical 64B arena alignment + overflow guards, 11-GPR pure-leaf register pool (`r8/r9/r11` scratch-safe separation), and unified 14-column per-column medal `render_grand_table.py --verify`
+  - layer: L9
+  - depends_on: [top#M-004, X86-004, plt#PLT-006]
+  - owned_paths: targets/x86_backend/raisin_x86/, targets/x86_backend/bench_suite/, verify/gates/X86-005.sh
+  - oracle: verify/gates/X86-005.sh
+  - tier: T3
+  - budget: loc<4800
+  - est_loc: 1450
+  - estimate_basis: incremental x86_backend hardening & 11-GPR pure-leaf pool (~1,150 LOC delta) + unified 14-column render_grand_table.py (~250 LOC) + gate script (~50 LOC)
+  - canon: [C-NGP-EXP, C-LEARN-OPT, C-LEARN-ELF]

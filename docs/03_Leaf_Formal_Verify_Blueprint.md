@@ -45,3 +45,14 @@ budget_enforcement: empirical
   - est_loc: 4100
   - estimate_basis: existing VER-002 (~1,500 LOC) + inverted-loop/LICM/copy-coalesce Lean proofs (~180 LOC) + 4 new mutation tests (~140 LOC)
   - canon: [C-NGP-EXP, C-VURO-CORE]
+
+- [x] [VER-004] NGP-Boost R1–R3 Lean 4.29 Full Anti-Cartesian Linear Coverage (`142` Typed Cells: `101` Reachable + `41` Unreachable across `8` Multi-Hop State Machines, `354` Public / `442` Total Theorems, `0 sorry`, Standard Axioms Only), Fail-Closed `check_coverage.py` (`221/221` Exact-Set Axiom Audits + 17-Conjunct Canonical Master Lock + 4/4 Negative Self-Tests), Architectural RSP Coherence & Column-Pointer Transfer, Positive Lean 4.29 Disproof (`M64`), and `80/80` Mutation-Kill Gate
+  - layer: L9
+  - depends_on: [top#M-004, VER-003, plt#PLT-006]
+  - owned_paths: formal/, targets/formal_verify/raisin_verify/, verify/check_coverage.py, verify/gates/VER-004.sh
+  - oracle: verify/gates/VER-004.sh
+  - tier: T3
+  - budget: loc<4800
+  - est_loc: 4600
+  - estimate_basis: Schema v3 TypedCoverage + StateMachines + PipelineRefinement + CoverageOracle + check_coverage.py + 80/80 mutation suite incremental delta (~4,600 LOC)
+  - canon: [C-NGP-EXP, C-VURO-CORE, C-RATTLE-GAP]
