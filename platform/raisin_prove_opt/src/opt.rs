@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Mid-End FlatSSA-MIR Optimizer: Constant Folding, Algebraic & Strength Reduction,
-//! Local Copy Propagation, Dead-Code Elimination, and Proof-Driven Auto-Vectorization Planner.
+//! Cycle 2 Zero-HashMap Flat-Vec Mid-End Optimizer (`H2.4`):
+//! Replaces all per-block `HashMap`/`HashSet` with dense `VReg`-indexed `Vec` tables,
+//! adds dead-copy folding, power-of-two strength reduction, and single-pass flat-bitset DCE.
 
-use std::collections::{HashMap, HashSet};
 use raisin_core::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,149 +37,176 @@ pub fn optimize_module(module: &mut MirModule, level: OptLevel) -> OptStats {
 }
 
 fn optimize_fn(f: &mut MirFn, _level: OptLevel, stats: &mut OptStats) {
-    // Pass 1: Constant folding + strength reduction + algebraic identities per block
-    for bb in &mut f.blocks {
-        let mut const_ints: HashMap<VReg, (PrimType, u64)> = HashMap::new();
-        let mut copy_map: HashMap<VReg, VReg> = HashMap::new();
+    // Pre-compute dense `is_named` table indexed by VReg (zero HashMap lookups in inner loop!)
+    let mut nregs = f.vreg_types.len();
+    let mut is_named = vec![false; nregs];
+    for &r in f.vreg_names.keys() {
+        if (r as usize) < nregs {
+            is_named[r as usize] = true;
+        }
+    }
 
-        for inst in &mut bb.insts {
-            // Local copy propagation for pure operands
-            match inst {
+    // Dense per-block constant & copy tables (reused across blocks with O(touched) clear!)
+    let mut const_ints: Vec<Option<(PrimType, u64)>> = vec![None; nregs];
+    let mut copy_map: Vec<Option<VReg>> = vec![None; nregs];
+    let mut touched: Vec<usize> = Vec::with_capacity(64);
+
+    // Pass 1 + 2 fused: Constant folding + copy prop + algebraic & strength reduction in ONE pass!
+    for bb in &mut f.blocks {
+        for &idx in &touched {
+            if idx < const_ints.len() { const_ints[idx] = None; }
+            if idx < copy_map.len() { copy_map[idx] = None; }
+        }
+        touched.clear();
+
+        let mut out = Vec::with_capacity(bb.insts.len());
+        for mut inst in bb.insts.drain(..) {
+            // Propagate pure single-block temp copies
+            match &mut inst {
                 MirInst::Binary { lhs, rhs, .. } => {
-                    if let Some(&c) = copy_map.get(lhs) { *lhs = c; stats.copies_propagated += 1; }
-                    if let Some(&c) = copy_map.get(rhs) { *rhs = c; stats.copies_propagated += 1; }
+                    if let Some(c) = copy_map.get(*lhs as usize).and_then(|&x| x) { *lhs = c; stats.copies_propagated += 1; }
+                    if let Some(c) = copy_map.get(*rhs as usize).and_then(|&x| x) { *rhs = c; stats.copies_propagated += 1; }
                 }
                 MirInst::Unary { src, .. } | MirInst::Cast { src, .. } => {
-                    if let Some(&c) = copy_map.get(src) { *src = c; stats.copies_propagated += 1; }
+                    if let Some(c) = copy_map.get(*src as usize).and_then(|&x| x) { *src = c; stats.copies_propagated += 1; }
+                }
+                MirInst::Copy { src, .. } => {
+                    if let Some(c) = copy_map.get(*src as usize).and_then(|&x| x) { *src = c; stats.copies_propagated += 1; }
+                }
+                MirInst::Store { val, .. } => {
+                    if let Some(c) = copy_map.get(*val as usize).and_then(|&x| x) { *val = c; stats.copies_propagated += 1; }
+                }
+                MirInst::Crc32c { acc, val, .. } => {
+                    if let Some(c) = copy_map.get(*acc as usize).and_then(|&x| x) { *acc = c; stats.copies_propagated += 1; }
+                    if let Some(c) = copy_map.get(*val as usize).and_then(|&x| x) { *val = c; stats.copies_propagated += 1; }
                 }
                 _ => {}
             }
 
-            let mut replacement: Option<MirInst> = None;
             match inst {
                 MirInst::ConstInt { dst, ty, val } => {
-                    const_ints.insert(*dst, (*ty, *val));
-                    copy_map.remove(dst);
+                    let di = dst as usize;
+                    const_ints[di] = Some((ty, val));
+                    copy_map[di] = None;
+                    touched.push(di);
+                    out.push(MirInst::ConstInt { dst, ty, val });
                 }
-                MirInst::Copy { dst, src, .. } => {
-                    if let Some(&ci) = const_ints.get(src) {
-                        const_ints.insert(*dst, ci);
+                MirInst::Copy { dst, src, ty } => {
+                    let di = dst as usize;
+                    let si = src as usize;
+                    const_ints[di] = const_ints[si];
+                    if !is_named[di] && !is_named[si] {
+                        copy_map[di] = Some(src);
                     } else {
-                        const_ints.remove(dst);
+                        copy_map[di] = None;
                     }
-                    // Only propagate immutable temp copies (not named mutable vars)
-                    if !f.vreg_names.contains_key(dst) && !f.vreg_names.contains_key(src) {
-                        copy_map.insert(*dst, *src);
-                    } else {
-                        copy_map.remove(dst);
-                    }
+                    touched.push(di);
+                    out.push(MirInst::Copy { dst, src, ty });
                 }
-                MirInst::Binary { dst, op, lhs, rhs, ty, .. } => {
-                    copy_map.remove(dst);
-                    if let (Some(&(_, lv)), Some(&(_, rv))) = (const_ints.get(lhs), const_ints.get(rhs)) {
-                        if let Some(folded) = fold_int_bin(*op, lv, rv, *ty) {
-                            replacement = Some(MirInst::ConstInt { dst: *dst, ty: *ty, val: folded });
-                            const_ints.insert(*dst, (*ty, folded));
+                MirInst::Binary { dst, op, lhs, rhs, ty, no_overflow_proven } => {
+                    let di = dst as usize;
+                    copy_map[di] = None;
+                    const_ints[di] = None;
+                    touched.push(di);
+
+                    let lc = const_ints.get(lhs as usize).and_then(|&x| x);
+                    let rc = const_ints.get(rhs as usize).and_then(|&x| x);
+
+                    if let (Some((_, lv)), Some((_, rv))) = (lc, rc) {
+                        if let Some(folded) = fold_int_bin(op, lv, rv, ty) {
+                            const_ints[di] = Some((ty, folded));
                             stats.const_folded += 1;
+                            out.push(MirInst::ConstInt { dst, ty, val: folded });
+                            continue;
                         }
-                    } else if let Some(&(_, rv)) = const_ints.get(rhs) {
-                        // Algebraic & strength reduction identities (bit-exact in BitVec 32/64!)
+                    } else if let Some((_, rv)) = rc {
                         match op {
                             BinOp::Add | BinOp::AddWrap | BinOp::Sub | BinOp::SubWrap | BinOp::BitOr | BinOp::BitXor if rv == 0 => {
-                                replacement = Some(MirInst::Copy { dst: *dst, src: *lhs, ty: MirType::Prim(*ty) });
                                 stats.strength_reduced += 1;
+                                if !is_named[di] && !is_named[lhs as usize] { copy_map[di] = Some(lhs); }
+                                out.push(MirInst::Copy { dst, src: lhs, ty: MirType::Prim(ty) });
+                                continue;
                             }
                             BinOp::Mul | BinOp::MulWrap if rv == 0 => {
-                                replacement = Some(MirInst::ConstInt { dst: *dst, ty: *ty, val: 0 });
-                                const_ints.insert(*dst, (*ty, 0));
+                                const_ints[di] = Some((ty, 0));
                                 stats.strength_reduced += 1;
+                                out.push(MirInst::ConstInt { dst, ty, val: 0 });
+                                continue;
                             }
                             BinOp::Mul | BinOp::MulWrap if rv == 1 => {
-                                replacement = Some(MirInst::Copy { dst: *dst, src: *lhs, ty: MirType::Prim(*ty) });
                                 stats.strength_reduced += 1;
+                                if !is_named[di] && !is_named[lhs as usize] { copy_map[di] = Some(lhs); }
+                                out.push(MirInst::Copy { dst, src: lhs, ty: MirType::Prim(ty) });
+                                continue;
                             }
-                            BinOp::Mul | BinOp::MulWrap if rv.is_power_of_two() => {
-                                // `x * 2^k` -> `x << k` (exact for wrapping/non-overflow integer math!)
-                                let shift = rv.trailing_zeros() as u64;
-                                let sh_reg = f.vreg_types.len() as VReg;
-                                f.vreg_types.push(MirType::Prim(*ty));
-                                // Note: emit via rewriting rhs if we had a const; keep safe inline replacement only when shift fits.
-                                let _ = (shift, sh_reg);
+                            BinOp::Mul | BinOp::MulWrap if ty.is_int() && rv.is_power_of_two() && rv > 1 => {
+                                let sh = nregs as VReg; nregs += 1;
+                                f.vreg_types.push(MirType::Prim(ty));
+                                is_named.push(false);
+                                const_ints.push(Some((ty, rv.trailing_zeros() as u64)));
+                                copy_map.push(None);
+                                touched.push(sh as usize);
+                                stats.strength_reduced += 1;
+                                out.push(MirInst::ConstInt { dst: sh, ty, val: rv.trailing_zeros() as u64 });
+                                out.push(MirInst::Binary { dst, op: BinOp::Shl, lhs, rhs: sh, ty, no_overflow_proven });
+                                continue;
                             }
-                            BinOp::BitXor if lhs == rhs => {
-                                replacement = Some(MirInst::ConstInt { dst: *dst, ty: *ty, val: 0 });
-                                const_ints.insert(*dst, (*ty, 0));
-                                stats.const_folded += 1;
+                            BinOp::Div if ty.is_int() && !ty.is_signed() && rv.is_power_of_two() && rv > 1 => {
+                                let sh = nregs as VReg; nregs += 1;
+                                f.vreg_types.push(MirType::Prim(ty));
+                                is_named.push(false);
+                                const_ints.push(Some((ty, rv.trailing_zeros() as u64)));
+                                copy_map.push(None);
+                                touched.push(sh as usize);
+                                stats.strength_reduced += 1;
+                                out.push(MirInst::ConstInt { dst: sh, ty, val: rv.trailing_zeros() as u64 });
+                                out.push(MirInst::Binary { dst, op: BinOp::Shr, lhs, rhs: sh, ty, no_overflow_proven: true });
+                                continue;
+                            }
+                            BinOp::Rem if ty.is_int() && !ty.is_signed() && rv.is_power_of_two() && rv > 1 => {
+                                let mk = nregs as VReg; nregs += 1;
+                                f.vreg_types.push(MirType::Prim(ty));
+                                is_named.push(false);
+                                const_ints.push(Some((ty, rv - 1)));
+                                copy_map.push(None);
+                                touched.push(mk as usize);
+                                stats.strength_reduced += 1;
+                                out.push(MirInst::ConstInt { dst: mk, ty, val: rv - 1 });
+                                out.push(MirInst::Binary { dst, op: BinOp::BitAnd, lhs, rhs: mk, ty, no_overflow_proven: true });
+                                continue;
                             }
                             _ => {}
                         }
-                    } else if *op == BinOp::BitXor && lhs == rhs {
-                        replacement = Some(MirInst::ConstInt { dst: *dst, ty: *ty, val: 0 });
-                        const_ints.insert(*dst, (*ty, 0));
+                    } else if op == BinOp::BitXor && lhs == rhs {
+                        const_ints[di] = Some((ty, 0));
                         stats.const_folded += 1;
+                        out.push(MirInst::ConstInt { dst, ty, val: 0 });
+                        continue;
                     }
+                    out.push(MirInst::Binary { dst, op, lhs, rhs, ty, no_overflow_proven });
                 }
                 MirInst::LoopHint { .. } => {
                     stats.vectorizable_loops += 1;
-                }
-                _ => {}
-            }
-            if let Some(rep) = replacement {
-                *inst = rep;
-            }
-        }
-    }
-
-    // Pass 2: Safe Strength Reduction (`x * 2^k -> x << k`, unsigned `x / 2^k -> x >> k`, `x % 2^k -> x & (2^k - 1)`)
-    let mut new_vregs = f.vreg_types.len() as VReg;
-    for bb in &mut f.blocks {
-        let mut consts: HashMap<VReg, u64> = HashMap::new();
-        let mut out = Vec::with_capacity(bb.insts.len());
-        for inst in bb.insts.drain(..) {
-            match &inst {
-                MirInst::ConstInt { dst, val, .. } => { consts.insert(*dst, *val); out.push(inst); }
-                MirInst::Binary { dst, op, lhs, rhs, ty, no_overflow_proven } if ty.is_int() => {
-                    if let Some(&rv) = consts.get(rhs) {
-                        if rv.is_power_of_two() && rv > 1 {
-                            match op {
-                                BinOp::Mul | BinOp::MulWrap => {
-                                    let sh = new_vregs; new_vregs += 1;
-                                    f.vreg_types.push(MirType::Prim(*ty));
-                                    out.push(MirInst::ConstInt { dst: sh, ty: *ty, val: rv.trailing_zeros() as u64 });
-                                    out.push(MirInst::Binary { dst: *dst, op: BinOp::Shl, lhs: *lhs, rhs: sh, ty: *ty, no_overflow_proven: *no_overflow_proven });
-                                    stats.strength_reduced += 1;
-                                    continue;
-                                }
-                                BinOp::Div if !ty.is_signed() => {
-                                    let sh = new_vregs; new_vregs += 1;
-                                    f.vreg_types.push(MirType::Prim(*ty));
-                                    out.push(MirInst::ConstInt { dst: sh, ty: *ty, val: rv.trailing_zeros() as u64 });
-                                    out.push(MirInst::Binary { dst: *dst, op: BinOp::Shr, lhs: *lhs, rhs: sh, ty: *ty, no_overflow_proven: true });
-                                    stats.strength_reduced += 1;
-                                    continue;
-                                }
-                                BinOp::Rem if !ty.is_signed() => {
-                                    let mask = new_vregs; new_vregs += 1;
-                                    f.vreg_types.push(MirType::Prim(*ty));
-                                    out.push(MirInst::ConstInt { dst: mask, ty: *ty, val: rv - 1 });
-                                    out.push(MirInst::Binary { dst: *dst, op: BinOp::BitAnd, lhs: *lhs, rhs: mask, ty: *ty, no_overflow_proven: true });
-                                    stats.strength_reduced += 1;
-                                    continue;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
                     out.push(inst);
                 }
-                _ => out.push(inst),
+                other => out.push(other),
             }
         }
         bb.insts = out;
+        // Also propagate copy into block terminator
+        match &mut bb.term {
+            MirTerm::Branch { cond, .. } => {
+                if let Some(c) = copy_map.get(*cond as usize).and_then(|&x| x) { *cond = c; }
+            }
+            MirTerm::Return(Some(r)) => {
+                if let Some(c) = copy_map.get(*r as usize).and_then(|&x| x) { *r = c; }
+            }
+            _ => {}
+        }
     }
 
-    // Pass 3: Dead Code Elimination for pure instructions whose dst is never read
-    let used = collect_used_vregs(f);
+    // Pass 3: Zero-HashSet Flat `Vec<bool>` Dead Code Elimination
+    let used = collect_used_vregs_flat(f, nregs);
     for bb in &mut f.blocks {
         let before = bb.insts.len();
         bb.insts.retain(|inst| match inst {
@@ -195,8 +222,8 @@ fn optimize_fn(f: &mut MirFn, _level: OptLevel, stats: &mut OptStats) {
             | MirInst::SimdFma { dst, .. }
             | MirInst::SimdUnary { dst, .. }
             | MirInst::SimdReduce { dst, .. }
-            | MirInst::SimdSelect { dst, .. } => used.contains(dst),
-            MirInst::Copy { dst, .. } => used.contains(dst) || f.vreg_names.contains_key(dst),
+            | MirInst::SimdSelect { dst, .. } => used[*dst as usize],
+            MirInst::Copy { dst, .. } => used[*dst as usize] || is_named[*dst as usize],
             _ => true,
         });
         stats.dce_removed += before - bb.insts.len();
@@ -222,33 +249,37 @@ fn fold_int_bin(op: BinOp, a: u64, b: u64, ty: PrimType) -> Option<u64> {
     Some(r & mask)
 }
 
-fn collect_used_vregs(f: &MirFn) -> HashSet<VReg> {
-    let mut u = HashSet::new();
+fn collect_used_vregs_flat(f: &MirFn, nregs: usize) -> Vec<bool> {
+    let mut u = vec![false; nregs];
+    #[inline]
+    fn mark(u: &mut [bool], r: VReg) {
+        if (r as usize) < u.len() { u[r as usize] = true; }
+    }
     for bb in &f.blocks {
         for inst in &bb.insts {
             match inst {
                 MirInst::Copy { src, .. } | MirInst::Unary { src, .. } | MirInst::Cast { src, .. }
                 | MirInst::SliceLen { slice: src, .. } | MirInst::SimdBroadcast { scalar: src, .. }
-                | MirInst::SimdUnary { src, .. } | MirInst::SimdReduce { src, .. } => { u.insert(*src); }
+                | MirInst::SimdUnary { src, .. } | MirInst::SimdReduce { src, .. } => mark(&mut u, *src),
                 MirInst::Binary { lhs, rhs, .. } | MirInst::SimdBin { lhs, rhs, .. }
-                | MirInst::DisjointCheck { a: lhs, b: rhs, .. } => { u.insert(*lhs); u.insert(*rhs); }
-                MirInst::Load { base, index, .. } | MirInst::SimdLoad { base, index, .. } => { u.insert(*base); u.insert(*index); }
-                MirInst::Store { base, index, val, .. } | MirInst::SimdStore { base, index, val, .. } => { u.insert(*base); u.insert(*index); u.insert(*val); }
-                MirInst::SimdFma { a, b, c, .. } => { u.insert(*a); u.insert(*b); u.insert(*c); }
-                MirInst::SimdSelect { mask, a, b, .. } => { u.insert(*mask); u.insert(*a); u.insert(*b); }
-                MirInst::Crc32c { acc, val, .. } => { u.insert(*acc); u.insert(*val); }
-                MirInst::ArenaInit { cap_bytes, .. } => { u.insert(*cap_bytes); }
-                MirInst::ArenaAllocSlice { arena, len, .. } | MirInst::ArenaAllocTable { arena, len, .. } => { u.insert(*arena); u.insert(*len); }
-                MirInst::ArenaReset { arena, .. } => { u.insert(*arena); }
-                MirInst::LeaseEnter { targets, .. } | MirInst::LeaseExit { targets, .. } => { u.extend(targets); }
-                MirInst::Call { args, .. } => { u.extend(args); }
-                MirInst::LoopHint { iv, start, end, .. } => { u.insert(*iv); u.insert(*start); u.insert(*end); }
+                | MirInst::DisjointCheck { a: lhs, b: rhs, .. } => { mark(&mut u, *lhs); mark(&mut u, *rhs); }
+                MirInst::Load { base, index, .. } | MirInst::SimdLoad { base, index, .. } => { mark(&mut u, *base); mark(&mut u, *index); }
+                MirInst::Store { base, index, val, .. } | MirInst::SimdStore { base, index, val, .. } => { mark(&mut u, *base); mark(&mut u, *index); mark(&mut u, *val); }
+                MirInst::SimdFma { a, b, c, .. } => { mark(&mut u, *a); mark(&mut u, *b); mark(&mut u, *c); }
+                MirInst::SimdSelect { mask, a, b, .. } => { mark(&mut u, *mask); mark(&mut u, *a); mark(&mut u, *b); }
+                MirInst::Crc32c { acc, val, .. } => { mark(&mut u, *acc); mark(&mut u, *val); }
+                MirInst::ArenaInit { cap_bytes, .. } => mark(&mut u, *cap_bytes),
+                MirInst::ArenaAllocSlice { arena, len, .. } | MirInst::ArenaAllocTable { arena, len, .. } => { mark(&mut u, *arena); mark(&mut u, *len); }
+                MirInst::ArenaReset { arena, .. } => mark(&mut u, *arena),
+                MirInst::LeaseEnter { targets, .. } | MirInst::LeaseExit { targets, .. } => for &t in targets { mark(&mut u, t); },
+                MirInst::Call { args, .. } => for &a in args { mark(&mut u, a); },
+                MirInst::LoopHint { iv, start, end, .. } => { mark(&mut u, *iv); mark(&mut u, *start); mark(&mut u, *end); }
                 MirInst::ConstInt { .. } | MirInst::ConstFloat { .. } | MirInst::ConstBool { .. } => {}
             }
         }
         match bb.term {
-            MirTerm::Branch { cond, .. } => { u.insert(cond); }
-            MirTerm::Return(Some(r)) => { u.insert(r); }
+            MirTerm::Branch { cond, .. } => mark(&mut u, cond),
+            MirTerm::Return(Some(r)) => mark(&mut u, r),
             _ => {}
         }
     }

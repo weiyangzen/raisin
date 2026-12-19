@@ -24,7 +24,7 @@ budget_enforcement: empirical
   - estimate_basis: anchored to vuro formal/V15Specs + platform/verify_ir_tv (4,203 LOC): Lean specs/proofs incl LeanEquivSuperset (~1,450) + per-program MirTV/X86Refinement witness emitter (~1,150) + 16-bug mutation-kill suite & gate (~800)
   - canon: [C-VURO-CORE, C-RATTLE-GAP]
 
-- [ ] [VER-002] Cycle 2 Lean 4.29 Soundness Extension (`CMOV` branchless refinement, GPR register-allocation preservation, `crc32c` XOR-linearity folding theorem in `X86Refinement.lean`, `0 sorry`) + Expanded `20/20` Compiler Mutation-Kill Gate
+- [x] [VER-002] Cycle 2 Lean 4.29 Soundness Extension (`CMOV` branchless refinement, GPR register-allocation preservation, `crc32c` XOR-linearity folding theorem in `X86Refinement.lean`, `0 sorry`) + Expanded `20/20` Compiler Mutation-Kill Gate
   - layer: L5
   - depends_on: [top#M-002, VER-001, plt#PLT-004]
   - owned_paths: formal/, targets/formal_verify/raisin_verify/, verify/gates/VER-002.sh

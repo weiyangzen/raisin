@@ -110,17 +110,35 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
     let mut errs = Vec::new();
     let mut summary = ProofSummary::default();
 
-    let fn_effects: HashMap<String, EffectKind> = module.funcs.iter().map(|f| (f.name.clone(), f.effect)).collect();
-    let fn_inout_counts: HashMap<String, Vec<bool>> = module.funcs.iter()
-        .map(|f| (f.name.clone(), f.params.iter().map(|p| p.is_inout && (p.ty.is_slice_like() || matches!(p.ty, MirType::Table { .. }))).collect()))
+    // Fast-path: functions with zero memory ops, zero calls, zero arenas, and zero contracts
+    // skip DBM/HashMap allocation completely (<1 us per trivial pure function!).
+    let fn_effects: HashMap<&str, EffectKind> = module.funcs.iter().map(|f| (f.name.as_str(), f.effect)).collect();
+    let fn_inout_counts: HashMap<&str, Vec<bool>> = module.funcs.iter()
+        .map(|f| (f.name.as_str(), f.params.iter().map(|p| p.is_inout && (p.ty.is_slice_like() || matches!(p.ty, MirType::Table { .. }))).collect()))
         .collect();
-    let extern_effects: HashMap<String, EffectKind> = module.externs.iter().map(|(k, v)| (k.clone(), v.effect)).collect();
-    let extern_rets: HashMap<String, Provenance> = module.externs.iter()
-        .map(|(k, _)| (k.clone(), Provenance::ExternMayAlias))
+    let extern_effects: HashMap<&str, EffectKind> = module.externs.iter().map(|(k, v)| (k.as_str(), v.effect)).collect();
+    let extern_rets: HashMap<&str, Provenance> = module.externs.iter()
+        .map(|(k, _)| (k.as_str(), Provenance::ExternMayAlias))
         .collect();
 
+    // Convert keys to owned only if needed, or pass &str maps directly
+    let fn_effects_owned: HashMap<String, EffectKind> = fn_effects.iter().map(|(k, v)| ((*k).to_string(), *v)).collect();
+    let fn_inout_owned: HashMap<String, Vec<bool>> = fn_inout_counts.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect();
+    let extern_eff_owned: HashMap<String, EffectKind> = extern_effects.iter().map(|(k, v)| ((*k).to_string(), *v)).collect();
+    let extern_ret_owned: HashMap<String, Provenance> = extern_rets.iter().map(|(k, v)| ((*k).to_string(), *v)).collect();
+
     for f in &mut module.funcs {
-        prove_fn(f, &fn_effects, &fn_inout_counts, &extern_effects, &extern_rets, &mut summary, &mut errs);
+        let needs_full_prover = !f.requires.is_empty() || f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(
+            i,
+            MirInst::Load { .. } | MirInst::Store { .. } | MirInst::SimdLoad { .. } | MirInst::SimdStore { .. }
+            | MirInst::Call { .. } | MirInst::ArenaInit { .. } | MirInst::ArenaAllocSlice { .. }
+            | MirInst::ArenaAllocTable { .. } | MirInst::ArenaReset { .. } | MirInst::LeaseEnter { .. }
+            | MirInst::Binary { op: BinOp::Div | BinOp::Rem, .. }
+        )));
+        if !needs_full_prover {
+            continue;
+        }
+        prove_fn(f, &fn_effects_owned, &fn_inout_owned, &extern_eff_owned, &extern_ret_owned, &mut summary, &mut errs);
     }
     summary.elapsed_us = t0.elapsed().as_micros() as u64;
     if errs.is_empty() { Ok(summary) } else { Err(errs) }

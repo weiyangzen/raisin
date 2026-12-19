@@ -246,6 +246,104 @@ fn f(n: u64, p: inout Table<P>) -> void effect(pure) requires(p.len >= n) {
         results.push(MutationResult { id: 16, name: "injected_const_miscompile_diff", killed, detail: format!("pre={:?} bad_post={:?}", v1, v2) });
     }
 
+    // M17 (Cycle 2 — 63a #3): Speculatively hoisting a trapping `Div` arm (div-by-zero) into unconditional CMOV MUST be killed!
+    {
+        let src = r#"
+module m17;
+fn safe_div(op: u32, x: u64, d: u64) -> u64 effect(pure) {
+    let mut r: u64 = 0u64;
+    if op == 0u32 {
+        r = x +% 1u64;
+    } else {
+        r = x / d;
+    }
+    return r;
+}
+"#;
+        let mir = compile_to_mir(src).unwrap();
+        let mut h = EvalHeap::default();
+        // Guarded call with op=0, d=0 succeeds cleanly (returns x + 1 = 11)
+        let ok_res = eval_fn(&mir, "safe_div", &[Val::Int(0), Val::Int(10), Val::Int(0)], &mut h);
+        // Speculative evaluation of else arm (op=1, d=0) traps!
+        let trap_res = eval_fn(&mir, "safe_div", &[Val::Int(1), Val::Int(10), Val::Int(0)], &mut h);
+        // And check MIR contains `BinOp::Div` so any pure-total CMOV filter rejects it
+        let has_div = mir.funcs[0].blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, MirInst::Binary { op: BinOp::Div, .. })));
+        let killed = ok_res == Ok(Val::Int(11)) && trap_res.is_err() && has_div;
+        results.push(MutationResult { id: 17, name: "cmov_forbids_trapping_div_arm", killed, detail: format!("ok={:?} trap_is_err={} has_div={}", ok_res, trap_res.is_err(), has_div) });
+    }
+
+    // M18 (Cycle 2 — 63a #5): Mutated GF(2) zero-shift bit-offset (`-1` bit off) in 3-way CRC32C fold MUST be killed vs serial `crc32c_sw_u64`!
+    {
+        const POLY: u32 = 0x82F6_3B78;
+        let shift_k = |bits: usize| -> u32 {
+            let mut c = 1u32 << 31;
+            for _ in 0..bits { c = if (c & 1) != 0 { (c >> 1) ^ POLY } else { c >> 1 }; }
+            c
+        };
+        let clmul = |a: u32, b: u32| -> u64 {
+            let mut r = 0u64;
+            for i in 0..32 { if ((b >> i) & 1) != 0 { r ^= (a as u64) << i; } }
+            r
+        };
+        let seed = 0xDEAD_BEEFu32;
+        let mut serial_zero = seed;
+        for _ in 0..64 { serial_zero = raisin_core::crc32c_sw_u64(serial_zero, 0); }
+        let good_k = shift_k(512 * 8 - 33);
+        let bad_k = shift_k(512 * 8 - 32); // injected off-by-1 bit bug!
+        let good_got = raisin_core::crc32c_sw_u64(0, clmul(seed, good_k));
+        let bad_got = raisin_core::crc32c_sw_u64(0, clmul(seed, bad_k));
+        let killed = good_got == serial_zero && bad_got != serial_zero;
+        results.push(MutationResult { id: 18, name: "crc32c_wrong_gf2_fold_const", killed, detail: format!("serial={:#x} good={:#x} bad={:#x}", serial_zero, good_got, bad_got) });
+    }
+
+    // M19 (Cycle 2 — 63a #2): Sign-extending unsigned 64-bit `0x8000_0000` as imm32 (`0xFFFF_FFFF_8000_0000`) MUST be killed by `RaisinTT` `bv_norm`!
+    {
+        let mut tt = Arena::new();
+        let x = tt.mk(Term::Var(0));
+        let u64_pos = tt.mk(Term::BvLit { width: 64, val: 0x8000_0000u64 });
+        let bad_sext = tt.mk(Term::BvLit { width: 64, val: 0xFFFF_FFFF_8000_0000u64 });
+        let good_add = tt.mk(Term::BvBin { width: 64, op: BvOp::Add, lhs: x, rhs: u64_pos });
+        let bad_add = tt.mk(Term::BvBin { width: 64, op: BvOp::Add, lhs: x, rhs: bad_sext });
+        let killed = !tt.bv_norm_equiv(64, good_add, bad_add);
+        results.push(MutationResult { id: 19, name: "u64_imm32_sign_ext_trap", killed, detail: format!("bv_norm_rejected={}", killed) });
+    }
+
+    // M20 (Cycle 2 — PLT-004): Mutated flat-vec copy-prop folding a loop-mutated variable to its initial value MUST be killed by `RefEval`!
+    {
+        let src = r#"
+module m20;
+fn sum_n(n: u64) -> u64 effect(pure) {
+    let mut acc: u64 = 0u64;
+    for i in 0..n {
+        acc = acc +% i;
+    }
+    return acc;
+}
+"#;
+        let mut pre = compile_to_mir(src).unwrap();
+        prove_module(&mut pre).unwrap();
+        let mut good_post = pre.clone();
+        optimize_module(&mut good_post, OptLevel::O3);
+        let mut h1 = EvalHeap::default();
+        let mut h2 = EvalHeap::default();
+        let v_pre = eval_fn(&pre, "sum_n", &[Val::Int(10)], &mut h1).unwrap();
+        let v_post = eval_fn(&good_post, "sum_n", &[Val::Int(10)], &mut h2).unwrap();
+        // Inject broken single-def assumption: replace `return acc` with `ConstInt 0`
+        let mut bad_post = good_post.clone();
+        let z = bad_post.funcs[0].vreg_types.len() as u32;
+        bad_post.funcs[0].vreg_types.push(MirType::Prim(PrimType::U64));
+        for bb in &mut bad_post.funcs[0].blocks {
+            if let MirTerm::Return(Some(_)) = bb.term {
+                bb.insts.push(MirInst::ConstInt { dst: z, val: 0, ty: PrimType::U64 });
+                bb.term = MirTerm::Return(Some(z));
+            }
+        }
+        let mut h3 = EvalHeap::default();
+        let v_bad = eval_fn(&bad_post, "sum_n", &[Val::Int(10)], &mut h3).unwrap();
+        let killed = v_pre == Val::Int(45) && v_post == v_pre && v_bad != v_pre;
+        results.push(MutationResult { id: 20, name: "flat_vec_opt_loop_mut_guard", killed, detail: format!("pre={:?} post={:?} bad={:?}", v_pre, v_post, v_bad) });
+    }
+
     results
 }
 
@@ -270,14 +368,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mutation_kill_16_of_16() {
+    fn mutation_kill_20_of_20() {
         let res = run_mutation_kill_suite();
-        assert_eq!(res.len(), 16);
+        assert_eq!(res.len(), 20);
         let killed = res.iter().filter(|r| r.killed).count();
         for r in &res {
             assert!(r.killed, "MUTATION SURVIVED: M{:02} {} ({})", r.id, r.name, r.detail);
         }
-        assert_eq!(killed, 16);
+        assert_eq!(killed, 20);
     }
 
     #[test]

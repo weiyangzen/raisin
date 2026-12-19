@@ -2,6 +2,7 @@
 //! `raisin` CLI — Ring-0 Verified Systems Compiler + `RaisinTT` Better-Lean Proof Kernel.
 
 pub mod asm_x86;
+pub mod crc_fold;
 pub mod elf64;
 pub mod lower_x86;
 

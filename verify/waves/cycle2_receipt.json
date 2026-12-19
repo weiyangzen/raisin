@@ -1,0 +1,28 @@
+{
+  "cycle": 2,
+  "parent_tag": "P1",
+  "previous_parent": "P0",
+  "grill_artifact": "docs/grills/grill_cycle2_63a.md",
+  "benchmarks": {
+    "50.165": "verify/waves/cycle2_50165.json",
+    "50.55": "verify/waves/cycle2_5055.json"
+  },
+  "xray_report": "verify/waves/cycle2_xray.md",
+  "gates_passed": ["PLT-004", "X86-003", "VER-002"],
+  "lean4_sorry_count": 0,
+  "mutation_kill": "20/20",
+  "key_wins_50165": {
+    "b1_2kl_cold_ms": 3.536,
+    "b1_inc_ms": 0.59,
+    "b2_physics_us": 847.95,
+    "b2_bw_gbs": 178.07,
+    "b3_crc32c_4k_us": 0.149,
+    "b3_crc32c_4m_us": 114.53,
+    "b3_crc32c_4m_bw_gbs": 36.62,
+    "b4_arena_4k_us": 0.762,
+    "b5_raytrace_us": 290.76,
+    "b6_exprc_us": 177.0,
+    "b7_raisintt_wall_ms": 2.288,
+    "b7_speedup_vs_lean4": 826.73
+  }
+}

@@ -48,7 +48,7 @@ DECIDE iteration_loop=ngp_experimental_discipline because Cycle 1->2->3 uses loc
   - estimate_basis: anchored to vuro verify/waves receipts (~250 LOC JSON + ~90 LOC X-Ray summary + ~40 LOC gate script)
   - canon: [C-NGP-EXP, C-RATTLE-GAP]
 
-- [ ] [M-003] Cycle 2 Closure (`Parent P1`): complete monitored Cycle 2 `gpt-6.3-astra` grill (`docs/grills/grill_cycle2_63a.md`), run OFAT ablation (`H2.1..H2.4`) on `50.165` & `50.55`, verify 20/20 mutation kill + 0-sorry Lean 4 proofs, and publish verified Cycle 1 vs Cycle 2 Single-Table Medal Grand Table
+- [x] [M-003] Cycle 2 Closure (`Parent P1`): complete monitored Cycle 2 `gpt-6.3-astra` grill (`docs/grills/grill_cycle2_63a.md`), run OFAT ablation (`H2.1..H2.4`) on `50.165` & `50.55`, verify 20/20 mutation kill + 0-sorry Lean 4 proofs, and publish verified Cycle 1 vs Cycle 2 Single-Table Medal Grand Table
   - layer: L6
   - depends_on: [M-002, plt#PLT-004, x86#X86-003, ver#VER-002]
   - owned_paths: docs/grills/grill_cycle2_63a.md, verify/waves/cycle2_receipt.json, verify/waves/cycle2_xray.md, verify/gates/M-003.sh

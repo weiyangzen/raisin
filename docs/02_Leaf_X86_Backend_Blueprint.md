@@ -35,7 +35,7 @@ budget_enforcement: empirical
   - estimate_basis: 7 workloads x (~220 LOC .rsn/.rtt + fair Rust/C/Lean4 peers) = ~2,000 LOC + ABBA/BAAB perf/roofline runner & render_grand_table.py (~1,100 LOC)
   - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-OPT]
 
-- [ ] [X86-003] Cycle 2 Physical GPR Register Allocator, Immediate ALU/Shift/Mul, Branchless `CMOV` Lowering, 2x/4x AVX-512 Loop Unrolling, and 3-Way Parallel `crc32` + `pclmulqdq` Polynomial Folding (`H2.1 + H2.2 + H2.3` attacking the 67% scalar stack-spill & serial CRC bottlenecks)
+- [x] [X86-003] Cycle 2 Physical GPR Register Allocator, Immediate ALU/Shift/Mul, Branchless `CMOV` Lowering, 2x/4x AVX-512 Loop Unrolling, and 3-Way Parallel `crc32` + `pclmulqdq` Polynomial Folding (`H2.1 + H2.2 + H2.3` attacking the 67% scalar stack-spill & serial CRC bottlenecks)
   - layer: L5
   - depends_on: [top#M-002, X86-001, X86-002, plt#PLT-004]
   - owned_paths: targets/x86_backend/raisin_x86/, verify/gates/X86-003.sh

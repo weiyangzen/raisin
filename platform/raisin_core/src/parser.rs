@@ -6,7 +6,12 @@ use crate::diag::{Diagnostic, Span};
 use crate::lexer::{Token, TokenKind};
 
 pub fn parse(src: &str, tokens: &[Token]) -> Result<AstArena, Vec<Diagnostic>> {
-    let mut p = Parser { src, tokens, pos: 0, arena: AstArena::default(), errs: Vec::new() };
+    let est = (tokens.len() / 3).max(32);
+    let mut arena = AstArena::default();
+    arena.exprs.reserve(est);
+    arena.stmts.reserve(est / 3);
+    arena.funcs.reserve((tokens.len() / 40).max(8));
+    let mut p = Parser { src, tokens, pos: 0, arena, errs: Vec::new() };
     p.parse_module();
     if p.errs.is_empty() { Ok(p.arena) } else { Err(p.errs) }
 }

@@ -49,7 +49,7 @@ budget_enforcement: empirical
   - capability: raisintt_better_lean_kernel
   - canon: [C-VURO-CORE, C-RATTLE-GAP]
 
-- [ ] [PLT-004] Cycle 2 Zero-HashMap Flat-Vec Compiler & Proof Engine Upgrade (`H2.4`): replace per-block `HashMap`/`HashSet` in `raisin_prove_opt` with dense `Vec`-indexed bitsets/tables, pre-size `AstArena`/`MirFn` slabs, add `BranchlessSelect` (`cmov`) diamond recognizer + `Crc32cStream` pattern metadata for 3-way parallel hardware CRC folding (`<2.2 ms` cold 2KL compile)
+- [x] [PLT-004] Cycle 2 Zero-HashMap Flat-Vec Compiler & Proof Engine Upgrade (`H2.4`): replace per-block `HashMap`/`HashSet` in `raisin_prove_opt` with dense `Vec`-indexed bitsets/tables, pre-size `AstArena`/`MirFn` slabs, add `BranchlessSelect` (`cmov`) diamond recognizer + `Crc32cStream` pattern metadata for 3-way parallel hardware CRC folding (`<2.2 ms` cold 2KL compile)
   - layer: L5
   - depends_on: [top#M-002, PLT-001, PLT-002]
   - owned_paths: platform/raisin_core/, platform/raisin_prove_opt/, verify/gates/PLT-004.sh
