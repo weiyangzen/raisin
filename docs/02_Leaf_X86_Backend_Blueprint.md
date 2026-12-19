@@ -45,3 +45,14 @@ budget_enforcement: empirical
   - est_loc: 3800
   - estimate_basis: measured targets/x86_backend/raisin_x86 (~1,950 LOC) + GPR linear-scan regalloc (~750) + branchless CMOV & immediate ALU (~400) + 3-way pclmulqdq CRC32C folding & 2x AVX-512 unroll (~700)
   - canon: [C-NGP-EXP, C-LEARN-OPT, C-LEARN-ELF]
+
+- [x] [X86-004] Cycle 3 Profitability-Gated `CMOV` Cost Model, Loop-Invariant 64-Bit Constant Hoisting (`LICM`), Inverted Bottom-Tested Loop Latches, and 2x Unrolled AVX2 Emitter (`H3.2` attacking `B6` `177 us` -> `~35-45 us`, `B4` `<0.68 us` / `<1.55 us`, and `50.55` AVX2 `B2`/`B5`)
+  - layer: L7
+  - depends_on: [top#M-003, X86-003, plt#PLT-005]
+  - owned_paths: targets/x86_backend/raisin_x86/, verify/gates/X86-004.sh
+  - oracle: verify/gates/X86-004.sh
+  - tier: T3
+  - budget: loc<4800
+  - est_loc: 4100
+  - estimate_basis: measured targets/x86_backend/raisin_x86 (~3,450 LOC) + CMOV profitability cost model (~80) + 64-bit const LICM & inverted loop latch (~280) + 2x AVX2 unroll (~290)
+  - canon: [C-NGP-EXP, C-LEARN-OPT, C-LEARN-ELF]

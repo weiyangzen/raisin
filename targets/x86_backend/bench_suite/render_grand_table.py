@@ -45,7 +45,77 @@ def rank_column(values, direction):
     return ranks
 
 
-def build_rows_from_receipts(receipts):
+def add_peer_rows(rows, ref, host_tag, include_lean_and_rattle=True):
+    b1s = ref["b1_compile"]["small_300loc"]
+    b1m = ref["b1_compile"]["med_2000loc"]
+    ex = ref["exec"]
+    b7 = ref["b7_proof"]
+
+    rows.append({
+        "name": f"`rustc -O3` AoS / Vec ({host_tag})",
+        "compile_small_ms": b1s["rustc_o3_ms"],
+        "compile_med_ms": b1m["rustc_o3_ms"],
+        "compile_inc_ms": None,
+        "b2_physics_us": ex["b2_physics"]["rust_aos_us"],
+        "b3_crc4k_us": ex["b3_checksum"]["rust_sw_4k_us"],
+        "b3_crc4m_us": ex["b3_checksum"]["rust_sw_4m_us"],
+        "b4_arena4k_us": ex["b4_arena_4k"]["rust_alloc_us"],
+        "b5_raytrace_us": ex["b5_raytrace"]["rust_aos_us"],
+        "b6_exprc_us": ex["b6_exprc"]["rust_us"],
+        "b7_proof_ms": None,
+    })
+    if include_lean_and_rattle:
+        rows.append({
+            "name": f"`rustc -O0` Debug ({host_tag})",
+            "compile_small_ms": b1s["rustc_o0_ms"],
+            "compile_med_ms": b1m["rustc_o0_ms"],
+            "compile_inc_ms": None,
+            "b2_physics_us": None, "b3_crc4k_us": None, "b3_crc4m_us": None,
+            "b4_arena4k_us": None, "b5_raytrace_us": None, "b6_exprc_us": None, "b7_proof_ms": None,
+        })
+    rows.append({
+        "name": f"`gcc -O3 -march=native` AoS/HW ({host_tag})",
+        "compile_small_ms": b1s["gcc_o3_ms"],
+        "compile_med_ms": b1m["gcc_o3_ms"],
+        "compile_inc_ms": None,
+        "b2_physics_us": ex["b2_physics"]["c_aos_us"],
+        "b3_crc4k_us": ex["b3_checksum"]["c_hw_4k_us"],
+        "b3_crc4m_us": ex["b3_checksum"]["c_hw_4m_us"],
+        "b4_arena4k_us": ex["b4_arena_4k"]["c_malloc_us"],
+        "b5_raytrace_us": ex["b5_raytrace"]["c_aos_us"],
+        "b6_exprc_us": ex["b6_exprc"]["c_us"],
+        "b7_proof_ms": None,
+    })
+    rows.append({
+        "name": f"`gcc -O3` Hand-SoA / `libdeflate` / Arena ({host_tag})",
+        "compile_small_ms": None, "compile_med_ms": None, "compile_inc_ms": None,
+        "b2_physics_us": ex["b2_physics"]["c_soa_us"],
+        "b3_crc4k_us": ex["b3_checksum"]["libdeflate_4k_us"] if ex["b3_checksum"]["libdeflate_4k_us"] > 0 else None,
+        "b3_crc4m_us": ex["b3_checksum"]["libdeflate_4m_us"] if ex["b3_checksum"]["libdeflate_4m_us"] > 0 else None,
+        "b4_arena4k_us": ex["b4_arena_4k"]["c_arena_us"],
+        "b5_raytrace_us": ex["b5_raytrace"]["c_soa_us"],
+        "b6_exprc_us": None,
+        "b7_proof_ms": None,
+    })
+    if include_lean_and_rattle:
+        rows.append({
+            "name": f"`Lean 4.29` 1:1 Exported 1K Theorems ({host_tag})",
+            "compile_small_ms": None, "compile_med_ms": None, "compile_inc_ms": None,
+            "b2_physics_us": None, "b3_crc4k_us": None, "b3_crc4m_us": None,
+            "b4_arena4k_us": None, "b5_raytrace_us": None, "b6_exprc_us": None,
+            "b7_proof_ms": b7["lean4_wall_ms"],
+        })
+        rows.append({
+            "name": f"`Anthropic Rattle` Published Target ({host_tag})",
+            "compile_small_ms": round(b1s["rustc_o0_ms"] / 10.0, 2),
+            "compile_med_ms": round(b1m["rustc_o0_ms"] / 10.0, 2),
+            "compile_inc_ms": 100.0,
+            "b2_physics_us": None, "b3_crc4k_us": None, "b3_crc4m_us": None,
+            "b4_arena4k_us": None, "b5_raytrace_us": None, "b6_exprc_us": None, "b7_proof_ms": None,
+        })
+
+
+def build_rows_from_receipts(receipts, peer_refs=None):
     rows = []
     # Add each Raisin cycle receipt as a row
     for label, d in receipts:
@@ -67,73 +137,14 @@ def build_rows_from_receipts(receipts):
             "b7_proof_ms": b7["raisintt_wall_ms"],
         })
 
-    # Add fair peer baselines from the latest receipt on the exact same CPU
-    _, ref = receipts[-1]
-    b1s = ref["b1_compile"]["small_300loc"]
-    b1m = ref["b1_compile"]["med_2000loc"]
-    ex = ref["exec"]
-    b7 = ref["b7_proof"]
-
-    rows.append({
-        "name": "`rustc -O3` (Idiomatic AoS / Vec)",
-        "compile_small_ms": b1s["rustc_o3_ms"],
-        "compile_med_ms": b1m["rustc_o3_ms"],
-        "compile_inc_ms": None,
-        "b2_physics_us": ex["b2_physics"]["rust_aos_us"],
-        "b3_crc4k_us": ex["b3_checksum"]["rust_sw_4k_us"],
-        "b3_crc4m_us": ex["b3_checksum"]["rust_sw_4m_us"],
-        "b4_arena4k_us": ex["b4_arena_4k"]["rust_alloc_us"],
-        "b5_raytrace_us": ex["b5_raytrace"]["rust_aos_us"],
-        "b6_exprc_us": ex["b6_exprc"]["rust_us"],
-        "b7_proof_ms": None,
-    })
-    rows.append({
-        "name": "`rustc -O0` (Debug Baseline)",
-        "compile_small_ms": b1s["rustc_o0_ms"],
-        "compile_med_ms": b1m["rustc_o0_ms"],
-        "compile_inc_ms": None,
-        "b2_physics_us": None, "b3_crc4k_us": None, "b3_crc4m_us": None,
-        "b4_arena4k_us": None, "b5_raytrace_us": None, "b6_exprc_us": None, "b7_proof_ms": None,
-    })
-    rows.append({
-        "name": "`gcc -O3 -march=native` (AoS / malloc)",
-        "compile_small_ms": b1s["gcc_o3_ms"],
-        "compile_med_ms": b1m["gcc_o3_ms"],
-        "compile_inc_ms": None,
-        "b2_physics_us": ex["b2_physics"]["c_aos_us"],
-        "b3_crc4k_us": ex["b3_checksum"]["c_hw_4k_us"],
-        "b3_crc4m_us": ex["b3_checksum"]["c_hw_4m_us"],
-        "b4_arena4k_us": ex["b4_arena_4k"]["c_malloc_us"],
-        "b5_raytrace_us": ex["b5_raytrace"]["c_aos_us"],
-        "b6_exprc_us": ex["b6_exprc"]["c_us"],
-        "b7_proof_ms": None,
-    })
-    rows.append({
-        "name": "`gcc -O3 -march=native` (Hand-SoA / Arena Ceiling)",
-        "compile_small_ms": None, "compile_med_ms": None, "compile_inc_ms": None,
-        "b2_physics_us": ex["b2_physics"]["c_soa_us"],
-        "b3_crc4k_us": ex["b3_checksum"]["libdeflate_4k_us"] if ex["b3_checksum"]["libdeflate_4k_us"] > 0 else None,
-        "b3_crc4m_us": ex["b3_checksum"]["libdeflate_4m_us"] if ex["b3_checksum"]["libdeflate_4m_us"] > 0 else None,
-        "b4_arena4k_us": ex["b4_arena_4k"]["c_arena_us"],
-        "b5_raytrace_us": ex["b5_raytrace"]["c_soa_us"],
-        "b6_exprc_us": None,
-        "b7_proof_ms": None,
-    })
-    rows.append({
-        "name": "`Lean 4.29` (1:1 Exported 1K Theorems)",
-        "compile_small_ms": None, "compile_med_ms": None, "compile_inc_ms": None,
-        "b2_physics_us": None, "b3_crc4k_us": None, "b3_crc4m_us": None,
-        "b4_arena4k_us": None, "b5_raytrace_us": None, "b6_exprc_us": None,
-        "b7_proof_ms": b7["lean4_wall_ms"],
-    })
-    rows.append({
-        "name": "`Anthropic Rattle` (Published Target Anchor)",
-        "compile_small_ms": round(b1s["rustc_o0_ms"] / 10.0, 2),
-        "compile_med_ms": round(b1m["rustc_o0_ms"] / 10.0, 2),
-        "compile_inc_ms": 100.0,
-        "b2_physics_us": None, "b3_crc4k_us": None, "b3_crc4m_us": None,
-        "b4_arena4k_us": None, "b5_raytrace_us": None, "b6_exprc_us": None, "b7_proof_ms": None,
-    })
+    if peer_refs:
+        for idx, (tag, ref) in enumerate(peer_refs):
+            add_peer_rows(rows, ref, tag, include_lean_and_rattle=(idx == 0))
+    else:
+        # Default: pick the latest receipt that includes Lean 4.29 (primary host), else latest receipt
+        ref = next((d for _, d in reversed(receipts) if d["b7_proof"].get("lean4_wall_ms") is not None), receipts[-1][1])
+        tag = ref["host"].get("cpu_flag", "host")
+        add_peer_rows(rows, ref, tag, include_lean_and_rattle=True)
     return rows
 
 
@@ -176,6 +187,7 @@ def verify_table(md: str):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--inputs", nargs="+", required=True, help="Label=path.json pairs")
+    ap.add_argument("--peers", nargs="*", default=None, help="Optional HostTag=path.json pairs for peer baselines")
     ap.add_argument("--verify", action="store_true")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
@@ -185,7 +197,14 @@ def main():
         label, path = item.split("=", 1)
         receipts.append((label, json.loads(pathlib.Path(path).read_text())))
 
-    rows = build_rows_from_receipts(receipts)
+    peer_refs = None
+    if args.peers:
+        peer_refs = []
+        for item in args.peers:
+            tag, path = item.split("=", 1)
+            peer_refs.append((tag, json.loads(pathlib.Path(path).read_text())))
+
+    rows = build_rows_from_receipts(receipts, peer_refs)
     md = render_table(rows)
     if args.verify:
         verify_table(md)

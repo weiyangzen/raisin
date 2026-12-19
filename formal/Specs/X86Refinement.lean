@@ -23,6 +23,8 @@ structure X86State where
   zmm32 : ZmmId → Lane16 → BitVec 32
   kmask : Lane16 → Bool
   zf    : Bool := false
+  cf    : Bool := false
+  mem   : BitVec 64 → BitVec 64 := fun _ => 0#64
 
 def setGpr (st : X86State) (r : RegId) (v : BitVec 64) : X86State :=
   { st with gpr := fun x => if x == r then v else st.gpr x }
@@ -253,6 +255,131 @@ theorem x86_crc32c_xor_linearity_fold (step : BitVec 32 → BitVec 64 → BitVec
   rw [h3]
   rw [replicate_add_eq, crcFold_append]
 
+/-- **Observational Equivalence (63a Cycle 3 #7)**: agrees on memory and every live register
+    (quotienting dead scratch/hoisted registers, e.g. on zero-trip loops!). -/
+def ObsEq (live : RegId → Bool) (s1 s2 : X86State) : Prop :=
+  (∀ r, live r = true → s1.gpr r = s2.gpr r) ∧ s1.mem = s2.mem
+
+/-- **Refinement 11 (Cycle 3)**: Exact equivalence between a top-tested loop `while (iv < end)`
+    and an inverted bottom-tested loop `if (iv < end) do { body; iv += 1 } while (iv < end)`
+    for ALL iteration counts including `n = 0` (zero-trip guard soundness, 63a #5 & #7!). -/
+def topLoop (cond : X86State → Bool) (step : X86State → X86State) : Nat → X86State → X86State
+  | 0, st => st
+  | fuel + 1, st => if cond st then topLoop cond step fuel (step st) else st
+
+def doWhileLoop (cond : X86State → Bool) (step : X86State → X86State) : Nat → X86State → X86State
+  | 0, st => st
+  | fuel + 1, st =>
+    let st' := step st
+    if cond st' then doWhileLoop cond step fuel st' else st'
+
+def invertedLoop (cond : X86State → Bool) (step : X86State → X86State) (fuel : Nat) (st : X86State) : X86State :=
+  match fuel with
+  | 0 => st
+  | f + 1 => if cond st then doWhileLoop cond step (f + 1) st else st
+
+theorem doWhile_eq_topLoop_when_cond (cond : X86State → Bool) (step : X86State → X86State) :
+    ∀ (fuel : Nat) (st : X86State), cond st = true →
+      doWhileLoop cond step (fuel + 1) st = topLoop cond step (fuel + 1) st := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro st hc
+    simp [doWhileLoop, topLoop, hc]
+  | succ f ih =>
+    intro st hc
+    change (if cond (step st) then doWhileLoop cond step (f + 1) (step st) else step st) =
+      if cond st then topLoop cond step (f + 1) (step st) else st
+    rw [hc]
+    simp only [ite_true]
+    cases hc' : cond (step st)
+    · simp [topLoop, hc']
+    · simpa [hc'] using ih (step st) hc'
+
+theorem x86_inverted_loop_equiv (cond : X86State → Bool) (step : X86State → X86State)
+    (fuel : Nat) (st : X86State) :
+    invertedLoop cond step fuel st = topLoop cond step fuel st := by
+  cases fuel with
+  | zero => rfl
+  | succ f =>
+    simp only [invertedLoop]
+    cases hc : cond st
+    · simp [topLoop, hc]
+    · simp only [ite_true]
+      exact doWhile_eq_topLoop_when_cond cond step f st hc
+
+/-- **Refinement 12 (Cycle 3)**: Observational LICM constant-hoisting soundness (63a #4 & #7!).
+    Hoisting `movRI r, val` once into a unique preheader preserves observable state `(live regs, mem)`
+    across ANY `k : Nat` iterations — including `k = 0` (zero-trip), where `r` is dead (`live r = false`)! -/
+def runIter (body : X86State → X86State) : Nat → X86State → X86State
+  | 0, st => st
+  | k + 1, st => runIter body k (body st)
+
+theorem x86_licm_const_hoist_obs_sound
+    (live : RegId → Bool) (r : RegId) (val : BitVec 64) (body : X86State → X86State)
+    (hr_dead : live r = false)
+    (hbody_pres_r : ∀ s, (body s).gpr r = s.gpr r)
+    (hbody_obs : ∀ s1 s2, ObsEq live s1 s2 → s1.gpr r = s2.gpr r → ObsEq live (body s1) (body s2)) :
+    ∀ (k : Nat) (st : X86State),
+      ObsEq live
+        (runIter body k (stepInst st (.movRI r val)))
+        (runIter (fun s => body (stepInst s (.movRI r val))) k st) := by
+  intro k
+  induction k with
+  | zero =>
+    intro st
+    constructor
+    · intro x hx
+      have hne : x ≠ r := by
+        intro heq; subst heq; rw [hr_dead] at hx; exact Bool.noConfusion hx
+      simp [runIter, stepInst, setGpr, hne]
+    · rfl
+  | succ m ih =>
+    intro st
+    have hstep_obs : ObsEq live (body (stepInst st (.movRI r val))) (body (stepInst st (.movRI r val))) :=
+      ⟨fun _ _ => rfl, rfl⟩
+    have hstep_r : (body (stepInst st (.movRI r val))).gpr r = val := by
+      rw [hbody_pres_r]; simp [stepInst, setGpr]
+    have h1 : runIter body (m + 1) (stepInst st (.movRI r val)) =
+        runIter body m (body (stepInst st (.movRI r val))) := rfl
+    have h2 : runIter (fun s => body (stepInst s (.movRI r val))) (m + 1) st =
+        runIter (fun s => body (stepInst s (.movRI r val))) m (body (stepInst st (.movRI r val))) := rfl
+    rw [h1, h2]
+    have hm := ih (body (stepInst st (.movRI r val)))
+    have hpre_eq : stepInst (body (stepInst st (.movRI r val))) (.movRI r val) =
+        body (stepInst st (.movRI r val)) := by
+      cases hb : body (stepInst st (.movRI r val)) with
+      | mk gpr zmm km zf cf mem =>
+        have hgr : gpr r = val := by simpa [hb] using hstep_r
+        simp only [stepInst, setGpr]
+        congr 1
+        funext x
+        by_cases hxr : x = r
+        · subst hxr; simp [hgr]
+        · simp [hxr]
+    simpa [hpre_eq] using hm
+
+/-- **Refinement 13 (Cycle 3)**: Observational single-def copy-coalescing soundness (`PLT-005`, 63a #1 & #7!).
+    Coalescing `[movRR t l, addRR t s, movRR x t]` into `[movRR x l, addRR x s]` preserves memory and
+    every observable live register when `t` is dead (`live t = false`) and `x ≠ s`, `t ≠ s`, `t ≠ l`. -/
+theorem x86_copy_coalesce_obs_sound
+    (live : RegId → Bool) (st : X86State) (t x l s : RegId)
+    (ht_dead : live t = false) (hxs : x ≠ s) (hts : t ≠ s) :
+    ObsEq live
+      (execProg st [.movRR t l, .addRR t s, .movRR x t])
+      (execProg st [.movRR x l, .addRR x s]) := by
+  constructor
+  · intro r hr
+    have hrt : r ≠ t := by
+      intro heq; subst heq; rw [ht_dead] at hr; exact Bool.noConfusion hr
+    have hst : (s == t) = false := beq_false_of_ne (Ne.symm hts)
+    have hsx : (s == x) = false := beq_false_of_ne (Ne.symm hxs)
+    simp only [execProg, stepInst, setGpr, hst, hsx]
+    by_cases hrx : r = x
+    · subst hrx; simp
+    · simp [hrx, hrt]
+  · rfl
+
 #print axioms x86_add_refines_mir
 #print axioms x86_xor_self_refines_zero
 #print axioms x86_shl_refines_mul_pow2
@@ -264,5 +391,8 @@ theorem x86_crc32c_xor_linearity_fold (step : BitVec 32 → BitVec 64 → BitVec
 #print axioms x86_cmov_chain_refines_ite
 #print axioms x86_gpr_regalloc_preserves_eval
 #print axioms x86_crc32c_xor_linearity_fold
+#print axioms x86_inverted_loop_equiv
+#print axioms x86_licm_const_hoist_obs_sound
+#print axioms x86_copy_coalesce_obs_sound
 
 end RaisinFormal.X86Refinement

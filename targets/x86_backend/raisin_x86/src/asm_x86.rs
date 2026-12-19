@@ -720,15 +720,31 @@ impl X86Asm {
 
     // ---- AVX2 256-bit VEX Equivalents (for `--cpu avx2` / EPYC 50.55) ----
 
-    pub fn vmovups_load_sib_ymm(&mut self, ymm: u8, base: Reg, idx: Reg) {
+    pub fn vmovups_load_sib_disp_ymm(&mut self, ymm: u8, base: Reg, idx: Reg, disp: i32) {
         self.vex3(1, 0, true, false, ymm, 0, idx as u8, base as u8);
         self.emit(0x10);
-        self.emit_mem_sib(ymm & 7, base, idx, 4, 0);
+        self.emit_mem_sib(ymm & 7, base, idx, 4, disp);
     }
-    pub fn vmovups_store_sib_ymm(&mut self, base: Reg, idx: Reg, ymm: u8) {
+    pub fn vmovups_store_sib_disp_ymm(&mut self, base: Reg, idx: Reg, disp: i32, ymm: u8) {
         self.vex3(1, 0, true, false, ymm, 0, idx as u8, base as u8);
         self.emit(0x11);
-        self.emit_mem_sib(ymm & 7, base, idx, 4, 0);
+        self.emit_mem_sib(ymm & 7, base, idx, 4, disp);
+    }
+    pub fn vmovups_load_sib_ymm(&mut self, ymm: u8, base: Reg, idx: Reg) {
+        self.vmovups_load_sib_disp_ymm(ymm, base, idx, 0);
+    }
+    pub fn vmovups_store_sib_ymm(&mut self, base: Reg, idx: Reg, ymm: u8) {
+        self.vmovups_store_sib_disp_ymm(base, idx, 0, ymm);
+    }
+    pub fn vmovups_load_disp_ymm(&mut self, ymm: u8, base: Reg, disp: i32) {
+        self.vex3(1, 0, true, false, ymm, 0, 0, base as u8);
+        self.emit(0x10);
+        self.emit_mem_disp(ymm & 7, base, disp);
+    }
+    pub fn vmovups_store_disp_ymm(&mut self, base: Reg, disp: i32, ymm: u8) {
+        self.vex3(1, 0, true, false, ymm, 0, 0, base as u8);
+        self.emit(0x11);
+        self.emit_mem_disp(ymm & 7, base, disp);
     }
     pub fn vbroadcastss_ymm(&mut self, dst_ymm: u8, src_xmm: u8) {
         self.vex3(2, 1, true, false, dst_ymm, 0, 0, src_xmm);

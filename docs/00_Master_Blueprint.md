@@ -58,3 +58,14 @@ DECIDE iteration_loop=ngp_experimental_discipline because Cycle 1->2->3 uses loc
   - est_loc: 460
   - estimate_basis: Cycle 2 grill audit (~60 LOC) + OFAT receipt JSON (~240 LOC) + X-Ray report (~120 LOC) + gate script (~40 LOC)
   - canon: [C-NGP-EXP, C-LEARN-OPT, C-RATTLE-GAP]
+
+- [x] [M-004] Cycle 3 Closure (`Parent P2`, Final Release): complete monitored Cycle 3 `gpt-6.3-astra` grill (`docs/grills/grill_cycle3_63a.md`), verify `24/24` mutation kill + 0-sorry Lean 4.29 proofs + full dual-host silicon benchmarks on `50.165` & `50.55`, render verified Cycle 1 vs Cycle 2 vs Cycle 3 Single-Table Per-Column Medal Grand Table, write honest `README.md`, and push to `weiyangzen/raisin`
+  - layer: L8
+  - depends_on: [M-003, plt#PLT-005, x86#X86-004, ver#VER-003]
+  - owned_paths: docs/grills/grill_cycle3_63a.md, verify/waves/cycle3_receipt.json, verify/waves/cycle3_xray.md, verify/gates/M-004.sh, README.md
+  - oracle: verify/gates/M-004.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 680
+  - estimate_basis: Cycle 3 grill audit (~80 LOC) + receipt/xray (~320 LOC) + gate (~50 LOC) + final README.md (~230 LOC)
+  - canon: [C-NGP-EXP, C-LEARN-OPT, C-RATTLE-GAP, C-VURO-CORE]

@@ -34,3 +34,14 @@ budget_enforcement: empirical
   - est_loc: 3800
   - estimate_basis: existing VER-001 (~1,150 LOC) + CMOV/regalloc/CRC-linearity Lean proofs (~200 LOC) + 4 new mutation tests (~150 LOC)
   - canon: [C-NGP-EXP, C-VURO-CORE]
+
+- [x] [VER-003] Cycle 3 Lean 4.29 Formal Soundness (`x86_inverted_loop_equiv`, `x86_licm_const_hoist_sound`, `x86_copy_coalesce_sound` in `X86Refinement.lean`, `0 sorry`, standard axioms only) + Expanded `24/24` Compiler Mutation-Kill Gate
+  - layer: L7
+  - depends_on: [top#M-003, VER-002, plt#PLT-005]
+  - owned_paths: formal/, targets/formal_verify/raisin_verify/, verify/gates/VER-003.sh
+  - oracle: verify/gates/VER-003.sh
+  - tier: T3
+  - budget: loc<4800
+  - est_loc: 4100
+  - estimate_basis: existing VER-002 (~1,500 LOC) + inverted-loop/LICM/copy-coalesce Lean proofs (~180 LOC) + 4 new mutation tests (~140 LOC)
+  - canon: [C-NGP-EXP, C-VURO-CORE]

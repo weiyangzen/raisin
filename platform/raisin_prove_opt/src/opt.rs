@@ -205,6 +205,14 @@ fn optimize_fn(f: &mut MirFn, _level: OptLevel, stats: &mut OptStats) {
         }
     }
 
+    // Pass 2.5 (Cycle 3 H3.1, 63a #1 compliant): Safe Single-Def MIR Copy-Coalescing.
+    // Rewrites consecutive `Inst(dst=t); Copy(dst=x, src=t)` -> `Inst(dst=x)` ONLY when:
+    //   1. `def_count[t] == 1 && use_count[t] == 1` across ALL instructions & terminators (no orphaned `t`!)
+    //   2. `!is_named[t] && t != x && same scalar PrimType` (never elides Slice/MutSlice/Table len_slot copies!)
+    //   3. Preserves trailing `Copy` into multi-def target inside `if/else` diamond arms (so 2-arm CMOV sees it!)
+    //   4. `x` is not read as `rhs` of `Binary` or operand of `Load`/`Cast`/`Const` when coalescing in-place.
+    coalesce_single_def_copies(f, nregs, &is_named, stats);
+
     // Pass 3: Zero-HashSet Flat `Vec<bool>` Dead Code Elimination
     let used = collect_used_vregs_flat(f, nregs);
     for bb in &mut f.blocks {
@@ -284,4 +292,159 @@ fn collect_used_vregs_flat(f: &MirFn, nregs: usize) -> Vec<bool> {
         }
     }
     u
+}
+
+fn count_defs_and_uses_exhaustive(f: &MirFn, nregs: usize) -> (Vec<u32>, Vec<u32>) {
+    let mut defs = vec![0u32; nregs];
+    let mut uses = vec![0u32; nregs];
+    #[inline]
+    fn inc(v: &mut [u32], r: VReg) {
+        if (r as usize) < v.len() { v[r as usize] = v[r as usize].saturating_add(1); }
+    }
+    for p in &f.params {
+        inc(&mut defs, p.vreg);
+        if let Some(lv) = p.len_vreg { inc(&mut defs, lv); }
+    }
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                MirInst::ConstInt { dst, .. } | MirInst::ConstFloat { dst, .. } | MirInst::ConstBool { dst, .. } => inc(&mut defs, *dst),
+                MirInst::Copy { dst, src, .. } | MirInst::Unary { dst, src, .. } | MirInst::Cast { dst, src, .. }
+                | MirInst::SliceLen { dst, slice: src } | MirInst::SimdBroadcast { dst, scalar: src, .. }
+                | MirInst::SimdUnary { dst, src, .. } | MirInst::SimdReduce { dst, src, .. } => {
+                    inc(&mut defs, *dst); inc(&mut uses, *src);
+                }
+                MirInst::Binary { dst, lhs, rhs, .. } | MirInst::SimdBin { dst, lhs, rhs, .. } => {
+                    inc(&mut defs, *dst); inc(&mut uses, *lhs); inc(&mut uses, *rhs);
+                }
+                MirInst::Load { dst, base, index, .. } | MirInst::SimdLoad { dst, base, index, .. } => {
+                    inc(&mut defs, *dst); inc(&mut uses, *base); inc(&mut uses, *index);
+                }
+                MirInst::Store { base, index, val, .. } | MirInst::SimdStore { base, index, val, .. } => {
+                    inc(&mut uses, *base); inc(&mut uses, *index); inc(&mut uses, *val);
+                }
+                MirInst::SimdFma { dst, a, b, c, .. } => {
+                    inc(&mut defs, *dst); inc(&mut uses, *a); inc(&mut uses, *b); inc(&mut uses, *c);
+                }
+                MirInst::SimdSelect { dst, mask, a, b, .. } => {
+                    inc(&mut defs, *dst); inc(&mut uses, *mask); inc(&mut uses, *a); inc(&mut uses, *b);
+                }
+                MirInst::Crc32c { dst, acc, val, .. } => {
+                    inc(&mut defs, *dst); inc(&mut uses, *acc); inc(&mut uses, *val);
+                }
+                MirInst::ArenaInit { dst, cap_bytes, .. } => {
+                    inc(&mut defs, *dst); inc(&mut uses, *cap_bytes);
+                }
+                MirInst::ArenaAllocSlice { dst, arena, len, .. } | MirInst::ArenaAllocTable { dst, arena, len, .. } => {
+                    inc(&mut defs, *dst); inc(&mut uses, *arena); inc(&mut uses, *len);
+                }
+                MirInst::ArenaReset { arena, .. } => inc(&mut uses, *arena),
+                MirInst::DisjointCheck { a, b, .. } => { inc(&mut uses, *a); inc(&mut uses, *b); }
+                MirInst::LeaseEnter { targets, .. } | MirInst::LeaseExit { targets, .. } => {
+                    for &t in targets { inc(&mut uses, t); }
+                }
+                MirInst::Call { dst, args, .. } => {
+                    if let Some(d) = dst { inc(&mut defs, *d); }
+                    for &a in args { inc(&mut uses, a); }
+                }
+                MirInst::LoopHint { iv, start, end, .. } => {
+                    inc(&mut uses, *iv); inc(&mut uses, *start); inc(&mut uses, *end);
+                }
+            }
+        }
+        match bb.term {
+            MirTerm::Branch { cond, .. } => inc(&mut uses, cond),
+            MirTerm::Return(Some(r)) => inc(&mut uses, r),
+            _ => {}
+        }
+    }
+    (defs, uses)
+}
+
+fn coalesce_single_def_copies(f: &mut MirFn, nregs: usize, is_named: &[bool], stats: &mut OptStats) {
+    let nb = f.blocks.len();
+    let (defs, uses) = count_defs_and_uses_exhaustive(f, nregs);
+
+    // Mark loop headers & if-diamond arms so we don't erase trailing `Copy` expected by 2-arm CMOV detector
+    let mut is_loop_header = vec![false; nb];
+    let mut is_branch_target = vec![false; nb];
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let MirInst::LoopHint { header, .. } = *inst {
+                if (header as usize) < nb { is_loop_header[header as usize] = true; }
+            }
+        }
+        if let MirTerm::Branch { then_bb, else_bb, .. } = bb.term {
+            if (then_bb as usize) < nb { is_branch_target[then_bb as usize] = true; }
+            if (else_bb as usize) < nb { is_branch_target[else_bb as usize] = true; }
+        }
+    }
+
+    for (bi, bb) in f.blocks.iter_mut().enumerate() {
+        let is_if_arm = is_branch_target[bi]
+            && matches!(bb.term, MirTerm::Goto(m) if (m as usize) < nb && !is_loop_header[m as usize]);
+        if bb.insts.len() < 2 { continue; }
+
+        let insts = std::mem::take(&mut bb.insts);
+        let len = insts.len();
+        let mut out: Vec<MirInst> = Vec::with_capacity(len);
+        let mut it = insts.into_iter().peekable();
+        let mut idx = 0usize;
+        while let Some(cur) = it.next() {
+            let next_copy = match it.peek() {
+                Some(MirInst::Copy { dst, src, .. }) => Some((*dst, *src)),
+                _ => None,
+            };
+            if let Some((x, t)) = next_copy {
+                let ti = t as usize;
+                let xi = x as usize;
+                let is_last_arm_copy = is_if_arm && (idx + 2 == len) && defs[xi] > 1;
+                let ok_scalar = ti < nregs && xi < nregs
+                    && t != x
+                    && !is_named[ti]
+                    && defs[ti] == 1
+                    && uses[ti] == 1
+                    && !is_last_arm_copy
+                    && matches!(f.vreg_types[xi], MirType::Prim(_))
+                    && f.vreg_types[ti] == f.vreg_types[xi];
+                if ok_scalar {
+                    let rewritten = match &cur {
+                        MirInst::Load { dst, base, index, elem, col, bounds, align, alias, span }
+                            if *dst == t && *base != x && *index != x =>
+                        {
+                            Some(MirInst::Load {
+                                dst: x, base: *base, index: *index, elem: *elem, col: *col,
+                                bounds: *bounds, align: *align, alias: *alias, span: *span,
+                            })
+                        }
+                        MirInst::Binary { dst, op, lhs, rhs, ty, no_overflow_proven }
+                            if *dst == t && *rhs != x =>
+                        {
+                            Some(MirInst::Binary {
+                                dst: x, op: *op, lhs: *lhs, rhs: *rhs, ty: *ty,
+                                no_overflow_proven: *no_overflow_proven,
+                            })
+                        }
+                        MirInst::Unary { dst, op, src, ty } if *dst == t => {
+                            Some(MirInst::Unary { dst: x, op: *op, src: *src, ty: *ty })
+                        }
+                        MirInst::Cast { dst, src, from, to } if *dst == t && *src != x => {
+                            Some(MirInst::Cast { dst: x, src: *src, from: *from, to: *to })
+                        }
+                        _ => None,
+                    };
+                    if let Some(new_inst) = rewritten {
+                        let _ = it.next(); // consume Copy without cloning!
+                        out.push(new_inst);
+                        stats.copies_propagated += 1;
+                        idx += 2;
+                        continue;
+                    }
+                }
+            }
+            out.push(cur);
+            idx += 1;
+        }
+        bb.insts = out;
+    }
 }

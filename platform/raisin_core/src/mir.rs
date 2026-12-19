@@ -2,8 +2,27 @@
 //! Typed Auto-SoA FlatSSA-MIR, Provenance/Region tracking, and AST -> MIR Lowering.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use crate::ast::*;
 use crate::diag::{Diagnostic, Span};
+
+/// Ring-0 FNV-1a 64-bit hasher for internal compiler tables (zero external crates, ~5x faster than SipHash).
+#[derive(Default)]
+struct FnvHasher(u64);
+impl Hasher for FnvHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 { 0xcbf29ce484222325u64 } else { self.0 };
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3u64);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn finish(&self) -> u64 { self.0 }
+}
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FnvHasher>>;
 
 pub type VReg = u32;
 pub type BlockId = u32;
@@ -342,15 +361,16 @@ pub fn lower_module(ast: &AstArena) -> Result<MirModule, Vec<Diagnostic>> {
         });
     }
 
-    let mut fn_sigs: HashMap<String, (Vec<(MirType, bool)>, MirType, EffectKind)> = HashMap::new();
+    let mut fn_sigs: FastMap<&str, (Vec<(MirType, bool)>, MirType, EffectKind)> =
+        HashMap::with_capacity_and_hasher(ast.funcs.len(), BuildHasherDefault::default());
     for f in &ast.funcs {
-        let mut ptys = Vec::new();
+        let mut ptys = Vec::with_capacity(f.params.len());
         for (idx, p) in f.params.iter().enumerate() {
             let t = resolve_type(&p.ty, &structs, &enum_defs, Provenance::Owned(idx as u32 + 1), &mut errs);
             ptys.push((t, p.is_inout));
         }
         let rty = resolve_type(&f.ret, &structs, &enum_defs, Provenance::Owned(0), &mut errs);
-        fn_sigs.insert(f.name.clone(), (ptys, rty, f.effect));
+        fn_sigs.insert(f.name.as_str(), (ptys, rty, f.effect));
     }
 
     // 3. Lower each function to FlatSSA-MIR.
@@ -468,12 +488,12 @@ struct FnLower<'a> {
     structs: &'a BTreeMap<String, SoaLayout>,
     enums: &'a HashSet<&'a str>,
     externs: &'a BTreeMap<String, MirExternFn>,
-    fn_sigs: &'a HashMap<String, (Vec<(MirType, bool)>, MirType, EffectKind)>,
+    fn_sigs: &'a FastMap<&'a str, (Vec<(MirType, bool)>, MirType, EffectKind)>,
     errs: &'a mut Vec<Diagnostic>,
     vreg_types: Vec<MirType>,
     vreg_names: HashMap<VReg, String>,
-    vars: HashMap<String, VReg>,
-    var_mut: HashMap<String, bool>,
+    /// Flat push/pop local variable scope stack: `(name, vreg, is_mut)` (63a Cycle 3 #1: zero HashMap, exact block shadowing!)
+    vars: Vec<(&'a str, VReg, bool)>,
     blocks: Vec<MirBlock>,
     cur_bb: BlockId,
     next_alias: u32,
@@ -485,19 +505,30 @@ impl<'a> FnLower<'a> {
         structs: &'a BTreeMap<String, SoaLayout>,
         enums: &'a HashSet<&'a str>,
         externs: &'a BTreeMap<String, MirExternFn>,
-        fn_sigs: &'a HashMap<String, (Vec<(MirType, bool)>, MirType, EffectKind)>,
+        fn_sigs: &'a FastMap<&'a str, (Vec<(MirType, bool)>, MirType, EffectKind)>,
         errs: &'a mut Vec<Diagnostic>,
     ) -> Self {
+        let mut blocks = Vec::with_capacity(4);
+        blocks.push(MirBlock { id: 0, insts: Vec::with_capacity(32), term: MirTerm::Goto(u32::MAX) });
         Self {
             ast, structs, enums, externs, fn_sigs, errs,
-            vreg_types: Vec::new(),
-            vreg_names: HashMap::new(),
-            vars: HashMap::new(),
-            var_mut: HashMap::new(),
-            blocks: vec![MirBlock { id: 0, insts: Vec::new(), term: MirTerm::Goto(u32::MAX) }],
+            vreg_types: Vec::with_capacity(32),
+            vreg_names: HashMap::with_capacity(8),
+            vars: Vec::with_capacity(16),
+            blocks,
             cur_bb: 0,
             next_alias: 1,
         }
+    }
+
+    #[inline]
+    fn lookup_var(&self, name: &str) -> Option<(VReg, bool)> {
+        for &(k, vr, is_mut) in self.vars.iter().rev() {
+            if k == name {
+                return Some((vr, is_mut));
+            }
+        }
+        None
     }
 
     fn alloc_vreg(&mut self, ty: MirType, name: Option<&str>) -> VReg {
@@ -511,7 +542,7 @@ impl<'a> FnLower<'a> {
 
     fn new_block(&mut self) -> BlockId {
         let id = self.blocks.len() as BlockId;
-        self.blocks.push(MirBlock { id, insts: Vec::new(), term: MirTerm::Goto(u32::MAX) });
+        self.blocks.push(MirBlock { id, insts: Vec::with_capacity(8), term: MirTerm::Goto(u32::MAX) });
         id
     }
 
@@ -527,7 +558,7 @@ impl<'a> FnLower<'a> {
         self.blocks[self.cur_bb as usize].term = term;
     }
 
-    fn lower_fn(&mut self, f: &FnDef) -> MirFn {
+    fn lower_fn(&mut self, f: &'a FnDef) -> MirFn {
         let mut verify_mode = VerifyMode::Strict;
         let mut fast_math = false;
         let mut export_sym = None;
@@ -544,7 +575,7 @@ impl<'a> FnLower<'a> {
             }
         }
 
-        let mut params = Vec::new();
+        let mut params = Vec::with_capacity(f.params.len());
         for p in &f.params {
             let alias_id = self.next_alias;
             self.next_alias += 1;
@@ -555,8 +586,7 @@ impl<'a> FnLower<'a> {
                 let lv = self.alloc_vreg(MirType::Prim(PrimType::U64), Some(&format!("{}.len", p.name)));
                 Some(lv)
             } else { None };
-            self.vars.insert(p.name.clone(), vreg);
-            self.var_mut.insert(p.name.clone(), p.is_mut || p.is_inout);
+            self.vars.push((p.name.as_str(), vreg, p.is_mut || p.is_inout));
             params.push(MirParam {
                 name: p.name.clone(),
                 vreg,
@@ -626,35 +656,38 @@ impl<'a> FnLower<'a> {
     }
 
     fn lower_stmt(&mut self, sid: StmtId) {
-        let st = self.ast.stmt(sid).clone();
-        match st.kind {
+        let st = self.ast.stmt(sid);
+        match &st.kind {
             StmtKind::Let { name, is_mut, ty, value } => {
                 let expected = ty.as_ref().map(|t| resolve_type(t, self.structs, self.enums, Provenance::Owned(0), self.errs));
-                let val_r = self.lower_expr(value, expected.as_ref());
+                let val_r = self.lower_expr(*value, expected.as_ref());
                 let vty = expected.unwrap_or_else(|| self.vreg_types[val_r as usize].clone());
-                let dst = self.alloc_vreg(vty.clone(), Some(&name));
+                let dst = self.alloc_vreg(vty.clone(), Some(name.as_str()));
                 self.emit(MirInst::Copy { dst, src: val_r, ty: vty });
-                self.vars.insert(name.clone(), dst);
-                self.var_mut.insert(name, is_mut);
+                self.vars.push((name.as_str(), dst, *is_mut));
             }
             StmtKind::Assign { target, op, value } => {
-                self.lower_assign(target, op, value, st.span);
+                self.lower_assign(*target, *op, *value, st.span);
             }
             StmtKind::If { cond, then_body, else_body } => {
-                let c = self.lower_expr(cond, Some(&MirType::Prim(PrimType::Bool)));
+                let c = self.lower_expr(*cond, Some(&MirType::Prim(PrimType::Bool)));
                 let then_bb = self.new_block();
                 let else_bb = self.new_block();
                 let merge_bb = self.new_block();
                 self.terminate(MirTerm::Branch { cond: c, then_bb, else_bb });
 
                 self.cur_bb = then_bb;
-                for s in then_body { self.lower_stmt(s); }
+                let saved_then = self.vars.len();
+                for &s in then_body { self.lower_stmt(s); }
+                self.vars.truncate(saved_then);
                 if self.is_unterminated(self.cur_bb) {
                     self.terminate(MirTerm::Goto(merge_bb));
                 }
 
                 self.cur_bb = else_bb;
-                for s in else_body { self.lower_stmt(s); }
+                let saved_else = self.vars.len();
+                for &s in else_body { self.lower_stmt(s); }
+                self.vars.truncate(saved_else);
                 if self.is_unterminated(self.cur_bb) {
                     self.terminate(MirTerm::Goto(merge_bb));
                 }
@@ -662,8 +695,8 @@ impl<'a> FnLower<'a> {
                 self.cur_bb = merge_bb;
             }
             StmtKind::ForRange { var, start, end, inclusive, step, body, .. } => {
-                let s_r = self.lower_expr(start, Some(&MirType::Prim(PrimType::U64)));
-                let e_r = self.lower_expr(end, Some(&MirType::Prim(PrimType::U64)));
+                let s_r = self.lower_expr(*start, Some(&MirType::Prim(PrimType::U64)));
+                let e_r = self.lower_expr(*end, Some(&MirType::Prim(PrimType::U64)));
                 let step_val: i64 = step.map(|se| match &self.ast.expr(se).kind {
                     ExprKind::IntLit { value, .. } => *value as i64,
                     _ => 1,
@@ -671,34 +704,33 @@ impl<'a> FnLower<'a> {
                 let step_r = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
                 self.emit(MirInst::ConstInt { dst: step_r, ty: PrimType::U64, val: step_val as u64 });
 
-                let iv = self.alloc_vreg(MirType::Prim(PrimType::U64), Some(&var));
+                let iv = self.alloc_vreg(MirType::Prim(PrimType::U64), Some(var.as_str()));
                 self.emit(MirInst::Copy { dst: iv, src: s_r, ty: MirType::Prim(PrimType::U64) });
-                let prev_var = self.vars.insert(var.clone(), iv);
-                let prev_mut = self.var_mut.insert(var.clone(), false);
+                let saved_scope = self.vars.len();
+                self.vars.push((var.as_str(), iv, false));
 
                 let header_bb = self.new_block();
                 let body_bb = self.new_block();
                 let exit_bb = self.new_block();
 
-                self.emit(MirInst::LoopHint { header: header_bb, iv, start: s_r, end: e_r, step: step_val, inclusive });
+                self.emit(MirInst::LoopHint { header: header_bb, iv, start: s_r, end: e_r, step: step_val, inclusive: *inclusive });
                 self.terminate(MirTerm::Goto(header_bb));
 
                 self.cur_bb = header_bb;
-                let cmp_op = if inclusive { BinOp::Le } else { BinOp::Lt };
+                let cmp_op = if *inclusive { BinOp::Le } else { BinOp::Lt };
                 let cond = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
                 self.emit(MirInst::Binary { dst: cond, op: cmp_op, lhs: iv, rhs: e_r, ty: PrimType::U64, no_overflow_proven: true });
                 self.terminate(MirTerm::Branch { cond, then_bb: body_bb, else_bb: exit_bb });
 
                 self.cur_bb = body_bb;
-                for s in body { self.lower_stmt(s); }
+                for &s in body { self.lower_stmt(s); }
                 let next_iv = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
                 self.emit(MirInst::Binary { dst: next_iv, op: BinOp::AddWrap, lhs: iv, rhs: step_r, ty: PrimType::U64, no_overflow_proven: true });
                 self.emit(MirInst::Copy { dst: iv, src: next_iv, ty: MirType::Prim(PrimType::U64) });
                 self.terminate(MirTerm::Goto(header_bb));
 
                 self.cur_bb = exit_bb;
-                if let Some(p) = prev_var { self.vars.insert(var.clone(), p); } else { self.vars.remove(&var); }
-                if let Some(m) = prev_mut { self.var_mut.insert(var, m); } else { self.var_mut.remove(&var); }
+                self.vars.truncate(saved_scope);
             }
             StmtKind::While { cond, body, .. } => {
                 let header_bb = self.new_block();
@@ -707,56 +739,59 @@ impl<'a> FnLower<'a> {
                 self.terminate(MirTerm::Goto(header_bb));
 
                 self.cur_bb = header_bb;
-                let c = self.lower_expr(cond, Some(&MirType::Prim(PrimType::Bool)));
+                let c = self.lower_expr(*cond, Some(&MirType::Prim(PrimType::Bool)));
                 self.terminate(MirTerm::Branch { cond: c, then_bb: body_bb, else_bb: exit_bb });
 
                 self.cur_bb = body_bb;
-                for s in body { self.lower_stmt(s); }
+                let saved_scope = self.vars.len();
+                for &s in body { self.lower_stmt(s); }
+                self.vars.truncate(saved_scope);
                 if self.is_unterminated(self.cur_bb) {
                     self.terminate(MirTerm::Goto(header_bb));
                 }
                 self.cur_bb = exit_bb;
             }
             StmtKind::Lease { targets, body } => {
-                let mut tv = Vec::new();
-                for t in &targets {
-                    if let Some(&r) = self.vars.get(t) { tv.push(r); }
+                let mut tv = Vec::with_capacity(targets.len());
+                for t in targets {
+                    if let Some((r, _)) = self.lookup_var(t) { tv.push(r); }
                     else { self.errs.push(Diagnostic::err("E_LEASE_UNKNOWN", format!("unknown lease target '{}'", t), st.span)); }
                 }
                 self.emit(MirInst::LeaseEnter { targets: tv.clone(), span: st.span });
-                for s in body { self.lower_stmt(s); }
+                let saved_scope = self.vars.len();
+                for &s in body { self.lower_stmt(s); }
+                self.vars.truncate(saved_scope);
                 self.emit(MirInst::LeaseExit { targets: tv, span: st.span });
             }
             StmtKind::ArenaScope { name, cap_bytes, body } => {
-                let cap_r = self.lower_expr(cap_bytes, Some(&MirType::Prim(PrimType::U64)));
-                let ar = self.alloc_vreg(MirType::Arena(Some(name.clone())), Some(&name));
+                let cap_r = self.lower_expr(*cap_bytes, Some(&MirType::Prim(PrimType::U64)));
+                let ar = self.alloc_vreg(MirType::Arena(Some(name.clone())), Some(name.as_str()));
                 self.emit(MirInst::ArenaInit { dst: ar, cap_bytes: cap_r, region_name: name.clone() });
-                let prev = self.vars.insert(name.clone(), ar);
-                let prev_m = self.var_mut.insert(name.clone(), true);
-                for s in body { self.lower_stmt(s); }
+                let saved_scope = self.vars.len();
+                self.vars.push((name.as_str(), ar, true));
+                for &s in body { self.lower_stmt(s); }
                 self.emit(MirInst::ArenaReset { arena: ar, region_name: name.clone(), span: st.span });
-                if let Some(p) = prev { self.vars.insert(name.clone(), p); } else { self.vars.remove(&name); }
-                if let Some(m) = prev_m { self.var_mut.insert(name, m); } else { self.var_mut.remove(&name); }
+                self.vars.truncate(saved_scope);
             }
             StmtKind::Return { value } => {
                 let rv = value.map(|e| self.lower_expr(e, None));
                 self.terminate(MirTerm::Return(rv));
             }
             StmtKind::ExprStmt { expr } => {
-                let _ = self.lower_expr(expr, None);
+                let _ = self.lower_expr(*expr, None);
             }
         }
     }
 
     fn lower_assign(&mut self, target: ExprId, op: AssignOp, value: ExprId, span: Span) {
-        let tnode = self.ast.expr(target).clone();
-        match tnode.kind {
+        let tnode = self.ast.expr(target);
+        match &tnode.kind {
             ExprKind::Ident(name) => {
-                let Some(&dst) = self.vars.get(&name) else {
+                let Some((dst, is_mut)) = self.lookup_var(name) else {
                     self.errs.push(Diagnostic::err("E_UNDEF_VAR", format!("undefined variable '{}'", name), span));
                     return;
                 };
-                if !self.var_mut.get(&name).copied().unwrap_or(false) {
+                if !is_mut {
                     self.errs.push(Diagnostic::err("E_IMMUT_ASSIGN", format!("cannot assign to immutable variable '{}'", name), span));
                 }
                 let dty = self.vreg_types[dst as usize].clone();
@@ -765,8 +800,8 @@ impl<'a> FnLower<'a> {
                 self.emit(MirInst::Copy { dst, src: final_r, ty: dty });
             }
             ExprKind::Index { base, index } => {
-                let br = self.lower_expr(base, None);
-                let ir = self.lower_expr(index, Some(&MirType::Prim(PrimType::U64)));
+                let br = self.lower_expr(*base, None);
+                let ir = self.lower_expr(*index, Some(&MirType::Prim(PrimType::U64)));
                 let bty = self.vreg_types[br as usize].clone();
                 let (elem, alias) = match bty {
                     MirType::MutSlice { elem, prov, .. } => (elem, prov_to_alias(prov)),
@@ -873,9 +908,9 @@ impl<'a> FnLower<'a> {
     }
 
     fn lower_expr(&mut self, eid: ExprId, hint: Option<&MirType>) -> VReg {
-        let node = self.ast.expr(eid).clone();
+        let node = self.ast.expr(eid);
         let sp = node.span;
-        match node.kind {
+        match &node.kind {
             ExprKind::IntLit { value, suffix } => {
                 let p = suffix.as_deref().and_then(PrimType::from_name).unwrap_or_else(|| {
                     match hint {
@@ -884,29 +919,29 @@ impl<'a> FnLower<'a> {
                     }
                 });
                 let dst = self.alloc_vreg(MirType::Prim(p), None);
-                self.emit(MirInst::ConstInt { dst, ty: p, val: value });
+                self.emit(MirInst::ConstInt { dst, ty: p, val: *value });
                 dst
             }
             ExprKind::FloatLit { value, is_f32 } => {
-                let p = if is_f32 {
+                let p = if *is_f32 {
                     PrimType::F32
                 } else if matches!(hint, Some(MirType::Prim(PrimType::F32))) {
                     PrimType::F32
                 } else {
                     PrimType::F64
                 };
-                let bits = if p == PrimType::F32 { (value as f32).to_bits() as u64 } else { value.to_bits() };
+                let bits = if p == PrimType::F32 { (*value as f32).to_bits() as u64 } else { value.to_bits() };
                 let dst = self.alloc_vreg(MirType::Prim(p), None);
                 self.emit(MirInst::ConstFloat { dst, ty: p, bits });
                 dst
             }
             ExprKind::BoolLit(b) => {
                 let dst = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
-                self.emit(MirInst::ConstBool { dst, val: b });
+                self.emit(MirInst::ConstBool { dst, val: *b });
                 dst
             }
             ExprKind::Ident(name) => {
-                if let Some(&r) = self.vars.get(&name) {
+                if let Some((r, _)) = self.lookup_var(name) {
                     r
                 } else {
                     self.errs.push(Diagnostic::err("E_UNDEF_VAR", format!("undefined identifier '{}'", name), sp));
@@ -916,21 +951,22 @@ impl<'a> FnLower<'a> {
                 }
             }
             ExprKind::Unary { op, expr } => {
-                let sr = self.lower_expr(expr, hint);
+                let sr = self.lower_expr(*expr, hint);
                 let p = match self.vreg_types[sr as usize] {
                     MirType::Prim(p) => p,
                     _ => PrimType::I64,
                 };
                 let dst = self.alloc_vreg(MirType::Prim(p), None);
-                self.emit(MirInst::Unary { dst, op, src: sr, ty: p });
+                self.emit(MirInst::Unary { dst, op: *op, src: sr, ty: p });
                 dst
             }
             ExprKind::Binary { op, lhs, rhs } => {
+                let op = *op;
                 let is_cmp = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
                 let l_hint = if is_cmp { None } else { hint };
-                let lr = self.lower_expr(lhs, l_hint);
+                let lr = self.lower_expr(*lhs, l_hint);
                 let lty = self.vreg_types[lr as usize].clone();
-                let rr = self.lower_expr(rhs, Some(&lty));
+                let rr = self.lower_expr(*rhs, Some(&lty));
                 match lty {
                     MirType::Simd(st) => {
                         let sop = match op {
@@ -966,8 +1002,8 @@ impl<'a> FnLower<'a> {
                 }
             }
             ExprKind::Cast { expr, ty } => {
-                let target_ty = resolve_type(&ty, self.structs, self.enums, Provenance::Owned(0), self.errs);
-                let sr = self.lower_expr(expr, None);
+                let target_ty = resolve_type(ty, self.structs, self.enums, Provenance::Owned(0), self.errs);
+                let sr = self.lower_expr(*expr, None);
                 let from = match self.vreg_types[sr as usize] { MirType::Prim(p) => p, _ => PrimType::U64 };
                 let to = match target_ty { MirType::Prim(p) => p, _ => PrimType::U64 };
                 let dst = self.alloc_vreg(MirType::Prim(to), None);
@@ -976,7 +1012,7 @@ impl<'a> FnLower<'a> {
             }
             ExprKind::Field { base, field } => {
                 if field == "len" {
-                    let br = self.lower_expr(base, None);
+                    let br = self.lower_expr(*base, None);
                     let dst = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
                     self.emit(MirInst::SliceLen { dst, slice: br });
                     return dst;
@@ -1003,8 +1039,8 @@ impl<'a> FnLower<'a> {
                 z
             }
             ExprKind::Index { base, index } => {
-                let br = self.lower_expr(base, None);
-                let ir = self.lower_expr(index, Some(&MirType::Prim(PrimType::U64)));
+                let br = self.lower_expr(*base, None);
+                let ir = self.lower_expr(*index, Some(&MirType::Prim(PrimType::U64)));
                 let bty = self.vreg_types[br as usize].clone();
                 let (elem, alias) = match bty {
                     MirType::Slice { elem, prov, .. } | MirType::MutSlice { elem, prov, .. } => (elem, prov_to_alias(prov)),
@@ -1021,7 +1057,7 @@ impl<'a> FnLower<'a> {
                 dst
             }
             ExprKind::MethodCall { receiver, method, type_args, args } => {
-                let rr = self.lower_expr(receiver, None);
+                let rr = self.lower_expr(*receiver, None);
                 let rty = self.vreg_types[rr as usize].clone();
                 match (rty, method.as_str()) {
                     (MirType::Arena(rname), "alloc_slice") => {
@@ -1054,7 +1090,7 @@ impl<'a> FnLower<'a> {
                 }
             }
             ExprKind::Call { callee, args, .. } => {
-                self.lower_call(&callee, &args, hint, sp)
+                self.lower_call(callee, args, hint, sp)
             }
             ExprKind::StructLit { .. } => {
                 let z = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
@@ -1161,20 +1197,25 @@ impl<'a> FnLower<'a> {
             _ => {}
         }
 
-        // User function or extern call
-        let (param_tys, ret_ty, is_extern) = if let Some((ps, r, _)) = self.fn_sigs.get(callee) {
-            (ps.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>(), r.clone(), false)
+        // User function or extern call (zero Vec<MirType> alloc on fast path!)
+        let mut arg_regs = Vec::with_capacity(args.len());
+        let (ret_ty, is_extern) = if let Some((ps, r, _)) = self.fn_sigs.get(callee) {
+            for (i, &ae) in args.iter().enumerate() {
+                arg_regs.push(self.lower_expr(ae, ps.get(i).map(|(t, _)| t)));
+            }
+            (r.clone(), false)
         } else if let Some(ex) = self.externs.get(callee) {
-            (ex.param_tys.clone(), ex.ret_ty.clone(), true)
+            for (i, &ae) in args.iter().enumerate() {
+                arg_regs.push(self.lower_expr(ae, ex.param_tys.get(i)));
+            }
+            (ex.ret_ty.clone(), true)
         } else {
             self.errs.push(Diagnostic::err("E_CALL_UNKNOWN", format!("unknown function '{}'", callee), sp));
-            (vec![], MirType::Prim(PrimType::U64), false)
+            for &ae in args {
+                arg_regs.push(self.lower_expr(ae, None));
+            }
+            (MirType::Prim(PrimType::U64), false)
         };
-
-        let mut arg_regs = Vec::with_capacity(args.len());
-        for (i, &ae) in args.iter().enumerate() {
-            arg_regs.push(self.lower_expr(ae, param_tys.get(i)));
-        }
         let dst = if ret_ty == MirType::Prim(PrimType::Void) {
             None
         } else {

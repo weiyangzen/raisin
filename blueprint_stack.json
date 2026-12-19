@@ -55,7 +55,8 @@
     "raisin_core_frontend_flatir",
     "raisin_static_prover_ssa_opt",
     "raisintt_better_lean_kernel",
-    "raisin_zero_hashmap_flat_pipeline"
+    "raisin_zero_hashmap_flat_pipeline",
+    "raisin_zero_copy_frontend_coalesce"
   ],
   "boundaries": {
     "platform_root": "platform",

@@ -60,3 +60,15 @@ budget_enforcement: empirical
   - estimate_basis: measured platform/raisin_core + platform/raisin_prove_opt incremental flat-Vec refactor (~500 delta over 2,700 existing LOC)
   - capability: raisin_zero_hashmap_flat_pipeline
   - canon: [C-NGP-EXP, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [PLT-005] Cycle 3 Zero-Copy Frontend & Safe Single-Def MIR Copy-Coalescing (`H3.1`): eliminate per-identifier `String` allocations & `HashMap` scope lookups in `raisin_core` (`parser.rs`, `mir.rs`) and add safe single-use SSA copy-coalescing in `raisin_prove_opt` (`<2.3 ms` cold 2KL compile, 30%+ fewer MIR copies)
+  - layer: L7
+  - depends_on: [top#M-003, PLT-004]
+  - owned_paths: platform/raisin_core/, platform/raisin_prove_opt/, verify/gates/PLT-005.sh
+  - oracle: verify/gates/PLT-005.sh
+  - tier: T2
+  - budget: loc<4800
+  - est_loc: 3750
+  - estimate_basis: measured platform/raisin_core + platform/raisin_prove_opt (~3,400 LOC) + fast flat scope/interner + safe copy-coalescing pass (~350 delta LOC)
+  - capability: raisin_zero_copy_frontend_coalesce
+  - canon: [C-NGP-EXP, C-LEARN-OPT, C-VURO-CORE]

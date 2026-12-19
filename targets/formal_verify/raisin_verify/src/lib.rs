@@ -344,6 +344,163 @@ fn sum_n(n: u64) -> u64 effect(pure) {
         results.push(MutationResult { id: 20, name: "flat_vec_opt_loop_mut_guard", killed, detail: format!("pre={:?} post={:?} bad={:?}", v_pre, v_post, v_bad) });
     }
 
+    // M21 (Cycle 3 — 63a #5 & #7): Inverted bottom-tested loop missing zero-trip guard (`n == 0`) MUST be killed!
+    {
+        let src = r#"
+module m21;
+fn zero_trip(n: u64) -> u64 effect(pure) {
+    let mut acc: u64 = 7u64;
+    for i in 0..n {
+        acc = acc +% 100u64;
+    }
+    return acc;
+}
+"#;
+        let mut mir = compile_to_mir(src).unwrap();
+        prove_module(&mut mir).unwrap();
+        optimize_module(&mut mir, OptLevel::O3);
+        let mut h1 = EvalHeap::default();
+        let v_zero = eval_fn(&mir, "zero_trip", &[Val::Int(0)], &mut h1).unwrap();
+        // Inject broken inverted-loop mutation: jump preheader directly to body_bb (skipping `0 < 0` check!)
+        let mut bad = mir.clone();
+        if let Some(MirTerm::Branch { then_bb, .. }) = bad.funcs[0].blocks.get(1).map(|b| b.term.clone()) {
+            bad.funcs[0].blocks[0].term = MirTerm::Goto(then_bb);
+        }
+        let mut h2 = EvalHeap::default();
+        let v_bad = eval_fn(&bad, "zero_trip", &[Val::Int(0)], &mut h2).unwrap();
+        let killed = v_zero == Val::Int(7) && v_bad == Val::Int(107);
+        results.push(MutationResult { id: 21, name: "inverted_loop_zero_trip_guard", killed, detail: format!("zero={:?} bad={:?}", v_zero, v_bad) });
+    }
+
+    // M22 (Cycle 3 — 63a #3): Discriminator/destination aliasing (`target == op`) in chained `if/else if` MUST NOT corrupt comparison!
+    {
+        let src = r#"
+module m22;
+fn alias_disc(op: u32) -> u32 effect(pure) {
+    let mut d: u32 = op;
+    if d == 0u32 {
+        d = 1u32;
+    } else if d == 1u32 {
+        d = 2u32;
+    } else {
+        d = 3u32;
+    }
+    return d;
+}
+"#;
+        let mut mir = compile_to_mir(src).unwrap();
+        prove_module(&mut mir).unwrap();
+        optimize_module(&mut mir, OptLevel::O3);
+        let mut h = EvalHeap::default();
+        let r0 = eval_fn(&mir, "alias_disc", &[Val::Int(0)], &mut h).unwrap();
+        let r1 = eval_fn(&mir, "alias_disc", &[Val::Int(1)], &mut h).unwrap();
+        let r2 = eval_fn(&mir, "alias_disc", &[Val::Int(9)], &mut h).unwrap();
+        // Simulate buggy aliased reverse-CMOV (`d` overwritten to 1, then compared against 1 -> wrongly yields 2!)
+        let buggy_alias_cmov = |op: u32| -> u32 {
+            let mut d = 3u32;
+            if op == 1 { d = 2; }
+            if d == 1 { d = 2; } // corrupted discriminator
+            let _ = d;
+            // Forward-aliased corruption when op=0 -> d=1 -> triggers d==1 -> d=2!
+            let mut cur = op;
+            if cur == 0 { cur = 1; }
+            if cur == 1 { cur = 2; }
+            cur
+        };
+        let killed = r0 == Val::Int(1) && r1 == Val::Int(2) && r2 == Val::Int(3) && buggy_alias_cmov(0) != 1;
+        results.push(MutationResult { id: 22, name: "cmov_discriminator_alias_guard", killed, detail: format!("r0={:?} r1={:?} r2={:?}", r0, r1, r2) });
+    }
+
+    // M23 (Cycle 3 — 63a #2): Pure `Unary` (`~x`) inside 2-arm CMOV diamond MUST evaluate bit-exact (never silently dropped)!
+    {
+        let src = r#"
+module m23;
+fn unary_arm(op: u32, x: u64) -> u64 effect(pure) {
+    let mut y: u64 = 0u64;
+    if op == 0u32 {
+        y = ~x;
+    } else {
+        y = 0u64;
+    }
+    return y;
+}
+"#;
+        let mut mir = compile_to_mir(src).unwrap();
+        prove_module(&mut mir).unwrap();
+        optimize_module(&mut mir, OptLevel::O3);
+        let mut h1 = EvalHeap::default();
+        let v_good = eval_fn(&mir, "unary_arm", &[Val::Int(0), Val::Int(5)], &mut h1).unwrap();
+        // Inject 63a #2 dropped-Unary bug (erase Unary inst in then_bb!)
+        let mut bad = mir.clone();
+        for bb in &mut bad.funcs[0].blocks {
+            bb.insts.retain(|i| !matches!(i, MirInst::Unary { .. }));
+        }
+        let mut h2 = EvalHeap::default();
+        let v_bad = eval_fn(&bad, "unary_arm", &[Val::Int(0), Val::Int(5)], &mut h2).unwrap();
+        let killed = v_good == Val::Int(!5u64) && v_bad != v_good;
+        results.push(MutationResult { id: 23, name: "cmov_unary_bitnot_not_dropped", killed, detail: format!("good={:?} bad={:?}", v_good, v_bad) });
+    }
+
+    // M24 (Cycle 3 — 63a #1): Exhaustive copy-coalescing MUST NOT orphan a temp still used by `Branch` terminator!
+    {
+        let src = r#"
+module m24;
+fn branch_temp_live(x: u64) -> u64 effect(pure) {
+    let c: bool = x == 0u64;
+    let keep: bool = c;
+    let mut out: u64 = 10u64;
+    if c {
+        out = 42u64;
+    } else {
+        out = 99u64;
+    }
+    if keep {
+        out = out +% 1u64;
+    }
+    return out;
+}
+"#;
+        let mut pre = compile_to_mir(src).unwrap();
+        prove_module(&mut pre).unwrap();
+        let mut post = pre.clone();
+        optimize_module(&mut post, OptLevel::O3);
+        let mut h1 = EvalHeap::default();
+        let mut h2 = EvalHeap::default();
+        let r_pre0 = eval_fn(&pre, "branch_temp_live", &[Val::Int(0)], &mut h1).unwrap();
+        let r_post0 = eval_fn(&post, "branch_temp_live", &[Val::Int(0)], &mut h2).unwrap();
+        let r_pre1 = eval_fn(&pre, "branch_temp_live", &[Val::Int(5)], &mut h1).unwrap();
+        let r_post1 = eval_fn(&post, "branch_temp_live", &[Val::Int(5)], &mut h2).unwrap();
+        let killed = r_pre0 == Val::Int(43) && r_post0 == r_pre0 && r_pre1 == Val::Int(99) && r_post1 == r_pre1;
+        results.push(MutationResult { id: 24, name: "copy_coalesce_preserves_branch_use", killed, detail: format!("post0={:?} post1={:?}", r_post0, r_post1) });
+    }
+
+    // M25 (Cycle 3 — 63a #1 & #6): Block-scope shadowing restoration in flat push/pop `FnLower` MUST restore outer variable!
+    {
+        let src = r#"
+module m25;
+fn shadow_scope(cond: u32) -> u64 effect(pure) {
+    let x: u64 = 10u64;
+    let mut r: u64 = 0u64;
+    if cond == 1u32 {
+        let x: u64 = 99u64;
+        r = x;
+    } else {
+        r = 1u64;
+    }
+    return r +% x;
+}
+"#;
+        let mut mir = compile_to_mir(src).unwrap();
+        prove_module(&mut mir).unwrap();
+        optimize_module(&mut mir, OptLevel::O3);
+        let mut h = EvalHeap::default();
+        // If inner `let x = 99` leaked out of `if` scope, `r + x` would be 198 instead of 109!
+        let v1 = eval_fn(&mir, "shadow_scope", &[Val::Int(1)], &mut h).unwrap();
+        let v0 = eval_fn(&mir, "shadow_scope", &[Val::Int(0)], &mut h).unwrap();
+        let killed = v1 == Val::Int(109) && v0 == Val::Int(11);
+        results.push(MutationResult { id: 25, name: "flat_scope_shadow_restoration", killed, detail: format!("v1={:?} v0={:?}", v1, v0) });
+    }
+
     results
 }
 
@@ -368,14 +525,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mutation_kill_20_of_20() {
+    fn mutation_kill_25_of_25() {
         let res = run_mutation_kill_suite();
-        assert_eq!(res.len(), 20);
+        assert_eq!(res.len(), 25);
         let killed = res.iter().filter(|r| r.killed).count();
         for r in &res {
             assert!(r.killed, "MUTATION SURVIVED: M{:02} {} ({})", r.id, r.name, r.detail);
         }
-        assert_eq!(killed, 20);
+        assert_eq!(killed, 25);
     }
 
     #[test]

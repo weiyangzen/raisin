@@ -1,0 +1,44 @@
+{
+  "cycle": 3,
+  "parent_tag": "P2",
+  "previous_parent": "P1",
+  "grill_artifact": "docs/grills/grill_cycle3_63a.md",
+  "benchmarks": {
+    "50.165": "verify/waves/cycle3_50165.json",
+    "50.55": "verify/waves/cycle3_5055.json"
+  },
+  "grand_table": "verify/waves/final_grand_table.md",
+  "xray_report": "verify/waves/cycle3_xray.md",
+  "gates_passed": ["PLT-005", "X86-004", "VER-003"],
+  "lean4_theorems": 23,
+  "lean4_sorry_count": 0,
+  "lean4_axioms_allowlist": ["propext", "Classical.choice", "Quot.sound"],
+  "mutation_kill": "25/25",
+  "b3elean_certified": "16 nodes, 43 edges",
+  "native_edge_case_exit_code": 9,
+  "key_wins_50165": {
+    "b1_300l_o3_ms": 1.006,
+    "b1_2kl_o0_ms": 3.432,
+    "b1_2kl_o3_ms": 3.884,
+    "b1_inc_ms": 0.801,
+    "b2_physics_us": 828.7,
+    "b2_bw_gbs": 182.21,
+    "b3_crc32c_4k_us": 0.15,
+    "b3_crc32c_4m_us": 115.52,
+    "b3_crc32c_4m_bw_gbs": 36.31,
+    "b4_arena_4k_us": 0.761,
+    "b5_raytrace_us": 292.21,
+    "b6_exprc_us": 61.76,
+    "b7_raisintt_wall_ms": 2.253,
+    "b7_speedup_vs_lean4": 841.46
+  },
+  "key_wins_5055": {
+    "b2_physics_us": 1664.67,
+    "b2_bw_gbs": 90.71,
+    "b3_crc32c_4k_us": 0.262,
+    "b3_crc32c_4m_us": 194.09,
+    "b4_arena_4k_us": 1.259,
+    "b5_raytrace_us": 602.01,
+    "b6_exprc_us": 179.02
+  }
+}
