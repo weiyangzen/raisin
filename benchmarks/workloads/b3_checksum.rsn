@@ -1,0 +1,25 @@
+module b3_checksum;
+
+@export("raisin_b3_crc32c_u64")
+fn crc32c_words(n: u64, data: Slice<u64>) -> u32
+    effect(pure)
+    requires(data.len >= n)
+{
+    let mut crc: u32 = 0xFFFFFFFFu32;
+    for i in 0..n {
+        crc = crc32c_u64(crc, data[i]);
+    }
+    return crc ^ 0xFFFFFFFFu32;
+}
+
+@export("raisin_b3_checksum_bytes")
+fn checksum_bytes(n: u64, data: Slice<u8>) -> u32
+    effect(pure)
+    requires(data.len >= n)
+{
+    let mut crc: u32 = 0xFFFFFFFFu32;
+    for i in 0..n {
+        crc = crc32c_u8(crc, data[i]);
+    }
+    return crc ^ 0xFFFFFFFFu32;
+}

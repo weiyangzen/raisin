@@ -1,0 +1,12 @@
+target/
+**/target/
+formal/.lake/
+*.o
+*.elf
+*.bin
+*.out
+.DS_Store
+__pycache__/
+*.pyc
+.raisin_cache/
+verify/tmp/

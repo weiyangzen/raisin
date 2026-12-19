@@ -1,0 +1,9 @@
+[package]
+name = "raisin_prove_opt"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+raisin_core = { path = "../raisin_core" }
+# Ring-0: strictly ZERO external crates.io dependencies.

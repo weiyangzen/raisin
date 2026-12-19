@@ -1,0 +1,28 @@
+module b5_raytrace;
+
+struct Sphere { cx: f32, cy: f32, cz: f32, r2: f32 }
+
+// Auto-SoA Ray-Sphere packet discriminant kernel (compute-bound, mirrors Rattle ray_tracer!)
+@export("raisin_b5_ray_sphere_batch")
+fn ray_sphere_batch(
+    n: u64,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    spheres: Table<Sphere>,
+    out_disc: inout MutSlice<f32>,
+) -> void
+    effect(pure)
+    requires(spheres.len >= n)
+    requires(out_disc.len >= n)
+{
+    for i in 0..n {
+        let cx: f32 = spheres[i].cx;
+        let cy: f32 = spheres[i].cy;
+        let cz: f32 = spheres[i].cz;
+        let r2: f32 = spheres[i].r2;
+        let b: f32 = cx * dx + cy * dy + cz * dz;
+        let c: f32 = cx * cx + cy * cy + cz * cz - r2;
+        out_disc[i] = b * b - c;
+    }
+}

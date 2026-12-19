@@ -1,0 +1,11 @@
+[package]
+name = "raisin_verify"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+raisin_core = { path = "../../../platform/raisin_core" }
+raisin_prove_opt = { path = "../../../platform/raisin_prove_opt" }
+raisin_tt = { path = "../../../platform/raisin_tt" }
+# Ring-0: strictly ZERO external crates.io dependencies, zero sibling leaf imports.

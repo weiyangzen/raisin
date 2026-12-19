@@ -1,0 +1,67 @@
+{
+  "schema_version": "b3ehive-blueprint-stack/v1",
+  "stack_id": "raisin-v3_3-stack",
+  "owned_paths_policy": "dag_ordered",
+  "budget_enforcement": "empirical",
+  "min_loc_per_learn_file": 60,
+  "default_budget_loc_cap": 5000,
+  "layers": [
+    "L0",
+    "L1",
+    "L2",
+    "L3",
+    "L4",
+    "L5",
+    "L6",
+    "L7",
+    "L8"
+  ],
+  "blueprints": [
+    {
+      "blueprint_id": "top",
+      "role": "master",
+      "path": "docs/00_Master_Blueprint.md",
+      "gantt": "docs/00_Master_Gantt.md",
+      "stable_id_pattern": "^M-\\d{3}$"
+    },
+    {
+      "blueprint_id": "plt",
+      "role": "platform",
+      "path": "docs/01_Platform_Blueprint.md",
+      "gantt": "docs/01_Platform_Gantt.md",
+      "stable_id_pattern": "^PLT-\\d{3}$"
+    },
+    {
+      "blueprint_id": "x86",
+      "role": "leaf",
+      "path": "docs/02_Leaf_X86_Backend_Blueprint.md",
+      "gantt": "docs/02_Leaf_X86_Backend_Gantt.md",
+      "stable_id_pattern": "^X86-\\d{3}$"
+    },
+    {
+      "blueprint_id": "ver",
+      "role": "leaf",
+      "path": "docs/03_Leaf_Formal_Verify_Blueprint.md",
+      "gantt": "docs/03_Leaf_Formal_Verify_Gantt.md",
+      "stable_id_pattern": "^VER-\\d{3}$"
+    }
+  ],
+  "mandatory_leaf_deps": [
+    "plt#PLT-001",
+    "plt#PLT-002",
+    "plt#PLT-003"
+  ],
+  "promoted_capabilities": [
+    "raisin_core_frontend_flatir",
+    "raisin_static_prover_ssa_opt",
+    "raisintt_better_lean_kernel",
+    "raisin_zero_hashmap_flat_pipeline"
+  ],
+  "boundaries": {
+    "platform_root": "platform",
+    "leaf_roots": {
+      "x86": "targets/x86_backend",
+      "ver": "targets/formal_verify"
+    }
+  }
+}

@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Flat Arena-Indexed AST (`ExprId`/`StmtId` u32 handles) for Raisin.
+
+use crate::diag::Span;
+
+pub type ExprId = u32;
+pub type StmtId = u32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EffectKind {
+    Pure,
+    Mem,
+    Io,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VerifyMode {
+    Strict,
+    Checked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Attr {
+    Verify(VerifyMode, Span),
+    FastMath(Span),
+    Export(String, Span),
+    Inline(Span),
+    Unroll(u32, Span),
+    SimdWidth(u32, Span),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeExpr {
+    pub name: String,
+    pub args: Vec<TypeExpr>,
+    pub region: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDef {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructDef {
+    pub name: String,
+    pub fields: Vec<FieldDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantDef {
+    pub name: String,
+    pub payload: Vec<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumDef {
+    pub name: String,
+    pub variants: Vec<VariantDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Param {
+    pub name: String,
+    pub is_inout: bool,
+    pub is_mut: bool,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternFnDef {
+    pub abi: String,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret: TypeExpr,
+    pub effect: EffectKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnDef {
+    pub attrs: Vec<Attr>,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret: TypeExpr,
+    pub effect: EffectKind,
+    pub requires: Vec<ExprId>,
+    pub ensures: Vec<ExprId>,
+    pub body: Vec<StmtId>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+    BitNot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BinOp {
+    Add, Sub, Mul, Div, Rem,
+    AddWrap, SubWrap, MulWrap,
+    BitAnd, BitOr, BitXor, Shl, Shr,
+    Eq, Ne, Lt, Le, Gt, Ge,
+    And, Or,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AssignOp {
+    Assign, AddEq, SubEq, MulEq, BitAndEq, BitOrEq, BitXorEq,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExprNode {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExprKind {
+    IntLit { value: u64, suffix: Option<String> },
+    FloatLit { value: f64, is_f32: bool },
+    BoolLit(bool),
+    Ident(String),
+    Unary { op: UnaryOp, expr: ExprId },
+    Binary { op: BinOp, lhs: ExprId, rhs: ExprId },
+    Cast { expr: ExprId, ty: TypeExpr },
+    Call { callee: String, type_args: Vec<TypeExpr>, args: Vec<ExprId> },
+    MethodCall { receiver: ExprId, method: String, type_args: Vec<TypeExpr>, args: Vec<ExprId> },
+    Field { base: ExprId, field: String },
+    Index { base: ExprId, index: ExprId },
+    StructLit { name: String, fields: Vec<(String, ExprId)> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StmtNode {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StmtKind {
+    Let { name: String, is_mut: bool, ty: Option<TypeExpr>, value: ExprId },
+    Assign { target: ExprId, op: AssignOp, value: ExprId },
+    If { cond: ExprId, then_body: Vec<StmtId>, else_body: Vec<StmtId> },
+    ForRange {
+        var: String,
+        start: ExprId,
+        end: ExprId,
+        inclusive: bool,
+        step: Option<ExprId>,
+        invariants: Vec<ExprId>,
+        body: Vec<StmtId>,
+    },
+    While { cond: ExprId, invariants: Vec<ExprId>, body: Vec<StmtId> },
+    Lease { targets: Vec<String>, body: Vec<StmtId> },
+    ArenaScope { name: String, cap_bytes: ExprId, body: Vec<StmtId> },
+    Return { value: Option<ExprId> },
+    ExprStmt { expr: ExprId },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AstArena {
+    pub module_name: String,
+    pub structs: Vec<StructDef>,
+    pub enums: Vec<EnumDef>,
+    pub externs: Vec<ExternFnDef>,
+    pub funcs: Vec<FnDef>,
+    pub exprs: Vec<ExprNode>,
+    pub stmts: Vec<StmtNode>,
+}
+
+impl AstArena {
+    #[inline]
+    pub fn push_expr(&mut self, kind: ExprKind, span: Span) -> ExprId {
+        let id = self.exprs.len() as ExprId;
+        self.exprs.push(ExprNode { kind, span });
+        id
+    }
+    #[inline]
+    pub fn push_stmt(&mut self, kind: StmtKind, span: Span) -> StmtId {
+        let id = self.stmts.len() as StmtId;
+        self.stmts.push(StmtNode { kind, span });
+        id
+    }
+    #[inline]
+    pub fn expr(&self, id: ExprId) -> &ExprNode { &self.exprs[id as usize] }
+    #[inline]
+    pub fn stmt(&self, id: StmtId) -> &StmtNode { &self.stmts[id as usize] }
+}

@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Parallel Batch Proof Checker, `.rtt` Parser, and Standalone Lean 4 Certificate Exporter.
+
+use std::fmt::Write as _;
+use crate::kernel::*;
+
+#[derive(Debug, Clone)]
+pub struct ProofObligation {
+    pub name: String,
+    pub kind: ObligationKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum ObligationKind {
+    /// Pure dependent-type identity/composition/arithmetic equality checked via kernel `is_def_eq`
+    CoreEq { lhs_expr: String, rhs_expr: String, ty_name: String },
+    /// `BitVec 32/64` algebraic identity checked via `bv_norm`
+    BvIdentity { width: u8, vars: Vec<String>, lhs: BvAst, rhs: BvAst },
+    /// Difference-bound contract entailment checked via `dbm_decide`
+    DbmEntail { hyps: Vec<(u32, u32, i128)>, goal_a: u32, goal_b: u32, goal_c: i128 },
+}
+
+#[derive(Debug, Clone)]
+pub enum BvAst {
+    Lit(u64),
+    Var(u32),
+    Bin(BvOp, Box<BvAst>, Box<BvAst>),
+}
+
+impl BvAst {
+    pub fn lower(&self, arena: &mut Arena, width: u8) -> TermId {
+        match self {
+            BvAst::Lit(v) => arena.mk(Term::BvLit { width, val: *v }),
+            BvAst::Var(i) => arena.mk(Term::Var(*i)),
+            BvAst::Bin(op, l, r) => {
+                let lt = l.lower(arena, width);
+                let rt = r.lower(arena, width);
+                arena.mk(Term::BvBin { width, op: *op, lhs: lt, rhs: rt })
+            }
+        }
+    }
+
+    pub fn to_lean(&self, width: u8, vars: &[String]) -> String {
+        match self {
+            BvAst::Lit(v) => format!("({}#{})", mask_bv(width, *v), width),
+            BvAst::Var(i) => vars[*i as usize].clone(),
+            BvAst::Bin(op, l, r) => {
+                let sym = match op {
+                    BvOp::Add => "+", BvOp::Sub => "-", BvOp::Mul => "*",
+                    BvOp::And => "&&&", BvOp::Or => "|||", BvOp::Xor => "^^^",
+                    BvOp::Shl => "<<<", BvOp::Shr => ">>>",
+                };
+                if matches!(op, BvOp::Shl | BvOp::Shr) {
+                    if let BvAst::Lit(k) = r.as_ref() {
+                        return format!("({} {} {})", l.to_lean(width, vars), sym, k % width as u64);
+                    }
+                }
+                format!("({} {} {})", l.to_lean(width, vars), sym, r.to_lean(width, vars))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchResult {
+    pub checked: usize,
+    pub passed: usize,
+    pub failed: Vec<(String, String)>,
+    pub elapsed_us: u64,
+    pub threads_used: usize,
+}
+
+/// Check a batch of proof obligations in parallel across CPU threads (Ring-0 `std::thread::scope`).
+pub fn check_batch_parallel(obligations: &[ProofObligation], threads: usize) -> BatchResult {
+    let t0 = std::time::Instant::now();
+    let nthreads = threads.max(1).min(obligations.len().max(1));
+    let chunk_size = (obligations.len() + nthreads - 1) / nthreads;
+
+    let mut per_thread: Vec<(usize, Vec<(String, String)>)> = Vec::with_capacity(nthreads);
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(nthreads);
+        for chunk in obligations.chunks(chunk_size.max(1)) {
+            handles.push(s.spawn(move || {
+                let mut arena = Arena::new();
+                let mut passed = 0usize;
+                let mut failed = Vec::new();
+                for ob in chunk {
+                    match check_one(&mut arena, ob) {
+                        Ok(()) => passed += 1,
+                        Err(e) => failed.push((ob.name.clone(), e)),
+                    }
+                }
+                (passed, failed)
+            }));
+        }
+        for h in handles {
+            per_thread.push(h.join().unwrap());
+        }
+    });
+
+    let mut passed = 0usize;
+    let mut failed = Vec::new();
+    for (p, f) in per_thread {
+        passed += p;
+        failed.extend(f);
+    }
+    BatchResult {
+        checked: obligations.len(),
+        passed,
+        failed,
+        elapsed_us: t0.elapsed().as_micros() as u64,
+        threads_used: nthreads,
+    }
+}
+
+fn check_one(arena: &mut Arena, ob: &ProofObligation) -> Result<(), String> {
+    match &ob.kind {
+        ObligationKind::CoreEq { lhs_expr, rhs_expr, ty_name } => {
+            let ty = arena.mk(Term::Const(ty_name.clone()));
+            let lhs = parse_simple_nat(arena, lhs_expr)?;
+            let rhs = parse_simple_nat(arena, rhs_expr)?;
+            let goal = arena.mk(Term::Eq { ty, lhs, rhs });
+            let pf = arena.mk(Term::Refl { ty, val: lhs });
+            arena.check_decl(ob.name.clone(), goal, pf, true)
+        }
+        ObligationKind::BvIdentity { width, vars, lhs, rhs } => {
+            let bv_ty = arena.mk(Term::Const(if *width == 32 { "BitVec32" } else { "BitVec64" }.into()));
+            let l = lhs.lower(arena, *width);
+            let r = rhs.lower(arena, *width);
+            let mut goal = arena.mk(Term::Eq { ty: bv_ty, lhs: l, rhs: r });
+            let mut pf = arena.mk(Term::BvNormProof { width: *width, lhs: l, rhs: r });
+            for _ in 0..vars.len() {
+                goal = arena.mk(Term::Pi { dom: bv_ty, body: goal });
+                pf = arena.mk(Term::Lam { dom: bv_ty, body: pf });
+            }
+            arena.check_decl(ob.name.clone(), goal, pf, true)
+        }
+        ObligationKind::DbmEntail { hyps, goal_a, goal_b, goal_c } => {
+            let pf = arena.mk(Term::DbmProof {
+                goal_lhs_sub_rhs: *goal_c,
+                hyps: hyps.clone(),
+                goal_a: *goal_a,
+                goal_b: *goal_b,
+            });
+            let prop = arena.mk(Term::Sort(0));
+            arena.check_decl(ob.name.clone(), prop, pf, true)
+        }
+    }
+}
+
+fn parse_simple_nat(arena: &mut Arena, s: &str) -> Result<TermId, String> {
+    let s = s.trim();
+    if let Some((l, r)) = s.split_once('+') {
+        let lt = parse_simple_nat(arena, l)?;
+        let rt = parse_simple_nat(arena, r)?;
+        return Ok(arena.mk(Term::NatBin { op: NatOp::Add, lhs: lt, rhs: rt }));
+    }
+    if let Some((l, r)) = s.split_once('*') {
+        let lt = parse_simple_nat(arena, l)?;
+        let rt = parse_simple_nat(arena, r)?;
+        return Ok(arena.mk(Term::NatBin { op: NatOp::Mul, lhs: lt, rhs: rt }));
+    }
+    let v = s.parse::<u64>().map_err(|_| format!("invalid nat expr '{}'", s))?;
+    Ok(arena.mk(Term::NatLit(v)))
+}
+
+/// Export a batch of checked `RaisinTT` obligations into a standalone Lean 4.29 `.lean` file
+/// verifiable with `0 sorry` and standard axioms only (`{propext, Classical.choice, Quot.sound}`).
+pub fn export_to_lean4(module_ns: &str, obligations: &[ProofObligation]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "-- Auto-exported from RaisinTT (0 sorry, standard axioms only)");
+    let _ = writeln!(out, "namespace {}\n", module_ns);
+    for ob in obligations {
+        match &ob.kind {
+            ObligationKind::CoreEq { lhs_expr, rhs_expr, ty_name } => {
+                let _ = writeln!(out, "theorem {} : ({} : {}) = ({} : {}) := rfl", ob.name, lhs_expr, ty_name, rhs_expr, ty_name);
+            }
+            ObligationKind::BvIdentity { width, vars, lhs, rhs } => {
+                let params: String = vars.iter().map(|v| format!("({} : BitVec {}) ", v, width)).collect();
+                let l = lhs.to_lean(*width, vars);
+                let r = rhs.to_lean(*width, vars);
+                let _ = writeln!(out, "theorem {} {}: {} = {} := by", ob.name, params, l, r);
+                let _ = writeln!(out, "  try simp [BitVec.add_zero, BitVec.zero_add, BitVec.sub_zero, BitVec.sub_self, BitVec.xor_self, BitVec.add_comm, BitVec.mul_comm, BitVec.and_self, BitVec.or_self]");
+                let _ = writeln!(out, "  try bv_omega");
+            }
+            ObligationKind::DbmEntail { hyps, goal_a, goal_b, goal_c } => {
+                let max_v = hyps.iter().flat_map(|&(a, b, _)| [a, b]).chain([*goal_a, *goal_b]).max().unwrap_or(0);
+                let params: String = (0..=max_v).map(|i| format!("(x{} : Int) ", i)).collect();
+                let hyp_str: String = hyps.iter().enumerate()
+                    .map(|(i, (a, b, c))| format!("(h{} : x{} - x{} <= {}) ", i, a, b, c))
+                    .collect();
+                let _ = writeln!(out, "theorem {} {}{}: x{} - x{} <= {} := by omega", ob.name, params, hyp_str, goal_a, goal_b, goal_c);
+            }
+        }
+    }
+    let _ = writeln!(out, "\nend {}", module_ns);
+    out
+}
+
+/// Generate a deterministic N-theorem mixed benchmark suite (Core Nat + Dependent BV + DBM bounds)
+/// for fair head-to-head `RaisinTT vs Lean 4.29` proof-checking speed evaluation (`B7`).
+pub fn generate_benchmark_suite(count: usize) -> Vec<ProofObligation> {
+    let mut obs = Vec::with_capacity(count);
+    for i in 0..count {
+        match i % 4 {
+            0 => {
+                let a = (i as u64 * 17 + 3) % 997;
+                let b = (i as u64 * 31 + 5) % 997;
+                let c = (i as u64 * 7 + 1) % 97;
+                obs.push(ProofObligation {
+                    name: format!("thm_nat_{}", i),
+                    kind: ObligationKind::CoreEq {
+                        lhs_expr: format!("{} * {} + {}", a, c, b),
+                        rhs_expr: format!("{}", a * c + b),
+                        ty_name: "Nat".into(),
+                    },
+                });
+            }
+            1 => {
+                // BitVec 32: (x + 0) ^ (y ^ y) = x
+                let x = Box::new(BvAst::Var(0));
+                let y = Box::new(BvAst::Var(1));
+                let lhs = BvAst::Bin(
+                    BvOp::Xor,
+                    Box::new(BvAst::Bin(BvOp::Add, x.clone(), Box::new(BvAst::Lit(0)))),
+                    Box::new(BvAst::Bin(BvOp::Xor, y.clone(), y)),
+                );
+                obs.push(ProofObligation {
+                    name: format!("thm_bv_id_{}", i),
+                    kind: ObligationKind::BvIdentity {
+                        width: 32,
+                        vars: vec!["x".into(), "y".into()],
+                        lhs,
+                        rhs: *x,
+                    },
+                });
+            }
+            2 => {
+                // BitVec 64: (x + y) = (y + x) + 0
+                let x = Box::new(BvAst::Var(0));
+                let y = Box::new(BvAst::Var(1));
+                obs.push(ProofObligation {
+                    name: format!("thm_bv_comm_{}", i),
+                    kind: ObligationKind::BvIdentity {
+                        width: 64,
+                        vars: vec!["x".into(), "y".into()],
+                        lhs: BvAst::Bin(BvOp::Add, x.clone(), y.clone()),
+                        rhs: BvAst::Bin(BvOp::Add, Box::new(BvAst::Bin(BvOp::Add, y, x)), Box::new(BvAst::Lit(0))),
+                    },
+                });
+            }
+            _ => {
+                // 3-hop DBM linear bounds chain: i - n <= -16, n - len <= 0 => i - len <= -16
+                let pad = ((i % 16) + 1) as i128;
+                obs.push(ProofObligation {
+                    name: format!("thm_dbm_{}", i),
+                    kind: ObligationKind::DbmEntail {
+                        hyps: vec![(0, 1, -pad), (1, 2, 0), (2, 3, -1)],
+                        goal_a: 0,
+                        goal_b: 3,
+                        goal_c: -(pad + 1),
+                    },
+                });
+            }
+        }
+    }
+    obs
+}

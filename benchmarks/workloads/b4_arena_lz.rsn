@@ -1,0 +1,26 @@
+module b4_arena_lz;
+
+// Verified zero-alloc Arena scratch LZ-hash / RLE transform (directly attacks Rattle's 0.21x fresh-4KB alloc cliff!)
+@export("raisin_b4_arena_transform")
+fn arena_hash_transform(
+    n: u64,
+    src: Slice<u32>,
+    dst: inout MutSlice<u32>,
+    scratch: inout Arena,
+) -> u32
+    effect(pure)
+    requires(src.len >= n)
+    requires(dst.len >= n)
+{
+    let tmp = scratch.alloc_slice::<u32>(n);
+    let mut h: u32 = 2166136261u32;
+    for i in 0..n {
+        let v: u32 = src[i];
+        let mixed: u32 = (v *% 2654435761u32) ^ (v >> 16u32);
+        tmp[i] = mixed;
+        dst[i] = mixed ^ h;
+        h = (h *% 16777619u32) ^ mixed;
+    }
+    scratch.reset();
+    return h;
+}

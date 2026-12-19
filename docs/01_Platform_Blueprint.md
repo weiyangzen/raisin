@@ -1,0 +1,62 @@
+# Raisin — Platform Blueprint (`plt`)
+
+```yaml
+blueprint_id: plt
+role: platform
+same_name_gantt: docs/01_Platform_Gantt.md
+stable_id_pattern: ^PLT-\d{3}$
+revision: v3.3
+budget_enforcement: empirical
+```
+
+> Shared Ring-0 (`0` external crates) compiler core consumed by BOTH `x86` (native backend + benchmarks) and `ver` (Lean 4 formal verification + differential/mutation oracles), strictly satisfying Rule-of-Two and zero reverse dependencies.
+
+## Checklist
+
+- [x] [PLT-001] Ring-0 Arena-Allocated Frontend, Typechecker, Auto-SoA `Table<T>` / `Arena` / `simd<T,N>` Lowering, Contiguous `FlatSSA-MIR`, and Bit-Exact `RefEval` Interpreter (`platform/raisin_core/`)
+  - layer: L1
+  - depends_on: [top#M-001]
+  - owned_paths: platform/raisin_core/, verify/gates/PLT-001.sh
+  - oracle: verify/gates/PLT-001.sh
+  - tier: T2
+  - budget: loc<4800
+  - est_loc: 3200
+  - estimate_basis: anchored to vuro platform/vuro_v15_unified (4,419 LOC): lexer/parser FlatAST (~900) + typeck/Auto-SoA/Arena/SIMD (~1,000) + FlatSSA-MIR lowering (~700) + RefEval + unit tests (~600)
+  - capability: raisin_core_frontend_flatir
+  - canon: [C-VURO-CORE, C-LEARN-OPT]
+
+- [x] [PLT-002] Ring-0 Always-On `<3 ms` Decidable `i128`-DBM/Interval/Static-`@r`-Region/Provenance-Alias/Effect Static Prover, Mid-End SSA Optimizer (ConstFold, GVN/CSE, LICM, StrengthRed, BoundsStrip, LoopFusion, Aligned/Unaligned AVX-512/AVX2 Auto-Vec), and SHA-256 Per-Function Incremental Cache (`platform/raisin_prove_opt/`)
+  - layer: L2
+  - depends_on: [PLT-001]
+  - owned_paths: platform/raisin_prove_opt/, verify/gates/PLT-002.sh
+  - oracle: verify/gates/PLT-002.sh
+  - tier: T2
+  - budget: loc<4800
+  - est_loc: 2900
+  - estimate_basis: anchored to vuro platform/linear_contract_checker (3,147 LOC): i128 DBM/@r region/provenance/effect prover (~1,200) + SSA opt/fusion/auto-vec (~1,100) + SHA-256 incremental cache + tests (~600)
+  - capability: raisin_static_prover_ssa_opt
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-RATTLE-GAP]
+
+- [x] [PLT-003] Ring-0 Better-Lean Dependent-Type & Proof Kernel (`RaisinTT` in `platform/raisin_tt/`): arena hash-consed dependent product/lambda/inductive/`Eq`/`Nat`/`BitVec` typechecker, O(1) WHNF cache, built-in certified `dbm_decide` & `bv_norm` decision oracles, parallel multi-threaded batch checking, content-addressed proof cache, and standalone Lean 4 certificate exporter (`--export-lean`)
+  - layer: L2
+  - depends_on: [PLT-002]
+  - owned_paths: platform/raisin_tt/, verify/gates/PLT-003.sh
+  - oracle: verify/gates/PLT-003.sh
+  - tier: T2
+  - budget: loc<4500
+  - est_loc: 2400
+  - estimate_basis: Ring-0 arena hash-consed kernel (~850) + WHNF/defeq/inductive checker (~650) + dbm_decide/bv_norm + parallel cache + Lean 4 emitter & tests (~900)
+  - capability: raisintt_better_lean_kernel
+  - canon: [C-VURO-CORE, C-RATTLE-GAP]
+
+- [ ] [PLT-004] Cycle 2 Zero-HashMap Flat-Vec Compiler & Proof Engine Upgrade (`H2.4`): replace per-block `HashMap`/`HashSet` in `raisin_prove_opt` with dense `Vec`-indexed bitsets/tables, pre-size `AstArena`/`MirFn` slabs, add `BranchlessSelect` (`cmov`) diamond recognizer + `Crc32cStream` pattern metadata for 3-way parallel hardware CRC folding (`<2.2 ms` cold 2KL compile)
+  - layer: L5
+  - depends_on: [top#M-002, PLT-001, PLT-002]
+  - owned_paths: platform/raisin_core/, platform/raisin_prove_opt/, verify/gates/PLT-004.sh
+  - oracle: verify/gates/PLT-004.sh
+  - tier: T2
+  - budget: loc<4800
+  - est_loc: 3400
+  - estimate_basis: measured platform/raisin_core + platform/raisin_prove_opt incremental flat-Vec refactor (~500 delta over 2,700 existing LOC)
+  - capability: raisin_zero_hashmap_flat_pipeline
+  - canon: [C-NGP-EXP, C-LEARN-OPT, C-VURO-CORE]

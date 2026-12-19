@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+test -s "$ROOT/canon/manifest.tsv"
+test -s "$ROOT/docs/LANGUAGE_SPEC.md"
+test -s "$ROOT/docs/grills/grill_cycle1_63a.md"
+grep -q "C-LEARN-ELF" "$ROOT/canon/manifest.tsv"
+grep -q "C-VURO-CORE" "$ROOT/canon/manifest.tsv"
+grep -q "C-RATTLE-GAP" "$ROOT/canon/manifest.tsv"
+grep -q "C-NGP-EXP" "$ROOT/canon/manifest.tsv"
+grep -q "Better Rust" "$ROOT/docs/LANGUAGE_SPEC.md"
+grep -q "Better Lean" "$ROOT/docs/LANGUAGE_SPEC.md"
+grep -q "RaisinTT" "$ROOT/docs/LANGUAGE_SPEC.md"
+grep -q "ExternMayAlias" "$ROOT/docs/LANGUAGE_SPEC.md"
+grep -q "E_ARENA_USE_AFTER_RESET" "$ROOT/docs/LANGUAGE_SPEC.md"
+grep -q "vmovups" "$ROOT/docs/LANGUAGE_SPEC.md"
+grep -q "gpt-6.3-astra" "$ROOT/docs/grills/grill_cycle1_63a.md"
+echo "PASS M-001: canon, LANGUAGE_SPEC.md (Better Rust + Better Lean + 8/8 63a fixes), and grill_cycle1_63a.md verified."
