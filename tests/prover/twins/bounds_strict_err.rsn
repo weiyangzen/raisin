@@ -1,0 +1,5 @@
+@expect_err("E_BOUNDS_UNPROVEN", 4, 13)
+module twin::bounds_strict_err;
+fn read0(s: Slice<u32>) -> u32 effect(pure) {
+    return s[0u64];
+}

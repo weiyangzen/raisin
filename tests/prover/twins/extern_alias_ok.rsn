@@ -1,0 +1,20 @@
+module twin::extern_alias_ok;
+extern "C" fn get() -> MutSlice<u32> effect(mem);
+fn write_two(a: inout MutSlice<u32>, b: inout MutSlice<u32>) -> void
+    effect(pure)
+    requires(a.len >= 1)
+    requires(b.len >= 1)
+{
+    a[0u64] = 1u32;
+    b[0u64] = 2u32;
+}
+fn caller() -> void effect(mem) {
+    let x = get();
+    let y = get();
+    if x.len >= 1u64 {
+        if y.len >= 1u64 {
+            disjoint_check(x, y);
+            write_two(x, y);
+        }
+    }
+}

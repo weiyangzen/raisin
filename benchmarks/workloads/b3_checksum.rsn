@@ -1,5 +1,8 @@
 module b3_checksum;
 
+theorem b3_crc_xor_inv(c: u32) : ((c ^ 0xFFFFFFFFu32) ^ 0xFFFFFFFFu32) == c := by bv_norm;
+theorem b3_fold_3way_stride : (3 * 64) == 192 := by refl;
+
 @export("raisin_b3_crc32c_u64")
 fn crc32c_words(n: u64, data: Slice<u64>) -> u32
     effect(pure)

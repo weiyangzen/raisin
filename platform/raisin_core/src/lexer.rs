@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Zero-copy byte-slice arena lexer for Raisin (22 keywords + wrapping arithmetic ops).
+//! Zero-copy byte-slice arena lexer for Raisin (unified .rsn systems + theorem + @test grammar).
 
 use crate::diag::{Diagnostic, Span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenKind {
-    // 22 Keywords
+    // 25 Keywords (22 systems + 3 theorem/proof keywords)
     KwModule, KwFn, KwStruct, KwEnum, KwLet, KwMut, KwInout,
     KwIf, KwElse, KwFor, KwIn, KwWhile, KwMatch, KwReturn,
     KwRequires, KwEnsures, KwInvariant, KwLease, KwEffect,
     KwArena, KwSimd, KwExtern,
+    KwTheorem, KwBy, KwForall,
     // Extra contextual literals/ops
     KwTrue, KwFalse, KwAs,
     // Literals & Identifiers
     Ident, IntLit, FloatLit, StrLit,
     // Punctuation & Delimiters
     LParen, RParen, LBrace, RBrace, LBracket, RBracket,
-    Comma, Semi, Colon, ColonColon, Dot, DotDot, DotDotEq, Arrow, FatArrow, At, Hash,
+    Comma, Semi, Colon, ColonColon, ColonEq, Turnstile, Dot, DotDot, DotDotEq, Arrow, FatArrow, At, Hash,
     // Operators
     Plus, Minus, Star, Slash, Percent,
     PlusWrap, MinusWrap, StarWrap,
@@ -139,6 +140,9 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 b"arena" => TokenKind::KwArena,
                 b"simd" => TokenKind::KwSimd,
                 b"extern" => TokenKind::KwExtern,
+                b"theorem" => TokenKind::KwTheorem,
+                b"by" => TokenKind::KwBy,
+                b"forall" => TokenKind::KwForall,
                 b"true" => TokenKind::KwTrue,
                 b"false" => TokenKind::KwFalse,
                 b"as" => TokenKind::KwAs,
@@ -171,10 +175,10 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                     while i < n && (b[i].is_ascii_digit() || b[i] == b'_') { i += 1; col += 1; }
                 }
             }
-            // Optional type suffix like f32, u64, i32
-            if i < n && (b[i] == b'u' || b[i] == b'i' || b[i] == b'f') {
+            // Optional type suffix like f32, u64, i32 (also consume trailing ident chars so malformed suffixes are rejected)
+            if i < n && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
                 if b[i] == b'f' { is_float = true; }
-                while i < n && b[i].is_ascii_alphanumeric() { i += 1; col += 1; }
+                while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; col += 1; }
             }
             out.push(Token {
                 kind: if is_float { TokenKind::FloatLit } else { TokenKind::IntLit },
@@ -233,7 +237,9 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
             (b'>', b'>') => (TokenKind::Shr, 2),
             (b'&', b'&') => (TokenKind::AndAnd, 2),
             (b'|', b'|') => (TokenKind::OrOr, 2),
+            (b'|', b'-') => (TokenKind::Turnstile, 2),
             (b':', b':') => (TokenKind::ColonColon, 2),
+            (b':', b'=') => (TokenKind::ColonEq, 2),
             (b'.', b'.') => {
                 if i + 2 < n && b[i + 2] == b'=' {
                     (TokenKind::DotDotEq, 3)

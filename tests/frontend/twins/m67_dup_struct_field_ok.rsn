@@ -1,0 +1,13 @@
+module twin::m67_dup_struct_field_ok;
+struct S { x: u32, y: u32 }
+fn f(t: Table<S>) -> u64 effect(pure) {
+    return t.len;
+}
+@test
+fn run() -> u64 effect(pure) {
+    arena ws(4096u64) {
+        let t = ws.alloc_table::<S>(4u64);
+        if f(t) == 4u64 { return 0u64; }
+    }
+    return 1u64;
+}

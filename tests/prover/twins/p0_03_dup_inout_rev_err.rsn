@@ -1,0 +1,4 @@
+@expect_err("E_ALIAS_DUPLICATE_INOUT", 4, 62)
+module twin::p0_03_dup_inout_rev_err;
+fn f(b: Arena, a: inout Arena) -> u64 effect(pure) { return 2u64; }
+fn g(a: inout Arena) -> u64 effect(pure) { let c = a; return f(c, a); }

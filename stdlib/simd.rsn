@@ -1,0 +1,94 @@
+module stdlib::simd;
+
+// Portable verified SIMD kernels (v16f32 / v8f32 / v16u32 / v8u64) with bit-exact NaN & reduction semantics.
+
+fn fma_hsum_v16f32(a: f32, b: f32, c: f32) -> f32 effect(pure) {
+    let va: v16f32 = simd::broadcast(a);
+    let vb: v16f32 = simd::broadcast(b);
+    let vc: v16f32 = simd::broadcast(c);
+    let res: v16f32 = simd::fma(va, vb, vc);
+    return simd::hsum(res);
+}
+
+fn fast_min_max_v16f32(a: f32, b: f32) -> f32 effect(pure) {
+    let va: v16f32 = simd::broadcast(a);
+    let vb: v16f32 = simd::broadcast(b);
+    let mn: v16f32 = simd::fast_min(va, vb);
+    let mx: v16f32 = simd::fast_max(va, vb);
+    return simd::hsum(mn) + simd::hmax(mx);
+}
+
+fn simd_arith_v8f32(a: f32, b: f32) -> f32 effect(pure) {
+    let va: v8f32 = simd::broadcast(a);
+    let vb: v8f32 = simd::broadcast(b);
+    let s: v8f32 = va + vb;
+    let d: v8f32 = va - vb;
+    let p: v8f32 = s * d;
+    return simd::hsum(p);
+}
+
+fn simd_select_v16f32(a: f32, b: f32, thresh: f32) -> f32 effect(pure) {
+    let va: v16f32 = simd::broadcast(a);
+    let vb: v16f32 = simd::broadcast(b);
+    let vt: v16f32 = simd::broadcast(thresh);
+    let mask: u64 = va < vt;
+    let chosen: v16f32 = simd::select(mask, va, vb);
+    return simd::hsum(chosen);
+}
+
+fn simd_relu_slice(n: u64, src: Slice<f32>, dst: inout MutSlice<f32>) -> void
+    effect(pure)
+    requires(src.len >= n)
+    requires(dst.len >= n)
+{
+    for i in 0..n {
+        let v: f32 = src[i];
+        if v > 0.0f32 {
+            dst[i] = v;
+        } else {
+            dst[i] = 0.0f32;
+        }
+    }
+}
+
+fn simd_vec_add_f32(n: u64, a: Slice<f32>, b: Slice<f32>, out: inout MutSlice<f32>) -> void
+    effect(pure)
+    requires(a.len >= n)
+    requires(b.len >= n)
+    requires(out.len >= n)
+{
+    for i in 0..n {
+        out[i] = a[i] + b[i];
+    }
+}
+
+@test
+fn test_simd_fma_and_select() -> u64 effect(pure) {
+    let s1 = fma_hsum_v16f32(2.0f32, 3.0f32, 1.0f32);
+    let s2 = simd_arith_v8f32(5.0f32, 3.0f32);
+    let s3 = fast_min_max_v16f32(2.0f32, 7.0f32);
+    let s4 = simd_select_v16f32(1.0f32, 4.0f32, 2.0f32);
+    let s5 = simd_select_v16f32(5.0f32, 4.0f32, 2.0f32);
+    if s1 == 112.0f32 && s2 == 128.0f32 && s3 == 39.0f32 && s4 == 16.0f32 && s5 == 64.0f32 {
+        return 0u64;
+    }
+    return 1u64;
+}
+
+@test
+fn test_simd_vec_add_odd_tail() -> u64 effect(pure) {
+    arena ws(8192u64) {
+        let a = ws.alloc_slice::<f32>(35u64);
+        let b = ws.alloc_slice::<f32>(35u64);
+        let c = ws.alloc_slice::<f32>(35u64);
+        for i in 0..35u64 {
+            a[i] = (i as f32);
+            b[i] = 10.0f32;
+        }
+        simd_vec_add_f32(35u64, a, b, c);
+        if c[0u64] == 10.0f32 && c[16u64] == 26.0f32 && c[34u64] == 44.0f32 {
+            return 0u64;
+        }
+    }
+    return 1u64;
+}

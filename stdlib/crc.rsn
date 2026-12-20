@@ -1,0 +1,96 @@
+module stdlib::crc;
+
+// Verified Castagnoli CRC32C streaming qword & byte checksums + XOR-linearity BitVec theorems.
+
+theorem crc_xor_cancel_u32(a: u32, b: u32) : ((a ^ b) ^ b) == a := by bv_norm;
+theorem crc_xor_zero_u32(a: u32) : (a ^ 0u32) == a := by bv_norm;
+theorem crc_xor_self_u32(a: u32) : (a ^ a) == 0u32 := by bv_norm;
+theorem crc_stride_nat : (3 * 64 + 0) == 192 := by refl;
+
+fn crc32c_stream_u64(n: u64, data: Slice<u64>, seed: u32) -> u32
+    effect(pure)
+    requires(data.len >= n)
+{
+    let mut crc: u32 = seed ^ 0xFFFFFFFFu32;
+    for i in 0..n {
+        crc = crc32c_u64(crc, data[i]);
+    }
+    return crc ^ 0xFFFFFFFFu32;
+}
+
+fn crc32c_stream_u8(n: u64, data: Slice<u8>, seed: u32) -> u32
+    effect(pure)
+    requires(data.len >= n)
+{
+    let mut crc: u32 = seed ^ 0xFFFFFFFFu32;
+    for i in 0..n {
+        crc = crc32c_u8(crc, data[i]);
+    }
+    return crc ^ 0xFFFFFFFFu32;
+}
+
+fn crc32c_u64_default(n: u64, data: Slice<u64>) -> u32
+    effect(pure)
+    requires(data.len >= n)
+{
+    let mut crc: u32 = 0xFFFFFFFFu32;
+    for i in 0..n {
+        crc = crc32c_u64(crc, data[i]);
+    }
+    return crc ^ 0xFFFFFFFFu32;
+}
+
+fn crc32c_two_part_u64(n1: u64, a: Slice<u64>, n2: u64, b: Slice<u64>) -> u32
+    effect(pure)
+    requires(a.len >= n1)
+    requires(b.len >= n2)
+{
+    let mut crc: u32 = 0xFFFFFFFFu32;
+    for i in 0..n1 {
+        crc = crc32c_u64(crc, a[i]);
+    }
+    for j in 0..n2 {
+        crc = crc32c_u64(crc, b[j]);
+    }
+    return crc ^ 0xFFFFFFFFu32;
+}
+
+@test
+fn test_crc_tail_boundaries() -> u64 effect(pure) {
+    arena ws(65536u64) {
+        let buf = ws.alloc_slice::<u64>(195u64);
+        for i in 0..195u64 {
+            buf[i] = (i +% 1u64) *% 0x9E3779B97F4A7C15u64;
+        }
+        // Exercise 0, 1, 2, 3, 4, 7, 191, 192, 193, 195 words (covers 3-way pclmul + tail_4x + tail_1x!)
+        let c0 = crc32c_u64_default(0u64, buf);
+        let c1 = crc32c_u64_default(1u64, buf);
+        let c3 = crc32c_u64_default(3u64, buf);
+        let c7 = crc32c_u64_default(7u64, buf);
+        let c191 = crc32c_u64_default(191u64, buf);
+        let c192 = crc32c_u64_default(192u64, buf);
+        let c193 = crc32c_u64_default(193u64, buf);
+        let c195 = crc32c_u64_default(195u64, buf);
+        if c0 == 0u32 && c1 != c3 && c3 != c7 && c191 != c192 && c192 != c193 && c193 != c195 {
+            return 0u64;
+        }
+    }
+    return 1u64;
+}
+
+@test
+fn test_crc_bytes_vs_words_single() -> u64 effect(pure) {
+    arena ws(4096u64) {
+        let w = ws.alloc_slice::<u64>(1u64);
+        let b = ws.alloc_slice::<u8>(8u64);
+        w[0u64] = 0x0807060504030201u64;
+        b[0u64] = 1u8; b[1u64] = 2u8; b[2u64] = 3u8; b[3u64] = 4u8;
+        b[4u64] = 5u8; b[5u64] = 6u8; b[6u64] = 7u8; b[7u64] = 8u8;
+        let cw = crc32c_u64_default(1u64, w);
+        let cb = crc32c_stream_u8(8u64, b, 0u32);
+        if cw == cb {
+            return 0u64;
+        }
+    }
+    return 1u64;
+}

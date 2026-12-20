@@ -1,0 +1,11 @@
+@expect_err("E_MATCH_NON_EXHAUSTIVE", 6, 5)
+module twin::p0_04_enum_exhaustive_err;
+enum Color { Red, Green, Blue }
+fn code(c: Color) -> u32 effect(pure) {
+    let mut r: u32 = 0u32;
+    match c {
+        Color::Red => { r = 1u32; }
+        Color::Green => { r = 2u32; }
+    }
+    return r;
+}

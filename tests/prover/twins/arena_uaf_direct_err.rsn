@@ -1,0 +1,8 @@
+@expect_err("E_ARENA_USE_AFTER_RESET", 7, 13)
+module twin::arena_uaf_direct_err;
+fn f(a: inout Arena) -> u32 effect(pure) {
+    let s = a.alloc_slice::<u32>(4u64);
+    s[0u64] = 9u32;
+    a.reset();
+    return s[0u64];
+}

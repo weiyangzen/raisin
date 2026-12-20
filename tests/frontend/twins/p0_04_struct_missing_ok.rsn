@@ -1,0 +1,11 @@
+module twin::p0_04_struct_missing_ok;
+struct S { x: i32, y: i32 }
+fn f() -> i32 effect(pure) {
+    let s = S { x: 1i32, y: 2i32 };
+    return s.x +% s.y;
+}
+@test
+fn run() -> u64 effect(pure) {
+    if f() == 3i32 { return 0u64; }
+    return 1u64;
+}

@@ -1,0 +1,12 @@
+{
+  "status": "PASS",
+  "dbm_3way_cases": 24,
+  "bitvec_op_cases": 48,
+  "raisin_tt_cases": 12,
+  "state_machine_cases": 18,
+  "total_conformance_cases": 102,
+  "manifest_total_cells": 142,
+  "manifest_executable_cells": 101,
+  "manifest_unreachable_impossibility_cells": 41,
+  "mismatches": []
+}

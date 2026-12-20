@@ -1,0 +1,20 @@
+@expect_err("E_ALIAS_EXTERN_UNCHECKED", 17, 13)
+module twin::extern_alias_err;
+extern "C" fn get() -> MutSlice<u32> effect(mem);
+fn write_two(a: inout MutSlice<u32>, b: inout MutSlice<u32>) -> void
+    effect(pure)
+    requires(a.len >= 1)
+    requires(b.len >= 1)
+{
+    a[0u64] = 1u32;
+    b[0u64] = 2u32;
+}
+fn caller() -> void effect(mem) {
+    let x = get();
+    let y = get();
+    if x.len >= 1u64 {
+        if y.len >= 1u64 {
+            write_two(x, y);
+        }
+    }
+}

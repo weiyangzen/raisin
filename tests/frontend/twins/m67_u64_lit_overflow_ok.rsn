@@ -1,0 +1,9 @@
+module twin::m67_u64_lit_overflow_ok;
+fn f() -> u64 effect(pure) {
+    return 18446744073709551615u64;
+}
+@test
+fn run() -> u64 effect(pure) {
+    if f() == 0xFFFFFFFFFFFFFFFFu64 { return 0u64; }
+    return 1u64;
+}

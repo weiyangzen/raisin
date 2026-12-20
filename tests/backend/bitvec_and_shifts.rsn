@@ -1,0 +1,102 @@
+module tests::backend::bitvec_and_shifts;
+
+// Exhaustive bit-twiddling, byte-swapping, LE/BE packing, Morton Z-order, and signed/unsigned shift differential kernels.
+
+theorem bv64_and_zero(x: u64) : (x & 0u64) == 0u64 := by bv_norm;
+theorem bv64_or_zero(x: u64) : (x | 0u64) == x := by bv_norm;
+theorem bv32_and_zero(x: u32) : (x & 0u32) == 0u32 := by bv_norm;
+theorem bv32_or_zero(x: u32) : (x | 0u32) == x := by bv_norm;
+theorem bv64_double_xor(a: u64, b: u64) : ((a ^ b) ^ b) == a := by bv_norm;
+
+fn bswap32(x: u32) -> u32 effect(pure) {
+    let b0: u32 = (x & 0x000000FFu32) << 24u32;
+    let b1: u32 = (x & 0x0000FF00u32) << 8u32;
+    let b2: u32 = (x & 0x00FF0000u32) >> 8u32;
+    let b3: u32 = (x & 0xFF000000u32) >> 24u32;
+    return b0 | b1 | b2 | b3;
+}
+
+fn bswap64(x: u64) -> u64 effect(pure) {
+    let lo: u32 = x as u32;
+    let hi: u32 = (x >> 32u64) as u32;
+    let slo: u64 = bswap32(lo) as u64;
+    let shi: u64 = bswap32(hi) as u64;
+    return (slo << 32u64) | shi;
+}
+
+fn morton_part1by1_u32(mut n: u32) -> u32 effect(pure) {
+    n = n & 0x0000FFFFu32;
+    n = (n ^ (n << 8u32)) & 0x00FF00FFu32;
+    n = (n ^ (n << 4u32)) & 0x0F0F0F0Fu32;
+    n = (n ^ (n << 2u32)) & 0x33333333u32;
+    n = (n ^ (n << 1u32)) & 0x55555555u32;
+    return n;
+}
+
+fn morton_encode_2d(x: u32, y: u32) -> u32 effect(pure) {
+    return morton_part1by1_u32(x) | (morton_part1by1_u32(y) << 1u32);
+}
+
+fn morton_compact1by1_u32(mut n: u32) -> u32 effect(pure) {
+    n = n & 0x55555555u32;
+    n = (n ^ (n >> 1u32)) & 0x33333333u32;
+    n = (n ^ (n >> 2u32)) & 0x0F0F0F0Fu32;
+    n = (n ^ (n >> 4u32)) & 0x00FF00FFu32;
+    n = (n ^ (n >> 8u32)) & 0x0000FFFFu32;
+    return n;
+}
+
+fn bit_reverse_u8(x: u8) -> u8 effect(pure) {
+    let mut v: u8 = x;
+    let mut r: u8 = 0u8;
+    for _i in 0..8u64 {
+        r = (r << 1u8) | (v & 1u8);
+        v = v >> 1u8;
+    }
+    return r;
+}
+
+fn gray_encode_u64(n: u64) -> u64 effect(pure) {
+    return n ^ (n >> 1u64);
+}
+
+fn gray_decode_u64(mut g: u64) -> u64 effect(pure) {
+    g = g ^ (g >> 32u64);
+    g = g ^ (g >> 16u64);
+    g = g ^ (g >> 8u64);
+    g = g ^ (g >> 4u64);
+    g = g ^ (g >> 2u64);
+    g = g ^ (g >> 1u64);
+    return g;
+}
+
+fn sign_extend_branchless_i32(x: i32) -> i32 effect(pure) {
+    let mask: i32 = x >> 31i32;
+    return (x +% mask) ^ mask; // branchless |x| for x != i32::MIN
+}
+
+fn pack_u8x4_le(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 effect(pure) {
+    return (b0 as u32) | ((b1 as u32) << 8u32) | ((b2 as u32) << 16u32) | ((b3 as u32) << 24u32);
+}
+
+@test
+fn test_bswap_morton_gray_and_bitrev() -> u64 effect(pure) {
+    let sw32 = bswap32(0x12345678u32);
+    let sw64 = bswap64(0x0123456789ABCDEFu64);
+    let m = morton_encode_2d(0x1234u32, 0x5678u32);
+    let mx = morton_compact1by1_u32(m);
+    let my = morton_compact1by1_u32(m >> 1u32);
+    let br = bit_reverse_u8(0b10110010u8);
+    let gd = gray_decode_u64(gray_encode_u64(0xCAFEBABE12345678u64));
+    let ab_neg = sign_extend_branchless_i32(-98765i32);
+    let ab_pos = sign_extend_branchless_i32(98765i32);
+    let pk = pack_u8x4_le(0x78u8, 0x56u8, 0x34u8, 0x12u8);
+    if sw32 == 0x78563412u32 && sw64 == 0xEFCDAB8967452301u64
+        && mx == 0x1234u32 && my == 0x5678u32
+        && br == 0b01001101u8 && gd == 0xCAFEBABE12345678u64
+        && ab_neg == 98765i32 && ab_pos == 98765i32 && pk == 0x12345678u32
+    {
+        return 0u64;
+    }
+    return 1u64;
+}

@@ -1,0 +1,7 @@
+@expect_err("E_STRUCT_LIT_MISSING_FIELD", 5, 13)
+module twin::p0_04_struct_missing_err;
+struct S { x: i32, y: i32 }
+fn f() -> i32 effect(pure) {
+    let s = S { x: 1i32 };
+    return s.x;
+}

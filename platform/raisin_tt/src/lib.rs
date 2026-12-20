@@ -4,7 +4,10 @@
 pub mod batch;
 pub mod kernel;
 
-pub use batch::{check_batch_parallel, export_to_lean4, generate_benchmark_suite, BatchResult, BvAst, ObligationKind, ProofObligation};
+pub use batch::{
+    check_batch_parallel, export_to_lean4, generate_benchmark_suite, obligations_from_mir,
+    BatchResult, BvAst, ObligationKind, ProofObligation,
+};
 pub use kernel::{check_dbm_goal, eval_bv_op, mask_bv, verify_dbm_goal, Arena, BvOp, DbmCheckVerdict, Decl, Level, NatOp, Term, TermId};
 
 #[cfg(test)]
@@ -71,5 +74,108 @@ mod tests {
         assert_eq!(res.passed, 1000);
         assert!(res.failed.is_empty());
         assert!(res.elapsed_us < 500_000, "took {} us", res.elapsed_us);
+    }
+
+    #[test]
+    fn p1_05_thread_count_invariant_duplicate_and_mixed_batch() {
+        let mut obs = generate_benchmark_suite(4);
+        // Duplicate an existing valid theorem name!
+        obs.push(obs[0].clone());
+        // Add an invalid theorem!
+        obs.push(ProofObligation {
+            name: "bad_nat".into(),
+            kind: ObligationKind::CoreEq { lhs_expr: "2 + 2".into(), rhs_expr: "5".into(), ty_name: "Nat".into() },
+        });
+        let baseline = check_batch_parallel(&obs, 1);
+        assert_eq!(baseline.passed, 4);
+        assert_eq!(baseline.failed.len(), 2);
+        let base_failed_names: Vec<&str> = baseline.failed.iter().map(|(n, _)| n.as_str()).collect();
+        for t in [0usize, 1, 2, 4, 6, 8] {
+            let r = check_batch_parallel(&obs, t);
+            assert_eq!(r.passed, baseline.passed, "passed diverged at threads={}", t);
+            let fnames: Vec<&str> = r.failed.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(fnames, base_failed_names, "failed set diverged at threads={}", t);
+        }
+    }
+
+    #[test]
+    fn p1_06_dbm_overflow_vs_neg_cycle_parity() {
+        let m: i128 = 1i128 << 100;
+        let edges = [(0u32, 0u32, -1i128), (1u32, 0u32, 2 - m)];
+        assert_eq!(check_dbm_goal(&edges, 0, 0, 0), DbmCheckVerdict::UnknownOverflow);
+        // Verify exact agreement with raisin_prove_opt::decide_dbm_edges!
+        assert_eq!(
+            raisin_prove_opt::decide_dbm_edges(&edges, 0, 0, 0),
+            raisin_prove_opt::DbmVerdict::UnknownOverflow
+        );
+    }
+
+    #[test]
+    fn p2_nested_binders_symm_trans_env_gen_whnf_and_rsn_theorem_export() {
+        // 1. Nested binders, Let zeta-reduction, Symm, Trans, and env_gen WHNF cache invalidation!
+        let mut a = Arena::new();
+        let nat = a.mk(Term::Const("Nat".into()));
+        let n2 = a.mk(Term::NatLit(2));
+        let n3 = a.mk(Term::NatLit(3));
+        let n5 = a.mk(Term::NatLit(5));
+        let sum = a.mk(Term::NatBin { op: NatOp::Add, lhs: n2, rhs: n3 });
+        // Define `five_def : Nat := 2 + 3`
+        a.check_decl("five_def".into(), nat, sum, false).unwrap();
+        let c_five = a.mk(Term::Const("five_def".into()));
+        let eq_5_sum = a.mk(Term::Eq { ty: nat, lhs: n5, rhs: c_five });
+        let pf_refl = a.mk(Term::Refl { ty: nat, val: n5 });
+        let pf_symm = a.mk(Term::Symm { pf: pf_refl });
+        let pf_trans = a.mk(Term::Trans { pf1: pf_refl, pf2: pf_symm });
+        a.check_decl("symm_trans_ok".into(), eq_5_sum, pf_trans, true).unwrap();
+
+        // Capture-avoiding de Bruijn substitution under nested Lam: `(fun x : Nat => (fun y : Nat => x)) 5 2 = 5`
+        let v0 = a.mk(Term::Var(0));
+        let v1 = a.mk(Term::Var(1));
+        let inner = a.mk(Term::Lam { dom: nat, body: v1 });
+        let outer = a.mk(Term::Lam { dom: nat, body: inner });
+        let app1 = a.mk(Term::App { fun: outer, arg: n5 });
+        let app2 = a.mk(Term::App { fun: app1, arg: n2 });
+        let eq_const = a.mk(Term::Eq { ty: nat, lhs: app2, rhs: n5 });
+        let pf_const = a.mk(Term::Refl { ty: nat, val: n5 });
+        a.check_decl("k_comb_capture_avoid".into(), eq_const, pf_const, true).unwrap();
+        assert_eq!(a.whnf(app2), n5);
+
+        // Let-binding zeta reduction
+        let let_term = a.mk(Term::Let { ty: nat, val: sum, body: v0 });
+        assert_eq!(a.whnf(let_term), n5);
+
+        // 2. Unified `.rsn` `theorem` elaboration + sparse DBM + Lean 4.29 export live check!
+        let rsn_src = r#"
+module rsn_tt_bridge;
+theorem bv64_id(x: u64, y: u64) : ((x +% 0u64) ^ (y ^ y)) == x := by bv_norm;
+theorem bv32_comm(a: u32, b: u32) : (a +% b) == (b +% a) := by bv_norm;
+theorem nat_mul_add : (7 * 6 + 3) == 45 := by refl;
+theorem sparse_dbm : dbm([(10, 50000, -4), (50000, 99999, 2)] |- (10, 99999, -2)) := by dbm_decide;
+"#;
+        let mir = raisin_core::compile_to_mir(rsn_src).unwrap();
+        let obs = obligations_from_mir(&mir);
+        assert_eq!(obs.len(), 4);
+        let res = check_batch_parallel(&obs, 2);
+        assert_eq!(res.passed, 4, "failed: {:?}", res.failed);
+
+        let lean_src = export_to_lean4("RsnBridgeTest", &obs);
+        // Sparse DBM MUST NOT emit 100,000 params — only x10, x50000, x99999!
+        assert!(lean_src.contains("(x10 : Int) (x50000 : Int) (x99999 : Int)"));
+        assert!(!lean_src.contains("(x100 : Int)"));
+
+        // Live-verify exported `.lean` file with `lean` if installed!
+        let lean_bin = std::env::var("HOME").ok().map(|h| format!("{}/.elan/bin/lean", h));
+        if let Some(lb) = lean_bin.filter(|p| std::path::Path::new(p).exists()) {
+            let tmp_lean = std::env::temp_dir().join(format!("raisin_tt_export_{}.lean", std::process::id()));
+            std::fs::write(&tmp_lean, &lean_src).unwrap();
+            let out = std::process::Command::new(&lb).arg(&tmp_lean).output().expect("invoke lean");
+            let _ = std::fs::remove_file(&tmp_lean);
+            assert!(
+                out.status.success(),
+                "exported Lean 4.29 failed:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 }

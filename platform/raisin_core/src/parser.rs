@@ -55,7 +55,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_module(&mut self) {
+        let mut pending_attrs = self.parse_attrs();
         if self.kind() == TokenKind::KwModule {
+            self.arena.module_attrs = pending_attrs;
+            pending_attrs = Vec::new();
             self.bump();
             if let Some((name, _)) = self.expect_ident() {
                 self.arena.module_name = name;
@@ -73,7 +76,13 @@ impl<'a> Parser<'a> {
         }
         while self.kind() != TokenKind::Eof {
             let start_pos = self.pos;
-            let attrs = self.parse_attrs();
+            let attrs = if !pending_attrs.is_empty() {
+                let mut a = std::mem::take(&mut pending_attrs);
+                a.extend(self.parse_attrs());
+                a
+            } else {
+                self.parse_attrs()
+            };
             match self.kind() {
                 TokenKind::KwStruct => {
                     if let Some(s) = self.parse_struct() { self.arena.structs.push(s); }
@@ -86,6 +95,9 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::KwFn => {
                     if let Some(f) = self.parse_fn(attrs) { self.arena.funcs.push(f); }
+                }
+                TokenKind::KwTheorem => {
+                    if let Some(th) = self.parse_theorem(attrs) { self.arena.theorems.push(th); }
                 }
                 TokenKind::Eof => break,
                 _ => {
@@ -140,6 +152,33 @@ impl<'a> Parser<'a> {
                     } else { 16 };
                     let _ = self.expect(TokenKind::RParen);
                     out.push(Attr::SimdWidth(n, st));
+                }
+                "test" => out.push(Attr::Test(st)),
+                "expect_trap" => out.push(Attr::ExpectTrap(st)),
+                "expect_err" => {
+                    let _ = self.expect(TokenKind::LParen);
+                    let code = if self.kind() == TokenKind::StrLit {
+                        let t = self.bump();
+                        self.text(t).trim_matches('"').to_string()
+                    } else if let Some((id, _)) = self.expect_ident() { id } else { String::new() };
+                    let mut line = None;
+                    let mut col = None;
+                    if self.kind() == TokenKind::Comma {
+                        self.bump();
+                        if self.kind() == TokenKind::IntLit {
+                            let t = self.bump();
+                            line = parse_u64_lit(self.text(t)).map(|v| v as u32);
+                        }
+                        if self.kind() == TokenKind::Comma {
+                            self.bump();
+                            if self.kind() == TokenKind::IntLit {
+                                let t = self.bump();
+                                col = parse_u64_lit(self.text(t)).map(|v| v as u32);
+                            }
+                        }
+                    }
+                    let _ = self.expect(TokenKind::RParen);
+                    out.push(Attr::ExpectErr { code, line, col, span: st });
                 }
                 _ => {
                     if self.kind() == TokenKind::LParen {
@@ -250,6 +289,87 @@ impl<'a> Parser<'a> {
         Some(FnDef { attrs, name, params, ret, effect, requires, ensures, body, span: st })
     }
 
+    fn parse_signed_i128(&mut self) -> Option<i128> {
+        let neg = if self.kind() == TokenKind::Minus { self.bump(); true } else { false };
+        let t = self.expect(TokenKind::IntLit)?;
+        let s = self.text(t);
+        let v = parse_u64_lit(s).or_else(|| s.replace('_', "").parse::<u128>().ok().map(|x| x as u64));
+        if let Some(val) = v {
+            let mag = val as i128;
+            Some(if neg { -mag } else { mag })
+        } else {
+            let clean = s.replace('_', "");
+            match clean.parse::<i128>() {
+                Ok(mag) => Some(if neg { -mag } else { mag }),
+                Err(_) => {
+                    self.errs.push(Diagnostic::err("E_INT_LIT_OVERFLOW", format!("invalid i128 literal '{}'", s), t.span()));
+                    None
+                }
+            }
+        }
+    }
+
+    fn parse_dbm_triple(&mut self) -> Option<(u32, u32, i128)> {
+        self.expect(TokenKind::LParen)?;
+        let a = self.parse_signed_i128()?;
+        self.expect(TokenKind::Comma)?;
+        let b = self.parse_signed_i128()?;
+        self.expect(TokenKind::Comma)?;
+        let c = self.parse_signed_i128()?;
+        self.expect(TokenKind::RParen)?;
+        if a < 0 || b < 0 || a > u32::MAX as i128 || b > u32::MAX as i128 {
+            self.errs.push(Diagnostic::err("E_DBM_NODE_ID", "DBM node IDs must be non-negative u32", self.cur().span()));
+            return None;
+        }
+        Some((a as u32, b as u32, c))
+    }
+
+    fn parse_theorem(&mut self, attrs: Vec<Attr>) -> Option<TheoremDef> {
+        let st = self.bump().span();
+        let (name, _) = self.expect_ident()?;
+        let params = if self.kind() == TokenKind::LParen {
+            self.parse_params()?
+        } else {
+            Vec::new()
+        };
+        self.expect(TokenKind::Colon)?;
+        let goal = if self.kind() == TokenKind::Ident && self.text(self.cur()) == "dbm" && self.peek(1).kind == TokenKind::LParen {
+            self.bump();
+            self.expect(TokenKind::LParen)?;
+            self.expect(TokenKind::LBracket)?;
+            let mut hyps = Vec::new();
+            while self.kind() != TokenKind::RBracket && self.kind() != TokenKind::Eof {
+                hyps.push(self.parse_dbm_triple()?);
+                if self.kind() == TokenKind::Comma { self.bump(); } else { break; }
+            }
+            self.expect(TokenKind::RBracket)?;
+            self.expect(TokenKind::Turnstile)?;
+            let (goal_a, goal_b, goal_c) = self.parse_dbm_triple()?;
+            self.expect(TokenKind::RParen)?;
+            TheoremGoal::Dbm { hyps, goal_a, goal_b, goal_c }
+        } else {
+            // Parse `lhs == rhs` equality proposition (`lhs` and `rhs` parsed above comparison precedence 6)
+            let lhs = self.parse_expr(6)?;
+            self.expect(TokenKind::EqEq)?;
+            let rhs = self.parse_expr(6)?;
+            TheoremGoal::Eq { lhs, rhs }
+        };
+        self.expect(TokenKind::ColonEq)?;
+        self.expect(TokenKind::KwBy)?;
+        let (tac_name, tsp) = self.expect_ident()?;
+        let tactic = match tac_name.as_str() {
+            "refl" => TheoremTactic::Refl,
+            "bv_norm" => TheoremTactic::BvNorm,
+            "dbm_decide" => TheoremTactic::DbmDecide,
+            other => {
+                self.errs.push(Diagnostic::err("E_THEOREM_TACTIC", format!("unknown theorem tactic '{}' (expected refl, bv_norm, or dbm_decide)", other), tsp));
+                TheoremTactic::Refl
+            }
+        };
+        self.expect(TokenKind::Semi)?;
+        Some(TheoremDef { attrs, name, params, goal, tactic, span: st })
+    }
+
     fn parse_effect_clause(&mut self) -> EffectKind {
         self.bump();
         let _ = self.expect(TokenKind::LParen);
@@ -269,10 +389,10 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LParen)?;
         let mut params = Vec::new();
         while self.kind() != TokenKind::RParen && self.kind() != TokenKind::Eof {
+            let mut is_mut = if self.kind() == TokenKind::KwMut { self.bump(); true } else { false };
             let (name, sp) = self.expect_ident()?;
             self.expect(TokenKind::Colon)?;
             let mut is_inout = false;
-            let mut is_mut = false;
             if self.kind() == TokenKind::KwInout { self.bump(); is_inout = true; is_mut = true; }
             else if self.kind() == TokenKind::KwMut { self.bump(); is_mut = true; }
             let ty = self.parse_type()?;
@@ -376,6 +496,43 @@ impl<'a> Parser<'a> {
                 }
                 let body = self.parse_block()?;
                 Some(self.arena.push_stmt(StmtKind::While { cond, invariants, body }, sp))
+            }
+            TokenKind::KwMatch => {
+                self.bump();
+                let scrutinee = self.parse_expr(0)?;
+                self.expect(TokenKind::LBrace)?;
+                let mut arms = Vec::new();
+                while self.kind() != TokenKind::RBrace && self.kind() != TokenKind::Eof {
+                    let asp = self.cur().span();
+                    let pat = if self.kind() == TokenKind::Ident && self.text(self.cur()) == "_" {
+                        self.bump();
+                        MatchPat::Wildcard
+                    } else if self.kind() == TokenKind::IntLit || self.kind() == TokenKind::Minus {
+                        let neg = if self.kind() == TokenKind::Minus { self.bump(); true } else { false };
+                        let it = self.expect(TokenKind::IntLit)?;
+                        let v = parse_u64_lit(self.text(it)).unwrap_or(0) as i64;
+                        MatchPat::Int(if neg { v.wrapping_neg() } else { v })
+                    } else {
+                        let (first, _) = self.expect_ident()?;
+                        if self.kind() == TokenKind::ColonColon {
+                            self.bump();
+                            let (variant, _) = self.expect_ident()?;
+                            MatchPat::Variant { enum_name: Some(first), variant }
+                        } else {
+                            MatchPat::Variant { enum_name: None, variant: first }
+                        }
+                    };
+                    self.expect(TokenKind::FatArrow)?;
+                    let body = if self.kind() == TokenKind::LBrace {
+                        self.parse_block()?
+                    } else {
+                        vec![self.parse_stmt()?]
+                    };
+                    if self.kind() == TokenKind::Comma { self.bump(); }
+                    arms.push(MatchArm { pat, body, span: asp });
+                }
+                self.expect(TokenKind::RBrace)?;
+                Some(self.arena.push_stmt(StmtKind::Match { scrutinee, arms }, sp))
             }
             TokenKind::KwLease => {
                 self.bump();
@@ -509,8 +666,14 @@ impl<'a> Parser<'a> {
             TokenKind::FloatLit => {
                 self.bump();
                 let s = self.text(t);
-                let is_f32 = s.ends_with("f32");
-                let clean = s.trim_end_matches("f32").trim_end_matches("f64").replace('_', "");
+                let (is_f32, clean_str) = if let Some(rest) = s.strip_suffix("f32") {
+                    (true, rest)
+                } else if let Some(rest) = s.strip_suffix("f64") {
+                    (false, rest)
+                } else {
+                    (false, s)
+                };
+                let clean = clean_str.replace('_', "");
                 let value = match clean.parse::<f64>() {
                     Ok(v) if v.is_finite() => v,
                     _ => {

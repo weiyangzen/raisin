@@ -1,0 +1,6 @@
+@expect_err("E_DUP_STRUCT_FIELD", 3, 20)
+module twin::m67_dup_struct_field_err;
+struct S { x: u32, x: u32 }
+fn f(t: Table<S>) -> u64 effect(pure) {
+    return t.len;
+}

@@ -1,0 +1,14 @@
+module twin::simd_bounds_ok;
+fn load16(s: Slice<f32>) -> f32 effect(pure) requires(s.len >= 16) {
+    let v: v16f32 = simd::load(s, 0u64);
+    return simd::hsum(v);
+}
+@test
+fn run() -> u64 effect(pure) {
+    arena ws(4096u64) {
+        let s = ws.alloc_slice::<f32>(16u64);
+        for i in 0..16u64 { s[i] = 1.0f32; }
+        if load16(s) == 16.0f32 { return 0u64; }
+    }
+    return 1u64;
+}

@@ -1,5 +1,8 @@
 module b2_physics;
 
+theorem b2_soa_bytes_per_particle : (3 * 4 + 3 * 4 + 3 * 4) == 36 := by refl;
+theorem b2_avx512_lanes : (16 * 4) == 64 := by refl;
+
 struct Vec3 { x: f32, y: f32, z: f32 }
 struct Particle { pos: Vec3, vel: Vec3, mass: f32 }
 

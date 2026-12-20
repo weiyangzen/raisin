@@ -703,6 +703,19 @@ impl Arena {
                         if l == r { return self.mk(Term::BvLit { width: bw, val: 0 }); }
                         if rv == Some(0) { return l; }
                         if lv == Some(0) { return r; }
+                        // Self-inverse cancellation: (a ^ b) ^ b == a, (a ^ b) ^ a == b, and symmetric
+                        if let Term::BvBin { width: bw2, op: BvOp::Xor, lhs: a, rhs: b } = self.get(l).clone() {
+                            if bw2 == bw {
+                                if b == r { return a; }
+                                if a == r { return b; }
+                            }
+                        }
+                        if let Term::BvBin { width: bw2, op: BvOp::Xor, lhs: a, rhs: b } = self.get(r).clone() {
+                            if bw2 == bw {
+                                if b == l { return a; }
+                                if a == l { return b; }
+                            }
+                        }
                         let (a, b) = if l <= r { (l, r) } else { (r, l) };
                         self.mk(Term::BvBin { width: bw, op: BvOp::Xor, lhs: a, rhs: b })
                     }
@@ -820,12 +833,17 @@ pub fn check_dbm_goal(hyps: &[(u32, u32, i128)], goal_a: u32, goal_b: u32, goal_
         }
         if !changed { break; }
     }
+    let mut any_improved = false;
     for &(u, v, w) in &edges {
         let Some(nd) = cyc_dist[v].checked_add(w) else { return DbmCheckVerdict::UnknownOverflow; };
         if !in_range(nd) { return DbmCheckVerdict::UnknownOverflow; }
         if nd < cyc_dist[u] {
-            return DbmCheckVerdict::Inconsistent;
+            cyc_dist[u] = nd;
+            any_improved = true;
         }
+    }
+    if any_improved {
+        return DbmCheckVerdict::Inconsistent;
     }
 
     if goal_a == goal_b {

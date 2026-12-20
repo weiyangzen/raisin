@@ -944,6 +944,395 @@ theorem pipe_step_preserves_wf (s1 s2 : PipeStepState) (hwf : PipeWF s1) (hs : P
     exact ⟨hstg, hcs, hfuel, hopt, fun h => by cases h⟩
 
 #print axioms boundary_star_simulation
+-- ============================================================================
+-- VER-001 / P1-09 Addition: Multi-Block Branching & Bounded Loop + Memory
+-- Concrete 4-Stage End-to-End Compositional Pipeline Refinement (`0 sorry`)
+-- ============================================================================
+
+/-- Multi-block CFG instruction set with loads, stores, conditional branches, and backward-edge jumps. -/
+inductive CfgMirInst where
+  | movConst (dst : Nat) (imm : BitVec 64)
+  | add      (dst lhs rhs : Nat)
+  | mulPow2  (dst src k : Nat)
+  | shlConst (dst src k : Nat)
+  | loadMem  (dst idx : Nat)
+  | storeMem (idx val : Nat)
+  | branchLt (lhs rhs targetPc : Nat)
+  | jmp      (targetPc : Nat)
+  | retVal   (src : Nat)
+  deriving DecidableEq, Repr
+
+def optCfgInst : CfgMirInst → CfgMirInst
+  | .mulPow2 d s k => if k < 64 then .shlConst d s k else .mulPow2 d s k
+  | i => i
+
+def optCfgProg (p : Nat → Option CfgMirInst) : Nat → Option CfgMirInst :=
+  fun pc => (p pc).map optCfgInst
+
+def evalCfgMirInst (st : CMirState) : CfgMirInst → CMirState × List ObsEvent
+  | .movConst d imm =>
+      ({ st with pc := st.pc + 1, vregs := fun x => if x == d then imm else st.vregs x }, [])
+  | .add d l r =>
+      ({ st with pc := st.pc + 1, vregs := fun x => if x == d then st.vregs l + st.vregs r else st.vregs x }, [])
+  | .mulPow2 d s k =>
+      ({ st with pc := st.pc + 1, vregs := fun x => if x == d then st.vregs s * ((1#64) <<< (k % 64)) else st.vregs x }, [])
+  | .shlConst d s k =>
+      ({ st with pc := st.pc + 1, vregs := fun x => if x == d then st.vregs s <<< (k % 64) else st.vregs x }, [])
+  | .loadMem d idx =>
+      let i := (st.vregs idx).toNat
+      if i < st.len then
+        ({ st with pc := st.pc + 1, vregs := fun x => if x == d then st.mem i else st.vregs x },
+         [.memRead (i * 8) 8])
+      else
+        ({ st with outcome := .trapped 2 }, [])
+  | .storeMem idx val =>
+      let i := (st.vregs idx).toNat
+      if i < st.len then
+        ({ st with pc := st.pc + 1, mem := fun x => if x == i then st.vregs val else st.mem x },
+         [.memWrite (i * 8) 8 (st.vregs val)])
+      else
+        ({ st with outcome := .trapped 1 }, [])
+  | .branchLt l r tgt =>
+      let nextPc := if (st.vregs l).toNat < (st.vregs r).toNat then tgt else st.pc + 1
+      ({ st with pc := nextPc }, [])
+  | .jmp tgt =>
+      ({ st with pc := tgt }, [])
+  | .retVal src =>
+      ({ st with outcome := .returned (st.vregs src) true }, [])
+
+def cfgMirLTS (p : Nat → Option CfgMirInst) : LTS CMirState where
+  step s1 ev s2 := s1.outcome = .running ∧ ∃ inst, p s1.pc = some inst ∧ evalCfgMirInst s1 inst = (s2, ev)
+  outcome s := s.outcome
+
+def evalCfgRegInst (alloc : Nat → RegLoc) (st : CRegState) : CfgMirInst → CRegState × List ObsEvent
+  | .movConst d imm => ({ writeLoc st (alloc d) imm with pc := st.pc + 1 }, [])
+  | .add d l r => ({ writeLoc st (alloc d) (readLoc st (alloc l) + readLoc st (alloc r)) with pc := st.pc + 1 }, [])
+  | .mulPow2 d s k => ({ writeLoc st (alloc d) (readLoc st (alloc s) * ((1#64) <<< (k % 64))) with pc := st.pc + 1 }, [])
+  | .shlConst d s k => ({ writeLoc st (alloc d) (readLoc st (alloc s) <<< (k % 64)) with pc := st.pc + 1 }, [])
+  | .loadMem d idx =>
+      let i := (readLoc st (alloc idx)).toNat
+      if i < st.len then
+        ({ writeLoc st (alloc d) (st.mem i) with pc := st.pc + 1 }, [.memRead (i * 8) 8])
+      else
+        ({ st with outcome := .trapped 2 }, [])
+  | .storeMem idx val =>
+      let i := (readLoc st (alloc idx)).toNat
+      if i < st.len then
+        ({ st with pc := st.pc + 1, mem := fun x => if x == i then readLoc st (alloc val) else st.mem x },
+         [.memWrite (i * 8) 8 (readLoc st (alloc val))])
+      else
+        ({ st with outcome := .trapped 1 }, [])
+  | .branchLt l r tgt =>
+      let nextPc := if (readLoc st (alloc l)).toNat < (readLoc st (alloc r)).toNat then tgt else st.pc + 1
+      ({ st with pc := nextPc }, [])
+  | .jmp tgt => ({ st with pc := tgt }, [])
+  | .retVal src => ({ st with outcome := .returned (readLoc st (alloc src)) true }, [])
+
+def cfgRegLTS (p : Nat → Option CfgMirInst) (alloc : Nat → RegLoc) : LTS CRegState where
+  step s1 ev s2 := s1.outcome = .running ∧ ∃ inst, p s1.pc = some inst ∧ evalCfgRegInst alloc s1 inst = (s2, ev)
+  outcome s := s.outcome
+
+inductive CfgX86Inst where
+  | movImm   (dst : RegLoc) (imm : BitVec 64)
+  | addLoc   (dst lhs rhs : RegLoc)
+  | mulLoc   (dst src : RegLoc) (k : Nat)
+  | shlLoc   (dst src : RegLoc) (k : Nat)
+  | loadLoc  (dst idx : RegLoc)
+  | storeLoc (idx val : RegLoc)
+  | jltLoc   (lhs rhs : RegLoc) (targetPc : BitVec 64)
+  | jmpPc    (targetPc : BitVec 64)
+  | retLoc   (src : RegLoc)
+  deriving DecidableEq, Repr
+
+def lowerCfgInstToX86 (alloc : Nat → RegLoc) : CfgMirInst → CfgX86Inst
+  | .movConst d imm => .movImm (alloc d) imm
+  | .add d l r => .addLoc (alloc d) (alloc l) (alloc r)
+  | .mulPow2 d s k => .mulLoc (alloc d) (alloc s) k
+  | .shlConst d s k => .shlLoc (alloc d) (alloc s) k
+  | .loadMem d idx => .loadLoc (alloc d) (alloc idx)
+  | .storeMem idx val => .storeLoc (alloc idx) (alloc val)
+  | .branchLt l r tgt => .jltLoc (alloc l) (alloc r) (BitVec.ofNat 64 tgt)
+  | .jmp tgt => .jmpPc (BitVec.ofNat 64 tgt)
+  | .retVal src => .retLoc (alloc src)
+
+def lowerCfgProgToX86 (p : Nat → Option CfgMirInst) (alloc : Nat → RegLoc) : Nat → Option CfgX86Inst :=
+  fun pc => (p pc).map (lowerCfgInstToX86 alloc)
+
+def evalCfgX86Inst (st : CX86State) : CfgX86Inst → CX86State × List ObsEvent
+  | .movImm d imm => ({ writeXLoc st d imm with pc := st.pc + 1#64 }, [])
+  | .addLoc d l r => ({ writeXLoc st d (readXLoc st l + readXLoc st r) with pc := st.pc + 1#64 }, [])
+  | .mulLoc d s k => ({ writeXLoc st d (readXLoc st s * ((1#64) <<< (k % 64))) with pc := st.pc + 1#64 }, [])
+  | .shlLoc d s k => ({ writeXLoc st d (readXLoc st s <<< (k % 64)) with pc := st.pc + 1#64 }, [])
+  | .loadLoc d idx =>
+      let i := (readXLoc st idx).toNat
+      if i < st.len then
+        ({ writeXLoc st d (st.mem i) with pc := st.pc + 1#64 }, [.memRead (i * 8) 8])
+      else
+        ({ st with outcome := .trapped 2 }, [])
+  | .storeLoc idx val =>
+      let i := (readXLoc st idx).toNat
+      if i < st.len then
+        ({ st with pc := st.pc + 1#64, mem := fun x => if x == i then readXLoc st val else st.mem x },
+         [.memWrite (i * 8) 8 (readXLoc st val)])
+      else
+        ({ st with outcome := .trapped 1 }, [])
+  | .jltLoc l r tgt =>
+      let nextPc := if (readXLoc st l).toNat < (readXLoc st r).toNat then tgt else st.pc + 1#64
+      ({ st with pc := nextPc }, [])
+  | .jmpPc tgt => ({ st with pc := tgt }, [])
+  | .retLoc src => ({ st with outcome := .returned (readXLoc st src) st.calleeOk }, [])
+
+def cfgX86LTS (p : Nat → Option CfgX86Inst) : LTS CX86State where
+  step s1 ev s2 :=
+    s1.outcome = .running ∧ s1.pc.toNat + 1 < 18446744073709551616 ∧
+    ∃ inst, p s1.pc.toNat = some inst ∧ evalCfgX86Inst s1 inst = (s2, ev)
+  outcome s := s.outcome
+
+private theorem evalCfgMirInst_opt_eq (st : CMirState) (inst : CfgMirInst) :
+    evalCfgMirInst st (optCfgInst inst) = evalCfgMirInst st inst := by
+  cases inst with
+  | movConst _ _ | add _ _ _ | shlConst _ _ _ | loadMem _ _ | storeMem _ _
+  | branchLt _ _ _ | jmp _ | retVal _ => rfl
+  | mulPow2 d s k =>
+    by_cases hk : k < 64
+    · simp only [optCfgInst, hk, ↓reduceIte, evalCfgMirInst, Nat.mod_eq_of_lt hk]
+      congr 1; congr 1; funext x
+      split
+      · apply BitVec.eq_of_toNat_eq
+        simp [BitVec.toNat_mul, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+      · rfl
+    · simp [optCfgInst, hk]
+
+def cfgR_opt (p : Nat → Option CfgMirInst) :
+    BoundaryRefinement (cfgMirLTS p) (cfgMirLTS (optCfgProg p)) where
+  Rel m o := m = o
+  sim_step := by
+    intro s t1 ev t2 hrel hstep; subst hrel
+    rcases hstep with ⟨hrun, oinst, hpc, heval⟩
+    simp only [optCfgProg, Option.map_eq_some_iff] at hpc
+    rcases hpc with ⟨minst, hmpc, rfl⟩
+    rw [evalCfgMirInst_opt_eq] at heval
+    exact ⟨t2, StarTrace.single ⟨hrun, minst, hmpc, heval⟩, rfl⟩
+  outcome_match := by intro s t h; subst h; rfl
+
+def cfgR_reg (p : Nat → Option CfgMirInst) (alloc : Nat → RegLoc)
+    (hinj : ∀ u v, alloc u = alloc v → u = v) :
+    BoundaryRefinement (cfgMirLTS p) (cfgRegLTS p alloc) where
+  Rel m r := m.pc = r.pc ∧ m.mem = r.mem ∧ m.len = r.len ∧ m.outcome = r.outcome ∧
+             ∀ v, m.vregs v = readLoc r (alloc v)
+  sim_step := by
+    intro m r1 ev r2 ⟨hpc, hmem, hlen, hout, hregs⟩ ⟨hrun, inst, hfetch, heval⟩
+    have hmrun : m.outcome = .running := hout.trans hrun
+    have hmfetch : p m.pc = some inst := hpc.symm ▸ hfetch
+    cases inst with
+    | movConst d imm =>
+      simp only [evalCfgRegInst] at heval; injection heval with hr2 hev; subst hr2 hev
+      refine ⟨(evalCfgMirInst m (.movConst d imm)).1, StarTrace.single ⟨hmrun, _, hmfetch, rfl⟩, ?_⟩
+      refine ⟨by simp [evalCfgMirInst, hpc], by simp [evalCfgMirInst, hmem], by simp [evalCfgMirInst, hlen],
+              by simp [evalCfgMirInst, hout], fun v => by simpa [evalCfgMirInst] using writeLoc_read_agree hinj hregs d imm v⟩
+    | add d l r =>
+      simp only [evalCfgRegInst] at heval; injection heval with hr2 hev; subst hr2 hev
+      refine ⟨(evalCfgMirInst m (.add d l r)).1, StarTrace.single ⟨hmrun, _, hmfetch, rfl⟩, ?_⟩
+      refine ⟨by simp [evalCfgMirInst, hpc], by simp [evalCfgMirInst, hmem], by simp [evalCfgMirInst, hlen],
+              by simp [evalCfgMirInst, hout], fun v => by
+                simpa [evalCfgMirInst, hregs l, hregs r] using writeLoc_read_agree hinj hregs d (readLoc r1 (alloc l) + readLoc r1 (alloc r)) v⟩
+    | mulPow2 d s k =>
+      simp only [evalCfgRegInst] at heval; injection heval with hr2 hev; subst hr2 hev
+      refine ⟨(evalCfgMirInst m (.mulPow2 d s k)).1, StarTrace.single ⟨hmrun, _, hmfetch, rfl⟩, ?_⟩
+      refine ⟨by simp [evalCfgMirInst, hpc], by simp [evalCfgMirInst, hmem], by simp [evalCfgMirInst, hlen],
+              by simp [evalCfgMirInst, hout], fun v => by
+                simpa [evalCfgMirInst, hregs s] using writeLoc_read_agree hinj hregs d (readLoc r1 (alloc s) * ((1#64) <<< (k % 64))) v⟩
+    | shlConst d s k =>
+      simp only [evalCfgRegInst] at heval; injection heval with hr2 hev; subst hr2 hev
+      refine ⟨(evalCfgMirInst m (.shlConst d s k)).1, StarTrace.single ⟨hmrun, _, hmfetch, rfl⟩, ?_⟩
+      refine ⟨by simp [evalCfgMirInst, hpc], by simp [evalCfgMirInst, hmem], by simp [evalCfgMirInst, hlen],
+              by simp [evalCfgMirInst, hout], fun v => by
+                simpa [evalCfgMirInst, hregs s] using writeLoc_read_agree hinj hregs d (readLoc r1 (alloc s) <<< (k % 64)) v⟩
+    | loadMem d idx =>
+      simp only [evalCfgRegInst] at heval
+      by_cases hlt : (readLoc r1 (alloc idx)).toNat < r1.len
+      · simp only [hlt, ↓reduceIte] at heval; injection heval with hr2 hev; subst hr2 hev
+        have hltm : (m.vregs idx).toNat < m.len := by rw [hregs idx, hlen]; exact hlt
+        have hmir : evalCfgMirInst m (.loadMem d idx) =
+            ({ m with pc := m.pc + 1, vregs := fun x => if x == d then m.mem (m.vregs idx).toNat else m.vregs x },
+             [.memRead ((m.vregs idx).toNat * 8) 8]) := by simp [evalCfgMirInst, hltm]
+        refine ⟨_, StarTrace.single ⟨hmrun, _, hmfetch, by rw [hmir, hregs idx]⟩, ?_⟩
+        refine ⟨by simp [hpc], by simp [hmem], by simp [hlen], by simp [hout], fun v => ?_⟩
+        simpa [hmem, hregs idx] using writeLoc_read_agree hinj hregs d (r1.mem (readLoc r1 (alloc idx)).toNat) v
+      · simp only [hlt, ↓reduceIte] at heval; injection heval with hr2 hev; subst hr2 hev
+        have hltm : ¬ (m.vregs idx).toNat < m.len := by rw [hregs idx, hlen]; exact hlt
+        have hmir : evalCfgMirInst m (.loadMem d idx) = ({ m with outcome := .trapped 2 }, []) := by
+          simp [evalCfgMirInst, hltm]
+        refine ⟨_, StarTrace.single ⟨hmrun, _, hmfetch, hmir⟩, ?_⟩
+        exact ⟨hpc, hmem, hlen, rfl, hregs⟩
+    | storeMem idx val =>
+      simp only [evalCfgRegInst] at heval
+      by_cases hlt : (readLoc r1 (alloc idx)).toNat < r1.len
+      · simp only [hlt, ↓reduceIte] at heval; injection heval with hr2 hev; subst hr2 hev
+        have hltm : (m.vregs idx).toNat < m.len := by rw [hregs idx, hlen]; exact hlt
+        have hmir : evalCfgMirInst m (.storeMem idx val) =
+            ({ m with pc := m.pc + 1, mem := fun x => if x == (m.vregs idx).toNat then m.vregs val else m.mem x },
+             [.memWrite ((m.vregs idx).toNat * 8) 8 (m.vregs val)]) := by simp [evalCfgMirInst, hltm]
+        refine ⟨_, StarTrace.single ⟨hmrun, _, hmfetch, by rw [hmir, hregs idx, hregs val]⟩, ?_⟩
+        refine ⟨by simp [hpc], by funext x; simp [hmem, hregs idx, hregs val], hlen, hout, hregs⟩
+      · simp only [hlt, ↓reduceIte] at heval; injection heval with hr2 hev; subst hr2 hev
+        have hltm : ¬ (m.vregs idx).toNat < m.len := by rw [hregs idx, hlen]; exact hlt
+        have hmir : evalCfgMirInst m (.storeMem idx val) = ({ m with outcome := .trapped 1 }, []) := by
+          simp [evalCfgMirInst, hltm]
+        refine ⟨_, StarTrace.single ⟨hmrun, _, hmfetch, hmir⟩, ?_⟩
+        exact ⟨hpc, hmem, hlen, rfl, hregs⟩
+    | branchLt l r tgt =>
+      simp only [evalCfgRegInst] at heval; injection heval with hr2 hev; subst hr2 hev
+      refine ⟨(evalCfgMirInst m (.branchLt l r tgt)).1, StarTrace.single ⟨hmrun, _, hmfetch, rfl⟩, ?_⟩
+      refine ⟨by dsimp [evalCfgMirInst]; rw [hregs l, hregs r, hpc], hmem, hlen, hout, hregs⟩
+    | jmp tgt =>
+      simp only [evalCfgRegInst] at heval; injection heval with hr2 hev; subst hr2 hev
+      refine ⟨(evalCfgMirInst m (.jmp tgt)).1, StarTrace.single ⟨hmrun, _, hmfetch, rfl⟩, ?_⟩
+      exact ⟨rfl, hmem, hlen, hout, hregs⟩
+    | retVal src =>
+      simp only [evalCfgRegInst] at heval; injection heval with hr2 hev; subst hr2 hev
+      refine ⟨(evalCfgMirInst m (.retVal src)).1, StarTrace.single ⟨hmrun, _, hmfetch, rfl⟩, ?_⟩
+      exact ⟨hpc, hmem, hlen, by dsimp [evalCfgMirInst]; rw [hregs src], hregs⟩
+  outcome_match := by intro m r h; exact h.2.2.2.1
+
+private theorem optCfgProg_branchLt_bound (p : Nat → Option CfgMirInst)
+    (hb : ∀ pc l r tgt, p pc = some (.branchLt l r tgt) → tgt < 18446744073709551616) :
+    ∀ pc l r tgt, optCfgProg p pc = some (.branchLt l r tgt) → tgt < 18446744073709551616 := by
+  intro pc l r tgt h
+  simp only [optCfgProg, Option.map_eq_some_iff] at h
+  rcases h with ⟨i, hi, heq⟩
+  cases i with
+  | mulPow2 _ _ k =>
+    by_cases hk : k < 64 <;> simp [optCfgInst, hk] at heq
+  | branchLt l' r' tgt' =>
+    simp only [optCfgInst] at heq; injection heq with _ _ ht; subst ht; exact hb pc l' r' tgt' hi
+  | movConst _ _ | add _ _ _ | shlConst _ _ _ | loadMem _ _ | storeMem _ _ | jmp _ | retVal _ =>
+    simp only [optCfgInst] at heq; cases heq
+
+private theorem optCfgProg_jmp_bound (p : Nat → Option CfgMirInst)
+    (hb : ∀ pc tgt, p pc = some (.jmp tgt) → tgt < 18446744073709551616) :
+    ∀ pc tgt, optCfgProg p pc = some (.jmp tgt) → tgt < 18446744073709551616 := by
+  intro pc tgt h
+  simp only [optCfgProg, Option.map_eq_some_iff] at h
+  rcases h with ⟨i, hi, heq⟩
+  cases i with
+  | mulPow2 _ _ k =>
+    by_cases hk : k < 64 <;> simp [optCfgInst, hk] at heq
+  | jmp tgt' =>
+    simp only [optCfgInst] at heq; injection heq with ht; subst ht; exact hb pc tgt' hi
+  | movConst _ _ | add _ _ _ | shlConst _ _ _ | loadMem _ _ | storeMem _ _ | branchLt _ _ _ | retVal _ =>
+    simp only [optCfgInst] at heq; cases heq
+
+def cfgR_x86 (p : Nat → Option CfgMirInst) (alloc : Nat → RegLoc)
+    (htgt_bound : ∀ pc l r tgt, p pc = some (.branchLt l r tgt) → tgt < 18446744073709551616)
+    (hjmp_bound : ∀ pc tgt, p pc = some (.jmp tgt) → tgt < 18446744073709551616) :
+    BoundaryRefinement (cfgRegLTS p alloc) (cfgX86LTS (lowerCfgProgToX86 p alloc)) where
+  Rel r x := r.pc = x.pc.toNat ∧ r.phys = x.phys ∧ r.spills = x.spills ∧
+             r.mem = x.mem ∧ r.len = x.len ∧ r.outcome = x.outcome ∧ x.calleeOk = true
+  sim_step := by
+    intro r x1 ev x2 ⟨hpc, hph, hsp, hmem, hlen, hout, hcal⟩ ⟨hrun, hpc_ov, xinst, xfetch, xeval⟩
+    simp only [lowerCfgProgToX86, Option.map_eq_some_iff] at xfetch
+    rcases xfetch with ⟨inst, rfetch, rfl⟩
+    have hr_run : r.outcome = .running := hout.trans hrun
+    have hr_fetch : p r.pc = some inst := hpc.symm ▸ rfetch
+    have hrl : ∀ loc, readLoc r loc = readXLoc x1 loc := fun loc => by cases loc <;> simp [readLoc, readXLoc, hph, hsp]
+    have hpc1 : (x1.pc + 1#64).toNat = x1.pc.toNat + 1 := by
+      simp [BitVec.toNat_add]; omega
+    cases inst with
+    | movConst d imm =>
+      simp only [lowerCfgInstToX86, evalCfgX86Inst] at xeval; injection xeval with hx2 hev; subst hx2 hev
+      refine ⟨(evalCfgRegInst alloc r (.movConst d imm)).1, StarTrace.single ⟨hr_run, _, hr_fetch, rfl⟩, ?_⟩
+      simp only [evalCfgRegInst]; cases alloc d <;> simp [writeLoc, writeXLoc, hpc, hpc1, hph, hsp, hmem, hlen, hout, hcal]
+    | add d l r' =>
+      simp only [lowerCfgInstToX86, evalCfgX86Inst] at xeval; injection xeval with hx2 hev; subst hx2 hev
+      refine ⟨(evalCfgRegInst alloc r (.add d l r')).1, StarTrace.single ⟨hr_run, _, hr_fetch, rfl⟩, ?_⟩
+      have hv : readLoc r (alloc l) + readLoc r (alloc r') = readXLoc x1 (alloc l) + readXLoc x1 (alloc r') := by rw [hrl, hrl]
+      simp only [evalCfgRegInst, hv]; cases alloc d <;> simp [writeLoc, writeXLoc, hpc, hpc1, hph, hsp, hmem, hlen, hout, hcal]
+    | mulPow2 d s k =>
+      simp only [lowerCfgInstToX86, evalCfgX86Inst] at xeval; injection xeval with hx2 hev; subst hx2 hev
+      refine ⟨(evalCfgRegInst alloc r (.mulPow2 d s k)).1, StarTrace.single ⟨hr_run, _, hr_fetch, rfl⟩, ?_⟩
+      have hv : readLoc r (alloc s) * ((1#64) <<< (k % 64)) = readXLoc x1 (alloc s) * ((1#64) <<< (k % 64)) := by rw [hrl]
+      simp only [evalCfgRegInst, hv]; cases alloc d <;> simp [writeLoc, writeXLoc, hpc, hpc1, hph, hsp, hmem, hlen, hout, hcal]
+    | shlConst d s k =>
+      simp only [lowerCfgInstToX86, evalCfgX86Inst] at xeval; injection xeval with hx2 hev; subst hx2 hev
+      refine ⟨(evalCfgRegInst alloc r (.shlConst d s k)).1, StarTrace.single ⟨hr_run, _, hr_fetch, rfl⟩, ?_⟩
+      have hv : readLoc r (alloc s) <<< (k % 64) = readXLoc x1 (alloc s) <<< (k % 64) := by rw [hrl]
+      simp only [evalCfgRegInst, hv]; cases alloc d <;> simp [writeLoc, writeXLoc, hpc, hpc1, hph, hsp, hmem, hlen, hout, hcal]
+    | loadMem d idx =>
+      simp only [lowerCfgInstToX86, evalCfgX86Inst] at xeval
+      by_cases hlt : (readXLoc x1 (alloc idx)).toNat < x1.len
+      · simp only [hlt, ↓reduceIte] at xeval; injection xeval with hx2 hev; subst hx2 hev
+        have hltr : (readLoc r (alloc idx)).toNat < r.len := by rw [hrl, hlen]; exact hlt
+        have hreg : evalCfgRegInst alloc r (.loadMem d idx) =
+            ({ writeLoc r (alloc d) (r.mem (readLoc r (alloc idx)).toNat) with pc := r.pc + 1 },
+             [.memRead ((readLoc r (alloc idx)).toNat * 8) 8]) := by simp [evalCfgRegInst, hltr]
+        refine ⟨_, StarTrace.single ⟨hr_run, _, hr_fetch, by rw [hreg, hrl]⟩, ?_⟩
+        rw [hmem]
+        cases alloc d <;> simp [writeLoc, writeXLoc, hpc, hpc1, hph, hsp, hmem, hlen, hout, hcal]
+      · simp only [hlt, ↓reduceIte] at xeval; injection xeval with hx2 hev; subst hx2 hev
+        have hltr : ¬ (readLoc r (alloc idx)).toNat < r.len := by rw [hrl, hlen]; exact hlt
+        have hreg : evalCfgRegInst alloc r (.loadMem d idx) = ({ r with outcome := .trapped 2 }, []) := by
+          simp [evalCfgRegInst, hltr]
+        refine ⟨_, StarTrace.single ⟨hr_run, _, hr_fetch, hreg⟩, ?_⟩
+        exact ⟨hpc, hph, hsp, hmem, hlen, rfl, hcal⟩
+    | storeMem idx val =>
+      simp only [lowerCfgInstToX86, evalCfgX86Inst] at xeval
+      by_cases hlt : (readXLoc x1 (alloc idx)).toNat < x1.len
+      · simp only [hlt, ↓reduceIte] at xeval; injection xeval with hx2 hev; subst hx2 hev
+        have hltr : (readLoc r (alloc idx)).toNat < r.len := by rw [hrl, hlen]; exact hlt
+        have hreg : evalCfgRegInst alloc r (.storeMem idx val) =
+            ({ r with pc := r.pc + 1, mem := fun x => if x == (readLoc r (alloc idx)).toNat then readLoc r (alloc val) else r.mem x },
+             [.memWrite ((readLoc r (alloc idx)).toNat * 8) 8 (readLoc r (alloc val))]) := by simp [evalCfgRegInst, hltr]
+        refine ⟨_, StarTrace.single ⟨hr_run, _, hr_fetch, by rw [hreg, hrl, hrl]⟩, ?_⟩
+        refine ⟨by rw [hpc, hpc1], hph, hsp, by funext x; simp [hmem, hrl], hlen, hout, hcal⟩
+      · simp only [hlt, ↓reduceIte] at xeval; injection xeval with hx2 hev; subst hx2 hev
+        have hltr : ¬ (readLoc r (alloc idx)).toNat < r.len := by rw [hrl, hlen]; exact hlt
+        have hreg : evalCfgRegInst alloc r (.storeMem idx val) = ({ r with outcome := .trapped 1 }, []) := by
+          simp [evalCfgRegInst, hltr]
+        refine ⟨_, StarTrace.single ⟨hr_run, _, hr_fetch, hreg⟩, ?_⟩
+        exact ⟨hpc, hph, hsp, hmem, hlen, rfl, hcal⟩
+    | branchLt l r' tgt =>
+      simp only [lowerCfgInstToX86, evalCfgX86Inst] at xeval; injection xeval with hx2 hev; subst hx2 hev
+      refine ⟨(evalCfgRegInst alloc r (.branchLt l r' tgt)).1, StarTrace.single ⟨hr_run, _, hr_fetch, rfl⟩, ?_⟩
+      have hb := htgt_bound x1.pc.toNat l r' tgt rfetch
+      have htb : (BitVec.ofNat 64 tgt).toNat = tgt := by simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hb]
+      by_cases hcmp : (readXLoc x1 (alloc l)).toNat < (readXLoc x1 (alloc r')).toNat
+      · refine ⟨by dsimp [evalCfgRegInst]; rw [hrl, hrl]; simp [hcmp, htb], hph, hsp, hmem, hlen, hout, hcal⟩
+      · refine ⟨by dsimp [evalCfgRegInst]; rw [hrl, hrl]; simp [hcmp, hpc, hpc1], hph, hsp, hmem, hlen, hout, hcal⟩
+    | jmp tgt =>
+      simp only [lowerCfgInstToX86, evalCfgX86Inst] at xeval; injection xeval with hx2 hev; subst hx2 hev
+      refine ⟨(evalCfgRegInst alloc r (.jmp tgt)).1, StarTrace.single ⟨hr_run, _, hr_fetch, rfl⟩, ?_⟩
+      have hb := hjmp_bound x1.pc.toNat tgt rfetch
+      have htb : (BitVec.ofNat 64 tgt).toNat = tgt := by simp [BitVec.toNat_ofNat, Nat.mod_eq_of_lt hb]
+      exact ⟨by dsimp [evalCfgRegInst]; exact htb.symm, hph, hsp, hmem, hlen, hout, hcal⟩
+    | retVal src =>
+      simp only [lowerCfgInstToX86, evalCfgX86Inst] at xeval; injection xeval with hx2 hev; subst hx2 hev
+      refine ⟨(evalCfgRegInst alloc r (.retVal src)).1, StarTrace.single ⟨hr_run, _, hr_fetch, rfl⟩, ?_⟩
+      exact ⟨hpc, hph, hsp, hmem, hlen, by dsimp [evalCfgRegInst]; rw [hrl, hcal], hcal⟩
+  outcome_match := by intro r x h; exact h.2.2.2.2.2.1
+
+/-- **P1-09 Multi-Block Loop & Memory End-to-End 4-Stage Compositional Pipeline Soundness**:
+    Extends `concrete_pipeline_e2e_soundness` to multi-block CFG programs with conditional branches,
+    backward-edge loops, memory loads & stores, strength reduction inside loop bodies, and spill-aware RegAlloc! -/
+theorem concrete_multiblock_loop_pipeline_soundness
+    (p : Nat → Option CfgMirInst)
+    (alloc : Nat → RegLoc) (hinj : ∀ u v, alloc u = alloc v → u = v)
+    (htgt_bound : ∀ pc l r tgt, p pc = some (.branchLt l r tgt) → tgt < 18446744073709551616)
+    (hjmp_bound : ∀ pc tgt, p pc = some (.jmp tgt) → tgt < 18446744073709551616)
+    (m0 : CMirState) (r0 : CRegState) (x0 x : CX86State) (evs : List ObsEvent)
+    (hr : (cfgR_reg (optCfgProg p) alloc hinj).Rel m0 r0)
+    (hx : (cfgR_x86 (optCfgProg p) alloc (optCfgProg_branchLt_bound p htgt_bound) (optCfgProg_jmp_bound p hjmp_bound)).Rel r0 x0)
+    (hxtrace : StarTrace (cfgX86LTS (lowerCfgProgToX86 (optCfgProg p) alloc)) x0 evs x) :
+    ∃ m, StarTrace (cfgMirLTS p) m0 evs m ∧ (cfgMirLTS p).outcome m = (cfgX86LTS (lowerCfgProgToX86 (optCfgProg p) alloc)).outcome x :=
+  pipeline_end_to_end_star_refinement
+    (cfgMirLTS p) (cfgMirLTS (optCfgProg p)) (cfgRegLTS (optCfgProg p) alloc)
+    (cfgX86LTS (lowerCfgProgToX86 (optCfgProg p) alloc))
+    (cfgR_opt p) (cfgR_reg (optCfgProg p) alloc hinj)
+    (cfgR_x86 (optCfgProg p) alloc (optCfgProg_branchLt_bound p htgt_bound) (optCfgProg_jmp_bound p hjmp_bound))
+    rfl hr hx hxtrace
+
+#print axioms concrete_multiblock_loop_pipeline_soundness
+
 #print axioms pipeline_end_to_end_star_refinement
 #print axioms pipeline_unmatched_trap_impossible
 #print axioms pipeline_return_or_abi_mismatch_impossible

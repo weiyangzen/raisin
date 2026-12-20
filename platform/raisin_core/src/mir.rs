@@ -290,6 +290,35 @@ pub struct MirBlock {
     pub term: MirTerm,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MirBvExpr {
+    Var(usize),
+    Const(u64),
+    Add(Box<MirBvExpr>, Box<MirBvExpr>),
+    Sub(Box<MirBvExpr>, Box<MirBvExpr>),
+    Mul(Box<MirBvExpr>, Box<MirBvExpr>),
+    And(Box<MirBvExpr>, Box<MirBvExpr>),
+    Or(Box<MirBvExpr>, Box<MirBvExpr>),
+    Xor(Box<MirBvExpr>, Box<MirBvExpr>),
+    Shl(Box<MirBvExpr>, Box<MirBvExpr>),
+    Shr(Box<MirBvExpr>, Box<MirBvExpr>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MirTheoremKind {
+    NatEq { lhs_expr: String, rhs_expr: String },
+    BvIdentity { width: u8, vars: Vec<String>, lhs: MirBvExpr, rhs: MirBvExpr },
+    DbmEntail { hyps: Vec<(u32, u32, i128)>, goal_a: u32, goal_b: u32, goal_c: i128 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirTheorem {
+    pub name: String,
+    pub kind: MirTheoremKind,
+    pub expect_err: Option<String>,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MirFn {
     pub name: String,
@@ -301,6 +330,9 @@ pub struct MirFn {
     pub export_sym: Option<String>,
     pub unroll_hint: Option<u32>,
     pub simd_width_hint: Option<u32>,
+    pub is_test: bool,
+    pub expect_trap: bool,
+    pub expect_err: Option<(String, Option<u32>, Option<u32>)>,
     pub requires: Vec<ContractExpr>,
     pub ensures: Vec<ContractExpr>,
     pub vreg_types: Vec<MirType>,
@@ -325,6 +357,8 @@ pub struct MirModule {
     pub structs: BTreeMap<String, SoaLayout>,
     pub externs: BTreeMap<String, MirExternFn>,
     pub funcs: Vec<MirFn>,
+    pub theorems: Vec<MirTheorem>,
+    pub expect_err: Option<(String, Option<u32>, Option<u32>)>,
 }
 
 /// Lower an `AstArena` into typechecked, Auto-SoA-flattened `MirModule`.
@@ -338,13 +372,28 @@ pub fn lower_module(ast: &AstArena) -> Result<MirModule, Vec<Diagnostic>> {
         }
     }
     let mut enum_defs: HashSet<&str> = HashSet::new();
+    let mut enum_tags: HashMap<String, Vec<String>> = HashMap::new();
     for e in &ast.enums {
         if !enum_defs.insert(e.name.as_str()) {
             errs.push(Diagnostic::err("E_DUP_ENUM", format!("duplicate enum declaration '{}'", e.name), e.span));
+            continue;
         }
         if struct_defs.contains_key(e.name.as_str()) {
             errs.push(Diagnostic::err("E_DUP_TYPE", format!("enum '{}' collides with struct of the same name", e.name), e.span));
+            continue;
         }
+        let mut vnames = Vec::new();
+        let mut seen_v = HashSet::new();
+        for v in &e.variants {
+            if !seen_v.insert(v.name.as_str()) {
+                errs.push(Diagnostic::err("E_DUP_ENUM_VARIANT", format!("duplicate variant '{}' in enum '{}'", v.name, e.name), v.span));
+            }
+            if !v.payload.is_empty() {
+                errs.push(Diagnostic::err("E_ENUM_PAYLOAD_UNSUPPORTED", format!("payload variant '{}::{}' is unsupported; use unit enum tags or flat structs", e.name, v.name), v.span));
+            }
+            vnames.push(v.name.clone());
+        }
+        enum_tags.insert(e.name.clone(), vnames);
     }
 
     // 1. Compute Auto-SoA layouts and enforce Anti-Cartesian Law 1 (no recursive structs in Table<T>).
@@ -421,15 +470,155 @@ pub fn lower_module(ast: &AstArena) -> Result<MirModule, Vec<Diagnostic>> {
     // 3. Lower each function to FlatSSA-MIR.
     let mut funcs = Vec::with_capacity(ast.funcs.len());
     for f in &ast.funcs {
-        let mut low = FnLower::new(ast, &structs, &enum_defs, &externs, &fn_sigs, &mut errs);
+        let mut low = FnLower::new(ast, &struct_defs, &structs, &enum_defs, &enum_tags, &externs, &fn_sigs, &mut errs);
         let mf = low.lower_fn(f);
         funcs.push(mf);
     }
 
+    // 4. Lower native `.rsn` `theorem` declarations into `MirTheorem` obligations.
+    let mut theorems = Vec::with_capacity(ast.theorems.len());
+    let mut seen_thms: HashSet<&str> = HashSet::new();
+    for th in &ast.theorems {
+        if !seen_thms.insert(th.name.as_str()) {
+            errs.push(Diagnostic::err("E_DUP_THEOREM", format!("duplicate theorem declaration '{}'", th.name), th.span));
+            continue;
+        }
+        if let Some(mt) = lower_theorem(ast, th, &mut errs) {
+            theorems.push(mt);
+        }
+    }
+
+    let mut expect_err = None;
+    for a in &ast.module_attrs {
+        if let Attr::ExpectErr { code, line, col, .. } = a {
+            expect_err = Some((code.clone(), *line, *col));
+        }
+    }
+
     if errs.is_empty() {
-        Ok(MirModule { name: ast.module_name.clone(), structs, externs, funcs })
+        Ok(MirModule { name: ast.module_name.clone(), structs, externs, funcs, theorems, expect_err })
     } else {
         Err(errs)
+    }
+}
+
+fn lower_theorem(ast: &AstArena, th: &TheoremDef, errs: &mut Vec<Diagnostic>) -> Option<MirTheorem> {
+    let mut expect_err = None;
+    for a in &th.attrs {
+        if let Attr::ExpectErr { code, .. } = a {
+            expect_err = Some(code.clone());
+        }
+    }
+    let kind = match (&th.goal, &th.tactic) {
+        (TheoremGoal::Dbm { hyps, goal_a, goal_b, goal_c }, TheoremTactic::DbmDecide) => {
+            MirTheoremKind::DbmEntail {
+                hyps: hyps.clone(),
+                goal_a: *goal_a,
+                goal_b: *goal_b,
+                goal_c: *goal_c,
+            }
+        }
+        (TheoremGoal::Eq { lhs, rhs }, TheoremTactic::Refl) => {
+            let ls = format_nat_expr(ast, *lhs, errs)?;
+            let rs = format_nat_expr(ast, *rhs, errs)?;
+            MirTheoremKind::NatEq { lhs_expr: ls, rhs_expr: rs }
+        }
+        (TheoremGoal::Eq { lhs, rhs }, TheoremTactic::BvNorm) => {
+            let mut vars = Vec::new();
+            let mut width: Option<u8> = None;
+            for p in &th.params {
+                let pw = match p.ty.name.as_str() {
+                    "u32" | "i32" | "BitVec32" => 32u8,
+                    "u64" | "i64" | "BitVec64" => 64u8,
+                    other => {
+                        errs.push(Diagnostic::err("E_THEOREM_BV_TYPE", format!("bv_norm theorem parameter '{}' must be u32/i32/u64/i64, got '{}'", p.name, other), p.span));
+                        return None;
+                    }
+                };
+                if let Some(w) = width {
+                    if w != pw {
+                        errs.push(Diagnostic::err("E_THEOREM_BV_WIDTH", format!("mixed BitVec widths {} and {} in theorem '{}'", w, pw, th.name), p.span));
+                        return None;
+                    }
+                } else {
+                    width = Some(pw);
+                }
+                vars.push(p.name.clone());
+            }
+            let w = width.unwrap_or(64);
+            let l = lower_bv_expr(ast, *lhs, &vars, w, errs)?;
+            let r = lower_bv_expr(ast, *rhs, &vars, w, errs)?;
+            MirTheoremKind::BvIdentity { width: w, vars, lhs: l, rhs: r }
+        }
+        _ => {
+            errs.push(Diagnostic::err("E_THEOREM_GOAL_TACTIC", format!("tactic {:?} does not match goal in theorem '{}'", th.tactic, th.name), th.span));
+            return None;
+        }
+    };
+    Some(MirTheorem { name: th.name.clone(), kind, expect_err, span: th.span })
+}
+
+fn format_nat_expr(ast: &AstArena, eid: ExprId, errs: &mut Vec<Diagnostic>) -> Option<String> {
+    let n = ast.expr(eid);
+    match &n.kind {
+        ExprKind::IntLit { value, .. } => Some(value.to_string()),
+        ExprKind::Binary { op: BinOp::Add | BinOp::AddWrap, lhs, rhs } => {
+            Some(format!("{} + {}", format_nat_expr(ast, *lhs, errs)?, format_nat_expr(ast, *rhs, errs)?))
+        }
+        ExprKind::Binary { op: BinOp::Mul | BinOp::MulWrap, lhs, rhs } => {
+            Some(format!("{} * {}", format_nat_expr(ast, *lhs, errs)?, format_nat_expr(ast, *rhs, errs)?))
+        }
+        _ => {
+            errs.push(Diagnostic::err("E_THEOREM_NAT_EXPR", "refl theorem supports Nat literals with + and *", n.span));
+            None
+        }
+    }
+}
+
+fn lower_bv_expr(ast: &AstArena, eid: ExprId, vars: &[String], width: u8, errs: &mut Vec<Diagnostic>) -> Option<MirBvExpr> {
+    let n = ast.expr(eid);
+    match &n.kind {
+        ExprKind::Ident(s) => {
+            if let Some(pos) = vars.iter().position(|v| v == s) {
+                Some(MirBvExpr::Var(pos))
+            } else {
+                errs.push(Diagnostic::err("E_UNDEF_VAR", format!("undefined theorem variable '{}'", s), n.span));
+                None
+            }
+        }
+        ExprKind::IntLit { value, suffix } => {
+            if let Some(suf) = suffix {
+                let sw = match suf.as_str() { "u32" | "i32" => 32, "u64" | "i64" => 64, _ => 0 };
+                if sw != width {
+                    errs.push(Diagnostic::err("E_THEOREM_BV_WIDTH", format!("literal suffix '{}' mismatches theorem width {}", suf, width), n.span));
+                    return None;
+                }
+            }
+            let mask = if width == 32 { 0xFFFF_FFFF } else { u64::MAX };
+            Some(MirBvExpr::Const(*value & mask))
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            let l = Box::new(lower_bv_expr(ast, *lhs, vars, width, errs)?);
+            let r = Box::new(lower_bv_expr(ast, *rhs, vars, width, errs)?);
+            Some(match op {
+                BinOp::Add | BinOp::AddWrap => MirBvExpr::Add(l, r),
+                BinOp::Sub | BinOp::SubWrap => MirBvExpr::Sub(l, r),
+                BinOp::Mul | BinOp::MulWrap => MirBvExpr::Mul(l, r),
+                BinOp::BitAnd => MirBvExpr::And(l, r),
+                BinOp::BitOr => MirBvExpr::Or(l, r),
+                BinOp::BitXor => MirBvExpr::Xor(l, r),
+                BinOp::Shl => MirBvExpr::Shl(l, r),
+                BinOp::Shr => MirBvExpr::Shr(l, r),
+                other => {
+                    errs.push(Diagnostic::err("E_THEOREM_BV_OP", format!("unsupported bv_norm operator {:?}", other), n.span));
+                    return None;
+                }
+            })
+        }
+        _ => {
+            errs.push(Diagnostic::err("E_THEOREM_BV_EXPR", "unsupported expression in bv_norm theorem", n.span));
+            None
+        }
     }
 }
 
@@ -561,13 +750,17 @@ fn resolve_type(
 
 struct FnLower<'a> {
     ast: &'a AstArena,
+    struct_defs: &'a HashMap<&'a str, &'a StructDef>,
     structs: &'a BTreeMap<String, SoaLayout>,
     enums: &'a HashSet<&'a str>,
+    enum_tags: &'a HashMap<String, Vec<String>>,
     externs: &'a BTreeMap<String, MirExternFn>,
     fn_sigs: &'a FastMap<&'a str, (Vec<(MirType, bool)>, MirType, EffectKind)>,
     errs: &'a mut Vec<Diagnostic>,
     vreg_types: Vec<MirType>,
     vreg_names: HashMap<VReg, String>,
+    /// SROA local struct field map: struct-typed `VReg` -> `(field_name -> field_vreg)`
+    struct_fields: HashMap<VReg, HashMap<String, VReg>>,
     /// Flat push/pop local variable scope stack: `(name, vreg, is_mut)` (63a Cycle 3 #1: zero HashMap, exact block shadowing!)
     vars: Vec<(&'a str, VReg, bool)>,
     /// P0-6 / F04: Active lexical `lease(...)` scopes to unwind in reverse order before every `return`!
@@ -579,10 +772,13 @@ struct FnLower<'a> {
 }
 
 impl<'a> FnLower<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         ast: &'a AstArena,
+        struct_defs: &'a HashMap<&'a str, &'a StructDef>,
         structs: &'a BTreeMap<String, SoaLayout>,
         enums: &'a HashSet<&'a str>,
+        enum_tags: &'a HashMap<String, Vec<String>>,
         externs: &'a BTreeMap<String, MirExternFn>,
         fn_sigs: &'a FastMap<&'a str, (Vec<(MirType, bool)>, MirType, EffectKind)>,
         errs: &'a mut Vec<Diagnostic>,
@@ -590,9 +786,10 @@ impl<'a> FnLower<'a> {
         let mut blocks = Vec::with_capacity(4);
         blocks.push(MirBlock { id: 0, insts: Vec::with_capacity(32), term: MirTerm::Goto(u32::MAX) });
         Self {
-            ast, structs, enums, externs, fn_sigs, errs,
+            ast, struct_defs, structs, enums, enum_tags, externs, fn_sigs, errs,
             vreg_types: Vec::with_capacity(32),
             vreg_names: HashMap::with_capacity(8),
+            struct_fields: HashMap::new(),
             vars: Vec::with_capacity(16),
             lexical_leases: Vec::new(),
             blocks,
@@ -651,6 +848,9 @@ impl<'a> FnLower<'a> {
         let mut export_sym = None;
         let mut unroll_hint = None;
         let mut simd_width_hint = None;
+        let mut is_test = false;
+        let mut expect_trap = false;
+        let mut expect_err = None;
         for a in &f.attrs {
             match a {
                 Attr::Verify(m, _) => verify_mode = *m,
@@ -659,6 +859,9 @@ impl<'a> FnLower<'a> {
                 Attr::Unroll(u, _) => unroll_hint = Some(*u),
                 Attr::SimdWidth(w, _) => simd_width_hint = Some(*w),
                 Attr::Inline(_) => {}
+                Attr::Test(_) => is_test = true,
+                Attr::ExpectTrap(_) => expect_trap = true,
+                Attr::ExpectErr { code, line, col, .. } => expect_err = Some((code.clone(), *line, *col)),
             }
         }
 
@@ -666,7 +869,12 @@ impl<'a> FnLower<'a> {
         for p in &f.params {
             let alias_id = self.next_alias;
             self.next_alias += 1;
-            let ty = resolve_type(&p.ty, self.structs, self.enums, Provenance::Owned(alias_id), self.errs);
+            // P0-01: Non-`inout` Slice/MutSlice/Table parameters may alias caller views unless proven disjoint!
+            let param_prov = if p.is_inout { Provenance::Owned(alias_id) } else { Provenance::ExternMayAlias };
+            let ty = resolve_type(&p.ty, self.structs, self.enums, param_prov, self.errs);
+            if matches!(ty, MirType::Struct(_)) {
+                self.errs.push(Diagnostic::err("E_STRUCT_VALUE_ABI", format!("struct parameter '{}' must be passed via Table<T>", p.name), p.span));
+            }
             let ty = if let MirType::Arena(None) = ty { MirType::Arena(Some(p.name.clone())) } else { ty };
             let vreg = self.alloc_vreg(ty.clone(), Some(&p.name));
             let len_vreg = if matches!(ty, MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. }) {
@@ -674,17 +882,21 @@ impl<'a> FnLower<'a> {
                 Some(lv)
             } else { None };
             self.vars.push((p.name.as_str(), vreg, p.is_mut || p.is_inout));
+            let alias_class = if p.is_inout { AliasClass::NoAlias(alias_id) } else { AliasClass::MayAlias };
             params.push(MirParam {
                 name: p.name.clone(),
                 vreg,
                 len_vreg,
                 ty,
                 is_inout: p.is_inout,
-                alias_class: AliasClass::NoAlias(alias_id),
+                alias_class,
             });
         }
 
         let ret_ty = resolve_type(&f.ret, self.structs, self.enums, Provenance::Owned(0), self.errs);
+        if matches!(ret_ty, MirType::Struct(_)) {
+            self.errs.push(Diagnostic::err("E_STRUCT_VALUE_ABI", format!("function '{}' cannot return raw struct by value; use Table<T> or scalars", f.name), f.span));
+        }
         self.cur_ret_ty = ret_ty.clone();
         let requires: Vec<ContractExpr> = f.requires.iter().map(|&e| self.lower_contract(e)).collect();
         let ensures: Vec<ContractExpr> = f.ensures.iter().map(|&e| self.lower_contract(e)).collect();
@@ -741,6 +953,9 @@ impl<'a> FnLower<'a> {
             export_sym,
             unroll_hint,
             simd_width_hint,
+            is_test,
+            expect_trap,
+            expect_err,
             requires,
             ensures,
             vreg_types: std::mem::take(&mut self.vreg_types),
@@ -865,7 +1080,11 @@ impl<'a> FnLower<'a> {
                     (None, act) => act,
                 };
                 let dst = self.alloc_vreg(vty.clone(), Some(name.as_str()));
-                self.emit(MirInst::Copy { dst, src: val_r, ty: vty });
+                if self.struct_fields.contains_key(&val_r) {
+                    self.clone_sroa_struct(val_r, dst);
+                } else {
+                    self.emit(MirInst::Copy { dst, src: val_r, ty: vty });
+                }
                 self.vars.push((name.as_str(), dst, *is_mut));
             }
             StmtKind::Assign { target, op, value } => {
@@ -1019,6 +1238,113 @@ impl<'a> FnLower<'a> {
                     self.terminate(MirTerm::Goto(header_bb));
                 }
                 self.cur_bb = exit_bb;
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                let sv = self.lower_expr(*scrutinee, None);
+                let sty = self.vreg_types[sv as usize].clone();
+                let (cmp_ty, enum_name_opt) = match &sty {
+                    MirType::Enum(en) => (PrimType::U32, Some(en.clone())),
+                    MirType::Prim(p) if p.is_int() => (*p, None),
+                    other => {
+                        self.errs.push(Diagnostic::err("E_MATCH_SCRUTINEE", format!("match scrutinee must be an enum or integer, got {:?}", other), st.span));
+                        return;
+                    }
+                };
+                let merge_bb = self.new_block();
+                let mut seen_tags: HashSet<i64> = HashSet::new();
+                let mut has_wildcard = false;
+                for (ai, arm) in arms.iter().enumerate() {
+                    if has_wildcard {
+                        self.errs.push(Diagnostic::err("E_MATCH_UNREACHABLE", "unreachable match arm after wildcard '_'", arm.span));
+                    }
+                    match &arm.pat {
+                        MatchPat::Wildcard => {
+                            has_wildcard = true;
+                            let saved = self.vars.len();
+                            for &s in &arm.body { self.lower_stmt(s); }
+                            self.vars.truncate(saved);
+                            if self.is_unterminated(self.cur_bb) {
+                                self.terminate(MirTerm::Goto(merge_bb));
+                            }
+                        }
+                        MatchPat::Variant { enum_name, variant } => {
+                            let Some(ref expected_enum) = enum_name_opt else {
+                                self.errs.push(Diagnostic::err("E_MATCH_PATTERN", "enum variant pattern used on non-enum match scrutinee", arm.span));
+                                continue;
+                            };
+                            if let Some(en) = enum_name {
+                                if en != expected_enum {
+                                    self.errs.push(Diagnostic::err("E_MATCH_PATTERN", format!("match arm enum '{}' does not match scrutinee enum '{}'", en, expected_enum), arm.span));
+                                    continue;
+                                }
+                            }
+                            let Some(tag_idx) = self.enum_tags.get(expected_enum).and_then(|vs| vs.iter().position(|v| v == variant)) else {
+                                self.errs.push(Diagnostic::err("E_ENUM_UNKNOWN_VARIANT", format!("unknown variant '{}::{}'", expected_enum, variant), arm.span));
+                                continue;
+                            };
+                            let tag_val = tag_idx as i64;
+                            if !seen_tags.insert(tag_val) {
+                                self.errs.push(Diagnostic::err("E_MATCH_DUP_ARM", format!("duplicate match arm for '{}::{}'", expected_enum, variant), arm.span));
+                            }
+                            let c_reg = self.alloc_vreg(MirType::Prim(PrimType::U32), None);
+                            self.emit(MirInst::ConstInt { dst: c_reg, ty: PrimType::U32, val: tag_idx as u64 });
+                            let eq_r = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
+                            self.emit(MirInst::Binary { dst: eq_r, op: BinOp::Eq, lhs: sv, rhs: c_reg, ty: PrimType::U32, no_overflow_proven: true });
+                            let arm_bb = self.new_block();
+                            let next_bb = if ai + 1 < arms.len() { self.new_block() } else { merge_bb };
+                            self.terminate(MirTerm::Branch { cond: eq_r, then_bb: arm_bb, else_bb: next_bb });
+                            self.cur_bb = arm_bb;
+                            let saved = self.vars.len();
+                            for &s in &arm.body { self.lower_stmt(s); }
+                            self.vars.truncate(saved);
+                            if self.is_unterminated(self.cur_bb) {
+                                self.terminate(MirTerm::Goto(merge_bb));
+                            }
+                            self.cur_bb = next_bb;
+                        }
+                        MatchPat::Int(iv) => {
+                            if enum_name_opt.is_some() {
+                                self.errs.push(Diagnostic::err("E_MATCH_PATTERN", "integer pattern used on enum scrutinee", arm.span));
+                                continue;
+                            }
+                            if !seen_tags.insert(*iv) {
+                                self.errs.push(Diagnostic::err("E_MATCH_DUP_ARM", format!("duplicate integer match arm {}", iv), arm.span));
+                            }
+                            let mask_v = match cmp_ty {
+                                PrimType::U8 => (*iv as u64) & 0xFF,
+                                PrimType::I32 | PrimType::U32 => (*iv as u64) & 0xFFFF_FFFF,
+                                _ => *iv as u64,
+                            };
+                            let c_reg = self.alloc_vreg(MirType::Prim(cmp_ty), None);
+                            self.emit(MirInst::ConstInt { dst: c_reg, ty: cmp_ty, val: mask_v });
+                            let eq_r = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
+                            self.emit(MirInst::Binary { dst: eq_r, op: BinOp::Eq, lhs: sv, rhs: c_reg, ty: cmp_ty, no_overflow_proven: true });
+                            let arm_bb = self.new_block();
+                            let next_bb = if ai + 1 < arms.len() { self.new_block() } else { merge_bb };
+                            self.terminate(MirTerm::Branch { cond: eq_r, then_bb: arm_bb, else_bb: next_bb });
+                            self.cur_bb = arm_bb;
+                            let saved = self.vars.len();
+                            for &s in &arm.body { self.lower_stmt(s); }
+                            self.vars.truncate(saved);
+                            if self.is_unterminated(self.cur_bb) {
+                                self.terminate(MirTerm::Goto(merge_bb));
+                            }
+                            self.cur_bb = next_bb;
+                        }
+                    }
+                }
+                if !has_wildcard {
+                    if let Some(ref en) = enum_name_opt {
+                        let total = self.enum_tags.get(en).map(|v| v.len()).unwrap_or(0);
+                        if seen_tags.len() < total {
+                            self.errs.push(Diagnostic::err("E_MATCH_NON_EXHAUSTIVE", format!("non-exhaustive match on enum '{}' ({}/{} variants covered)", en, seen_tags.len(), total), st.span));
+                        }
+                    }
+                }
+                if self.cur_bb != merge_bb && self.is_unterminated(self.cur_bb) {
+                    self.terminate(MirTerm::Goto(merge_bb));
+                }
+                self.cur_bb = merge_bb;
             }
             StmtKind::Lease { targets, body } => {
                 let mut tv = Vec::with_capacity(targets.len());
@@ -1210,6 +1536,21 @@ impl<'a> FnLower<'a> {
                         }
                     }
                 }
+                // Local SROA struct field assignment: `p.x = val` or `p.pos.x = val`
+                if let Some((fvr, is_mut)) = self.resolve_local_struct_field(target) {
+                    if !is_mut {
+                        self.errs.push(Diagnostic::err("E_IMMUT_ASSIGN", "cannot mutate field of immutable struct binding", span));
+                    }
+                    let dty = self.vreg_types[fvr as usize].clone();
+                    let vr = self.lower_expr(value, Some(&dty));
+                    let vty = self.vreg_types[vr as usize].clone();
+                    if !Self::types_compatible(&vty, &dty) {
+                        self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", format!("struct field assignment type mismatch: expected {:?}, got {:?}", dty, vty), span));
+                    }
+                    let final_r = self.apply_assign_op(fvr, vr, op, &dty);
+                    self.emit(MirInst::Copy { dst: fvr, src: final_r, ty: dty });
+                    return;
+                }
                 self.errs.push(Diagnostic::err("E_ASSIGN_TARGET", "unsupported field assignment target", span));
             }
             _ => {
@@ -1249,6 +1590,46 @@ impl<'a> FnLower<'a> {
                 dst
             }
             _ => rhs,
+        }
+    }
+
+    /// Recursively clone an SROA local struct binding so nested field mutations never alias source bindings.
+    fn clone_sroa_struct(&mut self, src: VReg, dst: VReg) {
+        if let Some(fmap) = self.struct_fields.get(&src).cloned() {
+            let mut new_map = HashMap::with_capacity(fmap.len());
+            for (fname, fvr) in fmap {
+                let fty = self.vreg_types[fvr as usize].clone();
+                let nf = self.alloc_vreg(fty.clone(), None);
+                if self.struct_fields.contains_key(&fvr) {
+                    self.clone_sroa_struct(fvr, nf);
+                } else {
+                    self.emit(MirInst::Copy { dst: nf, src: fvr, ty: fty });
+                }
+                new_map.insert(fname, nf);
+            }
+            self.struct_fields.insert(dst, new_map);
+        }
+    }
+
+    fn resolve_local_struct_field(&self, eid: ExprId) -> Option<(VReg, bool)> {
+        let mut chain = Vec::new();
+        let mut cur = eid;
+        loop {
+            match &self.ast.expr(cur).kind {
+                ExprKind::Field { base, field } => {
+                    chain.push(field.as_str());
+                    cur = *base;
+                }
+                ExprKind::Ident(root) => {
+                    let (mut vr, is_mut) = self.lookup_var(root)?;
+                    chain.reverse();
+                    for seg in chain {
+                        vr = *self.struct_fields.get(&vr)?.get(seg)?;
+                    }
+                    return Some((vr, is_mut));
+                }
+                _ => return None,
+            }
         }
     }
 
@@ -1318,6 +1699,21 @@ impl<'a> FnLower<'a> {
             ExprKind::Ident(name) => {
                 if let Some((r, _)) = self.lookup_var(name) {
                     r
+                } else if let Some((en, var)) = name.split_once("::") {
+                    if let Some(variants) = self.enum_tags.get(en) {
+                        if let Some(tag) = variants.iter().position(|v| v == var) {
+                            let dst = self.alloc_vreg(MirType::Enum(en.to_string()), None);
+                            self.emit(MirInst::ConstInt { dst, ty: PrimType::U32, val: tag as u64 });
+                            return dst;
+                        } else {
+                            self.errs.push(Diagnostic::err("E_ENUM_UNKNOWN_VARIANT", format!("unknown enum variant '{}'", name), sp));
+                        }
+                    } else {
+                        self.errs.push(Diagnostic::err("E_UNDEF_VAR", format!("undefined identifier '{}'", name), sp));
+                    }
+                    let z = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                    self.emit(MirInst::ConstInt { dst: z, ty: PrimType::U64, val: 0 });
+                    z
                 } else {
                     self.errs.push(Diagnostic::err("E_UNDEF_VAR", format!("undefined identifier '{}'", name), sp));
                     let z = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
@@ -1348,10 +1744,32 @@ impl<'a> FnLower<'a> {
                     }
                 }
                 let sr = self.lower_expr(*expr, hint);
-                let p = match self.vreg_types[sr as usize] {
-                    MirType::Prim(p) => p,
-                    _ => PrimType::I64,
+                // P0-04: Reject non-primitive unary operands (NEVER fabricate PrimType::I64!) and enforce operator legality!
+                let p = match &self.vreg_types[sr as usize] {
+                    MirType::Prim(p) if *p != PrimType::Void => *p,
+                    other => {
+                        self.errs.push(Diagnostic::err(
+                            "E_UNARY_NON_PRIMITIVE",
+                            format!("unary op {:?} requires primitive operand, got {:?}", op, other),
+                            sp,
+                        ));
+                        let z = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                        self.emit(MirInst::ConstInt { dst: z, ty: PrimType::U64, val: 0 });
+                        return z;
+                    }
                 };
+                let valid = match op {
+                    UnaryOp::Neg => p.is_signed() || p.is_float(),
+                    UnaryOp::Not => p == PrimType::Bool,
+                    UnaryOp::BitNot => p.is_int(),
+                };
+                if !valid {
+                    self.errs.push(Diagnostic::err(
+                        "E_UNARY_INVALID_TYPE",
+                        format!("unary op {:?} is not defined for primitive type {:?}", op, p),
+                        sp,
+                    ));
+                }
                 let dst = self.alloc_vreg(MirType::Prim(p), None);
                 self.emit(MirInst::Unary { dst, op: *op, src: sr, ty: p });
                 dst
@@ -1359,7 +1777,7 @@ impl<'a> FnLower<'a> {
             ExprKind::Binary { op, lhs, rhs } => {
                 let op = *op;
                 let is_cmp = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
-                let l_hint = if is_cmp { None } else { hint };
+                let l_hint = if is_cmp { None } else if matches!(op, BinOp::And | BinOp::Or) { Some(&MirType::Prim(PrimType::Bool)) } else { hint };
                 let lr = self.lower_expr(*lhs, l_hint);
                 let lty = self.vreg_types[lr as usize].clone();
                 let rr = self.lower_expr(*rhs, Some(&lty));
@@ -1399,14 +1817,65 @@ impl<'a> FnLower<'a> {
                         self.emit(MirInst::SimdBin { dst, op: sop, lhs: lr, rhs: rr, ty: st });
                         dst
                     }
+                    MirType::Enum(_) if matches!(op, BinOp::Eq | BinOp::Ne) => {
+                        let dst = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
+                        self.emit(MirInst::Binary { dst, op, lhs: lr, rhs: rr, ty: PrimType::U32, no_overflow_proven: true });
+                        dst
+                    }
                     MirType::Prim(p) => {
+                        // P0-04: Exhaustive primitive binary operator legality check!
+                        match op {
+                            BinOp::And | BinOp::Or => {
+                                if p != PrimType::Bool {
+                                    self.errs.push(Diagnostic::err(
+                                        "E_LOGIC_NON_BOOL",
+                                        format!("logical op {:?} requires bool operands, got {:?}", op, p),
+                                        sp,
+                                    ));
+                                }
+                            }
+                            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::AddWrap | BinOp::SubWrap | BinOp::MulWrap => {
+                                if !(p.is_int() || p.is_float()) {
+                                    self.errs.push(Diagnostic::err("E_BINOP_INVALID_TYPE", format!("arithmetic op {:?} is not defined for {:?}", op, p), sp));
+                                }
+                            }
+                            BinOp::Rem | BinOp::Shl | BinOp::Shr => {
+                                if !p.is_int() {
+                                    self.errs.push(Diagnostic::err("E_BINOP_INVALID_TYPE", format!("integer op {:?} is not defined for {:?}", op, p), sp));
+                                }
+                            }
+                            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                                if !(p.is_int() || p == PrimType::Bool) {
+                                    self.errs.push(Diagnostic::err("E_BINOP_INVALID_TYPE", format!("bitwise op {:?} is not defined for {:?}", op, p), sp));
+                                }
+                            }
+                            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                                if !(p.is_int() || p.is_float()) {
+                                    self.errs.push(Diagnostic::err("E_BINOP_INVALID_TYPE", format!("ordering op {:?} is not defined for {:?}", op, p), sp));
+                                }
+                            }
+                            BinOp::Eq | BinOp::Ne => {
+                                if p == PrimType::Void {
+                                    self.errs.push(Diagnostic::err("E_BINOP_INVALID_TYPE", "equality is not defined for void", sp));
+                                }
+                            }
+                        }
                         let dst_p = if is_cmp || matches!(op, BinOp::And | BinOp::Or) { PrimType::Bool } else { p };
                         let dst = self.alloc_vreg(MirType::Prim(dst_p), None);
                         let wrap = matches!(op, BinOp::AddWrap | BinOp::SubWrap | BinOp::MulWrap);
                         self.emit(MirInst::Binary { dst, op, lhs: lr, rhs: rr, ty: p, no_overflow_proven: wrap });
                         dst
                     }
-                    _ => lr,
+                    other => {
+                        self.errs.push(Diagnostic::err(
+                            "E_BINOP_INVALID_TYPE",
+                            format!("binary op {:?} is not defined for non-primitive type {:?}", op, other),
+                            sp,
+                        ));
+                        let dst = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
+                        self.emit(MirInst::ConstBool { dst, val: false });
+                        dst
+                    }
                 }
             }
             ExprKind::Cast { expr, ty } => {
@@ -1479,6 +1948,11 @@ impl<'a> FnLower<'a> {
                             return dst;
                         }
                     }
+                }
+                // Local SROA struct field read: `p.x` or `p.pos.x`
+                let br = self.lower_expr(*base, None);
+                if let Some(&fvr) = self.struct_fields.get(&br).and_then(|m| m.get(field.as_str())) {
+                    return fvr;
                 }
                 self.errs.push(Diagnostic::err("E_FIELD_ACCESS", format!("unknown field '.{}'", field), sp));
                 let z = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
@@ -1590,10 +2064,53 @@ impl<'a> FnLower<'a> {
             ExprKind::Call { callee, args, .. } => {
                 self.lower_call(callee, args, hint, sp)
             }
-            ExprKind::StructLit { .. } => {
-                let z = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
-                self.emit(MirInst::ConstInt { dst: z, ty: PrimType::U64, val: 0 });
-                z
+            ExprKind::StructLit { name, fields } => {
+                // P0-04: Validate and lower flat struct literals via zero-overhead SROA (NEVER silently emit ConstInt(0)!)
+                let Some(sd) = self.struct_defs.get(name.as_str()).copied() else {
+                    self.errs.push(Diagnostic::err("E_UNKNOWN_STRUCT", format!("unknown struct '{}' in struct literal", name), sp));
+                    let z = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                    self.emit(MirInst::ConstInt { dst: z, ty: PrimType::U64, val: 0 });
+                    return z;
+                };
+                let mut expected_fields: HashMap<&str, MirType> = HashMap::new();
+                for fd in &sd.fields {
+                    let fty = resolve_type(&fd.ty, self.structs, self.enums, Provenance::Owned(0), self.errs);
+                    expected_fields.insert(fd.name.as_str(), fty);
+                }
+                let mut lowered_map: HashMap<String, VReg> = HashMap::new();
+                for (fname, fexpr) in fields {
+                    if lowered_map.contains_key(fname.as_str()) {
+                        self.errs.push(Diagnostic::err("E_STRUCT_LIT_DUP_FIELD", format!("duplicate field '{}' in struct literal '{}'", fname, name), sp));
+                        continue;
+                    }
+                    let Some(exp_ty) = expected_fields.get(fname.as_str()) else {
+                        self.errs.push(Diagnostic::err("E_STRUCT_LIT_UNKNOWN_FIELD", format!("unknown field '{}' on struct '{}'", fname, name), sp));
+                        let _ = self.lower_expr(*fexpr, None);
+                        continue;
+                    };
+                    let fvr = self.lower_expr(*fexpr, Some(exp_ty));
+                    let act_ty = self.vreg_types[fvr as usize].clone();
+                    if !Self::types_compatible(&act_ty, exp_ty) {
+                        self.errs.push(Diagnostic::err(
+                            "E_STRUCT_LIT_FIELD_TYPE",
+                            format!("field '{}.{}' type mismatch: expected {:?}, got {:?}", name, fname, exp_ty, act_ty),
+                            sp,
+                        ));
+                    }
+                    lowered_map.insert(fname.clone(), fvr);
+                }
+                for fd in &sd.fields {
+                    if !lowered_map.contains_key(fd.name.as_str()) {
+                        self.errs.push(Diagnostic::err(
+                            "E_STRUCT_LIT_MISSING_FIELD",
+                            format!("missing field '{}' in struct literal '{}'", fd.name, name),
+                            sp,
+                        ));
+                    }
+                }
+                let dst = self.alloc_vreg(MirType::Struct(name.clone()), None);
+                self.struct_fields.insert(dst, lowered_map);
+                dst
             }
         }
     }

@@ -1,33 +1,48 @@
 #!/usr/bin/env bash
 set -euo pipefail
+
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-export PATH="$HOME/.cargo/bin:$HOME/.elan/bin:/opt/homebrew/bin:$PATH"
-if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
-  export RUSTUP_TOOLCHAIN="stable-aarch64-apple-darwin"
+export PATH="$HOME/.cargo/bin:$HOME/.elan/bin:$PATH"
+unset CARGO_TARGET_DIR || true
+if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable-aarch64-apple-darwin}"
 fi
 
-# 1. Zero sorry check across all formal Lean 4 specs
-if grep -rnE '^\s*sorry\b|\bby sorry\b|:= sorry\b' "$ROOT/formal/Specs/"; then
-  echo "FAIL VER-002: found sorry in formal/Specs"
-  exit 1
-fi
-
-# 2. Build all Lean 4.29 modules and verify strict standard-axiom allowlist on Cycle 2 theorems
-cd "$ROOT/formal"
-OUT="$(lake build 2>&1)"
-echo "$OUT"
-if echo "$OUT" | grep -qE 'sorryAx|Lean\.ofReduceBool|Lean\.trustCompiler'; then
-  echo "FAIL VER-002: disallowed axiom detected!"
-  exit 1
-fi
-for thm in x86_cmov_refines_select x86_cmov_chain_refines_ite x86_gpr_regalloc_preserves_eval x86_crc32c_xor_linearity_fold; do
-  if ! grep -q "$thm" "$ROOT/formal/Specs/X86Refinement.lean"; then
-    echo "FAIL VER-002: missing theorem $thm"
+echo "[VER-002] 1/4 Verifying legacy Python script verify/check_coverage.py is deleted..."
+if [ -e "$ROOT/verify/check_coverage.py" ]; then
+    echo "FAIL: legacy verify/check_coverage.py must be deleted!" >&2
     exit 1
-  fi
-done
+fi
 
-# 3. Run 20/20 Compiler Mutation-Kill Gate in raisin_verify
-cd "$ROOT/targets/formal_verify/raisin_verify"
-cargo test --quiet
-echo "PASS VER-002: Lean 4.29 Cycle 2 proofs (0 sorry, standard axioms) + 20/20 compiler mutation-kill gate verified."
+echo "[VER-002] 2/4 Building Ring-0 native binary raisin-verify..."
+(cd "$ROOT/targets/formal_verify/raisin_verify" && cargo build --release)
+RV="$ROOT/targets/formal_verify/raisin_verify/target/release/raisin-verify"
+
+if grep -q 'registry+' "$ROOT/targets/formal_verify/raisin_verify/Cargo.lock" 2>/dev/null; then
+    echo "FAIL: external crates found in raisin_verify/Cargo.lock" >&2
+    exit 1
+fi
+
+echo "[VER-002] 3/4 Checking fail-closed CLI flags (exit code 2)..."
+set +e
+"$RV" coverage --bogus >/dev/null 2>&1
+rc=$?
+set -e
+if [ "$rc" -ne 2 ]; then
+    echo "FAIL: expected exit code 2 for unknown flag, got $rc" >&2
+    exit 1
+fi
+
+echo "[VER-002] 4/4 Running native raisin-verify coverage --self-test (142-cell Lean 4.29 oracle + 4/4 corrupted-manifest negative self-tests)..."
+TMP_JSON="$(mktemp)"
+trap 'rm -f "$TMP_JSON"' EXIT
+"$RV" coverage --self-test --formal-dir="$ROOT/formal" --json-out="$TMP_JSON"
+grep -q '"status": "PASS"' "$TMP_JSON"
+grep -q '"axioms_clean": true' "$TMP_JSON"
+grep -q '"manifest_bijection_machines_verified": 8' "$TMP_JSON"
+grep -q 'delete_row:REJECTED_BY_LEAN_KERNEL' "$TMP_JSON"
+grep -q 'mutate_guard:REJECTED_BY_LEAN_KERNEL' "$TMP_JSON"
+grep -q 'string_bool:REJECTED_BY_STRICT_BOOL' "$TMP_JSON"
+grep -q 'spoof_master_theorem:REJECTED_BY_CANONICAL_LOCK' "$TMP_JSON"
+
+echo "[VER-002] PASS"

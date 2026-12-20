@@ -4,6 +4,14 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 
+[lib]
+name = "raisin_verify"
+path = "src/lib.rs"
+
+[[bin]]
+name = "raisin-verify"
+path = "src/main.rs"
+
 [dependencies]
 raisin_core = { path = "../../../platform/raisin_core" }
 raisin_prove_opt = { path = "../../../platform/raisin_prove_opt" }

@@ -1,5 +1,8 @@
 module b4_arena_lz;
 
+theorem b4_xor_roundtrip(m: u32, h: u32) : ((m ^ h) ^ h) == m := by bv_norm;
+theorem b4_4kib_u32_words : (1024 * 4) == 4096 := by refl;
+
 // Verified zero-alloc Arena scratch LZ-hash / RLE transform (directly attacks Rattle's 0.21x fresh-4KB alloc cliff!)
 @export("raisin_b4_arena_transform")
 fn arena_hash_transform(

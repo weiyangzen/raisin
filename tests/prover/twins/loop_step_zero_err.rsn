@@ -1,0 +1,9 @@
+@expect_err("E_LOOP_STEP_ZERO", 5, 5)
+module twin::loop_step_zero_err;
+fn f(n: u64) -> u64 effect(pure) {
+    let mut s: u64 = 0u64;
+    for i in 0..n step 0 {
+        s = s +% i;
+    }
+    return s;
+}

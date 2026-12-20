@@ -1,0 +1,5 @@
+@expect_err("E_BINOP_TYPE_MISMATCH", 4, 14)
+module twin::binop_width_err;
+fn f(a: u8, b: u64) -> u64 effect(pure) {
+    return a / b;
+}

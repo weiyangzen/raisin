@@ -1,0 +1,115 @@
+module stdlib::arena;
+
+// Verified zero-alloc @r Arena region lifecycle, lexical lease, helper return, and reuse cycles.
+
+struct Pair { a: u32, b: u32 }
+
+fn alloc_zero_u32(a: inout Arena, n: u64) -> MutSlice<u32>@a effect(pure) {
+    let buf = a.alloc_slice::<u32>(n);
+    for i in 0..n {
+        buf[i] = 0u32;
+    }
+    return buf;
+}
+
+fn alloc_iota_u64(a: inout Arena, n: u64) -> MutSlice<u64>@a effect(pure) {
+    let buf = a.alloc_slice::<u64>(n);
+    for i in 0..n {
+        buf[i] = i;
+    }
+    return buf;
+}
+
+fn scratch_hash_round(n: u64, src: Slice<u32>, a: inout Arena) -> u32
+    effect(pure)
+    requires(src.len >= n)
+{
+    let tmp = a.alloc_slice::<u32>(n);
+    let mut h: u32 = 2166136261u32;
+    for i in 0..n {
+        let v: u32 = src[i];
+        tmp[i] = (v *% 2654435761u32) ^ (v >> 16u32);
+        h = (h *% 16777619u32) ^ tmp[i];
+    }
+    a.reset();
+    return h;
+}
+
+fn leased_sum_cycle(a: inout Arena) -> u64 effect(pure) {
+    let s = alloc_iota_u64(a, 16u64);
+    let mut acc: u64 = 0u64;
+    lease(s) {
+        for i in 0..s.len {
+            acc = acc +% s[i];
+        }
+    }
+    a.reset();
+    let t = alloc_iota_u64(a, 8u64);
+    for i in 0..t.len {
+        acc = acc +% t[i];
+    }
+    a.reset();
+    return acc;
+}
+
+fn table_arena_cycle(a: inout Arena) -> u32 effect(pure) {
+    let tbl = a.alloc_table::<Pair>(8u64);
+    for i in 0..8u64 {
+        tbl[i].a = (i as u32) +% 1u32;
+        tbl[i].b = (i as u32) *% 2u32;
+    }
+    let mut sum: u32 = 0u32;
+    for i in 0..8u64 {
+        sum = sum +% tbl[i].a +% tbl[i].b;
+    }
+    a.reset();
+    return sum;
+}
+
+fn nested_lease_early_return(a: inout Arena, flag: bool) -> u32 effect(pure) {
+    let s = alloc_zero_u32(a, 4u64);
+    if s.len >= 1u64 {
+        s[0u64] = 77u32;
+        lease(a) {
+            lease(s) {
+                if flag {
+                    return s[0u64];
+                }
+            }
+        }
+    }
+    a.reset();
+    return 0u32;
+}
+
+@test
+fn test_arena_reuse_and_lease() -> u64 effect(pure) {
+    arena ws(65536u64) {
+        let r1 = leased_sum_cycle(ws);
+        let r2 = table_arena_cycle(ws);
+        let r3 = nested_lease_early_return(ws, true);
+        let r4 = nested_lease_early_return(ws, false);
+        if r1 == 148u64 && r2 == 92u32 && r3 == 77u32 && r4 == 0u32 {
+            return 0u64;
+        }
+    }
+    return 1u64;
+}
+
+@test
+fn test_arena_multi_round_reset() -> u64 effect(pure) {
+    arena ws(16384u64) {
+        let inp = ws.alloc_slice::<u32>(32u64);
+        for i in 0..32u64 {
+            inp[i] = (i as u32) *% 7u32 +% 3u32;
+        }
+        arena tmp(8192u64) {
+            let h1 = scratch_hash_round(32u64, inp, tmp);
+            let h2 = scratch_hash_round(32u64, inp, tmp);
+            if h1 == h2 && h1 != 0u32 {
+                return 0u64;
+            }
+        }
+    }
+    return 1u64;
+}

@@ -1,0 +1,17 @@
+module twin::p0_02_internal_arena_id_ok;
+fn id_arena(a: Arena) -> Arena effect(pure) { return a; }
+fn probe(a: inout Arena) -> u32 effect(pure) {
+    let b = id_arena(a);
+    let s = a.alloc_slice::<u32>(1u64);
+    s[0u64] = 7u32;
+    let v = s[0u64];
+    b.reset();
+    return v;
+}
+@test
+fn run() -> u64 effect(pure) {
+    arena ws(4096u64) {
+        if probe(ws) == 7u32 { return 0u64; }
+    }
+    return 1u64;
+}

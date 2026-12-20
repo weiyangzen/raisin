@@ -1,0 +1,10 @@
+module twin::cond_not_bool_ok;
+fn f(x: u64) -> u64 effect(pure) {
+    if x != 0u64 { return 1u64; }
+    return 0u64;
+}
+@test
+fn run() -> u64 effect(pure) {
+    if f(5u64) == 1u64 && f(0u64) == 0u64 { return 0u64; }
+    return 1u64;
+}

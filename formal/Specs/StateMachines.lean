@@ -1543,6 +1543,70 @@ theorem dbm_step_query_entailed_sound (st : DbmState) (a b : Nat) (limit : Int)
              fun ρ hsat => dbm_decide_entailed_sound st.edges a b limit hdec ρ hsat⟩
     | notEntailed | inconsistent | unknownOverflow => simp [hdec] at hok
 
+-- ============================================================================
+-- VER-001 Additions: P0-02 Returned-Arena Alias Invalidation, P0-03 inout Arena
+-- Exclusivity Without Reset, and P1-06 Canonical DBM Precedence Witnesses
+-- ============================================================================
+
+/-- **P0-02**: Returned or `extern "C"` Arena alias inherits the union of input `@r` region IDs.
+    Resetting any alias whose origin set contains `st.arenaId` advances `st.gen`, invalidating
+    EVERY handle allocated from `st` prior to reset. -/
+def arenaResetThroughAlias (st : ArenaState) (aliasOrigins : List Nat) : ArenaState × ArenaOutcome :=
+  if aliasOrigins.contains st.arenaId then arenaStepFn st .reset else (st, .okReset)
+
+theorem arena_returned_alias_reset_invalidates_origin
+    (st st' : ArenaState) (aliasOrigins : List Nat) (h : ArenaHandle)
+    (horig : aliasOrigins.contains st.arenaId = true)
+    (_hmem : h ∈ st.handles)
+    (_hgen : h.gen = st.gen)
+    (hstep : arenaResetThroughAlias st aliasOrigins = (st', .okReset)) :
+    (arenaStepFn st' (.access h)).2 = .errInvalidOrStaleHandle := by
+  unfold arenaResetThroughAlias at hstep
+  simp only [horig, ↓reduceIte, arenaStepFn] at hstep
+  split at hstep
+  · cases hstep
+  · split at hstep
+    · injection hstep with hs _
+      subst hs
+      simp [arenaStepFn]
+    · cases hstep
+
+/-- **P0-03**: Formal `inout` exclusivity applies to `Arena` parameters even when the callee
+    performs ZERO `reset()` operations: aliasing `f(a, a)` is rejected whenever either slot is `inout`. -/
+def checkArenaInoutExcl (aId bId : Nat) (aInout bInout : Bool) : Bool :=
+  (!(aInout || bInout)) || (aId != bId)
+
+theorem arena_dup_inout_rejected_without_reset (aId : Nat) (aInout bInout : Bool)
+    (hmut : aInout = true ∨ bInout = true) :
+    checkArenaInoutExcl aId aId aInout bInout = false := by
+  unfold checkArenaInoutExcl
+  rcases hmut with rfl | rfl <;> simp
+
+theorem arena_distinct_inout_accepted (aId bId : Nat) (hne : aId ≠ bId)
+    (aInout bInout : Bool) :
+    checkArenaInoutExcl aId bId aInout bInout = true := by
+  unfold checkArenaInoutExcl
+  have hb : (aId != bId) = true := bne_iff_ne.mpr hne
+  simp [hb]
+
+set_option maxRecDepth 8192 in
+/-- **P1-06 Canonical DBM Negative-Cycle vs Overflow Precedence**:
+    Matches `prover.rs::decide_dbm_edges` AND `raisin_tt::kernel.rs` bit-for-bit on the
+    exact grill counterexample `[(0, 0, -1), (1, 0, 2 - 2^100)]` (order 1 → `.unknownOverflow`,
+    permuted order 2 → `.inconsistent`), non-overflowing self-loops, and permuted transitive chains! -/
+theorem dbm_p1_06_canonical_precedence_witness :
+    dbmDecideQuery [⟨0, 0, -1⟩, ⟨1, 0, 2 - MAX_DBM_BOUND⟩] 0 1 0 = .unknownOverflow ∧
+    dbmDecideQuery [⟨1, 0, 2 - MAX_DBM_BOUND⟩, ⟨0, 0, -1⟩] 0 1 0 = .inconsistent ∧
+    dbmDecideQuery [⟨0, 0, -1⟩, ⟨1, 0, 0⟩] 0 1 0 = .inconsistent ∧
+    dbmDecideQuery [⟨1, 0, 0⟩, ⟨0, 0, -1⟩] 0 1 0 = .inconsistent ∧
+    dbmDecideQuery [⟨0, 1, 3⟩, ⟨1, 2, 4⟩] 0 2 7 = .entailed ∧
+    dbmDecideQuery [⟨1, 2, 4⟩, ⟨0, 1, 3⟩] 0 2 7 = .entailed := by
+  decide
+
+#print axioms arena_returned_alias_reset_invalidates_origin
+#print axioms arena_dup_inout_rejected_without_reset
+#print axioms dbm_p1_06_canonical_precedence_witness
+
 #print axioms cfg_interval_mul_4corner_sound
 #print axioms cfg_redef_kills_nonzero
 #print axioms cfg_redef_out_of_width_rejected

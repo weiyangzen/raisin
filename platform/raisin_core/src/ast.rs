@@ -27,6 +27,46 @@ pub enum Attr {
     Inline(Span),
     Unroll(u32, Span),
     SimdWidth(u32, Span),
+    Test(Span),
+    ExpectTrap(Span),
+    ExpectErr { code: String, line: Option<u32>, col: Option<u32>, span: Span },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TheoremTactic {
+    Refl,
+    BvNorm,
+    DbmDecide,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TheoremGoal {
+    Eq { lhs: ExprId, rhs: ExprId },
+    Dbm { hyps: Vec<(u32, u32, i128)>, goal_a: u32, goal_b: u32, goal_c: i128 },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TheoremDef {
+    pub attrs: Vec<Attr>,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub goal: TheoremGoal,
+    pub tactic: TheoremTactic,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MatchPat {
+    Variant { enum_name: Option<String>, variant: String },
+    Int(i64),
+    Wildcard,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub pat: MatchPat,
+    pub body: Vec<StmtId>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +201,7 @@ pub enum StmtKind {
         body: Vec<StmtId>,
     },
     While { cond: ExprId, invariants: Vec<ExprId>, body: Vec<StmtId> },
+    Match { scrutinee: ExprId, arms: Vec<MatchArm> },
     Lease { targets: Vec<String>, body: Vec<StmtId> },
     ArenaScope { name: String, cap_bytes: ExprId, body: Vec<StmtId> },
     Return { value: Option<ExprId> },
@@ -170,10 +211,12 @@ pub enum StmtKind {
 #[derive(Debug, Clone, Default)]
 pub struct AstArena {
     pub module_name: String,
+    pub module_attrs: Vec<Attr>,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
     pub externs: Vec<ExternFnDef>,
     pub funcs: Vec<FnDef>,
+    pub theorems: Vec<TheoremDef>,
     pub exprs: Vec<ExprNode>,
     pub stmts: Vec<StmtNode>,
 }

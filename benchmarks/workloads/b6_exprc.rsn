@@ -1,5 +1,8 @@
 module b6_exprc;
 
+theorem b6_xor_cancel_u64(a: u64, v: u64) : ((a ^ v) ^ v) == a := by bv_norm;
+theorem b6_op_mask_mod4 : (3 + 1) == 4 := by refl;
+
 // Verified bytecode/expression-stream evaluator (mirrors Rattle's exprc demo, zero bounds checks)
 @export("raisin_b6_expr_eval")
 fn eval_stream(n: u64, ops: Slice<u32>, vals: Slice<u64>) -> u64

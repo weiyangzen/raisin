@@ -1,0 +1,122 @@
+module tests::backend::edge_boundaries;
+
+// Exhaustive numerical boundary & cast matrix across u8, i32, u32, i64, u64, f32, f64, bool.
+
+fn shift_mask_matrix_u32(x: u32) -> u32 effect(pure) {
+    let s0: u32 = x << 0u32;
+    let s1: u32 = x << 1u32;
+    let s31: u32 = x << 31u32;
+    let s32: u32 = x << 32u32;   // 32 & 31 == 0 -> x
+    let s33: u32 = x << 33u32;   // 33 & 31 == 1 -> x << 1
+    let r31: u32 = x >> 31u32;
+    let r32: u32 = x >> 32u32;   // 32 & 31 == 0 -> x
+    return (s0 ^ s32) +% (s1 ^ s33) +% s31 +% r31 +% (x ^ r32);
+}
+
+fn shift_mask_matrix_u64(x: u64) -> u64 effect(pure) {
+    let s0: u64 = x << 0u64;
+    let s1: u64 = x << 1u64;
+    let s63: u64 = x << 63u64;
+    let s64: u64 = x << 64u64;   // 64 & 63 == 0 -> x
+    let s65: u64 = x << 65u64;   // 65 & 63 == 1 -> x << 1
+    let r63: u64 = x >> 63u64;
+    let r64: u64 = x >> 64u64;   // 64 & 63 == 0 -> x
+    return (s0 ^ s64) +% (s1 ^ s65) +% s63 +% r63 +% (x ^ r64);
+}
+
+fn signed_extremes_i32() -> i32 effect(pure) {
+    let min32: i32 = -2147483648i32;
+    let max32: i32 = 2147483647i32;
+    let wrap_add: i32 = max32 +% 1i32;       // i32::MIN
+    let wrap_sub: i32 = min32 -% 1i32;       // i32::MAX
+    let asr_min: i32 = min32 >> 31i32;       // -1
+    let asr_max: i32 = max32 >> 31i32;       // 0
+    if wrap_add == min32 && wrap_sub == max32 && asr_min == -1i32 && asr_max == 0i32 {
+        return 0i32;
+    }
+    return 1i32;
+}
+
+fn signed_extremes_i64() -> i64 effect(pure) {
+    let min64: i64 = -9223372036854775808i64;
+    let max64: i64 = 9223372036854775807i64;
+    let wrap_add: i64 = max64 +% 1i64;       // i64::MIN
+    let wrap_sub: i64 = min64 -% 1i64;       // i64::MAX
+    let asr_min: i64 = min64 >> 63i64;       // -1
+    let asr_max: i64 = max64 >> 63i64;       // 0
+    if wrap_add == min64 && wrap_sub == max64 && asr_min == -1i64 && asr_max == 0i64 {
+        return 0i64;
+    }
+    return 1i64;
+}
+
+fn cast_roundtrip_matrix(v: i32) -> u64 effect(pure) {
+    let to_i64: i64 = v as i64;
+    let to_u64: u64 = v as u64; // sign-extended i32 -> u64
+    let to_u32: u32 = v as u32;
+    let to_u8: u8 = v as u8;
+    let to_f32: f32 = v as f32;
+    let to_f64: f64 = v as f64;
+    let back_from_f32: i32 = to_f32 as i32;
+    let back_from_f64: i64 = to_f64 as i64;
+    if to_i64 == (to_u64 as i64) && back_from_f32 == v && back_from_f64 == to_i64
+        && (to_u32 & 0xFFu32) == (to_u8 as u32)
+    {
+        return 0u64;
+    }
+    return 1u64;
+}
+
+fn float_special_zero_and_inf() -> u64 effect(pure) {
+    let pz: f64 = 0.0;
+    let nz: f64 = -0.0;
+    let eq_zero: bool = (pz == nz) && !(pz < nz) && !(pz > nz) && (pz <= nz) && (pz >= nz);
+    let subn: f32 = 1.0e-40f32;
+    let subn_ok: bool = (subn > 0.0f32) && (subn < 1.0e-30f32);
+    let pos_inf: f64 = 1.0 / pz;
+    let neg_inf: f64 = -1.0 / pz;
+    let nan_val: f64 = pz / pz;
+    let inf_ok: bool = (pos_inf > 1.0e300) && (neg_inf < -1.0e300) && (pos_inf != neg_inf);
+    let nan_ok: bool = (nan_val != nan_val) && !(nan_val == nan_val) && !(nan_val < 0.0) && !(nan_val > 0.0) && !(nan_val <= 0.0) && !(nan_val >= 0.0);
+    if eq_zero && subn_ok && inf_ok && nan_ok {
+        return 0u64;
+    }
+    return 1u64;
+}
+
+fn simd_nan_fast_vs_ieee_min_max() -> u64 effect(pure) {
+    let pz: f32 = 0.0f32;
+    let nan32: f32 = pz / pz;
+    let vnan: v16f32 = simd::broadcast(nan32);
+    let vone: v16f32 = simd::broadcast(1.0f32);
+    // x86 vminps / vmaxps: when 1st operand is NaN, returns 2nd operand (1.0) -> hsum == 16.0!
+    let fmin: f32 = simd::hsum(simd::fast_min(vnan, vone));
+    let fmax: f32 = simd::hsum(simd::fast_max(vnan, vone));
+    // When 2nd operand is NaN, returns 2nd operand (NaN)!
+    let fmin_r: f32 = simd::hsum(simd::fast_min(vone, vnan));
+    if fmin == 16.0f32 && fmax == 16.0f32 && (fmin_r != fmin_r) {
+        return 0u64;
+    }
+    return 1u64;
+}
+
+@test
+fn test_all_numerical_boundaries() -> u64 effect(pure) {
+    let sm32 = shift_mask_matrix_u32(0x80000001u32); // s31=0x80000000, r31=1 -> 0x80000001
+    let sm64 = shift_mask_matrix_u64(0x8000000000000001u64);
+    let se32 = signed_extremes_i32();
+    let se64 = signed_extremes_i64();
+    let c1 = cast_roundtrip_matrix(-12345i32);
+    let c2 = cast_roundtrip_matrix(0i32);
+    let c3 = cast_roundtrip_matrix(65535i32);
+    let fl = float_special_zero_and_inf();
+    let sn = simd_nan_fast_vs_ieee_min_max();
+    if sm32 == 0x80000001u32 && sm64 == 0x8000000000000001u64
+        && se32 == 0i32 && se64 == 0i64
+        && c1 == 0u64 && c2 == 0u64 && c3 == 0u64
+        && fl == 0u64 && sn == 0u64
+    {
+        return 0u64;
+    }
+    return 1u64;
+}

@@ -1,0 +1,7 @@
+@expect_err("E_STRUCT_LIT_FIELD_TYPE", 5, 13)
+module twin::p0_04_struct_type_err;
+struct S { x: i32, y: f32 }
+fn f() -> i32 effect(pure) {
+    let s = S { x: 4i32, y: 9u64 };
+    return s.x;
+}

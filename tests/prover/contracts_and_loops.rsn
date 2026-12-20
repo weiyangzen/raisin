@@ -1,0 +1,119 @@
+module tests::prover::contracts_and_loops;
+
+// Prover precision tests: multi-hop DBM contracts, branch narrowing, nested loops,
+// ensures postconditions, multi-arena independence, and balanced lexical lease scopes.
+
+struct Metric { lo: u32, hi: u32, count: u64 }
+
+fn multihop_dbm_slice(k: u64, n: u64, s: Slice<u32>) -> u32
+    effect(pure)
+    requires(k <= n)
+    requires(n <= s.len)
+{
+    let mut sum: u32 = 0u32;
+    for i in 0..k {
+        sum = sum +% s[i];
+    }
+    return sum;
+}
+
+fn branch_guard_index(idx: u64, s: Slice<u32>) -> u32 effect(pure) {
+    if idx < s.len {
+        return s[idx];
+    }
+    return 0u32;
+}
+
+fn nested_2d_table_sum(outer: u64, inner: u64, tbl: Table<Metric>) -> u64
+    effect(pure)
+    requires(tbl.len >= outer)
+{
+    let mut acc: u64 = 0u64;
+    for i in 0..outer {
+        let mut local: u64 = tbl[i].count;
+        for j in 0..inner {
+            local = local +% (tbl[i].lo as u64) +% j;
+        }
+        acc = acc +% local;
+    }
+    return acc;
+}
+
+fn ensures_clamped_return(x: u64) -> u64
+    effect(pure)
+    ensures(result <= 100)
+{
+    if x > 100u64 {
+        return 100u64;
+    }
+    return x;
+}
+
+fn two_independent_arenas(a: inout Arena, b: inout Arena) -> u32 effect(pure) {
+    let sa = a.alloc_slice::<u32>(4u64);
+    let sb = b.alloc_slice::<u32>(4u64);
+    sa[0u64] = 10u32;
+    sb[0u64] = 20u32;
+    // Resetting `a` MUST NOT invalidate `sb` (which belongs to distinct arena `b`)!
+    let va: u32 = sa[0u64];
+    a.reset();
+    let vb: u32 = sb[0u64];
+    b.reset();
+    return va +% vb;
+}
+
+fn compound_assign_table_and_slice(n: u64, s: inout MutSlice<u32>, tbl: inout Table<Metric>) -> void
+    effect(pure)
+    requires(s.len >= n)
+    requires(tbl.len >= n)
+{
+    for i in 0..n {
+        s[i] += 5u32;
+        s[i] ^= 3u32;
+        tbl[i].lo += 2u32;
+        tbl[i].hi |= 1u32;
+        tbl[i].count += (s[i] as u64);
+    }
+}
+
+fn while_countdown_sum(n: u64) -> u64 effect(pure) {
+    let mut k: u64 = n;
+    let mut acc: u64 = 0u64;
+    while k > 0u64 {
+        acc = acc +% k;
+        k = k -% 1u64;
+    }
+    return acc;
+}
+
+@test
+fn test_prover_contracts_loops_and_arenas() -> u64 effect(pure) {
+    arena a1(8192u64) {
+        arena a2(8192u64) {
+            let r_ind = two_independent_arenas(a1, a2);
+            let s = a1.alloc_slice::<u32>(6u64);
+            let t = a1.alloc_table::<Metric>(6u64);
+            for i in 0..6u64 {
+                s[i] = (i as u32) +% 1u32;
+                t[i].lo = 1u32;
+                t[i].hi = 2u32;
+                t[i].count = 10u64;
+            }
+            let mh = multihop_dbm_slice(4u64, 6u64, s);
+            let bg_ok = branch_guard_index(5u64, s);
+            let bg_oob = branch_guard_index(99u64, s);
+            let n2d = nested_2d_table_sum(3u64, 2u64, t);
+            let cl1 = ensures_clamped_return(500u64);
+            let cl2 = ensures_clamped_return(42u64);
+            let wd = while_countdown_sum(10u64);
+            compound_assign_table_and_slice(6u64, s, t);
+            if r_ind == 30u32 && mh == 10u32 && bg_ok == 6u32 && bg_oob == 0u32
+                && n2d == 39u64 && cl1 == 100u64 && cl2 == 42u64 && wd == 55u64
+                && t[0u64].lo == 3u32 && t[0u64].hi == 3u32
+            {
+                return 0u64;
+            }
+        }
+    }
+    return 1u64;
+}

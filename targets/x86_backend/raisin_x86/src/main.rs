@@ -2,62 +2,121 @@
 //! `raisin` CLI — Ring-0 Verified Systems Compiler + `RaisinTT` Better-Lean Proof Kernel.
 
 pub mod asm_x86;
+pub mod bench_runner;
 pub mod crc_fold;
+mod disasm_oracle;
 pub mod elf64;
+pub mod grand_table;
 pub mod lower_x86;
+pub mod test_runner;
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use asm_x86::CpuTarget;
 use elf64::{emit_elf64_exec, emit_elf64_obj};
 use lower_x86::compile_module_x86;
-use raisin_core::{lex, lower_module, parse};
+use raisin_core::{eval_fn, lex, lower_module, parse, EvalHeap};
 use raisin_prove_opt::{optimize_module, prove_module, sha256_hex, IncrementalCache, OptLevel};
-use raisin_tt::{check_batch_parallel, export_to_lean4, generate_benchmark_suite};
+use raisin_tt::{
+    check_batch_parallel, export_to_lean4, generate_benchmark_suite, obligations_from_mir,
+    ProofObligation,
+};
 
-fn main() {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        eprintln!("Usage:\n  raisin check <file.rsn> [--json]\n  raisin build <file.rsn> -o <out> [--opt O0|O2|O3] [--cpu avx512|avx2|scalar] [--emit elf|obj] [--cache-dir DIR] [--xray]\n  raisin prove [--bench N] [--threads T] [--export-lean PATH]");
-        std::process::exit(2);
+#[derive(Debug, Clone)]
+pub struct CheckOpts {
+    pub path: String,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BuildOpts {
+    pub input: String,
+    pub output: Option<String>,
+    pub opt: OptLevel,
+    pub cpu: CpuTarget,
+    pub emit_obj: bool,
+    pub cache_dir: Option<PathBuf>,
+    pub xray: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProveOpts {
+    pub path: Option<String>,
+    pub bench_n: Option<usize>,
+    pub threads: usize,
+    pub export_path: Option<String>,
+}
+
+fn split_flag<'a>(arg: &'a str) -> (&'a str, Option<&'a str>) {
+    match arg.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (arg, None),
     }
+}
 
-    match args[1].as_str() {
-        "check" => cmd_check(&args[2..]),
-        "build" => cmd_build(&args[2..]),
-        "prove" => cmd_prove(&args[2..]),
-        other => {
-            eprintln!("Unknown subcommand: {}", other);
-            std::process::exit(2);
+fn take_val<'a>(args: &'a [String], i: &mut usize, inline: Option<&'a str>, flag: &str) -> Result<&'a str, String> {
+    if let Some(v) = inline {
+        if v.is_empty() {
+            return Err(format!("flag {} requires a non-empty value", flag));
+        }
+        return Ok(v);
+    }
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("missing value for flag {}", flag))
+}
+
+fn parse_opt_val(v: &str) -> Result<OptLevel, String> {
+    match v {
+        "O0" | "0" => Ok(OptLevel::O0),
+        "O2" | "2" => Ok(OptLevel::O2),
+        "O3" | "3" => Ok(OptLevel::O3),
+        _ => Err(format!("invalid --opt value `{}` (expected O0|O2|O3)", v)),
+    }
+}
+
+fn parse_cpu_val(v: &str) -> Result<CpuTarget, String> {
+    match v {
+        "scalar" => Ok(CpuTarget::Scalar),
+        "avx2" => Ok(CpuTarget::Avx2),
+        "avx512" => Ok(CpuTarget::Avx512),
+        _ => Err(format!("invalid --cpu value `{}` (expected scalar|avx2|avx512)", v)),
+    }
+}
+
+fn parse_emit_val(v: &str) -> Result<bool, String> {
+    match v {
+        "obj" => Ok(true),
+        "elf" | "bin" => Ok(false),
+        _ => Err(format!("invalid --emit value `{}` (expected elf|bin|obj)", v)),
+    }
+}
+
+pub fn parse_check_args(args: &[String]) -> Result<CheckOpts, String> {
+    let mut path: Option<String> = None;
+    let mut json = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => json = true,
+            s if s.starts_with('-') => return Err(format!("unknown flag for `check`: {}", s)),
+            s => {
+                if path.is_some() {
+                    return Err(format!("unexpected extra positional argument: {}", s));
+                }
+                path = Some(s.to_string());
+            }
         }
     }
+    let path = path.ok_or_else(|| "missing input .rsn file or directory".to_string())?;
+    Ok(CheckOpts { path, json })
 }
 
-fn cmd_check(args: &[String]) {
-    let Some(file) = args.first() else { eprintln!("missing input file"); std::process::exit(2); };
-    let json = args.iter().any(|a| a == "--json");
-    let src = fs::read_to_string(file).unwrap_or_else(|e| { eprintln!("read {}: {}", file, e); std::process::exit(1); });
-    let t0 = Instant::now();
-    let toks = match lex(&src) { Ok(t) => t, Err(es) => exit_diags(&es, json) };
-    let ast = match parse(&src, &toks) { Ok(a) => a, Err(es) => exit_diags(&es, json) };
-    let mut mir = match lower_module(&ast) { Ok(m) => m, Err(es) => exit_diags(&es, json) };
-    let sum = match prove_module(&mut mir) { Ok(s) => s, Err(es) => exit_diags(&es, json) };
-    let total_us = t0.elapsed().as_micros();
-    if json {
-        println!(
-            "{{\"status\":\"ok\",\"total_us\":{},\"prove_us\":{},\"total_mem_ops\":{},\"static_proven_ops\":{},\"aligned64_ops\":{}}}",
-            total_us, sum.elapsed_us, sum.total_mem_ops, sum.static_proven_ops, sum.aligned64_ops
-        );
-    } else {
-        println!("OK {} ({} us, {}/{} mem ops statically proven, {} 64B-aligned)",
-            file, total_us, sum.static_proven_ops, sum.total_mem_ops, sum.aligned64_ops);
-    }
-}
-
-fn cmd_build(args: &[String]) {
+pub fn parse_build_args(args: &[String]) -> Result<BuildOpts, String> {
     let mut input: Option<String> = None;
     let mut output: Option<String> = None;
     let mut opt = OptLevel::O3;
@@ -68,49 +127,204 @@ fn cmd_build(args: &[String]) {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "-o" => { i += 1; output = args.get(i).cloned(); }
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "-o" | "--output" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                output = Some(v.to_string());
+            }
             "--opt" => {
-                i += 1;
-                opt = match args.get(i).map(String::as_str) {
-                    Some("O0") | Some("0") => OptLevel::O0,
-                    Some("O2") | Some("2") => OptLevel::O2,
-                    _ => OptLevel::O3,
-                };
+                let v = take_val(args, &mut i, inline, flag)?;
+                opt = parse_opt_val(v)?;
             }
             "--cpu" => {
-                i += 1;
-                cpu = match args.get(i).map(String::as_str) {
-                    Some("scalar") => CpuTarget::Scalar,
-                    Some("avx2") => CpuTarget::Avx2,
-                    _ => CpuTarget::Avx512,
-                };
+                let v = take_val(args, &mut i, inline, flag)?;
+                cpu = parse_cpu_val(v)?;
             }
             "--emit" => {
-                i += 1;
-                emit_obj = matches!(args.get(i).map(String::as_str), Some("obj"));
+                let v = take_val(args, &mut i, inline, flag)?;
+                emit_obj = parse_emit_val(v)?;
             }
-            "--cache-dir" => { i += 1; cache_dir = args.get(i).map(PathBuf::from); }
-            "--xray" => { xray = true; }
-            s if !s.starts_with('-') => { input = Some(s.to_string()); }
-            _ => {}
+            "--cache-dir" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                cache_dir = Some(PathBuf::from(v));
+            }
+            "--xray" => {
+                if inline.is_some() {
+                    return Err("--xray does not take a value".into());
+                }
+                xray = true;
+            }
+            s if s.starts_with('-') => return Err(format!("unknown flag for `build`: {}", args[i])),
+            s => {
+                if input.is_some() {
+                    return Err(format!("unexpected extra positional argument: {}", s));
+                }
+                input = Some(s.to_string());
+            }
         }
         i += 1;
     }
+    let input = input.ok_or_else(|| "missing input .rsn file".to_string())?;
+    Ok(BuildOpts { input, output, opt, cpu, emit_obj, cache_dir, xray })
+}
 
-    let file = input.unwrap_or_else(|| { eprintln!("missing input .rsn file"); std::process::exit(2); });
-    let out_path = output.unwrap_or_else(|| if emit_obj { "out.o".into() } else { "a.out".into() });
-    let src = fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read {}: {}", file, e); std::process::exit(1); });
+pub fn parse_prove_args(args: &[String]) -> Result<ProveOpts, String> {
+    let mut path: Option<String> = None;
+    let mut bench_n: Option<usize> = None;
+    let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut export_path: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--bench" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                let n: usize = v.parse().map_err(|_| format!("invalid --bench integer `{}`", v))?;
+                if n == 0 {
+                    return Err("--bench must be >= 1".into());
+                }
+                bench_n = Some(n);
+            }
+            "--threads" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                let t: usize = v.parse().map_err(|_| format!("invalid --threads integer `{}`", v))?;
+                if t == 0 {
+                    return Err("--threads must be >= 1".into());
+                }
+                threads = t;
+            }
+            "--export-lean" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                export_path = Some(v.to_string());
+            }
+            s if s.starts_with('-') => return Err(format!("unknown flag for `prove`: {}", args[i])),
+            s => {
+                if path.is_some() {
+                    return Err(format!("unexpected extra positional argument: {}", s));
+                }
+                path = Some(s.to_string());
+            }
+        }
+        i += 1;
+    }
+    Ok(ProveOpts { path, bench_n, threads, export_path })
+}
+
+fn collect_rsn_files(p: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if p.is_file() {
+        out.push(p.to_path_buf());
+        return Ok(());
+    }
+    if !p.is_dir() {
+        return Err(format!("path does not exist: {}", p.display()));
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(p)
+        .map_err(|e| format!("read_dir {}: {}", p.display(), e))?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .collect();
+    entries.sort();
+    for e in entries {
+        if e.is_dir() {
+            collect_rsn_files(&e, out)?;
+        } else if e.extension().and_then(|s| s.to_str()) == Some("rsn") {
+            out.push(e);
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        eprintln!(
+            "Usage:\n  raisin check <file.rsn|dir> [--json]\n  raisin build <file.rsn> [-o <out>] [--opt O0|O2|O3] [--cpu avx512|avx2|scalar] [--emit elf|bin|obj] [--cache-dir DIR] [--xray]\n  raisin prove [<file.rsn|dir>] [--bench N] [--threads T] [--export-lean PATH]\n  raisin test [<file.rsn|dir>...] [--diff] [--cpu auto|scalar|avx2|avx512|all] [--seed N] [--rand-count N] [--json] [--json-out PATH]\n  raisin bench [--repo-root DIR] [--cpu auto|avx512|avx2|scalar] [--suite all|b1|exec|b7] [--tag TAG] [--out-json PATH] [--xray-md PATH]\n  raisin table [--input Label=PATH]... [--peer Tag=PATH]... [--rattle-antt PATH] [--formal-json PATH] [--lint-file PATH] [--verify] [--out PATH]\n  raisin xray <file.rsn> [--opt O0|O2|O3] [--cpu avx512|avx2|scalar]\n  raisin run <file.rsn> [--opt O0|O2|O3] [--cpu avx512|avx2|scalar] [--ref]"
+        );
+        std::process::exit(2);
+    }
+
+    match args[1].as_str() {
+        "check" => cmd_check(&args[2..]),
+        "build" => cmd_build(&args[2..]),
+        "prove" => cmd_prove(&args[2..]),
+        "test" => test_runner::cmd_test(&args[2..]),
+        "bench" => bench_runner::cmd_bench(&args[2..]),
+        "table" => grand_table::cmd_table(&args[2..]),
+        "xray" => cmd_xray(&args[2..]),
+        "run" => cmd_run(&args[2..]),
+        other => {
+            eprintln!("Unknown subcommand: {}", other);
+            std::process::exit(2);
+        }
+    }
+}
+
+fn cmd_check(args: &[String]) {
+    let opts = parse_check_args(args).unwrap_or_else(|e| {
+        eprintln!("argument error: {}", e);
+        std::process::exit(2);
+    });
+    let mut files = Vec::new();
+    collect_rsn_files(Path::new(&opts.path), &mut files).unwrap_or_else(|e| {
+        eprintln!("{}", e);
+        std::process::exit(1);
+    });
+    let t0 = Instant::now();
+    let mut total_prove_us = 0u128;
+    let mut total_mem = 0usize;
+    let mut total_static = 0usize;
+    let mut total_aligned = 0usize;
+    for f in &files {
+        let src = fs::read_to_string(f).unwrap_or_else(|e| {
+            eprintln!("read {}: {}", f.display(), e);
+            std::process::exit(1);
+        });
+        let toks = match lex(&src) { Ok(t) => t, Err(es) => exit_diags(&es, opts.json) };
+        let ast = match parse(&src, &toks) { Ok(a) => a, Err(es) => exit_diags(&es, opts.json) };
+        let mut mir = match lower_module(&ast) { Ok(m) => m, Err(es) => exit_diags(&es, opts.json) };
+        let sum = match prove_module(&mut mir) { Ok(s) => s, Err(es) => exit_diags(&es, opts.json) };
+        total_prove_us += sum.elapsed_us as u128;
+        total_mem += sum.total_mem_ops;
+        total_static += sum.static_proven_ops;
+        total_aligned += sum.aligned64_ops;
+    }
+    let total_us = t0.elapsed().as_micros();
+    if opts.json {
+        println!(
+            "{{\"status\":\"ok\",\"files\":{},\"total_us\":{},\"prove_us\":{},\"total_mem_ops\":{},\"static_proven_ops\":{},\"aligned64_ops\":{}}}",
+            files.len(), total_us, total_prove_us, total_mem, total_static, total_aligned
+        );
+    } else {
+        println!(
+            "OK {} ({} file(s), {} us, {}/{} mem ops statically proven, {} 64B-aligned)",
+            opts.path, files.len(), total_us, total_static, total_mem, total_aligned
+        );
+    }
+}
+
+fn cmd_build(args: &[String]) {
+    let opts = parse_build_args(args).unwrap_or_else(|e| {
+        eprintln!("argument error: {}", e);
+        std::process::exit(2);
+    });
+    let out_path = opts.output.unwrap_or_else(|| if opts.emit_obj { "out.o".into() } else { "a.out".into() });
+    let src = fs::read_to_string(&opts.input).unwrap_or_else(|e| {
+        eprintln!("read {}: {}", opts.input, e);
+        std::process::exit(1);
+    });
 
     let t_total = Instant::now();
-    // R3-5: Salt incremental cache key with compiler semantic version to prevent stale cross-version artifacts!
-    let cache_key = sha256_hex(format!("raisin-v3.3-r3|{:?}|{:?}|{}|{}", opt, cpu, emit_obj, src).as_bytes());
-    if let Some(ref cdir) = cache_dir {
+    // v3.3-r4: Authenticated incremental cache salted with semantic compiler version, target, opt, emit mode.
+    let cache_key = sha256_hex(
+        format!("raisin-v3.3-r4|{:?}|{:?}|{}|{}", opts.opt, opts.cpu, opts.emit_obj, src).as_bytes(),
+    );
+    if let Some(ref cdir) = opts.cache_dir {
         let cache = IncrementalCache::open(cdir);
         if let Some(cached_bytes) = cache.get(&cache_key) {
-            write_output(&out_path, &cached_bytes, !emit_obj);
+            write_output(&out_path, &cached_bytes, !opts.emit_obj);
             let total_us = t_total.elapsed().as_micros();
-            if xray {
+            if opts.xray {
                 println!("{{\"cache_hit\":true,\"total_us\":{},\"out_bytes\":{}}}", total_us, cached_bytes.len());
             }
             return;
@@ -134,21 +348,27 @@ fn cmd_build(args: &[String]) {
     let prove_us = t3.elapsed().as_micros();
 
     let t4 = Instant::now();
-    let opt_stats = optimize_module(&mut mir, opt);
+    let opt_stats = optimize_module(&mut mir, opts.opt);
     let opt_us = t4.elapsed().as_micros();
 
     let t5 = Instant::now();
-    let compiled = compile_module_x86(&mir, cpu, opt).unwrap_or_else(|e| { eprintln!("codegen error: {}", e); std::process::exit(1); });
+    let compiled = compile_module_x86(&mir, opts.cpu, opts.opt).unwrap_or_else(|e| {
+        eprintln!("codegen error: {}", e);
+        std::process::exit(1);
+    });
     let codegen_us = t5.elapsed().as_micros();
 
     let t6 = Instant::now();
-    let out_bytes = if emit_obj {
+    let out_bytes = if opts.emit_obj {
         emit_elf64_obj(&compiled)
     } else {
-        emit_elf64_exec(&compiled).unwrap_or_else(|e| { eprintln!("elf64 error: {}", e); std::process::exit(1); })
+        emit_elf64_exec(&compiled).unwrap_or_else(|e| {
+            eprintln!("elf64 error: {}", e);
+            std::process::exit(1);
+        })
     };
-    write_output(&out_path, &out_bytes, !emit_obj);
-    if let Some(ref cdir) = cache_dir {
+    write_output(&out_path, &out_bytes, !opts.emit_obj);
+    if let Some(ref cdir) = opts.cache_dir {
         let cache = IncrementalCache::open(cdir);
         cache.put(&cache_key, &out_bytes);
     }
@@ -156,7 +376,7 @@ fn cmd_build(args: &[String]) {
     let total_us = t_total.elapsed().as_micros();
 
     let vec_loops: usize = compiled.funcs.iter().map(|f| f.vectorized_loops).sum();
-    if xray {
+    if opts.xray {
         println!(
             "{{\"cache_hit\":false,\"lex_us\":{},\"parse_us\":{},\"mir_us\":{},\"prove_us\":{},\"opt_us\":{},\"codegen_us\":{},\"elf_us\":{},\"total_us\":{},\"code_bytes\":{},\"out_bytes\":{},\"static_proven_ops\":{},\"total_mem_ops\":{},\"strength_reduced\":{},\"vectorized_loops\":{}}}",
             lex_us, parse_us, mir_us, prove_us, opt_us, codegen_us, elf_us, total_us,
@@ -167,34 +387,114 @@ fn cmd_build(args: &[String]) {
 }
 
 fn cmd_prove(args: &[String]) {
-    let mut bench_n = 1000usize;
-    let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
-    let mut export_path: Option<String> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--bench" => { i += 1; if let Some(v) = args.get(i) { bench_n = v.parse().unwrap_or(1000); } }
-            "--threads" => { i += 1; if let Some(v) = args.get(i) { threads = v.parse().unwrap_or(threads); } }
-            "--export-lean" => { i += 1; export_path = args.get(i).cloned(); }
-            _ => {}
+    let opts = parse_prove_args(args).unwrap_or_else(|e| {
+        eprintln!("argument error: {}", e);
+        std::process::exit(2);
+    });
+    let obs: Vec<ProofObligation> = if let Some(ref p) = opts.path {
+        let mut files = Vec::new();
+        collect_rsn_files(Path::new(p), &mut files).unwrap_or_else(|e| {
+            eprintln!("{}", e);
+            std::process::exit(1);
+        });
+        let mut all = Vec::new();
+        for f in &files {
+            let src = fs::read_to_string(f).unwrap_or_else(|e| {
+                eprintln!("read {}: {}", f.display(), e);
+                std::process::exit(1);
+            });
+            let toks = match lex(&src) { Ok(t) => t, Err(es) => exit_diags(&es, true) };
+            let ast = match parse(&src, &toks) { Ok(a) => a, Err(es) => exit_diags(&es, true) };
+            let mir = match lower_module(&ast) { Ok(m) => m, Err(es) => exit_diags(&es, true) };
+            all.extend(obligations_from_mir(&mir));
         }
-        i += 1;
-    }
+        all
+    } else {
+        generate_benchmark_suite(opts.bench_n.unwrap_or(1000))
+    };
 
-    let obs = generate_benchmark_suite(bench_n);
-    let res = check_batch_parallel(&obs, threads);
-    if let Some(ep) = export_path {
+    let res = check_batch_parallel(&obs, opts.threads);
+    if let Some(ep) = opts.export_path {
         let lean_src = export_to_lean4("RaisinTTExport", &obs);
-        fs::write(&ep, lean_src).unwrap_or_else(|e| { eprintln!("write {}: {}", ep, e); std::process::exit(1); });
+        fs::write(&ep, lean_src).unwrap_or_else(|e| {
+            eprintln!("write {}: {}", ep, e);
+            std::process::exit(1);
+        });
     }
     println!(
         "{{\"checked\":{},\"passed\":{},\"failed\":{},\"elapsed_us\":{},\"threads\":{}}}",
         res.checked, res.passed, res.failed.len(), res.elapsed_us, res.threads_used
     );
     if !res.failed.is_empty() {
+        for (name, err) in &res.failed {
+            eprintln!("FAILED {}: {}", name, err);
+        }
         std::process::exit(1);
     }
+}
+
+fn cmd_xray(args: &[String]) {
+    let mut forwarded = args.to_vec();
+    forwarded.push("--xray".into());
+    forwarded.push("--emit=obj".into());
+    let tmp = std::env::temp_dir().join(format!("raisin_xray_{}.o", std::process::id()));
+    forwarded.push("-o".into());
+    forwarded.push(tmp.to_string_lossy().into_owned());
+    cmd_build(&forwarded);
+    let _ = fs::remove_file(&tmp);
+}
+
+fn cmd_run(args: &[String]) {
+    let mut input: Option<String> = None;
+    let mut opt = OptLevel::O3;
+    let mut cpu = CpuTarget::Avx512;
+    let mut use_ref = false;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--opt" => {
+                let v = take_val(args, &mut i, inline, flag).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+                opt = parse_opt_val(v).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+            }
+            "--cpu" => {
+                let v = take_val(args, &mut i, inline, flag).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+                cpu = parse_cpu_val(v).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+            }
+            "--ref" => {
+                if inline.is_some() { eprintln!("--ref takes no value"); std::process::exit(2); }
+                use_ref = true;
+            }
+            s if s.starts_with('-') => { eprintln!("unknown flag for `run`: {}", args[i]); std::process::exit(2); }
+            s => {
+                if input.is_some() { eprintln!("unexpected extra positional argument: {}", s); std::process::exit(2); }
+                input = Some(s.to_string());
+            }
+        }
+        i += 1;
+    }
+    let file = input.unwrap_or_else(|| { eprintln!("missing input .rsn file"); std::process::exit(2); });
+    let src = fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read {}: {}", file, e); std::process::exit(1); });
+    let toks = match lex(&src) { Ok(t) => t, Err(es) => exit_diags(&es, false) };
+    let ast = match parse(&src, &toks) { Ok(a) => a, Err(es) => exit_diags(&es, false) };
+    let mut mir = match lower_module(&ast) { Ok(m) => m, Err(es) => exit_diags(&es, false) };
+    let _ = match prove_module(&mut mir) { Ok(s) => s, Err(es) => exit_diags(&es, false) };
+    optimize_module(&mut mir, opt);
+    if use_ref || !(cfg!(target_os = "linux") && cfg!(target_arch = "x86_64")) {
+        let mut heap = EvalHeap::default();
+        match eval_fn(&mir, "main", &[], &mut heap) {
+            Ok(v) => println!("{:?}", v),
+            Err(e) => { eprintln!("trap: {:?}", e); std::process::exit(1); }
+        }
+        return;
+    }
+    let compiled = compile_module_x86(&mir, cpu, opt).unwrap_or_else(|e| { eprintln!("codegen error: {}", e); std::process::exit(1); });
+    let elf = emit_elf64_exec(&compiled).unwrap_or_else(|e| { eprintln!("elf64 error: {}", e); std::process::exit(1); });
+    let bin = std::env::temp_dir().join(format!("raisin_run_{}", std::process::id()));
+    write_output(&bin.to_string_lossy(), &elf, true);
+    let st = std::process::Command::new(&bin).status().unwrap_or_else(|e| { eprintln!("exec failed: {}", e); std::process::exit(1); });
+    let _ = fs::remove_file(&bin);
+    std::process::exit(st.code().unwrap_or(1));
 }
 
 fn write_output(path: &str, bytes: &[u8], make_exec: bool) {
@@ -418,28 +718,34 @@ fn prefix_sum(s: inout MutSlice<f32>) -> f32 effect(pure) {
     #[test]
     fn backend_soundness_rejects_unlowered_and_bad_abi() {
         use raisin_core::compile_to_mir;
-        // F22: >6 GPR call-site argument overflow rejected explicitly (never silently dropped!)
+        // F22 -> X86-002: >6 GPR call-site arguments now marshal via 16B-aligned SysV stack args cleanly!
         let src_abi = r#"
 module m_abi;
 fn many(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64) -> u64 effect(pure) { return g; }
 fn caller() -> u64 effect(pure) { return many(1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64); }
 "#;
         let mir_abi = compile_to_mir(src_abi).unwrap();
-        assert!(compile_module_x86(&mir_abi, CpuTarget::Avx512, OptLevel::O3).is_err(), "F22 must reject >6 GPR call-site args");
+        let comp_abi = compile_module_x86(&mir_abi, CpuTarget::Avx512, OptLevel::O3).unwrap();
+        assert_eq!(comp_abi.funcs.len(), 2);
 
-        // F20: Local ArenaInit rejected explicitly instead of silent zero
+        // X86-002: Local ArenaInit + ArenaAllocSlice + ArenaAllocTable now lower cleanly with sys_mmap + ud2 guards!
         let src_arena = r#"
 module m_arena;
+struct P2 { x: f32, y: f32 }
 fn local_a() -> u64 effect(pure) {
-    arena tmp(4096) {
-        let s = tmp.alloc_slice::<u32>(4);
-        return s.len;
+    arena tmp(4096u64) {
+        let s = tmp.alloc_slice::<u32>(4u64);
+        let t = tmp.alloc_table::<P2>(8u64);
+        return s.len +% t.len;
     }
 }
 "#;
         let mut mir_arena = compile_to_mir(src_arena).unwrap();
         prove_module(&mut mir_arena).unwrap();
-        assert!(compile_module_x86(&mir_arena, CpuTarget::Avx512, OptLevel::O3).is_err(), "F20 must reject unlowered ArenaInit");
+        let comp_arena = compile_module_x86(&mir_arena, CpuTarget::Avx512, OptLevel::O3).unwrap();
+        // Verify Linux sys_mmap (`0F 05` syscall) and safety trap (`0F 0B` ud2) are emitted!
+        assert!(comp_arena.code.windows(2).any(|w| w == [0x0F, 0x05]), "ArenaInit must emit sys_mmap syscall");
+        assert!(comp_arena.code.windows(2).any(|w| w == [0x0F, 0x0B]), "ArenaInit/Alloc must emit ud2 trap guards");
 
         // F21: Unresolved call target rejected explicitly at backend boundary (never silent nop!)
         let src_call = r#"
@@ -477,5 +783,136 @@ fn cmp_f64(a: f64, b: f64) -> bool effect(pure) {
         prove_module(&mut mir_f64).unwrap();
         assert!(compile_module_x86(&mir_f64, CpuTarget::Avx512, OptLevel::O3).is_ok());
         assert!(compile_module_x86(&mir_f64, CpuTarget::Avx2, OptLevel::O3).is_ok());
+    }
+
+    #[test]
+    fn x86_002_overlap_guard_gpr_pools_cmov_safety_and_o2_o3_split() {
+        use raisin_core::compile_to_mir;
+        use std::process::Command;
+
+        let disasm = |obj: &[u8], tag: &str| -> String {
+            let p = std::env::temp_dir().join(format!("raisin_x86_002_{}_{}.o", std::process::id(), tag));
+            fs::write(&p, obj).unwrap();
+            let out = Command::new("objdump").args(["-d", "-M", "intel"]).arg(&p).output().unwrap();
+            let _ = fs::remove_file(&p);
+            assert!(out.status.success());
+            let s = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            assert!(!s.contains("(bad)") && !s.contains("<unknown>"), "bad disasm in {}:\n{}", tag, s);
+            s
+        };
+
+        // 1. P0-01: Non-inout `MutSlice` copy MUST emit runtime overlap guard (`neg rax`) + `movss` scalar fallback on AVX-512!
+        let src_overlap = r#"
+module m_overlap;
+fn cp_may_alias(s: MutSlice<f32>, d: MutSlice<f32>, n: u64) -> void
+    effect(pure)
+    requires(s.len >= n)
+    requires(d.len >= n)
+{
+    for i in 0..n {
+        d[i] = s[i];
+    }
+}
+"#;
+        let mut mir_ov = compile_to_mir(src_overlap).unwrap();
+        prove_module(&mut mir_ov).unwrap();
+        optimize_module(&mut mir_ov, OptLevel::O3);
+        let c_ov_512 = compile_module_x86(&mir_ov, CpuTarget::Avx512, OptLevel::O3).unwrap();
+        assert_eq!(c_ov_512.funcs[0].vectorized_loops, 1);
+        let d_ov_512 = disasm(&emit_elf64_obj(&c_ov_512), "ov_512");
+        assert!(d_ov_512.contains("neg") && d_ov_512.contains("movss") && d_ov_512.contains("zmm"),
+            "P0-01 AVX-512 MayAlias copy must contain overlap check + scalar movss fallback + zmm fast path:\n{}", d_ov_512);
+
+        // 2. Zero-overhead Law 3 disjointness: `x: Slice<f32>, y: inout MutSlice<f32>` MUST NOT emit overlap guard (`neg`)!
+        let src_saxpy = r#"
+module m_saxpy;
+fn saxpy(n: u64, a: f32, x: Slice<f32>, y: inout MutSlice<f32>) -> void
+    effect(pure)
+    requires(x.len >= n)
+    requires(y.len >= n)
+{
+    for i in 0..n {
+        y[i] = y[i] + a * x[i];
+    }
+}
+"#;
+        let mut mir_sx = compile_to_mir(src_saxpy).unwrap();
+        prove_module(&mut mir_sx).unwrap();
+        optimize_module(&mut mir_sx, OptLevel::O3);
+        let c_sx_o2 = compile_module_x86(&mir_sx, CpuTarget::Avx512, OptLevel::O2).unwrap();
+        let c_sx_o3 = compile_module_x86(&mir_sx, CpuTarget::Avx512, OptLevel::O3).unwrap();
+        assert_eq!(c_sx_o2.funcs[0].vectorized_loops, 0, "O2 must stay scalar (distinct from O3 vectorization)");
+        assert_eq!(c_sx_o3.funcs[0].vectorized_loops, 1, "O3 must vectorize disjoint saxpy");
+        let d_sx_o3 = disasm(&emit_elf64_obj(&c_sx_o3), "sx_o3");
+        assert!(d_sx_o3.contains("zmm") && !d_sx_o3.contains("neg"),
+            "Law 3 disjoint saxpy must vectorize with ZERO runtime overlap guard:\n{}", d_sx_o3);
+
+        // 3. P1-04: 5-GPR (call), 8-GPR (arena alloc), and 11-GPR (pure leaf) spill-pressure matrix (14 live vars each!)
+        let src_pools = r#"
+module m_pools;
+fn leaf_id(x: u64) -> u64 effect(pure) { return x +% 1u64; }
+fn pool5_call(a: u64) -> u64 effect(pure) {
+    let v1: u64 = a +% 1u64; let v2: u64 = a +% 2u64; let v3: u64 = a +% 3u64; let v4: u64 = a +% 4u64;
+    let v5: u64 = a +% 5u64; let v6: u64 = a +% 6u64; let v7: u64 = a +% 7u64; let v8: u64 = a +% 8u64;
+    let v9: u64 = a +% 9u64; let v10: u64 = a +% 10u64; let v11: u64 = a +% 11u64; let v12: u64 = a +% 12u64;
+    let c: u64 = leaf_id(a);
+    return (((((((((((c +% v1) +% v2) +% v3) +% v4) +% v5) +% v6) +% v7) +% v8) +% v9) +% v10) +% v11) +% v12;
+}
+fn pool8_arena(ar: inout Arena, a: u64) -> u64 effect(pure) {
+    let v1: u64 = a +% 1u64; let v2: u64 = a +% 2u64; let v3: u64 = a +% 3u64; let v4: u64 = a +% 4u64;
+    let v5: u64 = a +% 5u64; let v6: u64 = a +% 6u64; let v7: u64 = a +% 7u64; let v8: u64 = a +% 8u64;
+    let v9: u64 = a +% 9u64; let v10: u64 = a +% 10u64; let v11: u64 = a +% 11u64; let v12: u64 = a +% 12u64;
+    let s = ar.alloc_slice::<u64>(2u64);
+    s[0u64] = v1;
+    return (((((((((((s[0u64] +% v2) +% v3) +% v4) +% v5) +% v6) +% v7) +% v8) +% v9) +% v10) +% v11) +% v12);
+}
+fn pool11_leaf(a: u64) -> u64 effect(pure) {
+    let v1: u64 = a +% 1u64; let v2: u64 = a +% 2u64; let v3: u64 = a +% 3u64; let v4: u64 = a +% 4u64;
+    let v5: u64 = a +% 5u64; let v6: u64 = a +% 6u64; let v7: u64 = a +% 7u64; let v8: u64 = a +% 8u64;
+    let v9: u64 = a +% 9u64; let v10: u64 = a +% 10u64; let v11: u64 = a +% 11u64; let v12: u64 = a +% 12u64;
+    let v13: u64 = a +% 13u64; let v14: u64 = a +% 14u64;
+    return (((((((((((((v1 +% v2) +% v3) +% v4) +% v5) +% v6) +% v7) +% v8) +% v9) +% v10) +% v11) +% v12) +% v13) +% v14);
+}
+"#;
+        let mut mir_p = compile_to_mir(src_pools).unwrap();
+        prove_module(&mut mir_p).unwrap();
+        optimize_module(&mut mir_p, OptLevel::O3);
+        let c_p = compile_module_x86(&mir_p, CpuTarget::Avx2, OptLevel::O3).unwrap();
+        let d_p = disasm(&emit_elf64_obj(&c_p), "pools");
+        assert!(d_p.contains("r15") && d_p.contains("rbx"), "callee-saved registers must be saved/restored");
+
+        // 4. Trap-safe CMOV: pure branch emits `cmove` at O3; div branch MUST NOT emit `cmov`!
+        let src_cmov = r#"
+module m_cmov;
+fn pure_sel(flag: u64, x: u64) -> u64 effect(pure) {
+    let mut r: u64 = 0u64;
+    if flag == 0u64 {
+        r = x +% 11u64;
+    } else {
+        r = x +% 29u64;
+    }
+    return r;
+}
+@verify(checked)
+fn trap_sel(flag: u64, x: u64, d: u64) -> u64 effect(pure) {
+    let mut r: u64 = 0u64;
+    if flag == 0u64 {
+        r = x / d;
+    } else {
+        r = 1u64;
+    }
+    return r;
+}
+"#;
+        let mut mir_cm = compile_to_mir(src_cmov).unwrap();
+        prove_module(&mut mir_cm).unwrap();
+        let mut mir_cm_o3 = mir_cm.clone();
+        optimize_module(&mut mir_cm_o3, OptLevel::O3);
+        let c_cm_o3 = compile_module_x86(&mir_cm_o3, CpuTarget::Avx2, OptLevel::O3).unwrap();
+        let d_cm = disasm(&emit_elf64_obj(&c_cm_o3), "cmov");
+        assert!(d_cm.contains("cmove"), "pure diamond at O3 should emit cmove:\n{}", d_cm);
+        // Check trap_sel section specifically does not emit cmov
+        let trap_sec = d_cm.split("<trap_sel>").nth(1).unwrap_or("");
+        assert!(!trap_sec.contains("cmov"), "div arm MUST NOT speculate via cmov:\n{}", trap_sec);
     }
 }

@@ -1,0 +1,5 @@
+@expect_err("E_BINOP_INVALID_TYPE", 4, 14)
+module twin::p0_04_add_bool_err;
+fn f(a: bool, b: bool) -> bool effect(pure) {
+    return a +% b;
+}

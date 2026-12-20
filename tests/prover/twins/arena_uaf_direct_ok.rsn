@@ -1,0 +1,15 @@
+module twin::arena_uaf_direct_ok;
+fn f(a: inout Arena) -> u32 effect(pure) {
+    let s = a.alloc_slice::<u32>(4u64);
+    s[0u64] = 9u32;
+    let v = s[0u64];
+    a.reset();
+    return v;
+}
+@test
+fn run() -> u64 effect(pure) {
+    arena ws(4096u64) {
+        if f(ws) == 9u32 { return 0u64; }
+    }
+    return 1u64;
+}

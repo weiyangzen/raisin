@@ -1,0 +1,99 @@
+module tests::backend::control_flow_and_abi;
+
+// Multi-argument ABI, deep call chains, nested branches, early exits, and compound assignments.
+
+fn sum6_u64(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 effect(pure) {
+    return a +% (b *% 2u64) +% (c *% 3u64) +% (d *% 4u64) +% (e *% 5u64) +% (f *% 6u64);
+}
+
+fn mixed_scalar_float_abi(a: u64, x: f32, b: i32, y: f64, c: u8) -> f64 effect(pure) {
+    return (a as f64) + (x as f64) + (b as f64) + y + (c as f64);
+}
+
+fn chain_c(x: u64) -> u64 effect(pure) {
+    return (x *% 3u64) +% 1u64;
+}
+
+fn chain_b(x: u64, y: u64) -> u64 effect(pure) {
+    let t1: u64 = chain_c(x);
+    let t2: u64 = chain_c(y);
+    return t1 +% t2 +% x -% y;
+}
+
+fn chain_a(x: u64, y: u64, z: u64) -> u64 effect(pure) {
+    let p: u64 = chain_b(x, y);
+    let q: u64 = chain_b(y, z);
+    return p ^ q ^ (x +% y +% z);
+}
+
+fn deep_branch_classifier(x: i64, y: i64) -> i32 effect(pure) {
+    if x < 0i64 {
+        if y < 0i64 {
+            return -3i32;
+        } else if y == 0i64 {
+            return -2i32;
+        } else {
+            return -1i32;
+        }
+    } else if x == 0i64 {
+        if y == 0i64 {
+            return 0i32;
+        } else {
+            return 1i32;
+        }
+    } else {
+        if y > x {
+            return 2i32;
+        } else {
+            return 3i32;
+        }
+    }
+}
+
+fn compound_scalar_ops(mut x: u64) -> u64 effect(pure) {
+    x += 10u64;
+    x *= 3u64;
+    x -= 5u64;
+    x |= 0x100u64;
+    x ^= 0x55u64;
+    x &= 0xFFFFu64;
+    return x;
+}
+
+fn early_exit_nested_loop(rows: u64, cols: u64, target: u64) -> u64 effect(pure) {
+    let mut visited: u64 = 0u64;
+    for r in 0..rows {
+        for c in 0..cols {
+            let val: u64 = r *% cols +% c;
+            visited = visited +% 1u64;
+            if val == target {
+                return visited;
+            }
+        }
+    }
+    return 0u64;
+}
+
+@test
+fn test_abi_chains_and_control_flow() -> u64 effect(pure) {
+    let s6 = sum6_u64(1u64, 2u64, 3u64, 4u64, 5u64, 6u64); // 1+4+9+16+25+36 = 91
+    let mf = mixed_scalar_float_abi(10u64, 2.5f32, -3i32, 0.5, 4u8); // 14.0
+    let ca = chain_a(5u64, 7u64, 11u64);
+    let b1 = deep_branch_classifier(-1i64, -1i64);
+    let b2 = deep_branch_classifier(-1i64, 0i64);
+    let b3 = deep_branch_classifier(-1i64, 5i64);
+    let b4 = deep_branch_classifier(0i64, 0i64);
+    let b5 = deep_branch_classifier(0i64, 9i64);
+    let b6 = deep_branch_classifier(3i64, 9i64);
+    let b7 = deep_branch_classifier(9i64, 3i64);
+    let co = compound_scalar_ops(4u64); // (((4+10)*3)-5) = 37 -> |0x100 = 293 -> ^0x55 = 368
+    let ee = early_exit_nested_loop(4u64, 5u64, 13u64); // 14th visited cell (0..13)
+    if s6 == 91u64 && mf == 14.0 && ca != 0u64
+        && b1 == -3i32 && b2 == -2i32 && b3 == -1i32 && b4 == 0i32
+        && b5 == 1i32 && b6 == 2i32 && b7 == 3i32
+        && co == 368u64 && ee == 14u64
+    {
+        return 0u64;
+    }
+    return 1u64;
+}

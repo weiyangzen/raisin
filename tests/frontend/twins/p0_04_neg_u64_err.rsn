@@ -1,0 +1,5 @@
+@expect_err("E_UNARY_INVALID_TYPE", 4, 12)
+module twin::p0_04_neg_u64_err;
+fn f(x: u64) -> u64 effect(pure) {
+    return -x;
+}

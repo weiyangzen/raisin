@@ -1,0 +1,5 @@
+@expect_err("E_MISSING_RETURN", 3, 1)
+module twin::missing_ret_err;
+fn f(b: bool) -> u64 effect(pure) {
+    if b { return 1u64; }
+}

@@ -1,0 +1,12 @@
+module twin::p0_03_dup_inout_arena_ok;
+fn f(a: inout Arena, b: Arena) -> u64 effect(pure) { return 1u64; }
+fn g(a: inout Arena, b: Arena) -> u64 effect(pure) { return f(a, b); }
+@test
+fn run() -> u64 effect(pure) {
+    arena a1(1024u64) {
+        arena a2(1024u64) {
+            if g(a1, a2) == 1u64 { return 0u64; }
+        }
+    }
+    return 1u64;
+}

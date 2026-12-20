@@ -9,13 +9,13 @@ pub mod mir;
 pub mod parser;
 pub mod ref_eval;
 
-pub use ast::{AstArena, BinOp, EffectKind, UnaryOp, VerifyMode};
+pub use ast::{AstArena, Attr, BinOp, EffectKind, MatchArm, MatchPat, TheoremDef, TheoremGoal, TheoremTactic, UnaryOp, VerifyMode};
 pub use diag::{Diagnostic, Span};
 pub use lexer::{lex, Token, TokenKind};
 pub use mir::{
-    lower_module, AlignProof, AliasClass, BlockId, BoundsProof, ContractExpr, MirBlock, MirFn,
-    MirInst, MirModule, MirParam, MirTerm, MirType, PrimType, Provenance, RegionId, SimdOp,
-    SimdType, SoaLayout, VReg, MAX_CANONICAL_LEN,
+    lower_module, AlignProof, AliasClass, BlockId, BoundsProof, ContractExpr, MirBlock, MirBvExpr,
+    MirFn, MirInst, MirModule, MirParam, MirTerm, MirTheorem, MirTheoremKind, MirType, PrimType,
+    Provenance, RegionId, SimdOp, SimdType, SoaLayout, VReg, MAX_CANONICAL_LEN,
 };
 pub use parser::parse;
 pub use ref_eval::{crc32c_sw_u64, crc32c_sw_u8, eval_fn, EvalHeap, Val};
@@ -102,5 +102,180 @@ fn test_min(a: f32, b: f32) -> f32 effect(pure) {
         let mut heap = EvalHeap::default();
         let res = eval_fn(&mir, "test_min", &[Val::F32(f32::NAN), Val::F32(1.0)], &mut heap).unwrap();
         assert_eq!(res, Val::F32(16.0)); // x86 vminps picks 2nd operand (1.0) on NaN!
+    }
+
+    #[test]
+    fn lexer_tokens_spans_and_errors() {
+        let src = "module m;\n/* ok */\ntheorem t : (1 +% 2) == 3 := by refl;\n|- 0xffu32 1.5f32";
+        let toks = lex(src).expect("lex valid");
+        assert_eq!(toks[0].kind, TokenKind::KwModule);
+        assert_eq!((toks[0].line, toks[0].col), (1, 1));
+        assert_eq!(toks[3].kind, TokenKind::KwTheorem);
+        assert_eq!((toks[3].line, toks[3].col), (3, 1));
+        assert!(toks.iter().any(|t| t.kind == TokenKind::PlusWrap));
+        assert!(toks.iter().any(|t| t.kind == TokenKind::ColonEq));
+        assert!(toks.iter().any(|t| t.kind == TokenKind::KwBy));
+        assert!(toks.iter().any(|t| t.kind == TokenKind::Turnstile));
+
+        let err_comment = lex("module m; /* unterminated").unwrap_err();
+        assert_eq!(err_comment[0].code, "E_LEX_UNTERM_COMMENT");
+        let err_str = lex("module m; \"unterminated").unwrap_err();
+        assert_eq!(err_str[0].code, "E_LEX_UNTERM_STR");
+        let err_char = lex("module m; $").unwrap_err();
+        assert_eq!(err_char[0].code, "E_LEX_UNEXPECTED");
+        assert_eq!((err_char[0].span.line, err_char[0].span.col), (1, 11));
+    }
+
+    #[test]
+    fn parser_pratt_precedence_and_ast_shape() {
+        // Verify precedence: `1 + 2 * 3 == 7 && true || false` parses as `(((1 + (2 * 3)) == 7) && true) || false`
+        let src = "module p; fn f() -> bool effect(pure) { return 1u64 + 2u64 * 3u64 == 7u64 && true || false; }";
+        let toks = lex(src).unwrap();
+        let ast = parse(src, &toks).unwrap();
+        let ret_stmt = ast.stmt(ast.funcs[0].body[0]);
+        let ast::StmtKind::Return { value: Some(root) } = &ret_stmt.kind else { panic!("expected return"); };
+        let ast::ExprKind::Binary { op: BinOp::Or, lhs, .. } = &ast.expr(*root).kind else { panic!("expected Or at root"); };
+        let ast::ExprKind::Binary { op: BinOp::And, lhs: cmp, .. } = &ast.expr(*lhs).kind else { panic!("expected And under Or"); };
+        let ast::ExprKind::Binary { op: BinOp::Eq, lhs: add, .. } = &ast.expr(*cmp).kind else { panic!("expected Eq under And"); };
+        let ast::ExprKind::Binary { op: BinOp::Add, rhs: mul, .. } = &ast.expr(*add).kind else { panic!("expected Add under Eq"); };
+        assert!(matches!(ast.expr(*mul).kind, ast::ExprKind::Binary { op: BinOp::Mul, .. }));
+    }
+
+    #[test]
+    fn p0_04_strict_operator_type_legality_matrix() {
+        // Logical && and || MUST reject non-bool operands (closes P0-04 RefEval vs Native split!)
+        for op in ["&&", "||"] {
+            for ty in ["u8", "i32", "u32", "i64", "u64", "f32", "f64"] {
+                let src = format!("module m; fn f(x: {}) -> bool effect(pure) {{ return x {} x; }}", ty, op);
+                let errs = compile_to_mir(&src).expect_err(&format!("must reject {} {} {}", ty, op, ty));
+                assert!(errs.iter().any(|d| d.code == "E_LOGIC_NON_BOOL"), "got {:?}", errs);
+            }
+            // Positive twin: bool && bool / bool || bool MUST succeed!
+            let ok_src = format!("module m; fn f(x: bool, y: bool) -> bool effect(pure) {{ return x {} y; }}", op);
+            let mir = compile_to_mir(&ok_src).unwrap();
+            let mut heap = EvalHeap::default();
+            let r = eval_fn(&mir, "f", &[Val::Bool(true), Val::Bool(false)], &mut heap).unwrap();
+            assert_eq!(r, Val::Bool(op == "||"));
+        }
+
+        // Unary `-` on Slice<u32> MUST reject with E_UNARY_NON_PRIMITIVE (NEVER fabricate I64!)
+        let neg_slice = "module m; fn f(s: Slice<u32>) -> i64 effect(pure) { return -s; }";
+        let errs = compile_to_mir(neg_slice).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "E_UNARY_NON_PRIMITIVE"), "got {:?}", errs);
+
+        // Unary `-` on unsigned u32/u64/bool MUST reject with E_UNARY_INVALID_TYPE; signed i32/i64/f32/f64 succeed!
+        for bad_ty in ["u8", "u32", "u64", "bool"] {
+            let src = format!("module m; fn f(x: {}) -> {} effect(pure) {{ return -x; }}", bad_ty, bad_ty);
+            let errs = compile_to_mir(&src).unwrap_err();
+            assert!(errs.iter().any(|d| d.code == "E_UNARY_INVALID_TYPE"), "neg {} -> {:?}", bad_ty, errs);
+        }
+        for ok_ty in ["i32", "i64", "f32", "f64"] {
+            let src = format!("module m; fn f(x: {}) -> {} effect(pure) {{ return -x; }}", ok_ty, ok_ty);
+            compile_to_mir(&src).expect(&format!("neg {} should pass", ok_ty));
+        }
+
+        // Unary `!` only on bool; `~` only on integers
+        assert!(compile_to_mir("module m; fn f(x: u64) -> bool effect(pure) { return !x; }").unwrap_err().iter().any(|d| d.code == "E_UNARY_INVALID_TYPE"));
+        assert!(compile_to_mir("module m; fn f(x: f32) -> f32 effect(pure) { return ~x; }").unwrap_err().iter().any(|d| d.code == "E_UNARY_INVALID_TYPE"));
+        assert!(compile_to_mir("module m; fn f(x: bool) -> bool effect(pure) { return !x; }").is_ok());
+        assert!(compile_to_mir("module m; fn f(x: u32) -> u32 effect(pure) { return ~x; }").is_ok());
+
+        // Arithmetic on bool & Rem/Shift on float MUST reject
+        assert!(compile_to_mir("module m; fn f(a: bool, b: bool) -> bool effect(pure) { return a + b; }").unwrap_err().iter().any(|d| d.code == "E_BINOP_INVALID_TYPE"));
+        assert!(compile_to_mir("module m; fn f(a: f32, b: f32) -> f32 effect(pure) { return a % b; }").unwrap_err().iter().any(|d| d.code == "E_BINOP_INVALID_TYPE"));
+        assert!(compile_to_mir("module m; fn f(a: f64, b: f64) -> f64 effect(pure) { return a << b; }").unwrap_err().iter().any(|d| d.code == "E_BINOP_INVALID_TYPE"));
+    }
+
+    #[test]
+    fn sroa_struct_lit_and_enum_match_execution() {
+        let src = r#"
+module aggs;
+struct Vec2 { x: i32, y: i32 }
+enum Mode { Add, Sub, Mul }
+
+fn eval_mode(a: i32, b: i32, m: Mode) -> i32 effect(pure) {
+    let mut v: Vec2 = Vec2 { x: a, y: b };
+    v.x = v.x +% 1i32;
+    let mut out: i32 = 0i32;
+    match m {
+        Mode::Add => { out = v.x +% v.y; }
+        Mode::Sub => { out = v.x -% v.y; }
+        Mode::Mul => { out = v.x *% v.y; }
+    }
+    return out;
+}
+
+@test
+fn test_struct_and_enum() -> i32 effect(pure) {
+    return eval_mode(4i32, 3i32, Mode::Mul);
+}
+"#;
+        let mir = compile_to_mir(src).expect("compile struct_lit + enum match");
+        assert!(mir.funcs.iter().any(|f| f.name == "test_struct_and_enum" && f.is_test));
+        let mut heap = EvalHeap::default();
+        let r = eval_fn(&mir, "test_struct_and_enum", &[], &mut heap).unwrap();
+        assert_eq!(r, Val::Int(15)); // (4 + 1) * 3 = 15
+
+        // Negative twins: missing field in StructLit & non-exhaustive match MUST reject!
+        let bad_lit = "module b; struct Vec2 { x: i32, y: i32 } fn f() -> i32 effect(pure) { let v = Vec2 { x: 1i32 }; return v.x; }";
+        assert!(compile_to_mir(bad_lit).unwrap_err().iter().any(|d| d.code == "E_STRUCT_LIT_MISSING_FIELD"));
+        let bad_match = "module b; enum E { A, B } fn f(e: E) -> i32 effect(pure) { match e { E::A => { return 1i32; } } return 0i32; }";
+        assert!(compile_to_mir(bad_match).unwrap_err().iter().any(|d| d.code == "E_MATCH_NON_EXHAUSTIVE"));
+    }
+
+    #[test]
+    fn unified_rsn_theorems_and_test_attrs() {
+        let src = r#"
+@expect_err("E_DEMO", 10, 5)
+module unified_proofs;
+
+theorem add_zero_u64(x: u64) : (x +% 0u64) == x := by bv_norm;
+theorem nat_eq : (2 + 3 * 4) == 14 := by refl;
+theorem dbm_step : dbm([(0, 1, 3), (1, 2, -1)] |- (0, 2, 2)) := by dbm_decide;
+
+@test
+@expect_trap
+fn div_zero_trap(x: u64) -> u64 effect(pure) {
+    return x / 0u64;
+}
+"#;
+        let mir = compile_to_mir(src).expect("compile unified .rsn theorems");
+        assert_eq!(mir.expect_err, Some(("E_DEMO".to_string(), Some(10), Some(5))));
+        assert_eq!(mir.theorems.len(), 3);
+        assert!(matches!(mir.theorems[0].kind, MirTheoremKind::BvIdentity { width: 64, .. }));
+        assert!(matches!(mir.theorems[1].kind, MirTheoremKind::NatEq { .. }));
+        assert!(matches!(mir.theorems[2].kind, MirTheoremKind::DbmEntail { goal_a: 0, goal_b: 2, goal_c: 2, .. }));
+        assert!(mir.funcs[0].is_test && mir.funcs[0].expect_trap);
+    }
+
+    #[test]
+    fn ref_eval_shared_buffer_overlapping_slices() {
+        // Exact P0-01 reproducer evaluated sequentially on shared backing buffer in RefEval!
+        let src = r#"
+module overlap;
+fn cp(s: MutSlice<f32>, d: MutSlice<f32>) effect(pure) requires(d.len >= s.len) {
+    for i in 0..s.len {
+        d[i] = s[i];
+    }
+}
+"#;
+        let mir = compile_to_mir(src).unwrap();
+        // Verify P0-01 MIR provenance: non-inout parameters MUST be MayAlias, NOT NoAlias!
+        assert_eq!(mir.funcs[0].params[0].alias_class, AliasClass::MayAlias);
+        assert_eq!(mir.funcs[0].params[1].alias_class, AliasClass::MayAlias);
+
+        let mut heap = EvalHeap::default();
+        let mut init_bytes = Vec::with_capacity(40 * 4);
+        for i in 0..40 {
+            init_bytes.extend_from_slice(&((i + 1) as f32).to_le_bytes());
+        }
+        let backing = heap.alloc_slice_from_bytes(PrimType::F32, init_bytes);
+        let Val::Buf { id: backing_id, .. } = backing else { unreachable!(); };
+        let s_view = heap.alloc_slice_view(backing_id, PrimType::F32, 0, 16).unwrap();
+        let d_view = heap.alloc_slice_view(backing_id, PrimType::F32, 1, 16).unwrap();
+
+        eval_fn(&mir, "cp", &[s_view, d_view], &mut heap).unwrap();
+        let v16 = f32::from_le_bytes(heap.bufs[backing_id][0][16 * 4..17 * 4].try_into().unwrap());
+        assert_eq!(v16, 1.0f32, "sequential overlap carry must propagate 1.0 to v[16]");
     }
 }

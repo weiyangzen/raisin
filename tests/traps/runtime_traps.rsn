@@ -1,0 +1,106 @@
+module tests::traps::runtime_traps;
+
+// Runtime safety trap suite: EVERY @expect_trap function MUST trap identically in RefEval AND Native x86-64 (SIGILL/SIGFPE)!
+
+@test
+@expect_trap
+@verify(checked)
+fn trap_oob_scalar_load() -> u32 effect(pure) {
+    arena ws(4096u64) {
+        let s = ws.alloc_slice::<u32>(4u64);
+        let idx: u64 = 4u64;
+        return s[idx];
+    }
+}
+
+@test
+@expect_trap
+@verify(checked)
+fn trap_oob_scalar_store() -> u32 effect(pure) {
+    arena ws(4096u64) {
+        let s = ws.alloc_slice::<u32>(4u64);
+        let idx: u64 = 5u64;
+        s[idx] = 42u32;
+        return 0u32;
+    }
+}
+
+@test
+@expect_trap
+@verify(checked)
+fn trap_div_zero_u64() -> u64 effect(pure) {
+    let mut z: u64 = 1u64;
+    z = z -% 1u64;
+    return 100u64 / z;
+}
+
+@test
+@expect_trap
+@verify(checked)
+fn trap_rem_zero_u32() -> u32 effect(pure) {
+    let mut z: u32 = 1u32;
+    z = z -% 1u32;
+    return 100u32 % z;
+}
+
+@test
+@expect_trap
+@verify(checked)
+fn trap_signed_i64_min_div_neg1() -> i64 effect(pure) {
+    let minv: i64 = -9223372036854775808i64;
+    let mut d: i64 = 0i64;
+    d = d -% 1i64;
+    return minv / d;
+}
+
+@test
+@expect_trap
+@verify(checked)
+fn trap_signed_i32_min_div_neg1() -> i32 effect(pure) {
+    let minv: i32 = -2147483648i32;
+    let mut d: i32 = 0i32;
+    d = d -% 1i32;
+    return minv / d;
+}
+
+@test
+@expect_trap
+fn trap_dynamic_for_step_zero() -> u64 effect(pure) {
+    let mut st: u64 = 1u64;
+    st = st -% 1u64;
+    let mut acc: u64 = 0u64;
+    for i in 0..10u64 step st {
+        acc = acc +% i;
+    }
+    return acc;
+}
+
+@test
+@expect_trap
+fn trap_arena_capacity_overflow() -> u32 effect(pure) {
+    arena tiny(64u64) {
+        let s = tiny.alloc_slice::<u32>(64u64); // 256 bytes > 64 cap
+        return s[0u64];
+    }
+}
+
+@test
+@expect_trap
+fn trap_arena_mul_overflow() -> u32 effect(pure) {
+    arena ws(4096u64) {
+        let huge: u64 = 0x4000000000000001u64;
+        let _s = ws.alloc_slice::<u64>(huge); // huge * 8 overflows u64!
+        return 0u32;
+    }
+}
+
+@test
+@expect_trap
+fn trap_disjoint_check_same_slice() -> u32 effect(pure) {
+    arena ws(4096u64) {
+        let a = ws.alloc_slice::<u32>(8u64);
+        let b = a;
+        disjoint_check(a, b);
+        return 0u32;
+    }
+}

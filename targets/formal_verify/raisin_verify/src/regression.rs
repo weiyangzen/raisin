@@ -1,0 +1,1460 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Individually Selectable 1-Mutation-Twin Regression Suite (`VER-004`, closes `P1-07`).
+//!
+//! Splits the legacy monolithic `mutation_kill_80_of_80` into 84 individually addressable
+//! regression cases (`M01`..`M84`), eliminating ALL bare `.is_err()` false positives:
+//! - Every negative compile/prover check asserts the EXACT `Diagnostic.code` (and valid span)
+//!   AND pairs with a 1-mutation compiling positive twin so syntax errors can NEVER mask
+//!   or fake a semantic rejection (fixing `M67`, `M44`, `M65`, `M70`, `M77`, etc.).
+//! - Also sweeps all on-disk 1-mutation `.rsn` twin pairs under `tests/**/twins/*_{ok,err}.rsn`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use raisin_core::{
+    compile_to_mir, eval_fn, lex, lower_module, parse, BinOp, EvalHeap, MirBlock, MirInst,
+    MirTerm, MirType, PrimType, Val,
+};
+use raisin_prove_opt::{optimize_module, prove_module, OptLevel};
+use raisin_tt::{
+    check_batch_parallel, check_dbm_goal, obligations_from_mir, verify_dbm_goal, Arena, BvOp,
+    DbmCheckVerdict, Term,
+};
+
+use crate::{
+    emit_per_program_lean_disproof, emit_per_program_lean_witness, verify_lean_snippet,
+    LeanCheckResult, MutationResult,
+};
+
+pub struct RegressionCase {
+    pub id: usize,
+    pub name: &'static str,
+    pub run: fn() -> MutationResult,
+}
+
+#[derive(Debug, Clone)]
+pub struct TwinDiskResult {
+    pub pair: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegressionReport {
+    pub results: Vec<MutationResult>,
+    pub disk_twins: Vec<TwinDiskResult>,
+}
+
+/// Strict 1-mutation twin check:
+/// 1. `pos_src` (1-mutation positive twin) MUST compile AND prove `Ok(_)`!
+/// 2. `neg_src` MUST fail with EXACT `expected_code` and `span.line >= 1`!
+fn check_twin_rejects(
+    id: usize,
+    name: &'static str,
+    pos_src: &str,
+    neg_src: &str,
+    expected_code: &'static str,
+) -> MutationResult {
+    match compile_to_mir(pos_src) {
+        Err(es) => {
+            return MutationResult {
+                id,
+                name,
+                killed: false,
+                detail: format!(
+                    "POSITIVE TWIN FAILED MIR: {:?}",
+                    es.iter().map(|d| (d.code, d.span.line, &d.message)).collect::<Vec<_>>()
+                ),
+            };
+        }
+        Ok(mut pos_mir) => {
+            if let Err(es) = prove_module(&mut pos_mir) {
+                return MutationResult {
+                    id,
+                    name,
+                    killed: false,
+                    detail: format!(
+                        "POSITIVE TWIN FAILED PROVER: {:?}",
+                        es.iter().map(|d| (d.code, d.span.line, &d.message)).collect::<Vec<_>>()
+                    ),
+                };
+            }
+        }
+    }
+    check_exact_code(id, name, neg_src, expected_code)
+}
+
+fn check_exact_code(
+    id: usize,
+    name: &'static str,
+    neg_src: &str,
+    expected_code: &'static str,
+) -> MutationResult {
+    let diags = match compile_to_mir(neg_src) {
+        Err(es) => es,
+        Ok(mut mir) => match prove_module(&mut mir) {
+            Err(es) => es,
+            Ok(_) => {
+                return MutationResult {
+                    id,
+                    name,
+                    killed: false,
+                    detail: format!("SURVIVED (expected {}, got Ok)", expected_code),
+                };
+            }
+        },
+    };
+    if let Some(d) = diags.iter().find(|d| d.code == expected_code) {
+        let span_ok = d.span.line >= 1 && d.span.col >= 1;
+        MutationResult {
+            id,
+            name,
+            killed: span_ok,
+            detail: format!("exact={}@{}:{}", d.code, d.span.line, d.span.col),
+        }
+    } else {
+        MutationResult {
+            id,
+            name,
+            killed: false,
+            detail: format!(
+                "WRONG ERROR CODE: expected {}, got {:?}",
+                expected_code,
+                diags.iter().map(|d| (d.code, d.span.line)).collect::<Vec<_>>()
+            ),
+        }
+    }
+}
+
+fn m01() -> MutationResult {
+    check_twin_rejects(
+        1, "unproven_oob_load",
+        "module m1_ok;\nfn f(n: u64, s: Slice<u32>) -> u32 effect(pure) requires(n < s.len) { return s[n]; }\n",
+        "module m1;\nfn f(n: u64, s: Slice<u32>) -> u32 effect(pure) { return s[n]; }\n",
+        "E_BOUNDS_UNPROVEN",
+    )
+}
+fn m02() -> MutationResult {
+    check_twin_rejects(
+        2, "off_by_one_inclusive_loop",
+        "module m2_ok;\nfn f(n: u64, s: Slice<u32>) -> u32 effect(pure) requires(s.len >= n) {\n    let mut acc: u32 = 0u32;\n    for i in 0..n { acc = acc +% s[i]; }\n    return acc;\n}\n",
+        "module m2;\nfn f(n: u64, s: Slice<u32>) -> u32 effect(pure) requires(s.len >= n) {\n    let mut acc: u32 = 0u32;\n    for i in 0..=n { acc = acc +% s[i]; }\n    return acc;\n}\n",
+        "E_BOUNDS_UNPROVEN",
+    )
+}
+fn m03() -> MutationResult {
+    check_twin_rejects(
+        3, "extern_may_alias_forged_noalias",
+        "module m3_ok;\nextern \"C\" fn get() -> MutSlice<u32> effect(mem);\nfn g(a: inout MutSlice<u32>, b: inout MutSlice<u32>) -> void effect(pure) requires(a.len >= 1) requires(b.len >= 1) { a[0] = 1u32; b[0] = 2u32; }\nfn caller() -> void effect(mem) { let x = get(); let y = get(); disjoint_check(x, y); if x.len >= 1u64 { if y.len >= 1u64 { g(x, y); } } }\n",
+        "module m3;\nextern \"C\" fn get() -> MutSlice<u32> effect(mem);\nfn g(a: inout MutSlice<u32>, b: inout MutSlice<u32>) -> void effect(pure) requires(a.len >= 1) requires(b.len >= 1) { a[0] = 1u32; b[0] = 2u32; }\nfn caller() -> void effect(mem) { let x = get(); let y = get(); g(x, y); }\n",
+        "E_ALIAS_EXTERN_UNCHECKED",
+    )
+}
+fn m04() -> MutationResult {
+    check_twin_rejects(
+        4, "duplicate_inout_slice_alias",
+        "module m4_ok;\nfn g(a: inout MutSlice<u32>, b: inout MutSlice<u32>) -> void effect(pure) requires(a.len >= 1) requires(b.len >= 1) { a[0] = 1u32; b[0] = 2u32; }\nfn caller(x: inout MutSlice<u32>, y: inout MutSlice<u32>) -> void effect(pure) requires(x.len >= 1) requires(y.len >= 1) { g(x, y); }\n",
+        "module m4;\nfn g(a: inout MutSlice<u32>, b: inout MutSlice<u32>) -> void effect(pure) requires(a.len >= 1) requires(b.len >= 1) { a[0] = 1u32; b[0] = 2u32; }\nfn caller(x: inout MutSlice<u32>) -> void effect(pure) requires(x.len >= 1) { g(x, x); }\n",
+        "E_ALIAS_DUPLICATE_INOUT",
+    )
+}
+fn m05() -> MutationResult {
+    check_twin_rejects(
+        5, "arena_helper_use_after_reset",
+        "module m5_ok;\nfn h(a: inout Arena) -> MutSlice<u32>@a effect(pure) { return a.alloc_slice::<u32>(4); }\nfn ok(a: inout Arena) -> u32 effect(pure) { let s = h(a); let mut v: u32 = 0u32; if s.len >= 1u64 { v = s[0]; } a.reset(); return v; }\n",
+        "module m5;\nfn h(a: inout Arena) -> MutSlice<u32>@a effect(pure) { return a.alloc_slice::<u32>(4); }\nfn bad(a: inout Arena) -> u32 effect(pure) { let s = h(a); a.reset(); if s.len >= 1u64 { return s[0]; } return 0u32; }\n",
+        "E_ARENA_USE_AFTER_RESET",
+    )
+}
+fn m06() -> MutationResult {
+    check_twin_rejects(
+        6, "local_arena_slice_escape",
+        "module m6_ok;\nfn ok() -> u32 effect(pure) { arena tmp(4096) { let s = tmp.alloc_slice::<u32>(8); return s[0]; } }\n",
+        "module m6;\nfn bad() -> MutSlice<u32> effect(pure) { arena tmp(4096) { let s = tmp.alloc_slice::<u32>(8); return s; } }\n",
+        "E_ARENA_ESCAPE",
+    )
+}
+fn m07() -> MutationResult {
+    check_twin_rejects(
+        7, "recursive_struct_in_table",
+        "module m7_ok;\nstruct Good { next: i32, v: i32 }\nfn f(t: inout Table<Good>) -> void effect(pure) {}\n",
+        "module m7;\nstruct Bad { next: Bad, v: i32 }\nfn f(t: inout Table<Bad>) -> void effect(pure) {}\n",
+        "E_LAW1_RECURSIVE_STRUCT",
+    )
+}
+fn m08() -> MutationResult {
+    check_twin_rejects(
+        8, "pure_calling_io_extern",
+        "module m8_ok;\nextern \"C\" fn put_byte(x: u8) -> void effect(io);\nfn ok() -> void effect(io) { put_byte(65u8); }\n",
+        "module m8;\nextern \"C\" fn put_byte(x: u8) -> void effect(io);\nfn bad() -> void effect(pure) { put_byte(65u8); }\n",
+        "E_EFFECT_VIOLATION",
+    )
+}
+fn m09() -> MutationResult {
+    check_twin_rejects(
+        9, "unproven_div_by_zero",
+        "module m9_ok;\nfn ok(a: u32, b: u32) -> u32 effect(pure) requires(b > 0) { return a / b; }\n",
+        "module m9;\nfn bad(a: u32, b: u32) -> u32 effect(pure) { return a / b; }\n",
+        "E_DIV_BY_ZERO_POSSIBLE",
+    )
+}
+fn m10() -> MutationResult {
+    check_twin_rejects(
+        10, "write_immutable_slice",
+        "module m10_ok;\nfn ok(s: inout MutSlice<u32>) -> void effect(pure) requires(s.len >= 1) { s[0] = 1u32; }\n",
+        "module m10;\nfn bad(s: Slice<u32>) -> void effect(pure) requires(s.len >= 1) { s[0] = 1u32; }\n",
+        "E_IMMUT_SLICE",
+    )
+}
+fn m11() -> MutationResult {
+    check_twin_rejects(
+        11, "reset_leased_arena",
+        "module m11_ok;\nfn ok(a: inout Arena) -> void effect(pure) { lease(a) { let _s = a.alloc_slice::<u32>(4); } a.reset(); }\n",
+        "module m11;\nfn bad(a: inout Arena) -> void effect(pure) { lease(a) { a.reset(); } }\n",
+        "E_LEASE_RESET",
+    )
+}
+fn m12() -> MutationResult {
+    check_twin_rejects(
+        12, "simd_load_missing_vl_margin",
+        "module m12_ok;\nfn ok(n: u64, s: Slice<f32>) -> f32 effect(pure) requires(s.len >= n + 16) {\n    let mut acc: f32 = 0.0f32;\n    for i in 0..n { let v: v16f32 = simd::load(s, i); acc = acc + simd::hsum(v); }\n    return acc;\n}\n",
+        "module m12;\nfn bad(n: u64, s: Slice<f32>) -> f32 effect(pure) requires(s.len >= n) {\n    let mut acc: f32 = 0.0f32;\n    for i in 0..n { let v: v16f32 = simd::load(s, i); acc = acc + simd::hsum(v); }\n    return acc;\n}\n",
+        "E_SIMD_BOUNDS_UNPROVEN",
+    )
+}
+fn m13() -> MutationResult {
+    let src = "module m13;\nstruct P { x: f32 }\nfn f(n: u64, p: inout Table<P>) -> void effect(pure) requires(p.len >= n) {\n    for i in 0..n { p[i].x = p[i].x + 1.0f32; }\n}\n";
+    let mut mir = compile_to_mir(src).unwrap();
+    let sum = prove_module(&mut mir).unwrap();
+    MutationResult { id: 13, name: "forbid_unaligned_vmovaps", killed: sum.aligned64_ops == 0, detail: format!("aligned64_ops={}", sum.aligned64_ops) }
+}
+fn m14() -> MutationResult {
+    let mut tt = Arena::new();
+    let x = tt.mk(Term::Var(0));
+    let c8 = tt.mk(Term::BvLit { width: 32, val: 8 });
+    let c3 = tt.mk(Term::BvLit { width: 32, val: 3 });
+    let c2 = tt.mk(Term::BvLit { width: 32, val: 2 });
+    let mul8 = tt.mk(Term::BvBin { width: 32, op: BvOp::Mul, lhs: x, rhs: c8 });
+    let good_shl3 = tt.mk(Term::BvBin { width: 32, op: BvOp::Shl, lhs: x, rhs: c3 });
+    let bad_shl2 = tt.mk(Term::BvBin { width: 32, op: BvOp::Shl, lhs: x, rhs: c2 });
+    let killed = tt.bv_norm_equiv(32, mul8, good_shl3) && !tt.bv_norm_equiv(32, mul8, bad_shl2);
+    MutationResult { id: 14, name: "wrong_shift_strength_reduction", killed, detail: format!("good_shl3_eq_and_bad_shl2_rej={}", killed) }
+}
+fn m15() -> MutationResult {
+    let killed = verify_dbm_goal(&[(0, 1, -1)], 0, 1, -1) && !verify_dbm_goal(&[(0, 1, 0)], 0, 1, -1);
+    MutationResult { id: 15, name: "false_dbm_entailment", killed, detail: format!("twin_ok_and_false_rej={}", killed) }
+}
+fn m16() -> MutationResult {
+    let src = "module m16; fn f(x: u32) -> u32 effect(pure) { return (x *% 8u32) +% 3u32; }";
+    let mut pre = compile_to_mir(src).unwrap();
+    prove_module(&mut pre).unwrap();
+    let mut bad_post = pre.clone();
+    optimize_module(&mut bad_post, OptLevel::O3);
+    for bb in &mut bad_post.funcs[0].blocks {
+        for inst in &mut bb.insts {
+            if let MirInst::ConstInt { val, .. } = inst {
+                if *val == 3 { *val = 4; }
+            }
+        }
+    }
+    let mut h1 = EvalHeap::default();
+    let mut h2 = EvalHeap::default();
+    let v1 = eval_fn(&pre, "f", &[Val::Int(5)], &mut h1).unwrap();
+    let v2 = eval_fn(&bad_post, "f", &[Val::Int(5)], &mut h2).unwrap();
+    MutationResult { id: 16, name: "injected_const_miscompile_diff", killed: v1 != v2, detail: format!("pre={:?} bad_post={:?}", v1, v2) }
+}
+fn m17() -> MutationResult {
+    let src = "module m17;\nfn safe_div(op: u32, x: u64, d: u64) -> u64 effect(pure) {\n    let mut r: u64 = 0u64;\n    if op == 0u32 { r = x +% 1u64; } else { r = x / d; }\n    return r;\n}\n";
+    let mir = compile_to_mir(src).unwrap();
+    let mut h = EvalHeap::default();
+    let ok_res = eval_fn(&mir, "safe_div", &[Val::Int(0), Val::Int(10), Val::Int(0)], &mut h);
+    let trap_res = eval_fn(&mir, "safe_div", &[Val::Int(1), Val::Int(10), Val::Int(0)], &mut h);
+    let has_div = mir.funcs[0].blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, MirInst::Binary { op: BinOp::Div, .. })));
+    let killed = ok_res == Ok(Val::Int(11)) && trap_res.is_err() && has_div;
+    MutationResult { id: 17, name: "cmov_forbids_trapping_div_arm", killed, detail: format!("ok={:?} trap={} has_div={}", ok_res, trap_res.is_err(), has_div) }
+}
+fn m18() -> MutationResult {
+    const POLY: u32 = 0x82F6_3B78;
+    let shift_k = |bits: usize| -> u32 {
+        let mut c = 1u32 << 31;
+        for _ in 0..bits { c = if (c & 1) != 0 { (c >> 1) ^ POLY } else { c >> 1 }; }
+        c
+    };
+    let clmul = |a: u32, b: u32| -> u64 {
+        let mut r = 0u64;
+        for i in 0..32 { if ((b >> i) & 1) != 0 { r ^= (a as u64) << i; } }
+        r
+    };
+    let seed = 0xDEAD_BEEFu32;
+    let mut serial_zero = seed;
+    for _ in 0..64 { serial_zero = raisin_core::crc32c_sw_u64(serial_zero, 0); }
+    let good_got = raisin_core::crc32c_sw_u64(0, clmul(seed, shift_k(512 * 8 - 33)));
+    let bad_got = raisin_core::crc32c_sw_u64(0, clmul(seed, shift_k(512 * 8 - 32)));
+    let killed = good_got == serial_zero && bad_got != serial_zero;
+    MutationResult { id: 18, name: "crc32c_wrong_gf2_fold_const", killed, detail: format!("serial={:#x} good={:#x} bad={:#x}", serial_zero, good_got, bad_got) }
+}
+fn m19() -> MutationResult {
+    let mut tt = Arena::new();
+    let x = tt.mk(Term::Var(0));
+    let u64_pos = tt.mk(Term::BvLit { width: 64, val: 0x8000_0000u64 });
+    let bad_sext = tt.mk(Term::BvLit { width: 64, val: 0xFFFF_FFFF_8000_0000u64 });
+    let good_add = tt.mk(Term::BvBin { width: 64, op: BvOp::Add, lhs: x, rhs: u64_pos });
+    let bad_add = tt.mk(Term::BvBin { width: 64, op: BvOp::Add, lhs: x, rhs: bad_sext });
+    let killed = !tt.bv_norm_equiv(64, good_add, bad_add);
+    MutationResult { id: 19, name: "u64_imm32_sign_ext_trap", killed, detail: format!("bv_norm_rejected={}", killed) }
+}
+fn m20() -> MutationResult {
+    let src = "module m20;\nfn sum_n(n: u64) -> u64 effect(pure) {\n    let mut acc: u64 = 0u64;\n    for i in 0..n { acc = acc +% i; }\n    return acc;\n}\n";
+    let mut pre = compile_to_mir(src).unwrap();
+    prove_module(&mut pre).unwrap();
+    let mut good_post = pre.clone();
+    optimize_module(&mut good_post, OptLevel::O3);
+    let mut h1 = EvalHeap::default();
+    let mut h2 = EvalHeap::default();
+    let v_pre = eval_fn(&pre, "sum_n", &[Val::Int(10)], &mut h1).unwrap();
+    let v_post = eval_fn(&good_post, "sum_n", &[Val::Int(10)], &mut h2).unwrap();
+    let mut bad_post = good_post.clone();
+    let z = bad_post.funcs[0].vreg_types.len() as u32;
+    bad_post.funcs[0].vreg_types.push(MirType::Prim(PrimType::U64));
+    for bb in &mut bad_post.funcs[0].blocks {
+        if let MirTerm::Return(Some(_)) = bb.term {
+            bb.insts.push(MirInst::ConstInt { dst: z, val: 0, ty: PrimType::U64 });
+            bb.term = MirTerm::Return(Some(z));
+        }
+    }
+    let mut h3 = EvalHeap::default();
+    let v_bad = eval_fn(&bad_post, "sum_n", &[Val::Int(10)], &mut h3).unwrap();
+    let killed = v_pre == Val::Int(45) && v_post == v_pre && v_bad != v_pre;
+    MutationResult { id: 20, name: "flat_vec_opt_loop_mut_guard", killed, detail: format!("pre={:?} post={:?} bad={:?}", v_pre, v_post, v_bad) }
+}
+fn m21() -> MutationResult {
+    let src = "module m21;\nfn zero_trip(n: u64) -> u64 effect(pure) {\n    let mut acc: u64 = 7u64;\n    for i in 0..n { acc = acc +% 100u64; }\n    return acc;\n}\n";
+    let mut mir = compile_to_mir(src).unwrap();
+    prove_module(&mut mir).unwrap();
+    optimize_module(&mut mir, OptLevel::O3);
+    let mut h1 = EvalHeap::default();
+    let v_zero = eval_fn(&mir, "zero_trip", &[Val::Int(0)], &mut h1).unwrap();
+    let mut bad = mir.clone();
+    if let Some(MirTerm::Branch { then_bb, .. }) = bad.funcs[0].blocks.get(1).map(|b| b.term.clone()) {
+        bad.funcs[0].blocks[0].term = MirTerm::Goto(then_bb);
+    }
+    let mut h2 = EvalHeap::default();
+    let v_bad = eval_fn(&bad, "zero_trip", &[Val::Int(0)], &mut h2).unwrap();
+    let killed = v_zero == Val::Int(7) && v_bad == Val::Int(107);
+    MutationResult { id: 21, name: "inverted_loop_zero_trip_guard", killed, detail: format!("zero={:?} bad={:?}", v_zero, v_bad) }
+}
+fn m22() -> MutationResult {
+    let src = "module m22;\nfn alias_disc(op: u32) -> u32 effect(pure) {\n    let mut d: u32 = op;\n    if d == 0u32 { d = 1u32; } else if d == 1u32 { d = 2u32; } else { d = 3u32; }\n    return d;\n}\n";
+    let mut mir = compile_to_mir(src).unwrap();
+    prove_module(&mut mir).unwrap();
+    optimize_module(&mut mir, OptLevel::O3);
+    let mut h = EvalHeap::default();
+    let r0 = eval_fn(&mir, "alias_disc", &[Val::Int(0)], &mut h).unwrap();
+    let r1 = eval_fn(&mir, "alias_disc", &[Val::Int(1)], &mut h).unwrap();
+    let r2 = eval_fn(&mir, "alias_disc", &[Val::Int(9)], &mut h).unwrap();
+    let killed = r0 == Val::Int(1) && r1 == Val::Int(2) && r2 == Val::Int(3);
+    MutationResult { id: 22, name: "cmov_discriminator_alias_guard", killed, detail: format!("r0={:?} r1={:?} r2={:?}", r0, r1, r2) }
+}
+fn m23() -> MutationResult {
+    let src = "module m23;\nfn unary_arm(op: u32, x: u64) -> u64 effect(pure) {\n    let mut y: u64 = 0u64;\n    if op == 0u32 { y = ~x; } else { y = 0u64; }\n    return y;\n}\n";
+    let mut mir = compile_to_mir(src).unwrap();
+    prove_module(&mut mir).unwrap();
+    optimize_module(&mut mir, OptLevel::O3);
+    let mut h1 = EvalHeap::default();
+    let v_good = eval_fn(&mir, "unary_arm", &[Val::Int(0), Val::Int(5)], &mut h1).unwrap();
+    let mut bad = mir.clone();
+    for bb in &mut bad.funcs[0].blocks { bb.insts.retain(|i| !matches!(i, MirInst::Unary { .. })); }
+    let mut h2 = EvalHeap::default();
+    let v_bad = eval_fn(&bad, "unary_arm", &[Val::Int(0), Val::Int(5)], &mut h2).unwrap();
+    let killed = v_good == Val::Int(!5u64) && v_bad != v_good;
+    MutationResult { id: 23, name: "cmov_unary_bitnot_not_dropped", killed, detail: format!("good={:?} bad={:?}", v_good, v_bad) }
+}
+fn m24() -> MutationResult {
+    let src = "module m24;\nfn branch_temp_live(x: u64) -> u64 effect(pure) {\n    let c: bool = x == 0u64;\n    let keep: bool = c;\n    let mut out: u64 = 10u64;\n    if c { out = 42u64; } else { out = 99u64; }\n    if keep { out = out +% 1u64; }\n    return out;\n}\n";
+    let mut pre = compile_to_mir(src).unwrap();
+    prove_module(&mut pre).unwrap();
+    let mut post = pre.clone();
+    optimize_module(&mut post, OptLevel::O3);
+    let mut h1 = EvalHeap::default();
+    let mut h2 = EvalHeap::default();
+    let r_pre0 = eval_fn(&pre, "branch_temp_live", &[Val::Int(0)], &mut h1).unwrap();
+    let r_post0 = eval_fn(&post, "branch_temp_live", &[Val::Int(0)], &mut h2).unwrap();
+    let r_pre1 = eval_fn(&pre, "branch_temp_live", &[Val::Int(5)], &mut h1).unwrap();
+    let r_post1 = eval_fn(&post, "branch_temp_live", &[Val::Int(5)], &mut h2).unwrap();
+    let killed = r_pre0 == Val::Int(43) && r_post0 == r_pre0 && r_pre1 == Val::Int(99) && r_post1 == r_pre1;
+    MutationResult { id: 24, name: "copy_coalesce_preserves_branch_use", killed, detail: format!("post0={:?} post1={:?}", r_post0, r_post1) }
+}
+fn m25() -> MutationResult {
+    let src = "module m25;\nfn shadow_scope(cond: u32) -> u64 effect(pure) {\n    let x: u64 = 10u64;\n    let mut r: u64 = 0u64;\n    if cond == 1u32 { let x: u64 = 99u64; r = x; } else { r = 1u64; }\n    return r +% x;\n}\n";
+    let mut mir = compile_to_mir(src).unwrap();
+    prove_module(&mut mir).unwrap();
+    optimize_module(&mut mir, OptLevel::O3);
+    let mut h = EvalHeap::default();
+    let v1 = eval_fn(&mir, "shadow_scope", &[Val::Int(1)], &mut h).unwrap();
+    let v0 = eval_fn(&mir, "shadow_scope", &[Val::Int(0)], &mut h).unwrap();
+    let killed = v1 == Val::Int(109) && v0 == Val::Int(11);
+    MutationResult { id: 25, name: "flat_scope_shadow_restoration", killed, detail: format!("v1={:?} v0={:?}", v1, v0) }
+}
+fn m26() -> MutationResult {
+    check_twin_rejects(
+        26, "cfg_branch_fact_no_leak_else",
+        "module m26_ok;\nfn ok(c: u32, i: u64, s: Slice<u32>) -> u32 effect(pure) {\n    let mut out: u32 = 0u32;\n    if i < s.len { out = s[i]; } else { out = 0u32; }\n    return out;\n}\n",
+        "module m26;\nfn bad(c: u32, i: u64, s: Slice<u32>) -> u32 effect(pure) {\n    let mut out: u32 = 0u32;\n    if i < s.len { out = s[i]; } else { out = s[i]; }\n    return out;\n}\n",
+        "E_BOUNDS_UNPROVEN",
+    )
+}
+fn m27() -> MutationResult {
+    check_twin_rejects(
+        27, "cfg_join_reset_union_catches_uaf",
+        "module m27_ok;\nfn ok(c: u32, a: inout Arena) -> u32 effect(pure) {\n    let s = a.alloc_slice::<u32>(4);\n    let v = s[0];\n    if c == 1u32 { a.reset(); } else { let _x: u32 = 1u32; }\n    return v;\n}\n",
+        "module m27;\nfn bad(c: u32, a: inout Arena) -> u32 effect(pure) {\n    let s = a.alloc_slice::<u32>(4);\n    if c == 1u32 { a.reset(); } else { let _x: u32 = 1u32; }\n    return s[0];\n}\n",
+        "E_ARENA_USE_AFTER_RESET",
+    )
+}
+fn m28() -> MutationResult {
+    check_twin_rejects(
+        28, "extern_inout_alias_rejected",
+        "module m28_ok;\nextern \"C\" fn get() -> MutSlice<u32> effect(mem);\nextern \"C\" fn ext_swap(a: inout MutSlice<u32>, b: inout MutSlice<u32>) -> void effect(mem);\nfn caller() -> void effect(mem) { let x = get(); let y = get(); disjoint_check(x, y); ext_swap(x, y); }\n",
+        "module m28;\nextern \"C\" fn get() -> MutSlice<u32> effect(mem);\nextern \"C\" fn ext_swap(a: inout MutSlice<u32>, b: inout MutSlice<u32>) -> void effect(mem);\nfn caller() -> void effect(mem) { let x = get(); let y = get(); ext_swap(x, y); }\n",
+        "E_ALIAS_EXTERN_UNCHECKED",
+    )
+}
+fn m29() -> MutationResult {
+    use raisin_prove_opt::prover::{interval_mul_checked, Interval};
+    let iv = interval_mul_checked(Interval { lo: -1, hi: 1 }, Interval { lo: -1, hi: 1 });
+    let killed = iv.lo == -1 && iv.hi == 1 && iv.contains_zero();
+    MutationResult { id: 29, name: "interval_mul_4corner_neg1_pos1", killed, detail: format!("{:?}", iv) }
+}
+fn m30() -> MutationResult {
+    check_twin_rejects(
+        30, "strict_signed_div_int_min_neg1",
+        "module m30_ok;\nfn ok(a: i32, d: i32) -> i32 effect(pure) requires(d > 0) { return a / d; }\n",
+        "module m30;\nfn bad(a: i32, d: i32) -> i32 effect(pure) requires(d < 0) { return a / d; }\n",
+        "E_DIV_OVERFLOW_POSSIBLE",
+    )
+}
+fn m31() -> MutationResult {
+    use raisin_prove_opt::prover::ProofEnv;
+    let mut pe = ProofEnv::default();
+    pe.set_diff(1, 2, -1);
+    pe.set_diff(2, 3, 0);
+    pe.set_diff(3, 4, 0);
+    pe.set_diff(4, 5, 0);
+    let w = pe.proves_diff_witness(1, 5, -1);
+    let killed = w.as_ref().map_or(false, |p| p.len() == 4);
+    MutationResult { id: 31, name: "dbm_multihop_bellman_ford_witness", killed, detail: format!("hops={:?}", w.map(|p| p.len())) }
+}
+fn m32() -> MutationResult {
+    let r1 = check_twin_rejects(
+        32, "slice_elem_checked",
+        "module m32a_ok; fn f(s: Slice<u32>) -> void effect(pure) {}",
+        "module m32a; fn f(s: Slice<Bogus>) -> void effect(pure) {}",
+        "E_TYPE_SLICE_ELEM",
+    );
+    let r2 = check_twin_rejects(
+        32, "call_arity_checked",
+        "module m32b_ok; fn g(x: u32) -> u32 effect(pure) { return x; } fn h() -> u32 effect(pure) { return g(1u32); }",
+        "module m32b; fn g(x: u32) -> u32 effect(pure) { return x; } fn h() -> u32 effect(pure) { return g(1u32, 2u32); }",
+        "E_CALL_ARITY",
+    );
+    MutationResult { id: 32, name: "slice_elem_and_call_arity_checked", killed: r1.killed && r2.killed, detail: format!("slice=({}) arity=({})", r1.detail, r2.detail) }
+}
+fn m33() -> MutationResult {
+    let mut tt = Arena::new();
+    let ok32 = tt.mk(Term::BvLit { width: 32, val: 1 });
+    let bad0 = tt.mk(Term::BvLit { width: 0, val: 0 });
+    let bad33 = tt.mk(Term::BvLit { width: 33, val: 1 });
+    let killed = tt.infer_type(&[], ok32).is_ok() && tt.infer_type(&[], bad0).is_err() && tt.infer_type(&[], bad33).is_err();
+    MutationResult { id: 33, name: "raisintt_rejects_invalid_bv_width", killed, detail: format!("ok32_and_bad_rej={}", killed) }
+}
+fn m34() -> MutationResult {
+    let mut tt = Arena::new();
+    let max_n = tt.mk(Term::NatLit(u64::MAX));
+    let one = tt.mk(Term::NatLit(1));
+    let sum = tt.mk(Term::NatBin { op: raisin_tt::NatOp::Add, lhs: max_n, rhs: one });
+    let sat_bug = !tt.is_def_eq(sum, max_n);
+    let bad_let = tt.mk(Term::Let { ty: one, val: one, body: one });
+    let let_rejected = tt.infer_type(&[], bad_let).is_err();
+    MutationResult { id: 34, name: "raisintt_nat_no_sat_and_let_sort_check", killed: sat_bug && let_rejected, detail: format!("no_sat={} let_rej={}", sat_bug, let_rejected) }
+}
+fn m35() -> MutationResult {
+    let mut tt = Arena::new();
+    let c = tt.mk(Term::Const("my_def".into()));
+    let w_before = tt.whnf(c);
+    let nat = tt.mk(Term::Const("Nat".into()));
+    let v42 = tt.mk(Term::NatLit(42));
+    tt.check_decl("my_def".into(), nat, v42, false).unwrap();
+    let w_after = tt.whnf(c);
+    let killed = w_before == c && w_after == v42 && tt.env_gen() == 1;
+    MutationResult { id: 35, name: "raisintt_whnf_cache_env_gen_invalidate", killed, detail: format!("gen={} after_eq_42={}", tt.env_gen(), w_after == v42) }
+}
+fn m36() -> MutationResult {
+    let mut heap = EvalHeap::default();
+    let Val::Arena { id: aid } = heap.new_arena_with_cap(128) else { unreachable!() };
+    let g0 = heap.arena_alloc_bytes(aid, 64).unwrap();
+    let Val::Buf { id: bid, .. } = heap.alloc_slice(PrimType::U32, 16) else { unreachable!() };
+    heap.buf_arena_tag[bid] = Some((aid, g0));
+    let cap_ovf = heap.arena_alloc_bytes(aid, 128).is_err();
+    heap.reset_arena(aid).unwrap();
+    let uaf_caught = heap.check_buf_live(bid).is_err();
+    MutationResult { id: 36, name: "ref_eval_arena_cap_and_uaf_gen_check", killed: cap_ovf && uaf_caught, detail: format!("cap_ovf={} uaf={}", cap_ovf, uaf_caught) }
+}
+fn m37() -> MutationResult {
+    check_twin_rejects(
+        37, "redef_kills_stale_nonzero",
+        "module m37_ok;\nfn ok() -> u32 effect(pure) { let mut x: u32 = 1u32; x = 2u32; return 10u32 / x; }\n",
+        "module m37;\nfn bad() -> u32 effect(pure) { let mut x: u32 = 1u32; x = 0u32; return 10u32 / x; }\n",
+        "E_DIV_BY_ZERO_POSSIBLE",
+    )
+}
+fn m38() -> MutationResult {
+    check_twin_rejects(
+        38, "wrap_overflow_u8_not_nonzero",
+        "module m38_ok;\nfn ok() -> u8 effect(pure) { let a: u8 = 250u8; let b: u8 = 1u8; let d: u8 = a +% b; return 10u8 / d; }\n",
+        "module m38;\nfn bad() -> u8 effect(pure) { let a: u8 = 255u8; let b: u8 = 1u8; let d: u8 = a +% b; return 10u8 / d; }\n",
+        "E_DIV_BY_ZERO_POSSIBLE",
+    )
+}
+fn m39() -> MutationResult {
+    check_twin_rejects(
+        39, "cfg_join_preserves_arena_origin",
+        "module m39_ok;\nfn ok(c: bool, a: inout Arena, ext: MutSlice<u32>) -> u32 effect(pure) requires(ext.len >= 1) {\n    let mut s: MutSlice<u32> = ext;\n    if c { s = a.alloc_slice::<u32>(4); }\n    let mut v: u32 = 0u32;\n    if s.len >= 1u64 { v = s[0]; }\n    a.reset();\n    return v;\n}\n",
+        "module m39;\nfn bad(c: bool, a: inout Arena, ext: MutSlice<u32>) -> u32 effect(pure) requires(ext.len >= 1) {\n    let mut s: MutSlice<u32> = ext;\n    if c { s = a.alloc_slice::<u32>(4); }\n    a.reset();\n    if s.len >= 1u64 { return s[0]; }\n    return 0u32;\n}\n",
+        "E_ARENA_USE_AFTER_RESET",
+    )
+}
+fn m40() -> MutationResult {
+    check_twin_rejects(
+        40, "duplicate_owned_copy_inout",
+        "module m40_ok;\nfn g(a: inout MutSlice<u32>, b: inout MutSlice<u32>) -> void effect(pure) requires(a.len >= 1) requires(b.len >= 1) { a[0] = 1u32; b[0] = 2u32; }\nfn ok(a: inout Arena) -> void effect(pure) { let x = a.alloc_slice::<u32>(4); let y = a.alloc_slice::<u32>(4); g(x, y); }\n",
+        "module m40;\nfn g(a: inout MutSlice<u32>, b: inout MutSlice<u32>) -> void effect(pure) requires(a.len >= 1) requires(b.len >= 1) { a[0] = 1u32; b[0] = 2u32; }\nfn bad(a: inout Arena) -> void effect(pure) { let x = a.alloc_slice::<u32>(4); let y = x; g(x, y); }\n",
+        "E_ALIAS_DUPLICATE_INOUT",
+    )
+}
+fn m41() -> MutationResult {
+    use raisin_prove_opt::prover::{interval_mul_checked, Interval};
+    let iv = interval_mul_checked(Interval { lo: i128::MIN, hi: i128::MIN }, Interval { lo: -1, hi: 1 });
+    let killed = iv.lo <= iv.hi && iv.lo < 0 && iv.hi > 0;
+    MutationResult { id: 41, name: "interval_mul_i128_min_no_panic", killed, detail: format!("{:?}", iv) }
+}
+fn m42() -> MutationResult {
+    check_twin_rejects(
+        42, "signed_i64_min_div_neg1_rejected",
+        "module m42_ok;\nfn ok(a: i64, d: i64) -> i64 effect(pure) requires(d > 0) { return a / d; }\n",
+        "module m42;\nfn bad(a: i64, d: i64) -> i64 effect(pure) requires(d < 0) { return a / d; }\n",
+        "E_DIV_OVERFLOW_POSSIBLE",
+    )
+}
+fn m43() -> MutationResult {
+    use raisin_prove_opt::prover::{DbmVerdict, ProofEnv};
+    let mut pe = ProofEnv::default();
+    pe.set_diff(0, 1, -1);
+    pe.set_diff(1, 0, -1);
+    let verdict = pe.proves_diff_verdict(0, 0, 0);
+    MutationResult { id: 43, name: "dbm_neg_cycle_before_shortcut", killed: verdict == DbmVerdict::Inconsistent, detail: format!("{:?}", verdict) }
+}
+fn m44() -> MutationResult {
+    // P1-07 fix: exact diagnostic code `E_CALL_UNKNOWN` + compiling positive twin + prover `E_EFFECT_VIOLATION` on injected MIR!
+    let r_mir = check_twin_rejects(
+        44, "unknown_callee_mir",
+        "module m44_ok;\nfn known(x: u64) -> u64 effect(pure) { return x; }\nfn ok() -> u64 effect(pure) { return known(1u64); }\n",
+        "module m44a;\nfn bad() -> u64 effect(pure) { return mystery_extern(1u64); }\n",
+        "E_CALL_UNKNOWN",
+    );
+    let mut mir = compile_to_mir("module m44; fn helper(x: u64) -> u64 effect(pure) { return x; } fn bad() -> u64 effect(pure) { return helper(1u64); }").unwrap();
+    for inst in &mut mir.funcs[1].blocks[0].insts {
+        if let MirInst::Call { callee, .. } = inst { *callee = "mystery_extern".into(); }
+    }
+    let prov_err = match prove_module(&mut mir) {
+        Err(es) => es.iter().any(|d| d.code == "E_EFFECT_VIOLATION"),
+        Ok(_) => false,
+    };
+    MutationResult { id: 44, name: "unknown_callee_not_pure", killed: r_mir.killed && prov_err, detail: format!("mir=({}) prov_eff={}", r_mir.detail, prov_err) }
+}
+fn m45() -> MutationResult {
+    let src_div = "module m45a;\nfn keep_trap(a: u32, b: u32, s: Slice<u32>) -> u32 effect(pure) {\n    let _dead: u32 = a / b;\n    let _dl: u64 = s.len;\n    return 7u32;\n}\n";
+    let mut mir_div = compile_to_mir(src_div).unwrap();
+    optimize_module(&mut mir_div, OptLevel::O3);
+    let still_has_div = mir_div.funcs[0].blocks.iter().any(|bb| bb.insts.iter().any(|i| matches!(i, MirInst::Binary { op: BinOp::Div, .. })));
+    let still_has_len = mir_div.funcs[0].blocks.iter().any(|bb| bb.insts.iter().any(|i| matches!(i, MirInst::SliceLen { .. })));
+    let mut mir_unnamed = compile_to_mir("module m45u; fn redef_unnamed(x: u32) -> u32 effect(pure) { return x; }").unwrap();
+    let uf = &mut mir_unnamed.funcs[0];
+    uf.vreg_types = vec![MirType::Prim(PrimType::U32); 5];
+    uf.vreg_names.clear();
+    uf.blocks = vec![MirBlock {
+        id: 0,
+        insts: vec![
+            MirInst::Copy { dst: 1, src: 0, ty: MirType::Prim(PrimType::U32) },
+            MirInst::Copy { dst: 2, src: 1, ty: MirType::Prim(PrimType::U32) },
+            MirInst::ConstInt { dst: 0, ty: PrimType::U32, val: 99 },
+            MirInst::ConstInt { dst: 4, ty: PrimType::U32, val: 1 },
+            MirInst::Binary { dst: 3, op: BinOp::AddWrap, lhs: 2, rhs: 4, ty: PrimType::U32, no_overflow_proven: true },
+        ],
+        term: MirTerm::Return(Some(3)),
+    }];
+    let pre_unnamed = mir_unnamed.clone();
+    optimize_module(&mut mir_unnamed, OptLevel::O3);
+    let mut h1 = EvalHeap::default();
+    let mut h2 = EvalHeap::default();
+    let v1 = eval_fn(&pre_unnamed, "redef_unnamed", &[Val::Int(5)], &mut h1).unwrap();
+    let v2 = eval_fn(&mir_unnamed, "redef_unnamed", &[Val::Int(5)], &mut h2).unwrap();
+    let killed = still_has_div && still_has_len && v1 == Val::Int(6) && v2 == Val::Int(6);
+    MutationResult { id: 45, name: "opt_dce_preserves_trap_len_and_unnamed_copy_redef", killed, detail: format!("div={} len={} v1={:?} v2={:?}", still_has_div, still_has_len, v1, v2) }
+}
+fn m46() -> MutationResult {
+    let mut tt = Arena::new();
+    let nat = tt.mk(Term::Const("Nat".into()));
+    let v1 = tt.mk(Term::NatLit(1));
+    let v2 = tt.mk(Term::NatLit(2));
+    tt.check_decl("uniq_def".into(), nat, v1, false).unwrap();
+    let redef_rejected = tt.check_decl("uniq_def".into(), nat, v2, false).is_err();
+    let b1 = tt.mk(Term::BvLit { width: 32, val: 1 });
+    let b32 = tt.mk(Term::BvLit { width: 32, val: 32 });
+    let shl32 = tt.mk(Term::BvBin { width: 32, op: BvOp::Shl, lhs: b1, rhs: b32 });
+    let shift_mod_ok = tt.whnf(shl32) == b1;
+    MutationResult { id: 46, name: "raisintt_monotonic_env_and_bv_shift_mod", killed: redef_rejected && shift_mod_ok, detail: format!("redef_rej={} shl_mod={}", redef_rejected, shift_mod_ok) }
+}
+fn m47() -> MutationResult {
+    let r_alloc = check_twin_rejects(
+        47, "alloc_slice_type",
+        "module m47a_ok; fn ok(a: inout Arena) -> void effect(pure) { let _s = a.alloc_slice::<u32>(4); }",
+        "module m47a; fn bad(a: inout Arena) -> void effect(pure) { let _s = a.alloc_slice::<Bogus>(4); }",
+        "E_TYPE_SLICE_ELEM",
+    );
+    let mir_len = compile_to_mir("module m47b;\nfn stale_len(a: inout Arena) -> u64 effect(pure) {\n    let s = a.alloc_slice::<u32>(4);\n    a.reset();\n    return s.len;\n}\n").unwrap();
+    let mut h = EvalHeap::default();
+    let aid = h.new_arena_with_cap(4096);
+    let len_err = eval_fn(&mir_len, "stale_len", &[aid], &mut h).is_err();
+    MutationResult { id: 47, name: "alloc_slice_type_and_stale_slice_len", killed: r_alloc.killed && len_err, detail: format!("alloc=({}) stale_len_err={}", r_alloc.detail, len_err) }
+}
+fn m48() -> MutationResult {
+    let src = "module tv48;\nfn opt_kernel(x: u32, y: u32) -> u32 effect(pure) {\n    let a = x *% 8u32;\n    let b = a +% (y ^ y);\n    return b +% 0u32;\n}\n";
+    let mut pre = compile_to_mir(src).unwrap();
+    prove_module(&mut pre).unwrap();
+    let mut post = pre.clone();
+    optimize_module(&mut post, OptLevel::O3);
+    let lean_code = emit_per_program_lean_witness(&pre.funcs[0], &post.funcs[0]).unwrap_or_default();
+    let has_valid_tactic = lean_code.contains("theorem tv_opt_kernel")
+        && !lean_code.contains("bv_omega")
+        && lean_code.contains("BitVec.eq_of_toNat_eq");
+    let (lean_verified, detail) = if has_valid_tactic {
+        match verify_lean_snippet(&lean_code, "tv_opt_kernel") {
+            LeanCheckResult::Passed(msg) => (true, msg),
+            LeanCheckResult::KernelRejected(msg) | LeanCheckResult::ToolOrInfraError(msg) => (false, msg),
+        }
+    } else {
+        (false, format!("valid_tactic={}", has_valid_tactic))
+    };
+    MutationResult { id: 48, name: "mirtv_opt_kernel_lean429_verified", killed: lean_verified, detail }
+}
+fn m49() -> MutationResult {
+    check_twin_rejects(
+        49, "reset_loop_finite_convergence_and_uaf",
+        "module m49_ok;\nfn ok(n: u64, a: inout Arena) -> u32 effect(pure) {\n    let s = a.alloc_slice::<u32>(4);\n    let v = s[0];\n    for i in 0..n { a.reset(); }\n    return v;\n}\n",
+        "module m49;\nfn bad(n: u64, a: inout Arena) -> u32 effect(pure) {\n    let s = a.alloc_slice::<u32>(4);\n    for i in 0..n { a.reset(); }\n    return s[0];\n}\n",
+        "E_ARENA_USE_AFTER_RESET",
+    )
+}
+fn m50() -> MutationResult {
+    // Verify BOTH: (a) source-level positive twin `if x > 0u32 { return 10u32 / x; }` proves Ok,
+    // and (b) directly mutating `x = 0` AFTER `Binary { dst: c, op: Ne, lhs: x, rhs: 0 }` kills `cmp_defs[c]`!
+    let r = check_twin_rejects(
+        50, "stale_guard_cmp_def_invalidated",
+        "module m50_ok;\nfn ok(x0: u32) -> u32 effect(pure) {\n    let mut x: u32 = x0;\n    if x > 0u32 { return 10u32 / x; }\n    return 0u32;\n}\n",
+        "module m50;\nfn bad(x0: u32) -> u32 effect(pure) {\n    let mut x: u32 = x0;\n    let c: bool = x > 0u32;\n    x = 0u32;\n    if c { return 10u32 / x; }\n    return 0u32;\n}\n",
+        "E_DIV_BY_ZERO_POSSIBLE",
+    );
+    // Also directly test `cmp_defs` invalidation on MIR without intermediate `Copy`:
+    let mut direct = compile_to_mir(
+        "module m50_direct;\nfn ok(x: u32) -> u32 effect(pure) { if x != 0u32 { return 10u32 / x; } return 0u32; }\n"
+    ).unwrap();
+    let mut clean_direct = direct.clone();
+    let direct_pos_ok = prove_module(&mut clean_direct).is_ok();
+    // Inject `x = 0` right before `Branch` (after `c = (x != 0)`): prover MUST invalidate `cmp_defs[c]` and reject!
+    direct.funcs[0].blocks[0].insts.push(MirInst::ConstInt { dst: 0, val: 0, ty: PrimType::U32 });
+    let direct_neg_ok = match prove_module(&mut direct) {
+        Err(es) => es.iter().any(|d| d.code == "E_DIV_BY_ZERO_POSSIBLE"),
+        Ok(_) => false,
+    };
+    MutationResult {
+        id: 50,
+        name: r.name,
+        killed: r.killed && direct_pos_ok && direct_neg_ok,
+        detail: format!("{} direct_pos={} direct_neg={}", r.detail, direct_pos_ok, direct_neg_ok),
+    }
+}
+fn m51() -> MutationResult {
+    let pos = "module m51_ok;\nfn ok() -> u8 effect(pure) {\n    let a: u8 = 250u8;\n    let b: u8 = 1u8;\n    let d: u8 = a +% b;\n    let _dead: u8 = 10u8 / d;\n    return 7u8;\n}\n";
+    let neg = "module m51;\nfn bad() -> u8 effect(pure) {\n    let a: u8 = 255u8;\n    let b: u8 = 1u8;\n    let d: u8 = a + b;\n    let _dead: u8 = 10u8 / d;\n    return 7u8;\n}\n";
+    let r = check_twin_rejects(51, "u8_overflow_add_div_rejected_and_o3_kept", pos, neg, "E_DIV_BY_ZERO_POSSIBLE");
+    let mut mir = compile_to_mir(neg).unwrap();
+    optimize_module(&mut mir, OptLevel::O3);
+    let kept_div = mir.funcs[0].blocks.iter().any(|bb| bb.insts.iter().any(|i| matches!(i, MirInst::Binary { op: BinOp::Div, .. })));
+    MutationResult { id: 51, name: r.name, killed: r.killed && kept_div, detail: format!("{} kept_div={}", r.detail, kept_div) }
+}
+fn m52() -> MutationResult {
+    let r_pre = check_twin_rejects(
+        52, "caller_precond_enforced",
+        "module m52a_ok;\nfn callee(s: Slice<u32>, i: u64) -> u32 effect(pure) requires(i < s.len) { return s[i]; }\nfn caller(s: Slice<u32>) -> u32 effect(pure) requires(s.len >= 1) { return callee(s, 0u64); }\n",
+        "module m52a;\nfn callee(s: Slice<u32>, i: u64) -> u32 effect(pure) requires(i < s.len) { return s[i]; }\nfn caller(s: Slice<u32>) -> u32 effect(pure) { return callee(s, s.len); }\n",
+        "E_PRECONDITION_UNPROVEN",
+    );
+    let r_post = check_twin_rejects(
+        52, "postcond_enforced",
+        "module m52b_ok;\nfn ok_post(x: u64) -> u64 effect(pure) requires(x >= 10) ensures(result >= 10) { return x; }\n",
+        "module m52b;\nfn bad_post(x: u64) -> u64 effect(pure) ensures(result >= 10) { return x; }\n",
+        "E_POSTCONDITION_UNPROVEN",
+    );
+    MutationResult { id: 52, name: "caller_precond_and_postcond_enforced", killed: r_pre.killed && r_post.killed, detail: format!("pre=({}) post=({})", r_pre.detail, r_post.detail) }
+}
+fn m53() -> MutationResult {
+    use raisin_prove_opt::prover::{DbmVerdict, ProofEnv};
+    let mut pe = ProofEnv::default();
+    pe.set_diff(2, 3, -1);
+    pe.set_diff(3, 2, -1);
+    let prov_inconsistent = pe.proves_diff_verdict(0, 1, 0) == DbmVerdict::Inconsistent;
+    let tt_verdict = check_dbm_goal(&[(2, 3, -1), (3, 2, -1)], 0, 1, 0);
+    let tt_rejected = tt_verdict == DbmCheckVerdict::Inconsistent && !verify_dbm_goal(&[(2, 3, -1), (3, 2, -1)], 0, 1, 0);
+    MutationResult { id: 53, name: "disconnected_dbm_neg_cycle_rejected_both", killed: prov_inconsistent && tt_rejected, detail: format!("prov={} tt={:?}", prov_inconsistent, tt_verdict) }
+}
+fn m54() -> MutationResult {
+    let r_simd = check_twin_rejects(
+        54, "simd_elem",
+        "module m54a_ok; fn f(s: Slice<f32>) -> f32 effect(pure) requires(s.len >= 16) { let v: v16f32 = simd::load(s, 0u64); return simd::hsum(v); }",
+        "module m54a; fn f(s: Slice<u8>) -> f32 effect(pure) requires(s.len >= 16) { let v: v16f32 = simd::load(s, 0u64); return simd::hsum(v); }",
+        "E_SIMD_ELEM_MISMATCH",
+    );
+    let r_step = check_twin_rejects(
+        54, "step_zero",
+        "module m54b_ok; fn f(n: u64) -> void effect(pure) { for i in 0..n step 1 {} }",
+        "module m54b; fn f(n: u64) -> void effect(pure) { for i in 0..n step 0 {} }",
+        "E_LOOP_STEP_ZERO",
+    );
+    let r_lit = check_twin_rejects(
+        54, "lit_u8",
+        "module m54c_ok; fn f() -> u8 effect(pure) { let x: u8 = 255u8; return x; }",
+        "module m54c; fn f() -> u8 effect(pure) { let x: u8 = 300u8; return x; }",
+        "E_LIT_OVERFLOW",
+    );
+    let h = EvalHeap::default();
+    let bad_buf_err = h.check_buf_live(999).is_err();
+    MutationResult { id: 54, name: "mir_typing_step_lit_and_unknown_buf_rejected", killed: r_simd.killed && r_step.killed && r_lit.killed && bad_buf_err, detail: format!("simd={} step={} lit={} bad_buf={}", r_simd.detail, r_step.detail, r_lit.detail, bad_buf_err) }
+}
+fn m55() -> MutationResult {
+    let mut tt = Arena::default();
+    let has_nat = tt.get_decl("Nat").is_some() && tt.get_decl("DbmEntails").is_some();
+    let hyps = vec![(0, 1, -1)];
+    let dp = tt.mk(Term::DbmProof { hyps: hyps.clone(), goal_a: 0, goal_b: 1, goal_lhs_sub_rhs: -1 });
+    let inferred = tt.infer_type(&[], dp);
+    let sort0 = tt.mk(Term::Sort(0));
+    let expected_prop = tt.mk_dbm_goal_prop(&hyps, 0, 1, -1);
+    let real_prop = matches!(inferred, Ok(ty) if ty != sort0 && ty == expected_prop && matches!(tt.get(ty), Term::App { .. }));
+    MutationResult { id: 55, name: "raisintt_default_seeded_and_dbmproof_prop_ty", killed: has_nat && real_prop, detail: format!("has_nat={} real_prop={}", has_nat, real_prop) }
+}
+fn m56() -> MutationResult {
+    let src = "module tv56;\nfn sar_kernel(x: i32) -> i32 effect(pure) {\n    let a: i32 = x +% 0i32;\n    return a >> 2i32;\n}\n";
+    let mut pre = compile_to_mir(src).unwrap();
+    prove_module(&mut pre).unwrap();
+    let mut post = pre.clone();
+    optimize_module(&mut post, OptLevel::O3);
+    let lean_code = emit_per_program_lean_witness(&pre.funcs[0], &post.funcs[0]).unwrap_or_default();
+    let uses_sshift = lean_code.contains("BitVec.sshiftRight") && !lean_code.contains(">>>");
+    let (lean_ok, detail) = if uses_sshift {
+        match verify_lean_snippet(&lean_code, "tv_sar_kernel") {
+            LeanCheckResult::Passed(msg) => (true, msg),
+            LeanCheckResult::KernelRejected(msg) | LeanCheckResult::ToolOrInfraError(msg) => (false, msg),
+        }
+    } else {
+        (false, "missing BitVec.sshiftRight".into())
+    };
+    MutationResult { id: 56, name: "mirtv_signed_shr_sshiftRight_lean429_verified", killed: uses_sshift && lean_ok, detail }
+}
+fn m57() -> MutationResult {
+    check_twin_rejects(
+        57, "wrapping_for_iv_div_rejected",
+        "module m57_ok;\nfn ok_div() -> u64 effect(pure) {\n    let mut acc: u64 = 0u64;\n    for i in 1u64..10u64 step 2 { acc = 10u64 / i; }\n    return acc;\n}\n",
+        "module m57;\nfn wrap_div() -> u64 effect(pure) {\n    let mut acc: u64 = 0u64;\n    for i in 18446744073709551614u64..18446744073709551615u64 step 2 { acc = 10u64 / i; }\n    return acc;\n}\n",
+        "E_DIV_BY_ZERO_POSSIBLE",
+    )
+}
+fn m58() -> MutationResult {
+    check_twin_rejects(
+        58, "transitive_arena_reset_uaf_rejected",
+        "module m58_ok;\nfn reset1(a: inout Arena) -> void effect(pure) { a.reset(); }\nfn reset2(a: inout Arena) -> void effect(pure) { reset1(a); }\nfn ok_uaf(a: inout Arena) -> u32 effect(pure) { let s = a.alloc_slice::<u32>(1); let v = s[0]; reset2(a); return v; }\n",
+        "module m58;\nfn reset1(a: inout Arena) -> void effect(pure) { a.reset(); }\nfn reset2(a: inout Arena) -> void effect(pure) { reset1(a); }\nfn bad_uaf(a: inout Arena) -> u32 effect(pure) { let s = a.alloc_slice::<u32>(1); reset2(a); return s[0]; }\n",
+        "E_ARENA_USE_AFTER_RESET",
+    )
+}
+fn m59() -> MutationResult {
+    check_twin_rejects(
+        59, "void_postcondition_enforced",
+        "module m59_ok;\nfn ok_void(x: u64) -> void effect(pure) requires(x > 10) ensures(x > 10) { return; }\n",
+        "module m59;\nfn bad_void(x: u64) -> void effect(pure) ensures(x > 10) { return; }\n",
+        "E_POSTCONDITION_UNPROVEN",
+    )
+}
+fn m60() -> MutationResult {
+    let r1 = check_twin_rejects(
+        60, "mixed_width",
+        "module m60a_ok; fn ok() -> u8 effect(pure) { return 10u8 / 2u8; }",
+        "module m60a; fn bad() -> u8 effect(pure) { return 10u8 / 256u64; }",
+        "E_BINOP_TYPE_MISMATCH",
+    );
+    let r2 = check_twin_rejects(
+        60, "unsuffixed_u8",
+        "module m60b_ok; fn ok() -> u8 effect(pure) { let d: u8 = 255; return d; }",
+        "module m60b; fn bad() -> u8 effect(pure) { let d: u8 = 256; return d; }",
+        "E_LIT_OVERFLOW",
+    );
+    MutationResult { id: 60, name: "mixed_width_binop_and_unsuffixed_u8_overflow_rejected", killed: r1.killed && r2.killed, detail: format!("e1=({}) e2=({})", r1.detail, r2.detail) }
+}
+fn m61() -> MutationResult {
+    let r1 = check_twin_rejects(
+        61, "ret_type",
+        "module m61a_ok; fn ok() -> f64 effect(pure) { return 1.0f64; }",
+        "module m61a; fn bad() -> f64 effect(pure) { return 1u64; }",
+        "E_RET_TYPE_MISMATCH",
+    );
+    let r2 = check_twin_rejects(
+        61, "missing_ret",
+        "module m61b_ok; fn ok(x: u64) -> u64 effect(pure) { if x > 0u64 { return x; } return 0u64; }",
+        "module m61b; fn bad(x: u64) -> u64 effect(pure) { if x > 0u64 { return x; } }",
+        "E_MISSING_RETURN",
+    );
+    MutationResult { id: 61, name: "invalid_return_type_and_nonvoid_fallthrough_rejected", killed: r1.killed && r2.killed, detail: format!("e1=({}) e2=({})", r1.detail, r2.detail) }
+}
+fn m62() -> MutationResult {
+    let src = "module m62;\nfn i32_neg1_to_f64(x: i32) -> f64 effect(pure) { return x as f64; }\nfn f64_to_i64(x: f64) -> i64 effect(pure) { return x as i64; }\n";
+    let mir = compile_to_mir(src).unwrap();
+    let mut h = EvalHeap::default();
+    let v_neg1 = eval_fn(&mir, "i32_neg1_to_f64", &[Val::Int(0xFFFF_FFFFu64)], &mut h).unwrap();
+    let v_nan = eval_fn(&mir, "f64_to_i64", &[Val::F64(f64::NAN)], &mut h).unwrap();
+    let killed = v_neg1 == Val::F64(-1.0) && v_nan == Val::Int(i64::MIN as u64);
+    MutationResult { id: 62, name: "ref_eval_i32_signext_and_nan_cast_x86_parity", killed, detail: format!("neg1={:?} nan={:?}", v_neg1, v_nan) }
+}
+fn m63() -> MutationResult {
+    let mut tt = Arena::new();
+    let valid_pf = tt.mk(Term::DbmProof { hyps: vec![(0, 1, 0)], goal_a: 0, goal_b: 1, goal_lhs_sub_rhs: 0 });
+    let tighter_prop = tt.mk_dbm_goal_prop(&[(0, 1, 0)], 0, 1, -1);
+    let diff_graph_prop = tt.mk_dbm_goal_prop(&[(0, 1, 5)], 0, 1, 0);
+    let exact_prop = tt.mk_dbm_goal_prop(&[(0, 1, 0)], 0, 1, 0);
+    let rej_tight = tt.check_decl("m63_tight".into(), tighter_prop, valid_pf, true).is_err();
+    let rej_graph = tt.check_decl("m63_graph".into(), diff_graph_prop, valid_pf, true).is_err();
+    let acc_exact = tt.check_decl("m63_exact".into(), exact_prop, valid_pf, true).is_ok();
+    MutationResult { id: 63, name: "dbm_proof_reified_proposition_no_substitution", killed: rej_tight && rej_graph && acc_exact, detail: format!("rej_tight={} rej_graph={} acc_exact={}", rej_tight, rej_graph, acc_exact) }
+}
+fn m64() -> MutationResult {
+    let m_pre = compile_to_mir("module m64a; fn f(x: u32, y: u32) -> u32 effect(pure) { return x; }").unwrap();
+    let m_post = compile_to_mir("module m64b; fn f(y: u32, x: u32) -> u32 effect(pure) { return x; }").unwrap();
+    let eq_code = emit_per_program_lean_witness(&m_pre.funcs[0], &m_post.funcs[0]).unwrap_or_default();
+    let binds_distinct = eq_code.contains("(p0) = (p1)");
+    let eq_not_passed = !matches!(verify_lean_snippet(&eq_code, "tv_f"), LeanCheckResult::Passed(_));
+    let disproof_code = emit_per_program_lean_disproof(&m_pre.funcs[0], &m_post.funcs[0], &[0, 1]).unwrap_or_default();
+    let (disproved_by_kernel, detail) = match verify_lean_snippet(&disproof_code, "tv_disproof_f") {
+        LeanCheckResult::Passed(msg) => (true, msg),
+        LeanCheckResult::KernelRejected(msg) | LeanCheckResult::ToolOrInfraError(msg) => (false, msg),
+    };
+    MutationResult { id: 64, name: "mirtv_positional_param_swap_disproved_by_lean429", killed: binds_distinct && eq_not_passed && disproved_by_kernel, detail: format!("distinct={} eq_not_passed={} disproved={} ({})", binds_distinct, eq_not_passed, disproved_by_kernel, detail) }
+}
+fn m65() -> MutationResult {
+    // P1-07 fix: exact diagnostic codes `E_LIT_OVERFLOW` & `E_LOOP_TYPE_MISMATCH` with compiling positive twins!
+    let src_mut_step = "module m65;\nfn loop_snap() -> u64 effect(pure) {\n    let mut s: u64 = 1;\n    let mut acc: u64 = 0;\n    for i in 0..4 step s { s = 0; acc = acc +% 1; }\n    return acc;\n}\n";
+    let mir = compile_to_mir(src_mut_step).unwrap();
+    let mut h = EvalHeap::default();
+    let res_ok = eval_fn(&mir, "loop_snap", &[], &mut h) == Ok(Val::Int(4));
+    let r_u8 = check_twin_rejects(
+        65, "step_u8_ovf",
+        "module m65b_ok; fn f() -> u64 effect(pure) { for i in 0..4 step 1u64 { } return 0; }",
+        "module m65b; fn f() -> u64 effect(pure) { for i in 0..4 step 256u8 { } return 0; }",
+        "E_LIT_OVERFLOW",
+    );
+    let r_fp = check_twin_rejects(
+        65, "step_fp",
+        "module m65c_ok; fn f() -> u64 effect(pure) { for i in 0..4 step 1u64 { } return 0; }",
+        "module m65c; fn f() -> u64 effect(pure) { for i in 0..4 step 1.0 { } return 0; }",
+        "E_LOOP_TYPE_MISMATCH",
+    );
+    MutationResult { id: 65, name: "for_step_immutable_snapshot_and_type_check", killed: res_ok && r_u8.killed && r_fp.killed, detail: format!("snap_4={} u8=({}) fp=({})", res_ok, r_u8.detail, r_fp.detail) }
+}
+fn m66() -> MutationResult {
+    let r1 = check_twin_rejects(
+        66, "alias_annotated_reset",
+        "module m66a_ok;\nfn ok(a: inout Arena) -> u32 effect(pure) { let s = a.alloc_slice::<u32>(1); let v = s[0]; let b: Arena = a; b.reset(); return v; }\n",
+        "module m66a;\nfn bad(a: inout Arena) -> u32 effect(pure) { let s = a.alloc_slice::<u32>(1); let b: Arena = a; b.reset(); let t = a.alloc_slice::<u32>(1); t[0] = 123u32; return s[0]; }\n",
+        "E_ARENA_USE_AFTER_RESET",
+    );
+    let r2 = check_twin_rejects(
+        66, "returned_arena_reset",
+        "module m66b_ok;\nfn id(x: Arena) -> Arena effect(pure) { return x; }\nfn ok(a: inout Arena) -> u32 effect(pure) { let s = a.alloc_slice::<u32>(1); let v = s[0]; let b = id(a); b.reset(); return v; }\n",
+        "module m66b;\nfn id(x: Arena) -> Arena effect(pure) { return x; }\nfn bad(a: inout Arena) -> u32 effect(pure) { let s = a.alloc_slice::<u32>(1); let b = id(a); b.reset(); return s[0]; }\n",
+        "E_ARENA_USE_AFTER_RESET",
+    );
+    MutationResult { id: 66, name: "arena_annotated_and_returned_alias_reset_uaf", killed: r1.killed && r2.killed, detail: format!("r1=({}) r2=({})", r1.detail, r2.detail) }
+}
+fn m67() -> MutationResult {
+    // P1-07 CRITICAL FIX: Replaced broken `t.len()` / `s.len()` parse errors with valid `.len` syntax,
+    // compiling 1-mutation positive twins, AND exact diagnostic codes (`E_INT_LIT_OVERFLOW`, `E_DUP_STRUCT_FIELD`, `E_TYPE_MISMATCH`)!
+    let r_u64 = check_twin_rejects(
+        67, "u64_lit_overflow",
+        "module m67a_ok;\nfn f() -> u64 effect(pure) { return 18446744073709551615u64; }\n",
+        "module m67a;\nfn f() -> u64 effect(pure) { return 18446744073709551616u64; }\n",
+        "E_INT_LIT_OVERFLOW",
+    );
+    let r_dup = check_twin_rejects(
+        67, "dup_struct_field",
+        "module m67b_ok;\nstruct S { x: u32, y: u32 }\nfn f(t: Table<S>) -> u64 effect(pure) { return t.len; }\n",
+        "module m67b;\nstruct S { x: u32, x: u32 }\nfn f(t: Table<S>) -> u64 effect(pure) { return t.len; }\n",
+        "E_DUP_STRUCT_FIELD",
+    );
+    let r_store = check_twin_rejects(
+        67, "store_type_mismatch",
+        "module m67c_ok;\nfn f(s: inout MutSlice<f32>) -> u64 effect(pure) requires(s.len >= 1) { s[0u64] = 1.0f32; return 0u64; }\n",
+        "module m67c;\nfn f(s: inout MutSlice<f32>) -> u64 effect(pure) requires(s.len >= 1) { s[0u64] = 1065353216u64; return 0u64; }\n",
+        "E_TYPE_MISMATCH",
+    );
+    MutationResult {
+        id: 67,
+        name: "u64_lit_overflow_dup_struct_field_and_store_type",
+        killed: r_u64.killed && r_dup.killed && r_store.killed,
+        detail: format!("u64=({}) dup=({}) store=({})", r_u64.detail, r_dup.detail, r_store.detail),
+    }
+}
+fn m68() -> MutationResult {
+    check_twin_rejects(
+        68, "dead_second_return_cannot_overwrite_first",
+        "module m68_ok;\nfn f() -> u64 effect(pure) ensures(result >= 2) { return 2; }\n",
+        "module m68;\nfn f() -> u64 effect(pure) ensures(result >= 2) { return 1; return 2; }\n",
+        "E_POSTCONDITION_UNPROVEN",
+    )
+}
+fn m69() -> MutationResult {
+    let src = "module m69;\nfn id_cast() -> f64 effect(pure) { return (2.5f64 as f64) + 1.0f64; }\nfn i32_to_u64(x: i32) -> u64 effect(pure) { return x as u64; }\n";
+    let mir = compile_to_mir(src).unwrap();
+    let mut h = EvalHeap::default();
+    let v_fp = eval_fn(&mir, "id_cast", &[], &mut h).unwrap();
+    let v_u64 = eval_fn(&mir, "i32_to_u64", &[Val::Int(0xFFFF_FFFFu64)], &mut h).unwrap();
+    let mut hsum_mir = compile_to_mir("module m69s; fn f(v: v8f32) -> f32 effect(pure) { return simd::hsum(v); }").unwrap();
+    prove_module(&mut hsum_mir).unwrap();
+    let vec8 = Val::SimdF32(vec![33554432.0, 1.0, 0.0, 0.0, -33554432.0, 0.0, 0.0, 0.0]);
+    let v_hsum = eval_fn(&hsum_mir, "f", &[vec8], &mut h).unwrap();
+    let killed = v_fp == Val::F64(3.5) && v_u64 == Val::Int(u64::MAX) && v_hsum == Val::F32(1.0);
+    MutationResult { id: 69, name: "ref_eval_fp_id_cast_i32_u64_and_avx2_hsum_parity", killed, detail: format!("fp={:?} u64={:?} hsum={:?}", v_fp, v_u64, v_hsum) }
+}
+fn m70() -> MutationResult {
+    // P1-07 fix: exact `E_SIMD_TYPE_MISMATCH` + compiling positive twins!
+    let r_hsum = check_twin_rejects(
+        70, "simd_hsum_type",
+        "module m70a_ok; fn f(v: v16f32) -> f32 effect(pure) { return simd::hsum(v); }",
+        "module m70a; fn f() -> f32 effect(pure) { return simd::hsum(1u64); }",
+        "E_SIMD_TYPE_MISMATCH",
+    );
+    let r_fma = check_twin_rejects(
+        70, "simd_fma_type",
+        "module m70b_ok; fn f(v: v16f32) -> v16f32 effect(pure) { return simd::fma(v, v, v); }",
+        "module m70b; fn f(v: v16f32) -> v16f32 effect(pure) { return simd::fma(v, 1u64, v); }",
+        "E_SIMD_TYPE_MISMATCH",
+    );
+    MutationResult { id: 70, name: "simd_intrinsic_operand_type_validation", killed: r_hsum.killed && r_fma.killed, detail: format!("hsum=({}) fma=({})", r_hsum.detail, r_fma.detail) }
+}
+fn m71() -> MutationResult {
+    let r_ret = check_twin_rejects(
+        71, "extern_simd_ret",
+        "module m71a_ok;\nextern \"C\" fn src() -> f32 effect(io);\nfn f() -> f32 effect(io) { return src(); }\n",
+        "module m71a;\nextern \"C\" fn src() -> v16f32 effect(io);\nfn f() -> f32 effect(io) { let v: v16f32 = src(); return simd::hsum(v); }\n",
+        "E_EXTERN_SIMD_ABI",
+    );
+    let r_arg = check_twin_rejects(
+        71, "extern_simd_arg",
+        "module m71b_ok;\nextern \"C\" fn sink(x: f32) -> u64 effect(io);\nfn f(x: f32) -> u64 effect(io) { return sink(x); }\n",
+        "module m71b;\nextern \"C\" fn sink(v: v16f32) -> u64 effect(io);\nfn f(v: v16f32) -> u64 effect(io) { return sink(v); }\n",
+        "E_EXTERN_SIMD_ABI",
+    );
+    MutationResult { id: 71, name: "extern_simd_call_abi_rejected", killed: r_ret.killed && r_arg.killed, detail: format!("ret=({}) arg=({})", r_ret.detail, r_arg.detail) }
+}
+fn m72() -> MutationResult {
+    let mut h = EvalHeap::default();
+    let Val::Arena { id } = h.new_arena_with_base(0x1004, 64) else { unreachable!() };
+    let traps = h.arena_alloc_bytes(id, 16).is_err();
+    let Val::Arena { id: id2 } = h.new_arena_with_base(0x1004, 80) else { unreachable!() };
+    let ok_if_cap80 = h.arena_alloc_bytes(id2, 16).is_ok() && h.arenas[id2].cursor == 76;
+    MutationResult { id: 72, name: "ref_eval_arena_physical_base_alignment_parity", killed: traps && ok_if_cap80, detail: format!("traps_cap64={} ok_cap80_cursor76={}", traps, ok_if_cap80) }
+}
+fn m73() -> MutationResult {
+    let r_sib = check_twin_rejects(
+        73, "interproc_sibling_reset",
+        "module m73a_ok;\nfn foo(a: inout Arena, s: MutSlice<u32>) -> u32 effect(pure) requires(s.len >= 1) { a.reset(); let t = a.alloc_slice::<u32>(1); t[0] = 123u32; return s[0]; }\nfn ok(a: inout Arena, b: inout Arena) -> u32 effect(pure) { let s = b.alloc_slice::<u32>(1); s[0] = 1u32; return foo(a, s); }\n",
+        "module m73a;\nfn foo(a: inout Arena, s: MutSlice<u32>) -> u32 effect(pure) requires(s.len >= 1) { a.reset(); let t = a.alloc_slice::<u32>(1); t[0] = 123u32; return s[0]; }\nfn bad(a: inout Arena) -> u32 effect(pure) { let s = a.alloc_slice::<u32>(1); s[0] = 1u32; return foo(a, s); }\n",
+        "E_ARENA_USE_AFTER_RESET",
+    );
+    let r_dup = check_twin_rejects(
+        73, "interproc_dup_arena",
+        "module m73b_ok;\nfn f(a: inout Arena, b: Arena) -> u32 effect(pure) { let s = a.alloc_slice::<u32>(1); s[0] = 1u32; let v = s[0]; b.reset(); return v; }\nfn g(a: inout Arena, b: inout Arena) -> u32 effect(pure) { return f(a, b); }\n",
+        "module m73b;\nfn f(a: inout Arena, b: Arena) -> u32 effect(pure) { let s = a.alloc_slice::<u32>(1); s[0] = 1u32; b.reset(); return s[0]; }\nfn g(a: inout Arena) -> u32 effect(pure) { return f(a, a); }\n",
+        "E_ARENA_USE_AFTER_RESET",
+    );
+    MutationResult { id: 73, name: "interproc_cross_param_arena_reset_and_dup_alias", killed: r_sib.killed && r_dup.killed, detail: format!("sib=({}) dup=({})", r_sib.detail, r_dup.detail) }
+}
+fn m74() -> MutationResult {
+    let r_bc = check_twin_rejects(
+        74, "simd_broadcast_u64",
+        "module m74a_ok; fn f(x: f32) -> f32 effect(pure) { let v: v16f32 = simd::broadcast(x); return simd::hsum(v); }",
+        "module m74a; fn f(x: u64) -> f32 effect(pure) { let v: v16f32 = simd::broadcast(x); return simd::hsum(v); }",
+        "E_SIMD_TYPE_MISMATCH",
+    );
+    let r_lit = check_twin_rejects(
+        74, "simd_broadcast_u64_lit",
+        "module m74b_ok; fn f() -> f32 effect(pure) { let v: v16f32 = simd::broadcast(1.0f32); return simd::hsum(v); }",
+        "module m74b; fn f() -> f32 effect(pure) { let v: v16f32 = simd::broadcast(1u64); return simd::hsum(v); }",
+        "E_SIMD_TYPE_MISMATCH",
+    );
+    let r_ld = check_twin_rejects(
+        74, "simd_load_f64_idx",
+        "module m74c_ok; @verify(checked) fn f(s: Slice<f32>) -> f32 effect(pure) { let v: v16f32 = simd::load(s, 0u64); return simd::hsum(v); }",
+        "module m74c; @verify(checked) fn f(s: Slice<f32>) -> f32 effect(pure) { let v: v16f32 = simd::load(s, 1.0); return simd::hsum(v); }",
+        "E_TYPE_MISMATCH",
+    );
+    MutationResult { id: 74, name: "simd_broadcast_scalar_and_load_index_type_checked", killed: r_bc.killed && r_lit.killed && r_ld.killed, detail: format!("bc=({}) lit=({}) ld=({})", r_bc.detail, r_lit.detail, r_ld.detail) }
+}
+fn m75() -> MutationResult {
+    check_twin_rejects(
+        75, "scalar_len_rejected_no_invented_bound",
+        "module m75_ok; fn f(s: Slice<u32>) -> u64 effect(pure) ensures(result <= 281474976710656) { return s.len; }",
+        "module m75; fn f(x: u64) -> u64 effect(pure) ensures(result <= 281474976710656) { return x.len; }",
+        "E_LEN_NON_BUFFER",
+    )
+}
+fn m76() -> MutationResult {
+    let r_cast = check_twin_rejects(
+        76, "slice_as_u64",
+        "module m76a_ok; fn f(x: u32) -> u64 effect(pure) { return x as u64; }",
+        "module m76a; fn f(s: Slice<u32>) -> u64 effect(pure) { return s as u64; }",
+        "E_CAST_NON_PRIMITIVE",
+    );
+    let r_if = check_twin_rejects(
+        76, "if_f64",
+        "module m76b_ok; fn f(x: f64) -> u64 effect(pure) { if x > 0.0f64 { return 1; } else { return 2; } }",
+        "module m76b; fn f(x: f64) -> u64 effect(pure) { if x { return 1; } else { return 2; } }",
+        "E_COND_NOT_BOOL",
+    );
+    let r_ct = check_twin_rejects(
+        76, "bad_contract_lit",
+        "module m76c_ok; fn f(x: u64) -> u64 effect(pure) requires(x >= 255u8) { return x; }",
+        "module m76c; fn f(x: u64) -> u64 effect(pure) requires(x >= 256u8) { return x; }",
+        "E_CONTRACT_INVALID",
+    );
+    MutationResult { id: 76, name: "nonprim_cast_nonbool_cond_and_invalid_contract_lit", killed: r_cast.killed && r_if.killed && r_ct.killed, detail: format!("cast=({}) if=({}) ct=({})", r_cast.detail, r_if.detail, r_ct.detail) }
+}
+fn m77() -> MutationResult {
+    // P1-07 fix: m77b isolates strictly `E_DUP_STRUCT` without unrelated duplicate-field noise!
+    let r_fn = check_twin_rejects(
+        77, "dup_fn",
+        "module m77a_ok; fn f() -> u64 effect(pure) { return 1; } fn f2() -> u64 effect(pure) { return 2; } fn g() -> u64 effect(pure) { return f(); }",
+        "module m77a; fn f() -> u64 effect(pure) { return 1; } fn f() -> u64 effect(pure) { return 2; } fn g() -> u64 effect(pure) { return f(); }",
+        "E_DUP_FN",
+    );
+    let r_st = check_twin_rejects(
+        77, "dup_struct",
+        "module m77b_ok; struct S { x: u32 } struct T { y: u64 } fn f() -> u64 effect(pure) { return 0; }",
+        "module m77b; struct S { x: u32 } struct S { y: u64 } fn f() -> u64 effect(pure) { return 0; }",
+        "E_DUP_STRUCT",
+    );
+    MutationResult { id: 77, name: "duplicate_fn_and_struct_decls_rejected", killed: r_fn.killed && r_st.killed, detail: format!("dup_fn=({}) dup_st=({})", r_fn.detail, r_st.detail) }
+}
+fn m78() -> MutationResult {
+    let src = "module m78;\nfn h(a: inout Arena) -> u64 effect(pure) { lease(a) { return 1; } }\nfn g(a: inout Arena) -> u64 effect(pure) { let x = h(a); a.reset(); return x; }\n";
+    let mut mir = compile_to_mir(src).unwrap();
+    let proved_ok = prove_module(&mut mir).is_ok();
+    let mut h = EvalHeap::default();
+    let a = h.new_arena();
+    let eval_ok = eval_fn(&mir, "g", &[a], &mut h) == Ok(Val::Int(1));
+    MutationResult { id: 78, name: "early_return_unwinds_lexical_lease_parity", killed: proved_ok && eval_ok, detail: format!("proved={} eval_ok={}", proved_ok, eval_ok) }
+}
+fn m79() -> MutationResult {
+    let src = "module m79;\nfn h(a: inout Arena) -> u64 effect(pure) { lease(a) { return 1; } }\n";
+    let mut mir = compile_to_mir(src).unwrap();
+    for b in &mut mir.funcs[0].blocks { b.insts.retain(|i| !matches!(i, MirInst::LeaseExit { .. })); }
+    let leaked_rejected = match prove_module(&mut mir) {
+        Err(es) => es.iter().any(|d| d.code == "E_LEASE_LEAK_ON_RETURN"),
+        Ok(_) => false,
+    };
+    MutationResult { id: 79, name: "prover_rejects_unbalanced_lease_stack_on_return", killed: leaked_rejected, detail: format!("rejected={}", leaked_rejected) }
+}
+fn m80() -> MutationResult {
+    use raisin_prove_opt::prover::{DbmVerdict, ProofEnv};
+    let pe_empty = ProofEnv::default();
+    let p1 = matches!(pe_empty.proves_diff_verdict(128, 128, 0), DbmVerdict::Entailed(_));
+    let k1 = check_dbm_goal(&[], 128, 128, 0) == DbmCheckVerdict::Entailed;
+    let mut pe_pos = ProofEnv::default();
+    pe_pos.set_diff(1, 2, 1i128 << 100);
+    pe_pos.set_diff(2, 3, 1);
+    let p2 = matches!(pe_pos.proves_diff_verdict(0, 0, 0), DbmVerdict::Entailed(_));
+    let k2 = check_dbm_goal(&[(1, 2, 1i128 << 100), (2, 3, 1)], 0, 0, 0) == DbmCheckVerdict::Entailed;
+    let mut pe_neg_ov = ProofEnv::default();
+    pe_neg_ov.set_diff(1, 2, -(1i128 << 100));
+    pe_neg_ov.set_diff(2, 3, -1);
+    let p3 = pe_neg_ov.proves_diff_verdict(0, 0, 0) == DbmVerdict::UnknownOverflow;
+    let k3 = check_dbm_goal(&[(1, 2, -(1i128 << 100)), (2, 3, -1)], 0, 0, 0) == DbmCheckVerdict::UnknownOverflow;
+    let mut pe_129 = ProofEnv::default();
+    let mut hyps_129 = Vec::new();
+    for i in 0..128u32 { pe_129.set_diff(i, i + 1, 0); hyps_129.push((i, i + 1, 0)); }
+    let p4 = pe_129.proves_diff_verdict(0, 128, 0) == DbmVerdict::UnknownOverflow;
+    let k4 = check_dbm_goal(&hyps_129, 0, 128, 0) == DbmCheckVerdict::UnknownOverflow;
+    MutationResult { id: 80, name: "dbm_unified_domain_and_supersource_parity", killed: p1 && k1 && p2 && k2 && p3 && k3 && p4 && k4, detail: format!("128={}/{} pos={}/{} neg_ov={}/{} n129={}/{}", p1, k1, p2, k2, p3, k3, p4, k4) }
+}
+fn m81() -> MutationResult {
+    // P0-01: Non-inout Slice + MutSlice parameters carry ExternMayAlias in MIR (never silently NoAlias)!
+    let src = "module m81;\nfn cp(src: Slice<f32>, dst: MutSlice<f32>) -> void effect(pure) requires(src.len >= 16) requires(dst.len >= 16) {\n    for i in 0..16u64 { dst[i] = src[i]; }\n}\n";
+    let mut mir = compile_to_mir(src).unwrap();
+    prove_module(&mut mir).unwrap();
+    let f = &mir.funcs[0];
+    let both_may_alias = f.params.len() >= 2
+        && f.params[0].alias_class == raisin_core::AliasClass::MayAlias
+        && f.params[1].alias_class == raisin_core::AliasClass::MayAlias;
+    MutationResult { id: 81, name: "p0_01_non_inout_slice_extern_may_alias_tag", killed: both_may_alias, detail: format!("classes={:?}", f.params.iter().map(|p| p.alias_class).collect::<Vec<_>>()) }
+}
+fn m82() -> MutationResult {
+    // P0-02: Extern returning Arena propagates origin so resetting returned arena invalidates origin handles!
+    check_twin_rejects(
+        82, "p0_02_extern_returned_arena_reset_uaf",
+        "module m82_ok;\nextern \"C\" fn ext_id(a: Arena) -> Arena effect(pure);\nfn ok(a: inout Arena) -> u32 effect(pure) { let s = a.alloc_slice::<u32>(1); let v = s[0]; let b = ext_id(a); b.reset(); return v; }\n",
+        "module m82;\nextern \"C\" fn ext_id(a: Arena) -> Arena effect(pure);\nfn bad(a: inout Arena) -> u32 effect(pure) { let s = a.alloc_slice::<u32>(1); let b = ext_id(a); b.reset(); return s[0]; }\n",
+        "E_ARENA_USE_AFTER_RESET",
+    )
+}
+fn m83() -> MutationResult {
+    // P0-03: Duplicate `inout Arena` alias rejected at call site EVEN WITHOUT `reset()`!
+    check_twin_rejects(
+        83, "p0_03_dup_inout_arena_without_reset",
+        "module m83_ok;\nfn f(a: inout Arena, b: inout Arena) -> u64 effect(pure) { let s = a.alloc_slice::<u32>(1); let t = b.alloc_slice::<u32>(1); return s.len +% t.len; }\nfn ok(a: inout Arena, b: inout Arena) -> u64 effect(pure) { return f(a, b); }\n",
+        "module m83;\nfn f(a: inout Arena, b: inout Arena) -> u64 effect(pure) { let s = a.alloc_slice::<u32>(1); let t = b.alloc_slice::<u32>(1); return s.len +% t.len; }\nfn bad(a: inout Arena) -> u64 effect(pure) { return f(a, a); }\n",
+        "E_ALIAS_DUPLICATE_INOUT",
+    )
+}
+fn m84() -> MutationResult {
+    // P0-04: Exhaustive op legality (`&&` on non-bool, `~` on f32) with compiling positive twins!
+    let r_logic = check_twin_rejects(
+        84, "p0_04_logic_non_bool",
+        "module m84a_ok; fn ok(a: bool, b: bool) -> bool effect(pure) { return a && b; }",
+        "module m84a; fn bad(a: u64, b: u64) -> bool effect(pure) { return a && b; }",
+        "E_LOGIC_NON_BOOL",
+    );
+    let r_bitnot = check_twin_rejects(
+        84, "p0_04_bitnot_f32",
+        "module m84b_ok; fn ok(x: u32) -> u32 effect(pure) { return ~x; }",
+        "module m84b; fn bad(x: f32) -> f32 effect(pure) { return ~x; }",
+        "E_UNARY_INVALID_TYPE",
+    );
+    MutationResult { id: 84, name: "p0_04_exhaustive_op_legality_twins", killed: r_logic.killed && r_bitnot.killed, detail: format!("logic=({}) bitnot=({})", r_logic.detail, r_bitnot.detail) }
+}
+
+pub const REGRESSION_CASES: &[RegressionCase] = &[
+    RegressionCase { id: 1, name: "unproven_oob_load", run: m01 },
+    RegressionCase { id: 2, name: "off_by_one_inclusive_loop", run: m02 },
+    RegressionCase { id: 3, name: "extern_may_alias_forged_noalias", run: m03 },
+    RegressionCase { id: 4, name: "duplicate_inout_slice_alias", run: m04 },
+    RegressionCase { id: 5, name: "arena_helper_use_after_reset", run: m05 },
+    RegressionCase { id: 6, name: "local_arena_slice_escape", run: m06 },
+    RegressionCase { id: 7, name: "recursive_struct_in_table", run: m07 },
+    RegressionCase { id: 8, name: "pure_calling_io_extern", run: m08 },
+    RegressionCase { id: 9, name: "unproven_div_by_zero", run: m09 },
+    RegressionCase { id: 10, name: "write_immutable_slice", run: m10 },
+    RegressionCase { id: 11, name: "reset_leased_arena", run: m11 },
+    RegressionCase { id: 12, name: "simd_load_missing_vl_margin", run: m12 },
+    RegressionCase { id: 13, name: "forbid_unaligned_vmovaps", run: m13 },
+    RegressionCase { id: 14, name: "wrong_shift_strength_reduction", run: m14 },
+    RegressionCase { id: 15, name: "false_dbm_entailment", run: m15 },
+    RegressionCase { id: 16, name: "injected_const_miscompile_diff", run: m16 },
+    RegressionCase { id: 17, name: "cmov_forbids_trapping_div_arm", run: m17 },
+    RegressionCase { id: 18, name: "crc32c_wrong_gf2_fold_const", run: m18 },
+    RegressionCase { id: 19, name: "u64_imm32_sign_ext_trap", run: m19 },
+    RegressionCase { id: 20, name: "flat_vec_opt_loop_mut_guard", run: m20 },
+    RegressionCase { id: 21, name: "inverted_loop_zero_trip_guard", run: m21 },
+    RegressionCase { id: 22, name: "cmov_discriminator_alias_guard", run: m22 },
+    RegressionCase { id: 23, name: "cmov_unary_bitnot_not_dropped", run: m23 },
+    RegressionCase { id: 24, name: "copy_coalesce_preserves_branch_use", run: m24 },
+    RegressionCase { id: 25, name: "flat_scope_shadow_restoration", run: m25 },
+    RegressionCase { id: 26, name: "cfg_branch_fact_no_leak_else", run: m26 },
+    RegressionCase { id: 27, name: "cfg_join_reset_union_catches_uaf", run: m27 },
+    RegressionCase { id: 28, name: "extern_inout_alias_rejected", run: m28 },
+    RegressionCase { id: 29, name: "interval_mul_4corner_neg1_pos1", run: m29 },
+    RegressionCase { id: 30, name: "strict_signed_div_int_min_neg1", run: m30 },
+    RegressionCase { id: 31, name: "dbm_multihop_bellman_ford_witness", run: m31 },
+    RegressionCase { id: 32, name: "slice_elem_and_call_arity_checked", run: m32 },
+    RegressionCase { id: 33, name: "raisintt_rejects_invalid_bv_width", run: m33 },
+    RegressionCase { id: 34, name: "raisintt_nat_no_sat_and_let_sort_check", run: m34 },
+    RegressionCase { id: 35, name: "raisintt_whnf_cache_env_gen_invalidate", run: m35 },
+    RegressionCase { id: 36, name: "ref_eval_arena_cap_and_uaf_gen_check", run: m36 },
+    RegressionCase { id: 37, name: "redef_kills_stale_nonzero", run: m37 },
+    RegressionCase { id: 38, name: "wrap_overflow_u8_not_nonzero", run: m38 },
+    RegressionCase { id: 39, name: "cfg_join_preserves_arena_origin", run: m39 },
+    RegressionCase { id: 40, name: "duplicate_owned_copy_inout", run: m40 },
+    RegressionCase { id: 41, name: "interval_mul_i128_min_no_panic", run: m41 },
+    RegressionCase { id: 42, name: "signed_i64_min_div_neg1_rejected", run: m42 },
+    RegressionCase { id: 43, name: "dbm_neg_cycle_before_shortcut", run: m43 },
+    RegressionCase { id: 44, name: "unknown_callee_not_pure", run: m44 },
+    RegressionCase { id: 45, name: "opt_dce_preserves_trap_len_and_unnamed_copy_redef", run: m45 },
+    RegressionCase { id: 46, name: "raisintt_monotonic_env_and_bv_shift_mod", run: m46 },
+    RegressionCase { id: 47, name: "alloc_slice_type_and_stale_slice_len", run: m47 },
+    RegressionCase { id: 48, name: "mirtv_opt_kernel_lean429_verified", run: m48 },
+    RegressionCase { id: 49, name: "reset_loop_finite_convergence_and_uaf", run: m49 },
+    RegressionCase { id: 50, name: "stale_guard_cmp_def_invalidated", run: m50 },
+    RegressionCase { id: 51, name: "u8_overflow_add_div_rejected_and_o3_kept", run: m51 },
+    RegressionCase { id: 52, name: "caller_precond_and_postcond_enforced", run: m52 },
+    RegressionCase { id: 53, name: "disconnected_dbm_neg_cycle_rejected_both", run: m53 },
+    RegressionCase { id: 54, name: "mir_typing_step_lit_and_unknown_buf_rejected", run: m54 },
+    RegressionCase { id: 55, name: "raisintt_default_seeded_and_dbmproof_prop_ty", run: m55 },
+    RegressionCase { id: 56, name: "mirtv_signed_shr_sshiftRight_lean429_verified", run: m56 },
+    RegressionCase { id: 57, name: "wrapping_for_iv_div_rejected", run: m57 },
+    RegressionCase { id: 58, name: "transitive_arena_reset_uaf_rejected", run: m58 },
+    RegressionCase { id: 59, name: "void_postcondition_enforced", run: m59 },
+    RegressionCase { id: 60, name: "mixed_width_binop_and_unsuffixed_u8_overflow_rejected", run: m60 },
+    RegressionCase { id: 61, name: "invalid_return_type_and_nonvoid_fallthrough_rejected", run: m61 },
+    RegressionCase { id: 62, name: "ref_eval_i32_signext_and_nan_cast_x86_parity", run: m62 },
+    RegressionCase { id: 63, name: "dbm_proof_reified_proposition_no_substitution", run: m63 },
+    RegressionCase { id: 64, name: "mirtv_positional_param_swap_disproved_by_lean429", run: m64 },
+    RegressionCase { id: 65, name: "for_step_immutable_snapshot_and_type_check", run: m65 },
+    RegressionCase { id: 66, name: "arena_annotated_and_returned_alias_reset_uaf", run: m66 },
+    RegressionCase { id: 67, name: "u64_lit_overflow_dup_struct_field_and_store_type", run: m67 },
+    RegressionCase { id: 68, name: "dead_second_return_cannot_overwrite_first", run: m68 },
+    RegressionCase { id: 69, name: "ref_eval_fp_id_cast_i32_u64_and_avx2_hsum_parity", run: m69 },
+    RegressionCase { id: 70, name: "simd_intrinsic_operand_type_validation", run: m70 },
+    RegressionCase { id: 71, name: "extern_simd_call_abi_rejected", run: m71 },
+    RegressionCase { id: 72, name: "ref_eval_arena_physical_base_alignment_parity", run: m72 },
+    RegressionCase { id: 73, name: "interproc_cross_param_arena_reset_and_dup_alias", run: m73 },
+    RegressionCase { id: 74, name: "simd_broadcast_scalar_and_load_index_type_checked", run: m74 },
+    RegressionCase { id: 75, name: "scalar_len_rejected_no_invented_bound", run: m75 },
+    RegressionCase { id: 76, name: "nonprim_cast_nonbool_cond_and_invalid_contract_lit", run: m76 },
+    RegressionCase { id: 77, name: "duplicate_fn_and_struct_decls_rejected", run: m77 },
+    RegressionCase { id: 78, name: "early_return_unwinds_lexical_lease_parity", run: m78 },
+    RegressionCase { id: 79, name: "prover_rejects_unbalanced_lease_stack_on_return", run: m79 },
+    RegressionCase { id: 80, name: "dbm_unified_domain_and_supersource_parity", run: m80 },
+    RegressionCase { id: 81, name: "p0_01_non_inout_slice_extern_may_alias_tag", run: m81 },
+    RegressionCase { id: 82, name: "p0_02_extern_returned_arena_reset_uaf", run: m82 },
+    RegressionCase { id: 83, name: "p0_03_dup_inout_arena_without_reset", run: m83 },
+    RegressionCase { id: 84, name: "p0_04_exhaustive_op_legality_twins", run: m84 },
+];
+
+pub fn parse_expect_err_header(src: &str) -> Option<(String, Option<usize>, Option<usize>)> {
+    for line in src.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("@expect_err(") {
+            if let Some(inner) = rest.strip_suffix(')') {
+                let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+                if let Some(first) = parts.first() {
+                    let code = first.trim_matches('"').to_string();
+                    let ln = parts.get(1).and_then(|s| s.parse::<usize>().ok());
+                    let col = parts.get(2).and_then(|s| s.parse::<usize>().ok());
+                    return Some((code, ln, col));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_twins_rec(dir: &Path, out: &mut Vec<(PathBuf, PathBuf)>) {
+    let Ok(rd) = fs::read_dir(dir) else { return; };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    entries.sort();
+    for p in entries {
+        if p.is_dir() {
+            collect_twins_rec(&p, out);
+        } else if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+            if let Some(stem) = name.strip_suffix("_err.rsn") {
+                let ok_p = p.with_file_name(format!("{}_ok.rsn", stem));
+                out.push((ok_p, p));
+            }
+        }
+    }
+}
+
+pub fn run_disk_twin_pairs(tests_dir: &Path) -> Vec<TwinDiskResult> {
+    let mut pairs = Vec::new();
+    collect_twins_rec(tests_dir, &mut pairs);
+    let mut out = Vec::with_capacity(pairs.len());
+    for (ok_p, err_p) in pairs {
+        let pair_name = err_p
+            .strip_prefix(tests_dir)
+            .unwrap_or(&err_p)
+            .to_string_lossy()
+            .into_owned();
+        if !ok_p.exists() {
+            out.push(TwinDiskResult {
+                pair: pair_name,
+                passed: false,
+                detail: format!("missing positive twin {}", ok_p.display()),
+            });
+            continue;
+        }
+        let ok_src = fs::read_to_string(&ok_p).unwrap_or_default();
+        let err_src = fs::read_to_string(&err_p).unwrap_or_default();
+
+        // 1. Positive twin MUST compile & prove Ok!
+        let pos_ok = (|| -> Result<(), String> {
+            let toks = lex(&ok_src).map_err(|e| format!("lex: {:?}", e))?;
+            let ast = parse(&ok_src, &toks).map_err(|e| format!("parse: {:?}", e))?;
+            let mut mir = lower_module(&ast).map_err(|e| format!("mir: {:?}", e))?;
+            prove_module(&mut mir).map_err(|e| format!("prove: {:?}", e))?;
+            Ok(())
+        })();
+        if let Err(e) = pos_ok {
+            out.push(TwinDiskResult {
+                pair: pair_name,
+                passed: false,
+                detail: format!("positive twin failed: {}", e),
+            });
+            continue;
+        }
+
+        // 2. Negative twin MUST fail with exact expected code & line/col!
+        let Some((exp_code, exp_line, exp_col)) = parse_expect_err_header(&err_src) else {
+            out.push(TwinDiskResult {
+                pair: pair_name,
+                passed: false,
+                detail: "missing @expect_err header".into(),
+            });
+            continue;
+        };
+        if exp_code == "E_TT_REJECT" {
+            // Positive twin theorems MUST all pass RaisinTT; negative twin theorems MUST all fail!
+            let ok_res = (|| -> Result<usize, String> {
+                let toks = lex(&ok_src).map_err(|e| format!("{:?}", e))?;
+                let ast = parse(&ok_src, &toks).map_err(|e| format!("{:?}", e))?;
+                let mir = lower_module(&ast).map_err(|e| format!("{:?}", e))?;
+                let obs = obligations_from_mir(&mir);
+                let b = check_batch_parallel(&obs, 1);
+                if b.failed.is_empty() && b.checked > 0 { Ok(b.checked) } else { Err(format!("pos tt failed: {:?}", b.failed)) }
+            })();
+            let err_res = (|| -> Result<usize, String> {
+                let toks = lex(&err_src).map_err(|e| format!("{:?}", e))?;
+                let ast = parse(&err_src, &toks).map_err(|e| format!("{:?}", e))?;
+                let mir = lower_module(&ast).map_err(|e| format!("{:?}", e))?;
+                let obs = obligations_from_mir(&mir);
+                let b = check_batch_parallel(&obs, 1);
+                if b.passed == 0 && b.failed.len() == obs.len() && !obs.is_empty() {
+                    Ok(obs.len())
+                } else {
+                    Err(format!("neg tt passed={}/{}", b.passed, obs.len()))
+                }
+            })();
+            let passed = ok_res.is_ok() && err_res.is_ok();
+            out.push(TwinDiskResult {
+                pair: pair_name,
+                passed,
+                detail: format!("tt_ok={:?} tt_err_rejected={:?}", ok_res, err_res),
+            });
+            continue;
+        }
+        let diags = match lex(&err_src)
+            .and_then(|t| parse(&err_src, &t))
+            .and_then(|a| lower_module(&a))
+            .and_then(|mut m| prove_module(&mut m).map(|_| ()))
+        {
+            Ok(()) => {
+                out.push(TwinDiskResult {
+                    pair: pair_name,
+                    passed: false,
+                    detail: format!("negative twin unexpectedly succeeded (expected {})", exp_code),
+                });
+                continue;
+            }
+            Err(es) => es,
+        };
+        let matched = diags.iter().any(|d| {
+            d.code == exp_code
+                && exp_line.map_or(true, |l| d.span.line == l as u32)
+                && exp_col.map_or(true, |c| d.span.col == c as u32)
+        });
+        out.push(TwinDiskResult {
+            pair: pair_name,
+            passed: matched,
+            detail: if matched {
+                format!("exact {}@{:?}:{:?}", exp_code, exp_line, exp_col)
+            } else {
+                format!(
+                    "expected {}@{:?}:{:?}, got {:?}",
+                    exp_code,
+                    exp_line,
+                    exp_col,
+                    diags.iter().map(|d| (d.code, d.span.line, d.span.col)).collect::<Vec<_>>()
+                )
+            },
+        });
+    }
+    out
+}
+
+pub fn run_all_cases() -> Vec<MutationResult> {
+    REGRESSION_CASES.iter().map(|c| (c.run)()).collect()
+}
+
+pub fn run_regression(id_filter: Option<&str>, tests_dir: Option<&Path>) -> Result<RegressionReport, String> {
+    let selected: Vec<&RegressionCase> = if let Some(raw) = id_filter {
+        let norm = raw.trim();
+        let num_opt = norm
+            .strip_prefix('M')
+            .or_else(|| norm.strip_prefix('m'))
+            .unwrap_or(norm)
+            .parse::<usize>()
+            .ok();
+        let matches: Vec<&RegressionCase> = REGRESSION_CASES
+            .iter()
+            .filter(|c| num_opt == Some(c.id) || c.name == norm)
+            .collect();
+        if matches.is_empty() {
+            return Err(format!("unknown regression id `{}` (expected M01..M84 or case name)", raw));
+        }
+        matches
+    } else {
+        REGRESSION_CASES.iter().collect()
+    };
+
+    let results: Vec<MutationResult> = selected.iter().map(|c| (c.run)()).collect();
+    let disk_twins = if id_filter.is_none() {
+        tests_dir.map(run_disk_twin_pairs).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok(RegressionReport { results, disk_twins })
+}
+
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+pub fn regression_to_json(rep: &RegressionReport) -> String {
+    let reg_pass = rep.results.iter().filter(|r| r.killed).count();
+    let reg_total = rep.results.len();
+    let twin_pass = rep.disk_twins.iter().filter(|t| t.passed).count();
+    let twin_total = rep.disk_twins.len();
+    let ok = reg_pass == reg_total && twin_pass == twin_total;
+
+    let mut out = format!(
+        "{{\n  \"status\": \"{}\",\n  \"regression_passed\": {},\n  \"regression_total\": {},\n  \"disk_twins_passed\": {},\n  \"disk_twins_total\": {},\n  \"failures\": [\n",
+        if ok { "PASS" } else { "FAIL" },
+        reg_pass, reg_total, twin_pass, twin_total
+    );
+    let mut fails = Vec::new();
+    for r in &rep.results {
+        if !r.killed {
+            fails.push(format!(
+                "    {{\"id\": \"M{:02}\", \"name\": \"{}\", \"detail\": \"{}\"}}",
+                r.id, esc(r.name), esc(&r.detail)
+            ));
+        }
+    }
+    for t in &rep.disk_twins {
+        if !t.passed {
+            fails.push(format!(
+                "    {{\"pair\": \"{}\", \"detail\": \"{}\"}}",
+                esc(&t.pair), esc(&t.detail)
+            ));
+        }
+    }
+    out.push_str(&fails.join(",\n"));
+    out.push_str("\n  ]\n}\n");
+    out
+}

@@ -1,0 +1,9 @@
+module twin::binop_width_ok;
+fn f(a: u64, b: u64) -> u64 effect(pure) requires(b >= 1) {
+    return a / b;
+}
+@test
+fn run() -> u64 effect(pure) {
+    if f(20u64, 4u64) == 5u64 { return 0u64; }
+    return 1u64;
+}

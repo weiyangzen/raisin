@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export PATH="$HOME/.cargo/bin:$PATH"
-if [[ "$(uname -sm)" == "Darwin arm64" ]] && [[ -z "${RUSTUP_TOOLCHAIN:-}" ]]; then
-  export RUSTUP_TOOLCHAIN=stable-aarch64-apple-darwin
-fi
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-cd "$ROOT/platform/raisin_core"
-cargo test --quiet
-echo "PASS PLT-001: raisin_core Ring-0 (0 deps) frontend, Auto-SoA MIR, and RefEval verified."
+export PATH="$HOME/.cargo/bin:$HOME/.elan/bin:/opt/homebrew/bin:$PATH"
+if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
+  export RUSTUP_TOOLCHAIN="stable-aarch64-apple-darwin"
+fi
+unset CARGO_TARGET_DIR
+(cd "$ROOT/platform/raisin_core" && cargo test --quiet)
+if grep -rn 'source = "registry+' "$ROOT/platform/raisin_core/Cargo.lock"; then
+  echo "FAIL PLT-001: external crate detected"
+  exit 1
+fi
+echo "PASS PLT-001: Unified .rsn frontend, P0-04 strict operator/StructLit/enum lowering, shared-buffer RefEval, and fine-grained unit tests verified."

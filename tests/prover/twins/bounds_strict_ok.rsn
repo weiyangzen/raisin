@@ -1,0 +1,13 @@
+module twin::bounds_strict_ok;
+fn read0(s: Slice<u32>) -> u32 effect(pure) requires(s.len >= 1) {
+    return s[0u64];
+}
+@test
+fn run() -> u64 effect(pure) {
+    arena ws(4096u64) {
+        let s = ws.alloc_slice::<u32>(2u64);
+        s[0u64] = 55u32;
+        if read0(s) == 55u32 { return 0u64; }
+    }
+    return 1u64;
+}

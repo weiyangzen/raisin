@@ -65,6 +65,9 @@ pub fn sha256_hex(data: &[u8]) -> String {
     s
 }
 
+const CACHE_MAGIC: [u8; 8] = *b"RSNCV33\0";
+const CACHE_HEADER_LEN: usize = 8 + 8 + 32; // magic (8) + payload_len (8) + payload_sha256 (32) = 48 bytes
+
 pub struct IncrementalCache {
     dir: PathBuf,
 }
@@ -76,11 +79,42 @@ impl IncrementalCache {
         Self { dir: p }
     }
 
+    /// P1-08: Verify authenticated `(magic, payload_len, payload_sha256)` cache frame;
+    /// automatically evicts truncated or corrupted entries and returns `None`!
     pub fn get(&self, key_hex: &str) -> Option<Vec<u8>> {
-        fs::read(self.dir.join(format!("{}.bin", key_hex))).ok()
+        let path = self.dir.join(format!("{}.bin", key_hex));
+        let raw = fs::read(&path).ok()?;
+        if raw.len() < CACHE_HEADER_LEN || raw[..8] != CACHE_MAGIC {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        let plen = u64::from_le_bytes(raw[8..16].try_into().ok()?) as usize;
+        if raw.len() != CACHE_HEADER_LEN.saturating_add(plen) {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        let expected_hash = &raw[16..48];
+        let payload = &raw[48..];
+        let actual_hash = sha256(payload);
+        if actual_hash != expected_hash {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        Some(payload.to_vec())
     }
 
+    /// P1-08: Atomically write authenticated cache frame via temporary sibling + rename.
     pub fn put(&self, key_hex: &str, bytes: &[u8]) {
-        let _ = fs::write(self.dir.join(format!("{}.bin", key_hex)), bytes);
+        let digest = sha256(bytes);
+        let mut frame = Vec::with_capacity(CACHE_HEADER_LEN + bytes.len());
+        frame.extend_from_slice(&CACHE_MAGIC);
+        frame.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        frame.extend_from_slice(&digest);
+        frame.extend_from_slice(bytes);
+        let final_path = self.dir.join(format!("{}.bin", key_hex));
+        let tmp_path = self.dir.join(format!("{}.tmp.{}.bin", key_hex, std::process::id()));
+        if fs::write(&tmp_path, &frame).is_ok() {
+            let _ = fs::rename(&tmp_path, &final_path);
+        }
     }
 }

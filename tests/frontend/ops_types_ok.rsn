@@ -1,0 +1,186 @@
+module tests::frontend::ops_types_ok;
+
+// Exhaustive positive PrimType x UnaryOp / BinOp / Cast matrix, SROA StructLit, and Enum + Match suite.
+
+struct Point2 { x: i32, y: i32 }
+struct Segment { a: Point2, b: Point2 }
+enum Opcode { Add, Sub, Mul, Xor, Shl }
+
+@test
+fn test_u8_ops_and_casts() -> u64 effect(pure) {
+    let a: u8 = 200u8;
+    let b: u8 = 100u8;
+    let addw: u8 = a +% b;       // 44
+    let subw: u8 = b -% a;       // 156
+    let mulw: u8 = 16u8 *% 17u8; // 16
+    let divv: u8 = a / 25u8;     // 8
+    let remv: u8 = a % 30u8;     // 20
+    let bit: u8 = ((a & b) | (a ^ b)) & (~0u8);
+    let sh: u8 = (1u8 << 3u8) >> 1u8; // 4
+    let up64: u64 = addw as u64;
+    let up32: u32 = subw as u32;
+    let upf: f32 = divv as f32;
+    let bflag: bool = (addw as bool) && (a > b) && (b < a) && (a >= 200u8) && (b <= 100u8);
+    if addw == 44u8 && subw == 156u8 && mulw == 16u8 && divv == 8u8 && remv == 20u8
+        && bit == (a | b) && sh == 4u8 && up64 == 44u64 && up32 == 156u32 && upf == 8.0f32 && bflag
+    {
+        return 0u64;
+    }
+    return 1u64;
+}
+
+@test
+fn test_i32_u32_signed_unsigned_matrix() -> u64 effect(pure) {
+    let si: i32 = -42i32;
+    let neg_si: i32 = -si;
+    let sh_asr: i32 = (-16i32) >> 2i32; // -4 arithmetic right shift
+    let div_s: i32 = (-21i32) / 4i32;   // -5
+    let rem_s: i32 = (-21i32) % 4i32;   // -1
+    let min32: i32 = -2147483648i32;
+    let ext64: i64 = si as i64;         // sign-extended -42i64
+    let u: u32 = 0x80000010u32;
+    let lsr: u32 = u >> 4u32;           // logical right shift 0x08000001
+    let udiv: u32 = 100u32 / 7u32;      // 14
+    let urem: u32 = 100u32 % 7u32;      // 2
+    let inv: u32 = ~0u32;               // 0xFFFFFFFF
+    let cmp_ok: bool = (min32 < 0i32) && (si < 0i32) && (neg_si == 42i32) && (ext64 == -42i64);
+    if cmp_ok && sh_asr == -4i32 && div_s == -5i32 && rem_s == -1i32
+        && lsr == 0x08000001u32 && udiv == 14u32 && urem == 2u32 && inv == 0xFFFFFFFFu32
+    {
+        return 0u64;
+    }
+    return 1u64;
+}
+
+@test
+fn test_i64_u64_casts_and_shifts() -> u64 effect(pure) {
+    let min64: i64 = -9223372036854775808i64;
+    let s: i64 = -1024i64;
+    let asr: i64 = s >> 3i64;            // -128
+    let negs: i64 = -s;                  // 1024
+    let u: u64 = 0xF000000000000008u64;
+    let lsr: u64 = u >> 4u64;            // 0x0F00000000000000
+    let sh_mask: u64 = 1u64 << 67u64;    // 67 & 63 == 3 -> 8
+    let trunc32: u32 = 0x123456789ABCDEF0u64 as u32;
+    let trunc8: u8 = 0x1234u64 as u8;
+    let f64v: f64 = s as f64;
+    let back: i64 = f64v as i64;
+    if min64 < 0i64 && asr == -128i64 && negs == 1024i64 && lsr == 0x0F00000000000000u64
+        && sh_mask == 8u64 && trunc32 == 0x9ABCDEF0u32 && trunc8 == 0x34u8 && back == -1024i64
+    {
+        return 0u64;
+    }
+    return 1u64;
+}
+
+@test
+fn test_f32_f64_ops_and_casts() -> u64 effect(pure) {
+    let a32: f32 = 12.5f32;
+    let b32: f32 = -2.5f32;
+    let sum32: f32 = a32 + b32;  // 10.0
+    let sub32: f32 = a32 - b32;  // 15.0
+    let mul32: f32 = a32 * b32;  // -31.25
+    let div32: f32 = a32 / b32;  // -5.0
+    let neg32: f32 = -b32;       // 2.5
+    let up64: f64 = a32 as f64;
+    let a64: f64 = up64 + 7.5;   // 20.0
+    let b64: f64 = -4.0;
+    let div64: f64 = a64 / b64;  // -5.0
+    let neg64: f64 = -b64;       // 4.0
+    let dn32: f32 = a64 as f32;
+    let i_from_f32: i32 = div32 as i32;
+    let i_from_f64: i64 = div64 as i64;
+    let cmp_ok: bool = (a32 > b32) && (b32 < a32) && (a64 >= 20.0) && (b64 <= -4.0) && (a64 != b64);
+    if cmp_ok && sum32 == 10.0f32 && sub32 == 15.0f32 && mul32 == -31.25f32
+        && neg32 == 2.5f32 && neg64 == 4.0 && dn32 == 20.0f32
+        && i_from_f32 == -5i32 && i_from_f64 == -5i64
+    {
+        return 0u64;
+    }
+    return 1u64;
+}
+
+@test
+fn test_bool_logical_and_bitwise() -> u64 effect(pure) {
+    let t: bool = true;
+    let f: bool = false;
+    let c1: bool = (t && !f) && !(f && t);
+    let c2: bool = (f || t) && !(f || f);
+    let c3: bool = (t ^ f) && !(t ^ t) && (t & t) && !(t & f) && (f | t);
+    let c4: bool = (t == true) && (t != f);
+    let i1: u64 = t as u64;
+    let i0: u64 = f as u64;
+    if c1 && c2 && c3 && c4 && i1 == 1u64 && i0 == 0u64 {
+        return 0u64;
+    }
+    return 1u64;
+}
+
+@test
+fn test_nested_sroa_struct_lit_and_mutation() -> u64 effect(pure) {
+    let p0: Point2 = Point2 { x: 10i32, y: 20i32 };
+    let mut seg: Segment = Segment { a: p0, b: Point2 { x: 30i32, y: 40i32 } };
+    seg.a.x = seg.a.x +% 5i32;
+    seg.b.y += 10i32;
+    // Original p0.x MUST remain 10 (value semantics, no shared mutable vreg alias!)
+    if p0.x == 10i32 && seg.a.x == 15i32 && seg.a.y == 20i32 && seg.b.x == 30i32 && seg.b.y == 50i32 {
+        return 0u64;
+    }
+    return 1u64;
+}
+
+fn eval_op(op: Opcode, x: u32, y: u32) -> u32 effect(pure) {
+    let mut r: u32 = 0u32;
+    match op {
+        Opcode::Add => { r = x +% y; }
+        Opcode::Sub => { r = x -% y; }
+        Opcode::Mul => { r = x *% y; }
+        Opcode::Xor => { r = x ^ y; }
+        Opcode::Shl => { r = x << y; }
+    }
+    return r;
+}
+
+fn match_int_classify(k: u32) -> u32 effect(pure) {
+    let mut res: u32 = 99u32;
+    match k {
+        0 => { res = 10u32; }
+        1 => { res = 20u32; }
+        2 => { res = 30u32; }
+        _ => { res = 40u32; }
+    }
+    return res;
+}
+
+@test
+fn test_enum_and_int_match() -> u64 effect(pure) {
+    let r1 = eval_op(Opcode::Add, 10u32, 3u32);
+    let r2 = eval_op(Opcode::Sub, 10u32, 3u32);
+    let r3 = eval_op(Opcode::Mul, 10u32, 3u32);
+    let r4 = eval_op(Opcode::Xor, 10u32, 3u32);
+    let r5 = eval_op(Opcode::Shl, 10u32, 2u32);
+    let m0 = match_int_classify(0u32);
+    let m2 = match_int_classify(2u32);
+    let m9 = match_int_classify(9u32);
+    let eq_ok: bool = (Opcode::Add == Opcode::Add) && (Opcode::Add != Opcode::Sub);
+    if eq_ok && r1 == 13u32 && r2 == 7u32 && r3 == 30u32 && r4 == 9u32 && r5 == 40u32
+        && m0 == 10u32 && m2 == 30u32 && m9 == 40u32
+    {
+        return 0u64;
+    }
+    return 1u64;
+}
+
+@test
+fn test_pratt_precedence_and_associativity() -> u64 effect(pure) {
+    let p1: u64 = 1u64 +% 2u64 *% 3u64;           // 7
+    let p2: u64 = 20u64 -% 6u64 -% 4u64;          // (20 - 6) - 4 = 10 (left-assoc)
+    let p3: u64 = (1u64 << 2u64) +% 3u64;         // 7
+    let p4: u64 = 0xF0u64 | 0x0Fu64 & 0x03u64;    // 0xF0 | (0x0F & 0x03) = 0xF3
+    let p5: u64 = 0x0Fu64 ^ 0x03u64 & 0x01u64;    // 0x0F ^ (0x03 & 0x01) = 0x0E
+    let b1: bool = true || false && false;        // true || (false && false) = true
+    if p1 == 7u64 && p2 == 10u64 && p3 == 7u64 && p4 == 0xF3u64 && p5 == 0x0Eu64 && b1 {
+        return 0u64;
+    }
+    return 1u64;
+}

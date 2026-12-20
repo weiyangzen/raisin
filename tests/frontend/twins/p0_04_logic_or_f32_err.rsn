@@ -1,0 +1,5 @@
+@expect_err("E_LOGIC_NON_BOOL", 4, 14)
+module twin::p0_04_logic_or_f32_err;
+fn logic(x: f32) -> bool effect(pure) {
+    return x || x;
+}

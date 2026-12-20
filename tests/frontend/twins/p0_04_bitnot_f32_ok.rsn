@@ -1,0 +1,9 @@
+module twin::p0_04_bitnot_f32_ok;
+fn f(x: u32) -> u32 effect(pure) {
+    return ~x;
+}
+@test
+fn run() -> u64 effect(pure) {
+    if f(0u32) == 0xFFFFFFFFu32 { return 0u64; }
+    return 1u64;
+}

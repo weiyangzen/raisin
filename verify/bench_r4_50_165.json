@@ -1,0 +1,75 @@
+{
+  "host": {
+    "hostname": "sansha-MotherBoard-Series",
+    "cpu_model": "AMD Ryzen 9 7945HX with Radeon Graphics",
+    "cpu_flag": "avx512",
+    "tag": "r4_50165"
+  },
+  "b1_compile": {
+    "small_300loc": {
+      "raisin_inc_ms": 0.563,
+      "raisin_o0_ms": 0.984,
+      "raisin_o3_ms": 1.045,
+      "rustc_o0_ms": 46.708,
+      "rustc_o3_ms": 49.815,
+      "gcc_o0_ms": 28.169,
+      "gcc_o3_ms": 53.845,
+      "speedup_vs_rustc_o0": 47.47,
+      "speedup_vs_rattle_10x_goal": 4.75,
+      "speedup_vs_rattle_100ms_inc": 177.62,
+      "elf_exit_code": 6,
+      "xray": {"cache_hit":false,"lex_us":27,"parse_us":159,"mir_us":142,"prove_us":75,"opt_us":44,"codegen_us":79,"elf_us":34,"total_us":593,"code_bytes":6597,"out_bytes":10709,"static_proven_ops":0,"total_mem_ops":0,"strength_reduced":0,"vectorized_loops":0}
+    },
+    "med_2000loc": {
+      "raisin_inc_ms": 0.885,
+      "raisin_o0_ms": 3.892,
+      "raisin_o3_ms": 4.495,
+      "rustc_o0_ms": 86.920,
+      "rustc_o3_ms": 93.148,
+      "gcc_o0_ms": 90.719,
+      "gcc_o3_ms": 273.797,
+      "speedup_vs_rustc_o0": 22.33,
+      "speedup_vs_rattle_10x_goal": 2.23,
+      "speedup_vs_rattle_100ms_inc": 112.99,
+      "elf_exit_code": 64,
+      "xray": {"cache_hit":false,"lex_us":220,"parse_us":646,"mir_us":1035,"prove_us":487,"opt_us":477,"codegen_us":610,"elf_us":87,"total_us":3766,"code_bytes":48977,"out_bytes":53089,"static_proven_ops":0,"total_mem_ops":0,"strength_reduced":0,"vectorized_loops":0}
+    }
+  },
+  "exec": {
+  "b2_physics": {"parity_max_err": 0.00e+00, "parity_sizes_checked": [513, 65536, 65537], "abba_interleaved": true, "raisin_us": 745.03, "rust_aos_us": 4931.19, "c_aos_us": 2314.14, "c_soa_us": 748.02, "raisin_bw_gbs": 202.67, "arith_intensity": 0.1667},
+  "b3_checksum": {"crc32c_hex": "45394b16", "crc32c_4m_hex": "990d5104", "parity_sizes_checked": [0, 1, 3, 7, 191, 192, 193, 512, 513, 65537, 131075, 524288], "abba_interleaved": true, "raisin_4k_us": 0.148, "rust_sw_4k_us": 19.838, "c_hw_4k_us": 0.275, "libdeflate_4k_us": 0.191, "raisin_4m_us": 119.68, "rust_sw_4m_us": 20328.86, "c_hw_4m_us": 289.30, "libdeflate_4m_us": 194.01, "raisin_4m_bw_gbs": 35.05},
+  "b4_arena_4k": {"hash_hex": "741369df", "parity_sizes_checked": [513, 1024], "abba_interleaved": true, "raisin_arena_us": 0.764, "rust_alloc_us": 0.796, "c_malloc_us": 0.813, "c_arena_us": 0.793},
+  "b5_raytrace": {"parity_max_err": 1.83e-04, "parity_sizes_checked": [513, 65536, 65537], "abba_interleaved": true, "raisin_us": 300.70, "rust_aos_us": 435.50, "c_aos_us": 348.18, "c_soa_us": 297.11, "raisin_bw_gbs": 139.49, "arith_intensity": 0.6500},
+  "b6_exprc": {"acc_hex": "7889e9b3a46adc87", "parity_sizes_checked": [513, 131072, 131075], "abba_interleaved": true, "raisin_us": 94.20, "rust_us": 48.97, "c_us": 49.43}
+},
+  "b7_proof": {
+    "theorems": 1000,
+    "threads": 16,
+    "raisintt_kernel_ms": 0.801,
+    "raisintt_wall_ms": 2.411,
+    "lean4_wall_ms": 1923.03,
+    "speedup_vs_lean4": 797.61,
+    "detail": {"checked":1000,"passed":1000,"failed":0,"elapsed_us":801,"threads":16}
+  },
+  "workload_compile_xray": {
+    "b2_physics": {"cache_hit":false,"lex_us":7,"parse_us":25,"mir_us":26,"prove_us":66,"opt_us":6,"codegen_us":41,"elf_us":48,"total_us":232,"code_bytes":640,"out_bytes":1216,"static_proven_ops":9,"total_mem_ops":9,"strength_reduced":0,"vectorized_loops":1},
+    "b3_checksum": {"cache_hit":false,"lex_us":7,"parse_us":17,"mir_us":23,"prove_us":67,"opt_us":6,"codegen_us":42,"elf_us":35,"total_us":208,"code_bytes":682,"out_bytes":1304,"static_proven_ops":2,"total_mem_ops":2,"strength_reduced":0,"vectorized_loops":0},
+    "b4_arena_lz": {"cache_hit":false,"lex_us":11,"parse_us":25,"mir_us":25,"prove_us":102,"opt_us":7,"codegen_us":53,"elf_us":35,"total_us":270,"code_bytes":351,"out_bytes":928,"static_proven_ops":3,"total_mem_ops":3,"strength_reduced":0,"vectorized_loops":0},
+    "b5_raytrace": {"cache_hit":false,"lex_us":11,"parse_us":28,"mir_us":30,"prove_us":88,"opt_us":7,"codegen_us":45,"elf_us":39,"total_us":261,"code_bytes":723,"out_bytes":1304,"static_proven_ops":5,"total_mem_ops":5,"strength_reduced":0,"vectorized_loops":1},
+    "b6_exprc": {"cache_hit":false,"lex_us":9,"parse_us":19,"mir_us":22,"prove_us":134,"opt_us":6,"codegen_us":41,"elf_us":31,"total_us":274,"code_bytes":327,"out_bytes":896,"static_proven_ops":2,"total_mem_ops":2,"strength_reduced":0,"vectorized_loops":0}
+  },
+  "disasm_xray": {
+    "b2_physics": {"insts": 122, "stack_spills": 27, "spill_pct": 22.1, "simd_ops": 49, "branches": 9},
+    "b3_checksum": {"insts": 145, "stack_spills": 44, "spill_pct": 30.3, "simd_ops": 2, "branches": 13},
+    "b4_arena_lz": {"insts": 86, "stack_spills": 28, "spill_pct": 32.6, "simd_ops": 0, "branches": 10},
+    "b5_raytrace": {"insts": 139, "stack_spills": 34, "spill_pct": 24.5, "simd_ops": 59, "branches": 9},
+    "b6_exprc": {"insts": 77, "stack_spills": 22, "spill_pct": 28.6, "simd_ops": 0, "branches": 14}
+  },
+  "perf_xray": {
+    "b2": {},
+    "b3": {},
+    "b4": {},
+    "b5": {},
+    "b6": {}
+  }
+}

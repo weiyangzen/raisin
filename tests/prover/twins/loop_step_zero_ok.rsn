@@ -1,0 +1,13 @@
+module twin::loop_step_zero_ok;
+fn f(n: u64) -> u64 effect(pure) {
+    let mut s: u64 = 0u64;
+    for i in 0..n step 1 {
+        s = s +% i;
+    }
+    return s;
+}
+@test
+fn run() -> u64 effect(pure) {
+    if f(5u64) == 10u64 { return 0u64; }
+    return 1u64;
+}

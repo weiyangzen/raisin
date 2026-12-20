@@ -1,0 +1,5 @@
+@expect_err("E_INT_LIT_OVERFLOW", 4, 12)
+module twin::m67_u64_lit_overflow_err;
+fn f() -> u64 effect(pure) {
+    return 18446744073709551616u64;
+}

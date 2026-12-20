@@ -1,0 +1,9 @@
+module twin::p0_04_neg_slice_ok;
+fn f(s: i64) -> i64 effect(pure) {
+    return -s;
+}
+@test
+fn run() -> u64 effect(pure) {
+    if f(7i64) == -7i64 { return 0u64; }
+    return 1u64;
+}

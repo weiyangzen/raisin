@@ -1,0 +1,156 @@
+module tests::backend::simd_and_soa_tails;
+
+// Comprehensive SIMD & Auto-SoA remainder-tail sweep suite (exercises lengths 0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65!).
+
+struct Body { px: f32, py: f32, vx: f32, vy: f32 }
+
+@fast_math
+fn body_step(n: u64, dt: f32, b: inout Table<Body>) -> void
+    effect(pure)
+    requires(b.len >= n)
+{
+    for i in 0..n {
+        b[i].px = b[i].px + b[i].vx * dt;
+        b[i].py = b[i].py + b[i].vy * dt;
+    }
+}
+
+@fast_math
+fn f32_fma_stream(n: u64, scale: f32, bias: f32, x: Slice<f32>, y: Slice<f32>, out: inout MutSlice<f32>) -> void
+    effect(pure)
+    requires(x.len >= n)
+    requires(y.len >= n)
+    requires(out.len >= n)
+{
+    for i in 0..n {
+        out[i] = x[i] * scale + y[i] + bias;
+    }
+}
+
+fn explicit_simd_v16_load_store(src: Slice<f32>, dst: inout MutSlice<f32>) -> f32
+    effect(pure)
+    requires(src.len >= 16)
+    requires(dst.len >= 16)
+{
+    let v: v16f32 = simd::load(src, 0u64);
+    let two: v16f32 = simd::broadcast(2.0f32);
+    let one: v16f32 = simd::broadcast(1.0f32);
+    let r: v16f32 = simd::fma(v, two, one);
+    simd::store(dst, 0u64, r);
+    return simd::hsum(r);
+}
+
+fn explicit_simd_v8_ops(a: f32, b: f32) -> f32 effect(pure) {
+    let va: v8f32 = simd::broadcast(a);
+    let vb: v8f32 = simd::broadcast(b);
+    let mn: v8f32 = simd::fast_min(va, vb);
+    let mx: v8f32 = simd::fast_max(va, vb);
+    let diff: v8f32 = mx - mn;
+    return simd::hsum(diff);
+}
+
+fn verify_body_len(n: u64, ws: inout Arena) -> bool
+    effect(pure)
+    requires(n <= 1024)
+{
+    let cap: u64 = n + 4u64;
+    let b = ws.alloc_table::<Body>(cap);
+    for i in 0..cap {
+        b[i].px = (i as f32);
+        b[i].py = (i as f32) * 2.0f32;
+        b[i].vx = 1.0f32;
+        b[i].vy = -0.5f32;
+    }
+    if b.len >= n {
+        body_step(n, 2.0f32, b);
+    }
+    // Check updated elements [0..n) AND untouched sentinel elements [n..cap)!
+    let mut ok: bool = true;
+    for i in 0..b.len {
+        if i < n {
+            let ex: f32 = (i as f32) + 2.0f32;
+            let ey: f32 = (i as f32) * 2.0f32 - 1.0f32;
+            if b[i].px != ex || b[i].py != ey { ok = false; }
+        } else {
+            let ex: f32 = (i as f32);
+            let ey: f32 = (i as f32) * 2.0f32;
+            if b[i].px != ex || b[i].py != ey { ok = false; }
+        }
+    }
+    ws.reset();
+    return ok;
+}
+
+fn verify_fma_len(n: u64, ws: inout Arena) -> bool
+    effect(pure)
+    requires(n <= 1024)
+{
+    let cap: u64 = n + 3u64;
+    let x = ws.alloc_slice::<f32>(cap);
+    let y = ws.alloc_slice::<f32>(cap);
+    let out = ws.alloc_slice::<f32>(cap);
+    for i in 0..cap {
+        x[i] = (i as f32);
+        y[i] = 1.0f32;
+        out[i] = -999.0f32;
+    }
+    if x.len >= n {
+        if y.len >= n {
+            if out.len >= n {
+                f32_fma_stream(n, 2.0f32, 0.5f32, x, y, out);
+            }
+        }
+    }
+    let mut ok: bool = true;
+    for i in 0..out.len {
+        if i < n {
+            let e: f32 = (i as f32) * 2.0f32 + 1.5f32;
+            if out[i] != e { ok = false; }
+        } else {
+            if out[i] != -999.0f32 { ok = false; }
+        }
+    }
+    ws.reset();
+    return ok;
+}
+
+@test
+fn test_simd_soa_all_tail_boundaries() -> u64 effect(pure) {
+    arena ws(65536u64) {
+        if !verify_body_len(0u64, ws) { return 1u64; }
+        if !verify_body_len(1u64, ws) { return 2u64; }
+        if !verify_body_len(7u64, ws) { return 3u64; }
+        if !verify_body_len(8u64, ws) { return 4u64; }
+        if !verify_body_len(9u64, ws) { return 5u64; }
+        if !verify_body_len(15u64, ws) { return 6u64; }
+        if !verify_body_len(16u64, ws) { return 7u64; }
+        if !verify_body_len(17u64, ws) { return 8u64; }
+        if !verify_body_len(31u64, ws) { return 9u64; }
+        if !verify_body_len(32u64, ws) { return 10u64; }
+        if !verify_body_len(33u64, ws) { return 11u64; }
+        if !verify_body_len(65u64, ws) { return 12u64; }
+
+        if !verify_fma_len(0u64, ws) { return 13u64; }
+        if !verify_fma_len(1u64, ws) { return 14u64; }
+        if !verify_fma_len(7u64, ws) { return 15u64; }
+        if !verify_fma_len(17u64, ws) { return 16u64; }
+        if !verify_fma_len(33u64, ws) { return 17u64; }
+        if !verify_fma_len(65u64, ws) { return 18u64; }
+        return 0u64;
+    }
+}
+
+@test
+fn test_explicit_simd_v16_and_v8() -> u64 effect(pure) {
+    arena ws(4096u64) {
+        let src = ws.alloc_slice::<f32>(16u64);
+        let dst = ws.alloc_slice::<f32>(16u64);
+        for i in 0..16u64 { src[i] = 3.0f32; }
+        let hs = explicit_simd_v16_load_store(src, dst);
+        let v8 = explicit_simd_v8_ops(2.5f32, 6.5f32);
+        if hs == 112.0f32 && dst[0u64] == 7.0f32 && dst[15u64] == 7.0f32 && v8 == 32.0f32 {
+            return 0u64;
+        }
+    }
+    return 1u64;
+}

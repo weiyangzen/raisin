@@ -1,0 +1,11 @@
+module twin::immut_assign_ok;
+fn f() -> u64 effect(pure) {
+    let mut x: u64 = 1u64;
+    x = 2u64;
+    return x;
+}
+@test
+fn run() -> u64 effect(pure) {
+    if f() == 2u64 { return 0u64; }
+    return 1u64;
+}

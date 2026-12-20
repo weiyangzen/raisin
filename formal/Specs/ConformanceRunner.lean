@@ -1,0 +1,267 @@
+import Specs.StateMachines
+import Specs.LeanEquivSuperset
+import Specs.X86Refinement
+import Specs.TypedCoverage
+
+/-!
+SPDX-License-Identifier: Apache-2.0
+
+# Executable Lean 4.29 Shared-Corpus Conformance Runner (`VER-003`)
+
+Invoked via `lake env lean --run Specs/ConformanceRunner.lean` by native Rust
+`raisin-verify conformance`. Reads line-oriented TSV fixtures from stdin and executes
+the EXACT Lean 4.29 specification functions (`dbmDecideQuery`, `evalBvOp`, `checkedNatBin`,
+`shiftCore`/`substCore`, `cfgStepFn`, `arenaStepFn`, `arenaResetThroughAlias`,
+`checkArenaInoutExcl`, `provLeaseStepFn`, `rangesOverlap`, `guardedVecCopy`), printing
+one canonical `RESULT\t<id>\t<verdict>` line per input so Rust verifies 100% bit-for-bit
+equivalence across Rust and Lean.
+-/
+
+open RaisinFormal.StateMachines
+open RaisinFormal.LeanEquivSuperset
+open RaisinFormal.X86Refinement
+
+private def parseIntStr (s : String) : Option Int :=
+  s.trimAscii.toString.toInt?
+
+private def parseNatStr (s : String) : Option Nat :=
+  s.trimAscii.toString.toNat?
+
+private def parseEdges (s : String) : Option (List RaisinFormal.StateMachines.DbmEdge) := do
+  let t := s.trimAscii.toString
+  if t.isEmpty || t == "-" then return []
+  let parts := t.splitOn ";"
+  let mut acc : List RaisinFormal.StateMachines.DbmEdge := []
+  for p in parts do
+    let q := p.trimAscii.toString
+    if q.isEmpty then continue
+    let fs := q.splitOn ","
+    match fs with
+    | [su, sv, sc] =>
+        let u ← parseNatStr su
+        let v ← parseNatStr sv
+        let c ← parseIntStr sc
+        acc := acc ++ [⟨u, v, c⟩]
+    | _ => failure
+  return acc
+
+private def verdictStr : DbmVerdict → String
+  | .entailed => "entailed"
+  | .notEntailed => "not_entailed"
+  | .inconsistent => "inconsistent"
+  | .unknownOverflow => "unknown_overflow"
+
+private def parseBvOp : String → Option BvOp
+  | "add" => some .add
+  | "sub" => some .sub
+  | "mul" => some .mul
+  | "and" => some .and
+  | "or"  => some .or
+  | "xor" => some .xor
+  | "shl" => some .shl
+  | "shr" => some .shr
+  | _     => none
+
+/-- One-step β/ζ/Nat/BV head reduction mirroring `raisin_tt::kernel.rs` WHNF on closed test terms. -/
+private def whnfFuel : Nat → CoreTerm → CoreTerm
+  | 0, t => t
+  | fuel + 1, t =>
+      match t with
+      | .app f a =>
+          match whnfFuel fuel f with
+          | .lam _ body => whnfFuel fuel (substCore 0 a body)
+          | f' => .app f' a
+      | .letE _ v body => whnfFuel fuel (substCore 0 v body)
+      | .natBin op l r =>
+          let l' := whnfFuel fuel l
+          let r' := whnfFuel fuel r
+          match l', r' with
+          | .natLit a, .natLit b =>
+              match checkedNatBin op a b with
+              | some res => .natLit res
+              | none => .natBin op l' r'
+          | _, _ => .natBin op l' r'
+      | .bvBin w op l r =>
+          let l' := whnfFuel fuel l
+          let r' := whnfFuel fuel r
+          match l', r' with
+          | .bvLit w1 a, .bvLit w2 b =>
+              if w1 == w && w2 == w && (w == 32 || w == 64) then
+                let res :=
+                  if w == 32 then (evalBvOp op (BitVec.ofNat 32 a) (BitVec.ofNat 32 b)).toNat
+                  else (evalBvOp op (BitVec.ofNat 64 a) (BitVec.ofNat 64 b)).toNat
+                .bvLit w res
+              else .bvBin w op l' r'
+          | _, _ => .bvBin w op l' r'
+      | other => other
+
+private def coreTermKey : CoreTerm → String
+  | .sort u => s!"sort:{u}"
+  | .bvar i => s!"bvar:{i}"
+  | .const s => s!"const:{s}"
+  | .natLit n => s!"nat:{n}"
+  | .bvLit w v => s!"bv{w}:{v}"
+  | .natBin _ _ _ => "natbin_sym"
+  | .lam _ b => s!"lam({coreTermKey b})"
+  | .pi d b => s!"pi({coreTermKey d},{coreTermKey b})"
+  | .app f a => s!"app({coreTermKey f},{coreTermKey a})"
+  | _ => "other"
+
+/-- Evaluate named nested-binder shift/subst/WHNF/closedness conformance cases identically to Rust. -/
+private def runTtCase (name : String) : String :=
+  match name with
+  | "beta_id_nat" =>
+      -- (λ x. x) 42 ~> 42
+      coreTermKey (whnfFuel 16 (.app (.lam (.const "Nat") (.bvar 0)) (.natLit 42)))
+  | "beta_nested_const_k" =>
+      -- ((λ x. λ y. x) 7) 99 ~> 7 (tests shiftCore inside substCore under binder!)
+      let kTerm := CoreTerm.lam (.const "Nat") (.lam (.const "Nat") (.bvar 1))
+      coreTermKey (whnfFuel 16 (.app (.app kTerm (.natLit 7)) (.natLit 99)))
+  | "beta_nested_capture_avoid" =>
+      -- (λ x. λ y. x + y) (bvar 0) under depth 1: subst 0 (bvar 0) into (λ y. (bvar 1) + (bvar 0))
+      -- must shift replacement (bvar 0) -> (bvar 1) under λ y, producing λ y. (bvar 1) + (bvar 0)
+      let inner := CoreTerm.lam (.const "Nat") (.natBin .add (.bvar 1) (.bvar 0))
+      let res := substCore 0 (.bvar 0) inner
+      match res with
+      | .lam _ (.natBin .add (.bvar 1) (.bvar 0)) => "capture_avoid_ok"
+      | _ => "capture_avoid_bad"
+  | "let_nested_add" =>
+      -- let x = 13 in let y = x + 5 in y * 2 ~> 36
+      let t := CoreTerm.letE (.const "Nat") (.natLit 13)
+        (.letE (.const "Nat") (.natBin .add (.bvar 0) (.natLit 5))
+          (.natBin .mul (.bvar 0) (.natLit 2)))
+      coreTermKey (whnfFuel 16 t)
+  | "nat_overflow_symbolic" =>
+      -- U64_MAX + 1 must NOT saturate; stays symbolic `natbin_sym`!
+      coreTermKey (whnfFuel 16 (.natBin .add (.natLit U64_MAX) (.natLit 1)))
+  | "nat_sub_saturating" =>
+      -- 3 - 10 in Nat = 0
+      coreTermKey (whnfFuel 16 (.natBin .sub (.natLit 3) (.natLit 10)))
+  | "bv32_beta_xor_self" =>
+      -- (λ x : BV32. x ^ x) 0xDEADBEEF ~> bv32:0
+      let f := CoreTerm.lam (.const "BitVec32") (.bvBin 32 .xor (.bvar 0) (.bvar 0))
+      coreTermKey (whnfFuel 16 (.app f (.bvLit 32 0xDEADBEEF)))
+  | "bv64_beta_shl_mask" =>
+      -- (λ x : BV64. x <<< 65) 3 ~> bv64:6
+      let f := CoreTerm.lam (.const "BitVec64") (.bvBin 64 .shl (.bvar 0) (.bvLit 64 65))
+      coreTermKey (whnfFuel 16 (.app f (.bvLit 64 3)))
+  | "closed_bvar_rejected" =>
+      if isClosedAt 0 (.bvar 0) then "closed" else "open_rejected"
+  | "closed_lam_accepted" =>
+      if isClosedAt 0 (.lam (.sort 0) (.bvar 0)) then "closed_ok" else "open_rejected"
+  | "closed_nested_free_rejected" =>
+      if isClosedAt 0 (.lam (.sort 0) (.bvar 1)) then "closed" else "open_rejected"
+  | "shift_cutoff_preserves_bound" =>
+      -- shiftCore 2 1 (λ. (bvar 0) (bvar 1)) = λ. (bvar 0) (bvar 3)
+      match shiftCore 2 1 (.lam (.sort 0) (.app (.bvar 0) (.bvar 1))) with
+      | .lam _ (.app (.bvar 0) (.bvar 1)) => "bound_1_stays_under_cutoff2"
+      | _ => "unexpected"
+  | _ => "unknown_tt_case"
+
+private def runCfgCase (fields : List String) : String :=
+  match fields with
+  | ["mul4", lo1, hi1, lo2, hi2] =>
+      match parseIntStr lo1, parseIntStr hi1, parseIntStr lo2, parseIntStr hi2 with
+      | some a1, some b1, some a2, some b2 =>
+          let st : CfgState := ⟨⟨a1, b1⟩, (0 < a1 || b1 < 0), true, false, false⟩
+          let (st', out) := cfgStepFn st (.mul4 ⟨a2, b2⟩)
+          match out with
+          | .okStep => s!"ok:{st'.iv.lo}:{st'.iv.hi}:{st'.nonzero}"
+          | .errOverflow => "err_overflow"
+          | _ => "err_other"
+      | _, _, _, _ => "parse_err"
+  | ["div", lo1, hi1, dlo, dhi] =>
+      match parseIntStr lo1, parseIntStr hi1, parseIntStr dlo, parseIntStr dhi with
+      | some a1, some b1, some d1, some d2 =>
+          let st : CfgState := ⟨⟨a1, b1⟩, (0 < a1 || b1 < 0), true, false, false⟩
+          match (cfgStepFn st (.signedDiv ⟨d1, d2⟩)).2 with
+          | .okStep => "ok"
+          | .errDivTrap => "err_div_trap"
+          | _ => "err_other"
+      | _, _, _, _ => "parse_err"
+  | _ => "unknown_cfg"
+
+private def runArenaCase (fields : List String) : String :=
+  match fields with
+  | ["phys_alloc", baseS, capS, bytesS] =>
+      match parseNatStr baseS, parseNatStr capS, parseNatStr bytesS with
+      | some base, some cap, some bytes =>
+          let st : ArenaState := ⟨1, cap, 0, 0, 0, [], base⟩
+          let (st', out) := arenaStepFn st (.alloc bytes false)
+          match out with
+          | .okAlloc h => s!"ok:{h.base}:{st'.cursor}:{(base + h.base) % 64}"
+          | .errCapOverflow => "err_cap_overflow"
+          | _ => "err_other"
+      | _, _, _ => "parse_err"
+  | ["alias_reset", aidS, aliasIdS] =>
+      match parseNatStr aidS, parseNatStr aliasIdS with
+      | some aid, some alId =>
+          let st0 : ArenaState := ⟨aid, 4096, 0, 0, 0, [], 0⟩
+          match arenaStepFn st0 (.alloc 64 false) with
+          | (st1, .okAlloc h) =>
+              let (st2, _) := arenaResetThroughAlias st1 [alId]
+              match (arenaStepFn st2 (.access h)).2 with
+              | .okAccess => "ok_access"
+              | .errInvalidOrStaleHandle => "err_uaf"
+              | _ => "err_other"
+          | _ => "alloc_fail"
+      | _, _ => "parse_err"
+  | ["inout_excl", aS, bS, aiS, biS] =>
+      match parseNatStr aS, parseNatStr bS with
+      | some a, some b =>
+          let ok := checkArenaInoutExcl a b (aiS == "1") (biS == "1")
+          if ok then "ok" else "err_dup_inout"
+      | _, _ => "parse_err"
+  | _ => "unknown_arena"
+
+private def runOverlapCase (fields : List String) : String :=
+  match fields with
+  | [srcS, dstS, nS] =>
+      match parseNatStr srcS, parseNatStr dstS, parseNatStr nS with
+      | some src, some dst, some n =>
+          let ov := rangesOverlap src dst n
+          let init : Nat → BitVec 32 := fun i => BitVec.ofNat 32 (i * 7 + 3)
+          let mGuarded := guardedVecCopy src dst n init
+          let mSeq := seqCopyLoop src dst n init
+          let allMatch := (List.range 64).all (fun k => mGuarded k == mSeq k)
+          let checksum := (List.range 64).foldl (fun acc k => acc ^^^ (mGuarded k).toNat) 0
+          s!"ov={ov}:match={allMatch}:xor={checksum}"
+      | _, _, _ => "parse_err"
+  | _ => "unknown_overlap"
+
+private def processLine (line : String) : String :=
+  let fs := line.splitOn "\t"
+  match fs with
+  | "DBM" :: id :: aS :: bS :: limS :: edgeS :: _ =>
+      match parseNatStr aS, parseNatStr bS, parseIntStr limS, parseEdges edgeS with
+      | some a, some b, some lim, some es =>
+          s!"RESULT\t{id}\t{verdictStr (dbmDecideQuery es a b lim)}"
+      | _, _, _, _ => s!"RESULT\t{id}\tparse_err"
+  | "BV" :: id :: wS :: opS :: aS :: bS :: _ =>
+      match parseNatStr wS, parseBvOp opS, parseNatStr aS, parseNatStr bS with
+      | some 32, some op, some a, some b =>
+          let r := (evalBvOp op (BitVec.ofNat 32 a) (BitVec.ofNat 32 b)).toNat
+          s!"RESULT\t{id}\t{r}"
+      | some 64, some op, some a, some b =>
+          let r := (evalBvOp op (BitVec.ofNat 64 a) (BitVec.ofNat 64 b)).toNat
+          s!"RESULT\t{id}\t{r}"
+      | _, _, _, _ => s!"RESULT\t{id}\tparse_err"
+  | "TT" :: id :: caseName :: _ =>
+      s!"RESULT\t{id}\t{runTtCase caseName}"
+  | "SM_CFG" :: id :: rest =>
+      s!"RESULT\t{id}\t{runCfgCase rest}"
+  | "SM_ARENA" :: id :: rest =>
+      s!"RESULT\t{id}\t{runArenaCase rest}"
+  | "SM_OVF" :: id :: rest =>
+      s!"RESULT\t{id}\t{runOverlapCase rest}"
+  | _ => ""
+
+def main : IO Unit := do
+  let stdin ← IO.getStdin
+  let content ← stdin.readToEnd
+  for rawLine in content.splitOn "\n" do
+    let line := rawLine.trimAscii.toString
+    if line.isEmpty then continue
+    let out := processLine line
+    if !out.isEmpty then
+      IO.println out

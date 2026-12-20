@@ -35,6 +35,10 @@ pub struct ArenaState {
 pub struct EvalHeap {
     /// Each buffer is a list of columns; each column is a raw byte Vec.
     pub bufs: Vec<Vec<Vec<u8>>>,
+    /// Shared-buffer sub-slice view mapping: `Some((backing_buf_id, byte_offset))` for overlapping views!
+    pub buf_views: Vec<Option<(usize, usize)>>,
+    /// Per-buffer primary element byte size (for exact byte-range DisjointCheck on overlapping views).
+    pub buf_elem_bytes: Vec<usize>,
     /// F13: Per-buffer owning `(arena_id, alloc_gen)` for strict use-after-reset detection!
     pub buf_arena_tag: Vec<Option<(usize, u64)>>,
     /// F13: Full arena state (capacity, 64B-aligned cursor, monotonic generation, live buffers).
@@ -48,18 +52,71 @@ pub struct EvalHeap {
 impl EvalHeap {
     pub fn alloc_slice(&mut self, elem: PrimType, len: u64) -> Val {
         let id = self.bufs.len();
-        let bytes = (len as usize).saturating_mul(elem.byte_size() as usize);
+        let eb = elem.byte_size().max(1) as usize;
+        let bytes = (len as usize).saturating_mul(eb);
         self.bufs.push(vec![vec![0u8; bytes]]);
+        self.buf_views.push(None);
+        self.buf_elem_bytes.push(eb);
         self.buf_arena_tag.push(None);
         Val::Buf { id, len, cols: 1 }
     }
 
     pub fn alloc_slice_from_bytes(&mut self, elem: PrimType, data: Vec<u8>) -> Val {
-        let len = (data.len() / elem.byte_size().max(1) as usize) as u64;
+        let eb = elem.byte_size().max(1) as usize;
+        let len = (data.len() / eb) as u64;
         let id = self.bufs.len();
         self.bufs.push(vec![data]);
+        self.buf_views.push(None);
+        self.buf_elem_bytes.push(eb);
         self.buf_arena_tag.push(None);
         Val::Buf { id, len, cols: 1 }
+    }
+
+    /// Create an offset sub-slice view into an existing backing buffer (enabling exact overlapping-slice RefEval!).
+    pub fn alloc_slice_view(&mut self, backing_id: usize, elem: PrimType, elem_offset: u64, len: u64) -> Result<Val, String> {
+        let (root_id, base_off) = self.resolve_root(backing_id)?;
+        let eb = elem.byte_size().max(1) as usize;
+        let rel_off = (elem_offset as usize).checked_mul(eb).ok_or("slice view offset overflow")?;
+        let byte_off = base_off.checked_add(rel_off).ok_or("slice view total offset overflow")?;
+        let byte_len = (len as usize).checked_mul(eb).ok_or("slice view length overflow")?;
+        let end = byte_off.checked_add(byte_len).ok_or("slice view end overflow")?;
+        let total = self.bufs.get(root_id).and_then(|c| c.first()).map(|v| v.len()).ok_or("invalid backing buffer")?;
+        if end > total {
+            return Err(format!("slice view [{}..{}] exceeds backing buffer size {}", byte_off, end, total));
+        }
+        let id = self.bufs.len();
+        self.bufs.push(Vec::new());
+        self.buf_views.push(Some((root_id, byte_off)));
+        self.buf_elem_bytes.push(eb);
+        let tag = self.buf_arena_tag.get(root_id).copied().flatten();
+        self.buf_arena_tag.push(tag);
+        Ok(Val::Buf { id, len, cols: 1 })
+    }
+
+    pub fn resolve_root(&self, id: usize) -> Result<(usize, usize), String> {
+        if id >= self.bufs.len() {
+            return Err(format!("invalid/unknown buffer id {}", id));
+        }
+        if let Some(Some((root_id, off))) = self.buf_views.get(id) {
+            Ok((*root_id, *off))
+        } else {
+            Ok((id, 0))
+        }
+    }
+
+    pub fn buf_col_slice(&self, id: usize, ci: usize) -> Result<&[u8], String> {
+        let (root_id, byte_off) = self.resolve_root(id)?;
+        let raw = self.bufs.get(root_id).and_then(|b| b.get(ci))
+            .ok_or_else(|| format!("invalid buffer/column ({}, {})", id, ci))?;
+        raw.get(byte_off..).ok_or_else(|| format!("view offset {} exceeds backing size {}", byte_off, raw.len()))
+    }
+
+    pub fn buf_col_slice_mut(&mut self, id: usize, ci: usize) -> Result<&mut [u8], String> {
+        let (root_id, byte_off) = self.resolve_root(id)?;
+        let raw = self.bufs.get_mut(root_id).and_then(|b| b.get_mut(ci))
+            .ok_or_else(|| format!("invalid buffer/column ({}, {})", id, ci))?;
+        let rlen = raw.len();
+        raw.get_mut(byte_off..).ok_or_else(|| format!("view offset {} exceeds backing size {}", byte_off, rlen))
     }
 
     pub fn alloc_table(&mut self, layout: &SoaLayout, len: u64) -> Val {
@@ -69,6 +126,8 @@ impl EvalHeap {
             .collect();
         let col_count = cols.len() as u32;
         self.bufs.push(cols);
+        self.buf_views.push(None);
+        self.buf_elem_bytes.push(layout.columns.first().map(|c| c.elem.byte_size().max(1) as usize).unwrap_or(1));
         self.buf_arena_tag.push(None);
         Val::Buf { id, len, cols: col_count }
     }
@@ -195,8 +254,7 @@ fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &[Val], heap: &mut Eva
                     heap.check_buf_live(id)?;
                     if (idx as u64) >= len { return Err(format!("OOB Load idx={} len={}", idx, len)); }
                     let ci = col.unwrap_or(0) as usize;
-                    let bytes = heap.bufs.get(id).and_then(|b| b.get(ci))
-                        .ok_or_else(|| format!("invalid buffer/column ({}, {}) on Load", id, ci))?;
+                    let bytes = heap.buf_col_slice(id, ci)?;
                     regs[*dst as usize] = read_prim(bytes, idx, *elem)?;
                 }
                 MirInst::Store { base, index, val, elem, col, .. } => {
@@ -205,8 +263,7 @@ fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &[Val], heap: &mut Eva
                     heap.check_buf_live(id)?;
                     if (idx as u64) >= len { return Err(format!("OOB Store idx={} len={}", idx, len)); }
                     let ci = col.unwrap_or(0) as usize;
-                    let bytes = heap.bufs.get_mut(id).and_then(|b| b.get_mut(ci))
-                        .ok_or_else(|| format!("invalid buffer/column ({}, {}) on Store", id, ci))?;
+                    let bytes = heap.buf_col_slice_mut(id, ci)?;
                     write_prim(bytes, idx, *elem, &regs[*val as usize])?;
                 }
                 MirInst::SimdBroadcast { dst, scalar, ty } => {
@@ -227,8 +284,7 @@ fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &[Val], heap: &mut Eva
                     let end = idx.checked_add(n).ok_or("SimdLoad index overflow")?;
                     if (end as u64) > len { return Err(format!("OOB SimdLoad idx={} lanes={} len={}", idx, n, len)); }
                     let ci = col.unwrap_or(0) as usize;
-                    let bytes = heap.bufs.get(id).and_then(|b| b.get(ci))
-                        .ok_or_else(|| format!("invalid buffer/column ({}, {}) on SimdLoad", id, ci))?;
+                    let bytes = heap.buf_col_slice(id, ci)?;
                     let eb = ty.elem.byte_size() as usize;
                     let byte_end = end.checked_mul(eb).ok_or("SimdLoad byte offset overflow")?;
                     if byte_end > bytes.len() { return Err(format!("SimdLoad byte OOB {} > {}", byte_end, bytes.len())); }
@@ -249,8 +305,7 @@ fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &[Val], heap: &mut Eva
                     let end = idx.checked_add(n).ok_or("SimdStore index overflow")?;
                     if (end as u64) > len { return Err(format!("OOB SimdStore idx={} lanes={} len={}", idx, n, len)); }
                     let ci = col.unwrap_or(0) as usize;
-                    let bytes = heap.bufs.get_mut(id).and_then(|b| b.get_mut(ci))
-                        .ok_or_else(|| format!("invalid buffer/column ({}, {}) on SimdStore", id, ci))?;
+                    let bytes = heap.buf_col_slice_mut(id, ci)?;
                     let eb = ty.elem.byte_size() as usize;
                     let byte_end = end.checked_mul(eb).ok_or("SimdStore byte offset overflow")?;
                     if byte_end > bytes.len() { return Err(format!("SimdStore byte OOB {} > {}", byte_end, bytes.len())); }
@@ -357,10 +412,16 @@ fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &[Val], heap: &mut Eva
                     heap.reset_arena(aid)?;
                 }
                 MirInst::DisjointCheck { a, b, .. } => {
-                    if let (Val::Buf { id: id1, .. }, Val::Buf { id: id2, .. }) = (&regs[*a as usize], &regs[*b as usize]) {
+                    if let (Val::Buf { id: id1, len: l1, .. }, Val::Buf { id: id2, len: l2, .. }) = (&regs[*a as usize], &regs[*b as usize]) {
                         heap.check_buf_live(*id1)?;
                         heap.check_buf_live(*id2)?;
-                        if id1 == id2 {
+                        let (r1, off1) = heap.resolve_root(*id1)?;
+                        let (r2, off2) = heap.resolve_root(*id2)?;
+                        let eb1 = heap.buf_elem_bytes.get(*id1).copied().unwrap_or(1);
+                        let eb2 = heap.buf_elem_bytes.get(*id2).copied().unwrap_or(1);
+                        let end1 = off1.saturating_add((*l1 as usize).saturating_mul(eb1));
+                        let end2 = off2.saturating_add((*l2 as usize).saturating_mul(eb2));
+                        if r1 == r2 && off1 < end2 && off2 < end1 {
                             return Err("DisjointCheck trap: aliasing buffers".into());
                         }
                     }
@@ -520,9 +581,9 @@ fn eval_binary(op: BinOp, l: &Val, r: &Val, ty: PrimType) -> Result<Val, String>
                 Val::Int(((a as i64).wrapping_rem(b as i64)) as u64)
             } else { Val::Int(mask_int(a % b, ty)) }
         }
-        BinOp::BitAnd => Val::Int(mask_int(a & b, ty)),
-        BinOp::BitOr => Val::Int(mask_int(a | b, ty)),
-        BinOp::BitXor => Val::Int(mask_int(a ^ b, ty)),
+        BinOp::BitAnd => if ty == PrimType::Bool { Val::Bool((a & b) != 0) } else { Val::Int(mask_int(a & b, ty)) },
+        BinOp::BitOr => if ty == PrimType::Bool { Val::Bool((a | b) != 0) } else { Val::Int(mask_int(a | b, ty)) },
+        BinOp::BitXor => if ty == PrimType::Bool { Val::Bool((a ^ b) != 0) } else { Val::Int(mask_int(a ^ b, ty)) },
         BinOp::Shl => Val::Int(mask_int(a.wrapping_shl((b & shift_mask) as u32), ty)),
         BinOp::Shr => {
             if ty == PrimType::I32 { Val::Int(((a as i32).wrapping_shr((b & 31) as u32)) as u32 as u64) }

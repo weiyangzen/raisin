@@ -1,0 +1,5 @@
+module twin::effect_pure_io_ok;
+extern "C" fn log_u64(x: u64) -> void effect(io);
+fn caller(x: u64) -> void effect(io) {
+    log_u64(x);
+}

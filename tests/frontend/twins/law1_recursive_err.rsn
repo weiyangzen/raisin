@@ -1,0 +1,4 @@
+@expect_err("E_LAW1_RECURSIVE_STRUCT", 3, 1)
+module twin::law1_recursive_err;
+struct Node { next: Node, val: i32 }
+fn f(t: inout Table<Node>) -> u64 effect(pure) { return t.len; }

@@ -187,6 +187,11 @@ impl X86Asm {
         self.emit(0x89);
         self.emit_mem_disp(src.lo(), base, disp);
     }
+    pub fn lea_disp(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(true, dst.hi(), 0, base.hi());
+        self.emit(0x8D);
+        self.emit_mem_disp(dst.lo(), base, disp);
+    }
 
     pub fn mov_load_sib(&mut self, dst: Reg, base: Reg, idx: Reg, scale: u8, elem_bytes: u32) {
         match elem_bytes {
@@ -676,6 +681,7 @@ impl X86Asm {
     }
 
     fn emit_evex_mem_sib(&mut self, reg_field: u8, base: Reg, idx: Reg, scale: u8, disp: i32, scale_n: i32) {
+        debug_assert_ne!(idx, Reg::Rsp);
         let ss = match scale { 1 => 0, 2 => 1, 4 => 2, 8 => 3, _ => 0 };
         let b = base.lo();
         let sib = (ss << 6) | (idx.lo() << 3) | b;
@@ -789,12 +795,12 @@ impl X86Asm {
     pub fn vmovdqu32_load_sib_zmm(&mut self, zmm: u8, base: Reg, idx: Reg, opmask: u8, zeroing: bool) {
         self.evex(1, 2, 2, false, zmm, 0, idx as u8, base as u8, opmask, zeroing);
         self.emit(0x6F);
-        self.emit_mem_sib(zmm & 7, base, idx, 4, 0);
+        self.emit_evex_mem_sib(zmm & 7, base, idx, 4, 0, 64);
     }
     pub fn vmovdqu32_store_sib_zmm(&mut self, base: Reg, idx: Reg, zmm: u8, opmask: u8) {
         self.evex(1, 2, 2, false, zmm, 0, idx as u8, base as u8, opmask, false);
         self.emit(0x7F);
-        self.emit_mem_sib(zmm & 7, base, idx, 4, 0);
+        self.emit_evex_mem_sib(zmm & 7, base, idx, 4, 0, 64);
     }
 
     // ---- AVX2 256-bit VEX Equivalents (for `--cpu avx2` / EPYC 50.55) ----
@@ -878,8 +884,8 @@ impl X86Asm {
         self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
     }
     pub fn vextractf32x4(&mut self, dst_xmm: u8, src_zmm: u8, lane_quad: u8) {
-        // EVEX.512.66.0F3A.W0 19 /r ib (dst is r/m!)
-        self.evex(3, 1, 2, false, src_zmm, 0, 0, dst_xmm, 0, false);
+        // EVEX.512.66.0F3A.W0 19 /r ib (dst is r/m!; must use evex_reg so EVEX.X = ~dst_xmm[4] for xmm16..xmm31)
+        self.evex_reg(3, 1, 2, false, src_zmm, 0, dst_xmm, 0, false);
         self.emit(0x19);
         self.emit(0xC0 | ((src_zmm & 7) << 3) | (dst_xmm & 7));
         self.emit(lane_quad & 3);

@@ -1,0 +1,9 @@
+module twin::p0_04_logic_u64_ok;
+fn logic(x: bool) -> bool effect(pure) {
+    return x && x;
+}
+@test
+fn run() -> u64 effect(pure) {
+    if logic(true) && !logic(false) { return 0u64; }
+    return 1u64;
+}

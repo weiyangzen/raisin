@@ -1,0 +1,5 @@
+@expect_err("E_IMMUT_SLICE", 4, 5)
+module twin::immut_slice_err;
+fn f(s: Slice<u32>) -> void effect(pure) requires(s.len >= 1) {
+    s[0u64] = 9u32;
+}

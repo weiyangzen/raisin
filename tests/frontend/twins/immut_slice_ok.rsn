@@ -1,0 +1,13 @@
+module twin::immut_slice_ok;
+fn f(s: inout MutSlice<u32>) -> void effect(pure) requires(s.len >= 1) {
+    s[0u64] = 9u32;
+}
+@test
+fn run() -> u64 effect(pure) {
+    arena ws(4096u64) {
+        let s = ws.alloc_slice::<u32>(1u64);
+        f(s);
+        if s[0u64] == 9u32 { return 0u64; }
+    }
+    return 1u64;
+}

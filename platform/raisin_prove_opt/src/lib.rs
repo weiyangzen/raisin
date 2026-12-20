@@ -6,8 +6,11 @@ pub mod opt;
 pub mod prover;
 
 pub use cache::{sha256, sha256_hex, IncrementalCache};
-pub use opt::{optimize_module, OptLevel, OptStats};
-pub use prover::{prove_module, Interval, ProofEnv, ProofSummary};
+pub use opt::{
+    optimize_module, optimize_module_with_config, run_const_fold, run_copy_coalesce,
+    run_copy_prop, run_dce, run_strength_reduce, OptLevel, OptStats, PassConfig,
+};
+pub use prover::{decide_dbm_edges, prove_module, DbmVerdict, Interval, ProofEnv, ProofSummary};
 
 #[cfg(test)]
 mod tests {
@@ -133,10 +136,185 @@ fn calc(x: u32) -> u32 effect(pure) {
     }
 
     #[test]
-    fn sha256_known_vector() {
+    fn sha256_known_vectors_multiblock_and_authenticated_cache() {
+        // FIPS 180-4 vectors across 0B, single-block, 56B boundary, 64B, and multi-block!
+        assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        // 56-byte exact padding-spill boundary (`abcdbcde...`)
         assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+        // 112-byte 2-block FIPS vector
+        assert_eq!(
+            sha256_hex(b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+        );
+
+        // P1-08: Authenticated cache rejects truncated & 1-bit tampered entries!
+        let tmp = std::env::temp_dir().join(format!("raisin_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let cache = IncrementalCache::open(&tmp);
+        let key = sha256_hex(b"test-key-v33");
+        let payload = b"ELF64_PAYLOAD_0123456789_VERIFIED";
+        cache.put(&key, payload);
+        assert_eq!(cache.get(&key).as_deref(), Some(&payload[..]));
+
+        // Truncate to 8 bytes -> MUST return None (and evict)!
+        let entry_path = tmp.join(format!("{}.bin", key));
+        std::fs::write(&entry_path, &b"RSNCV33\0"[..]).unwrap();
+        assert_eq!(cache.get(&key), None);
+        assert!(!entry_path.exists());
+
+        // 1-bit flip inside payload -> MUST return None!
+        cache.put(&key, payload);
+        let mut raw = std::fs::read(&entry_path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        std::fs::write(&entry_path, &raw).unwrap();
+        assert_eq!(cache.get(&key), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p0_01_prover_exports_may_alias_on_non_inout_slices() {
+        let src = r#"
+module overlap_alias;
+fn cp(s: MutSlice<f32>, d: MutSlice<f32>) -> void
+    effect(pure)
+    requires(d.len >= s.len)
+{
+    for i in 0..s.len {
+        d[i] = s[i];
+    }
+}
+"#;
+        let mut mir = compile_to_mir(src).unwrap();
+        prove_module(&mut mir).unwrap();
+        let mut saw_load = false;
+        let mut saw_store = false;
+        for bb in &mir.funcs[0].blocks {
+            for inst in &bb.insts {
+                match inst {
+                    MirInst::Load { alias, .. } => { assert_eq!(*alias, AliasClass::MayAlias); saw_load = true; }
+                    MirInst::Store { alias, .. } => { assert_eq!(*alias, AliasClass::MayAlias); saw_store = true; }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_load && saw_store);
+    }
+
+    #[test]
+    fn p0_02_extern_and_internal_returned_arena_alias_defeats_uaf() {
+        let src = r#"
+module p0_02;
+extern "C" fn identity(a: Arena) -> Arena effect(io);
+fn resetprobe(a: inout Arena) -> u32 effect(io) {
+    let b = identity(a);
+    let s = a.alloc_slice::<u32>(1);
+    s[0] = 1u32;
+    b.reset();
+    let t = a.alloc_slice::<u32>(1);
+    t[0] = 123u32;
+    return s[0];
+}
+"#;
+        let mut mir = compile_to_mir(src).unwrap();
+        let errs = prove_module(&mut mir).expect_err("extern identity returned arena reset MUST reject UAF!");
+        assert!(errs.iter().any(|d| d.code == "E_ARENA_USE_AFTER_RESET"), "got {:?}", errs);
+
+        // Positive twin (reads `t[0]` after reset instead of stale `s[0]`): MUST pass!
+        let ok_src = src.replace("return s[0];", "return t[0];");
+        let mut ok_mir = compile_to_mir(&ok_src).unwrap();
+        assert!(prove_module(&mut ok_mir).is_ok());
+    }
+
+    #[test]
+    fn p0_03_duplicate_inout_arena_without_reset_rejected() {
+        // Exact P0-03 reproducer (ZERO resets!) + reversed param order + copied alias!
+        for src in [
+            r#"
+module p0_03a;
+fn f(a: inout Arena, b: Arena) -> u64 effect(pure) { return 1u64; }
+fn g(a: inout Arena) -> u64 effect(pure) { return f(a, a); }
+"#,
+            r#"
+module p0_03b;
+fn f(b: Arena, a: inout Arena) -> u64 effect(pure) { return 1u64; }
+fn g(a: inout Arena) -> u64 effect(pure) { let c = a; return f(c, a); }
+"#,
+        ] {
+            let mut mir = compile_to_mir(src).unwrap();
+            let errs = prove_module(&mut mir).expect_err("duplicate inout Arena without reset MUST reject");
+            assert!(errs.iter().any(|d| d.code == "E_ALIAS_DUPLICATE_INOUT"), "got {:?}", errs);
+        }
+        // Positive twin: two distinct arenas `a` and `b` MUST pass!
+        let ok_src = r#"
+module p0_03_ok;
+fn f(a: inout Arena, b: Arena) -> u64 effect(pure) { return 1u64; }
+fn g(a: inout Arena, b: Arena) -> u64 effect(pure) { return f(a, b); }
+"#;
+        let mut mir = compile_to_mir(ok_src).unwrap();
+        assert!(prove_module(&mut mir).is_ok());
+    }
+
+    #[test]
+    fn p1_06_canonical_dbm_neg_cycle_vs_overflow_precedence() {
+        let m: i128 = 1i128 << 100;
+        let edges = vec![(0u32, 0u32, -1i128), (1u32, 0u32, 2 - m)];
+        // Matches Lean `StateMachines.lean::dbmDecideQuery` 1:1 -> `UnknownOverflow`!
+        assert_eq!(decide_dbm_edges(&edges, 0, 0, 0), DbmVerdict::UnknownOverflow);
+        // Clean bounded negative cycle -> `Inconsistent`
+        assert_eq!(decide_dbm_edges(&[(0, 0, -1), (1, 0, 5)], 0, 0, 0), DbmVerdict::Inconsistent);
+    }
+
+    #[test]
+    fn p2_isolated_optimizer_passes_fire_and_preserve_semantics() {
+        let src = r#"
+module opt_iso;
+fn f(x: u32) -> u32 effect(pure) {
+    let dead: u32 = (10u32 +% 20u32) *% 2u32;
+    let a: u32 = x *% 8u32;
+    let b: u32 = a +% 0u32;
+    let c: u32 = (3u32 +% 4u32) +% b;
+    return c;
+}
+"#;
+        let mut base = compile_to_mir(src).unwrap();
+        prove_module(&mut base).unwrap();
+
+        let mut m_cf = base.clone();
+        let st_cf = run_const_fold(&mut m_cf);
+        assert!(st_cf.const_folded >= 2 && st_cf.strength_reduced == 0 && st_cf.dce_removed == 0);
+
+        let mut m_sr = base.clone();
+        let st_sr = run_strength_reduce(&mut m_sr);
+        assert!(st_sr.strength_reduced >= 2 && st_sr.const_folded == 0 && st_sr.dce_removed == 0);
+
+        let mut m_cc = base.clone();
+        let st_cc = run_copy_coalesce(&mut m_cc);
+        assert!(st_cc.copies_propagated >= 1 && st_cc.dce_removed == 0);
+
+        let mut m_dce = base.clone();
+        let st_dce = run_dce(&mut m_dce);
+        assert!(st_dce.dce_removed >= 1);
+
+        let mut m_o2 = base.clone();
+        let st_o2 = optimize_module(&mut m_o2, OptLevel::O2);
+        let mut m_o3 = base.clone();
+        let st_o3 = optimize_module(&mut m_o3, OptLevel::O3);
+        assert_eq!(st_o2.vectorizable_loops, 0);
+        assert_eq!(st_o3.vectorizable_loops, 0); // no loops here
+
+        for x in [0u32, 1, 7, 1024, 0xFFFF_FFFF] {
+            let mut h0 = EvalHeap::default();
+            let v0 = eval_fn(&base, "f", &[Val::Int(x as u64)], &mut h0).unwrap();
+            for (tag, cand) in [("cf", &m_cf), ("sr", &m_sr), ("cc", &m_cc), ("dce", &m_dce), ("o2", &m_o2), ("o3", &m_o3)] {
+                let mut hc = EvalHeap::default();
+                let vc = eval_fn(cand, "f", &[Val::Int(x as u64)], &mut hc).unwrap();
+                assert_eq!(v0, vc, "pass {} diverged at x={}", tag, x);
+            }
+        }
     }
 }

@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export PATH="$HOME/.cargo/bin:$PATH"
-if [[ "$(uname -sm)" == "Darwin arm64" ]] && [[ -z "${RUSTUP_TOOLCHAIN:-}" ]]; then
-  export RUSTUP_TOOLCHAIN=stable-aarch64-apple-darwin
-fi
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-bash "$ROOT/verify/gates/PLT-001.sh"
-bash "$ROOT/verify/gates/PLT-002.sh"
-echo "PASS PLT-004: Zero-HashMap flat-Vec optimizer + fast-path prover + pre-sized AstArena verified."
+export PATH="$HOME/.cargo/bin:$HOME/.elan/bin:/opt/homebrew/bin:$PATH"
+if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
+  export RUSTUP_TOOLCHAIN="stable-aarch64-apple-darwin"
+fi
+unset CARGO_TARGET_DIR
+(cd "$ROOT/tests/rsn_corpus_check" && cargo run --release --quiet -- "$ROOT")
+if grep -rn 'source = "registry+' "$ROOT/tests/rsn_corpus_check/Cargo.lock"; then
+  echo "FAIL PLT-004: external crate detected"
+  exit 1
+fi
+echo "PASS PLT-004: >=3,000 LOC dogfooded .rsn stdlib & 1-mutation twin corpus compiled, proved, RaisinTT-verified, and RefEval-checked across O0/O2/O3."

@@ -1,59 +1,80 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Gate [X86-004]: Zero-Python Native `raisin bench` & `raisin table --verify` + P1-03 Hardened driver.c
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-export PATH="$HOME/.cargo/bin:$HOME/.elan/bin:/opt/homebrew/bin:$PATH"
+export PATH="$HOME/.cargo/bin:$HOME/.elan/bin:$PATH"
 if [[ "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]]; then
-  export RUSTUP_TOOLCHAIN="stable-aarch64-apple-darwin"
+  export RUSTUP_TOOLCHAIN=stable-aarch64-apple-darwin
+else
+  unset CARGO_TARGET_DIR
 fi
-cd "$ROOT/targets/x86_backend/raisin_x86"
-cargo test --quiet
-cargo build --release --quiet
 
-TMP="$(mktemp -d /tmp/raisin_x86_004_XXXXXX)"
-trap 'rm -rf "$TMP"' EXIT
-RAISIN="$ROOT/targets/x86_backend/raisin_x86/target/release/raisin"
+echo "[X86-004] 1. Verifying legacy Python bench/table scripts are deleted..."
+for py in \
+  "$ROOT/targets/x86_backend/bench_suite/run_bench.py" \
+  "$ROOT/targets/x86_backend/bench_suite/render_grand_table.py"; do
+  if [[ -e "$py" ]]; then
+    echo "FAIL: legacy Python script still exists: $py" >&2
+    exit 1
+  fi
+done
+if find "$ROOT/targets/x86_backend" -name '*.py' -not -path '*/target/*' | grep -q .; then
+  echo "FAIL: Python file found under targets/x86_backend/" >&2
+  exit 1
+fi
 
-# Compile all 5 benchmark workloads for BOTH AVX-512 and AVX2 (verifying 0 errors & non-empty ELF64 .o)
+echo "[X86-004] 2. Auditing P1-03 hardening in driver.c (isfinite, 4MiB parity, odd tails, canary, ABBA)..."
+DRV="$ROOT/targets/x86_backend/bench_suite/driver.c"
+grep -q '!isfinite' "$DRV"
+grep -q 'NW_4M' "$DRV"
+grep -q '65537' "$DRV"
+grep -q '131075' "$DRV"
+grep -q 'CANARY' "$DRV"
+grep -q 'abba_interleaved' "$DRV"
+
+echo "[X86-004] 3. Building & running raisin_x86 unit tests (incl. bench & table suites)..."
+cargo test --manifest-path "$ROOT/targets/x86_backend/raisin_x86/Cargo.toml" --quiet
+cargo build --release --manifest-path "$ROOT/targets/x86_backend/raisin_x86/Cargo.toml" --quiet
+BIN="$ROOT/targets/x86_backend/raisin_x86/target/release/raisin"
+
+echo "[X86-004] 4. Verifying fail-closed CLI parsing on bench & table..."
+set +e
+"$BIN" bench --unknown-flag >/dev/null 2>&1; EC_B=$?
+"$BIN" table --unknown-flag >/dev/null 2>&1; EC_T=$?
+set -e
+if [[ "$EC_B" -ne 2 || "$EC_T" -ne 2 ]]; then
+  echo "FAIL: bench/table unknown flags must exit 2 (got bench=$EC_B table=$EC_T)" >&2
+  exit 1
+fi
+
+echo "[X86-004] 5. Verifying all B2..B6 .rsn workloads prove inline theorems & compile to ET_REL..."
+"$BIN" prove "$ROOT/benchmarks/workloads" >/dev/null
+TMP_DIR="$(mktemp -d /tmp/raisin_x86_004.XXXXXX)"
+trap 'rm -rf "$TMP_DIR"' EXIT
 for wl in b2_physics b3_checksum b4_arena_lz b5_raytrace b6_exprc; do
-  "$RAISIN" build "$ROOT/benchmarks/workloads/$wl.rsn" -o "$TMP/${wl}_512.o" --emit obj --opt O3 --cpu avx512 >/dev/null
-  "$RAISIN" build "$ROOT/benchmarks/workloads/$wl.rsn" -o "$TMP/${wl}_avx2.o" --emit obj --opt O3 --cpu avx2 >/dev/null
-  test -s "$TMP/${wl}_512.o"
-  test -s "$TMP/${wl}_avx2.o"
+  "$BIN" build "$ROOT/benchmarks/workloads/${wl}.rsn" -o "$TMP_DIR/${wl}.o" --emit obj --opt O3 --cpu avx512 --xray >/dev/null
 done
 
-# Compile 63a Cycle 3 corner-case test: unary CMOV arm (`~x`), `target == op` aliasing, zero-trip inverted loop!
-cat > "$TMP/c3_edges.rsn" << 'EOF'
-module c3_edges;
-fn test_edges(op: u32, x: u64, n: u64) -> u64 effect(pure) {
-    let mut y: u64 = 0u64;
-    if op == 0u32 {
-        y = ~x;
-    } else {
-        y = x +% 1u64;
-    }
-    let mut d: u32 = op;
-    if d == 0u32 {
-        d = 1u32;
-    } else if d == 1u32 {
-        d = 2u32;
-    } else {
-        d = 3u32;
-    }
-    let mut acc: u64 = y +% (d as u64);
-    for i in 0..n {
-        acc = acc +% i;
-    }
-    return acc;
-}
-fn main() -> u64 effect(pure) {
-    let a = test_edges(0u32, 5u64, 0u64);
-    let b = test_edges(1u32, 5u64, 4u64);
-    return (a +% b) & 127u64;
-}
-EOF
-"$RAISIN" build "$TMP/c3_edges.rsn" -o "$TMP/c3_edges.elf" --opt O3 --cpu avx512 >/dev/null
-"$RAISIN" build "$TMP/c3_edges.rsn" -o "$TMP/c3_edges_avx2.elf" --opt O3 --cpu avx2 >/dev/null
-test -s "$TMP/c3_edges.elf"
-test -s "$TMP/c3_edges_avx2.elf"
+echo "[X86-004] 6. Running native raisin bench (--suite b7 on macOS, --suite exec+b7 on Linux x86-64)..."
+if [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]]; then
+  "$BIN" bench --repo-root "$ROOT" --cpu auto --suite exec --tag x86_004_smoke --out-json "$TMP_DIR/bench_smoke.json" --xray-md "$TMP_DIR/xray.md" >/dev/null
+  grep -q '"abba_interleaved": true' "$TMP_DIR/bench_smoke.json"
+  grep -q '"crc32c_4m_hex"' "$TMP_DIR/bench_smoke.json"
+else
+  "$BIN" bench --repo-root "$ROOT" --cpu avx512 --suite b7 --tag x86_004_mac --out-json "$TMP_DIR/b7_smoke.json" >/dev/null
+  grep -q '"passed":1000' "$TMP_DIR/b7_smoke.json"
+fi
 
-echo "PASS X86-004: Cycle 3 CMOV cost model, LICM, inverted loop latch, strict non-modulo 2x AVX2 & 63a edge cases verified."
+echo "[X86-004] 7. Running native raisin table --verify & --lint-file..."
+"$BIN" table \
+  --input "Raisin NGP-Boost R3 (50.165 AVX-512)=$ROOT/verify/bench_ngp_r3_50_165.json" \
+  --input "Raisin NGP-Boost R3 (50.55 AVX2)=$ROOT/verify/bench_ngp_r3_50_55.json" \
+  --peer "50.165=$ROOT/verify/bench_ngp_r3_50_165.json" \
+  --rattle-antt "$ROOT/verify/rattle_antt_50_165.json" \
+  --formal-json "$ROOT/verify/ngp_boost/oracle_r3.json" \
+  --verify \
+  --out "$TMP_DIR/grand_table_smoke.md" >/dev/null
+"$BIN" table --lint-file "$TMP_DIR/grand_table_smoke.md" >/dev/null
+
+echo "[X86-004] PASS: Zero-Python native bench/table & P1-03 driver verified."

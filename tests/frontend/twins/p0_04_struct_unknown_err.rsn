@@ -1,0 +1,7 @@
+@expect_err("E_STRUCT_LIT_UNKNOWN_FIELD", 5, 13)
+module twin::p0_04_struct_unknown_err;
+struct S { x: i32, y: i32 }
+fn f() -> i32 effect(pure) {
+    let s = S { x: 4i32, z: 5i32 };
+    return s.x;
+}

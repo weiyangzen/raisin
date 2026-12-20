@@ -1,0 +1,35 @@
+module tests::tt::proofs_ok;
+
+// Native .rsn RaisinTT theorem suite (checked by raisin prove & live-verified by Lean 4.29 export!)
+
+theorem nat_zero : (0 + 0) == 0 := by refl;
+theorem nat_assoc_lit : (12 + 34 * 5) == 182 := by refl;
+theorem nat_large_mul : (997 * 97 + 31) == 96740 := by refl;
+
+theorem bv32_add_zero(x: u32) : (x +% 0u32) == x := by bv_norm;
+theorem bv32_zero_add(x: u32) : (0u32 +% x) == x := by bv_norm;
+theorem bv32_sub_zero(x: u32) : (x -% 0u32) == x := by bv_norm;
+theorem bv32_sub_self(x: u32) : (x -% x) == 0u32 := by bv_norm;
+theorem bv32_xor_self(x: u32) : (x ^ x) == 0u32 := by bv_norm;
+theorem bv32_xor_zero(x: u32) : (x ^ 0u32) == x := by bv_norm;
+theorem bv32_and_self(x: u32) : (x & x) == x := by bv_norm;
+theorem bv32_or_self(x: u32) : (x | x) == x := by bv_norm;
+theorem bv32_add_comm(x: u32, y: u32) : (x +% y) == (y +% x) := by bv_norm;
+theorem bv32_mul_comm(x: u32, y: u32) : (x *% y) == (y *% x) := by bv_norm;
+theorem bv32_combo(x: u32, y: u32) : ((x +% 0u32) ^ (y ^ y)) == x := by bv_norm;
+
+theorem bv64_add_zero(x: u64) : (x +% 0u64) == x := by bv_norm;
+theorem bv64_sub_self(x: u64) : (x -% x) == 0u64 := by bv_norm;
+theorem bv64_xor_self(x: u64) : (x ^ x) == 0u64 := by bv_norm;
+theorem bv64_and_self(x: u64) : (x & x) == x := by bv_norm;
+theorem bv64_or_self(x: u64) : (x | x) == x := by bv_norm;
+theorem bv64_add_comm(x: u64, y: u64) : (x +% y) == (y +% x) := by bv_norm;
+theorem bv64_mul_comm(x: u64, y: u64) : (x *% y) == (y *% x) := by bv_norm;
+theorem bv64_comm_zero(x: u64, y: u64) : (x +% y) == ((y +% x) +% 0u64) := by bv_norm;
+
+theorem dbm_refl_zero : dbm([] |- (0, 0, 0)) := by dbm_decide;
+theorem dbm_direct : dbm([(0, 1, -1)] |- (0, 1, -1)) := by dbm_decide;
+theorem dbm_weaken : dbm([(0, 1, -16)] |- (0, 1, -8)) := by dbm_decide;
+theorem dbm_2hop : dbm([(0, 1, 3), (1, 2, 4)] |- (0, 2, 7)) := by dbm_decide;
+theorem dbm_4hop_neg : dbm([(0, 1, -4), (1, 2, -4), (2, 3, -4), (3, 4, -4)] |- (0, 4, -16)) := by dbm_decide;
+theorem dbm_sparse_ids : dbm([(10, 50000, -4), (50000, 99999, 2)] |- (10, 99999, -2)) := by dbm_decide;

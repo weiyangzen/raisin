@@ -1,0 +1,132 @@
+module stdlib::crypto_hash;
+
+// Pure .rsn non-cryptographic & ARX mixing primitives (ChaCha quarter-round, Murmur3, FNV-1a-32, SipRound)
+// exercising multi-register 11-GPR allocation, bit rotations, wrapping arithmetic, and BitVec identities.
+
+theorem chacha_xor_inv_u32(a: u32, b: u32) : ((a ^ b) ^ b) == a := by bv_norm;
+theorem sip_add_comm_u64(a: u64, b: u64) : (a +% b) == (b +% a) := by bv_norm;
+theorem sip_xor_zero_u64(a: u64) : (a ^ 0u64) == a := by bv_norm;
+theorem murmur_rounds_nat : (4 * 8 + 4) == 36 := by refl;
+
+fn rotl32(x: u32, k: u32) -> u32 effect(pure) {
+    let r: u32 = k & 31u32;
+    if r == 0u32 { return x; }
+    return (x << r) | (x >> (32u32 -% r));
+}
+
+fn rotl64(x: u64, k: u64) -> u64 effect(pure) {
+    let r: u64 = k & 63u64;
+    if r == 0u64 { return x; }
+    return (x << r) | (x >> (64u64 -% r));
+}
+
+fn chacha_qr_checksum(a0: u32, b0: u32, c0: u32, d0: u32, rounds: u64) -> u32 effect(pure) {
+    let mut a: u32 = a0;
+    let mut b: u32 = b0;
+    let mut c: u32 = c0;
+    let mut d: u32 = d0;
+    for _r in 0..rounds {
+        a = a +% b; d = rotl32(d ^ a, 16u32);
+        c = c +% d; b = rotl32(b ^ c, 12u32);
+        a = a +% b; d = rotl32(d ^ a, 8u32);
+        c = c +% d; b = rotl32(b ^ c, 7u32);
+    }
+    return a ^ b ^ c ^ d;
+}
+
+fn siphash_mix(k0: u64, k1: u64, m0: u64, m1: u64) -> u64 effect(pure) {
+    let mut v0: u64 = k0 ^ 0x736F6D6570736575u64;
+    let mut v1: u64 = k1 ^ 0x646F72616E646F6Du64;
+    let mut v2: u64 = k0 ^ 0x6C7967656E657261u64;
+    let mut v3: u64 = k1 ^ 0x7465646279746573u64;
+    v3 = v3 ^ m0;
+    for _r in 0..2u64 {
+        v0 = v0 +% v1; v1 = rotl64(v1, 13u64); v1 = v1 ^ v0; v0 = rotl64(v0, 32u64);
+        v2 = v2 +% v3; v3 = rotl64(v3, 16u64); v3 = v3 ^ v2;
+        v0 = v0 +% v3; v3 = rotl64(v3, 21u64); v3 = v3 ^ v0;
+        v2 = v2 +% v1; v1 = rotl64(v1, 17u64); v1 = v1 ^ v2; v2 = rotl64(v2, 32u64);
+    }
+    v0 = v0 ^ m0;
+    v3 = v3 ^ m1;
+    for _r in 0..4u64 {
+        v0 = v0 +% v1; v1 = rotl64(v1, 13u64); v1 = v1 ^ v0; v0 = rotl64(v0, 32u64);
+        v2 = v2 +% v3; v3 = rotl64(v3, 16u64); v3 = v3 ^ v2;
+        v0 = v0 +% v3; v3 = rotl64(v3, 21u64); v3 = v3 ^ v0;
+        v2 = v2 +% v1; v1 = rotl64(v1, 17u64); v1 = v1 ^ v2; v2 = rotl64(v2, 32u64);
+    }
+    v0 = v0 ^ m1;
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
+fn murmur3_u32_stream(n: u64, words: Slice<u32>, seed: u32) -> u32
+    effect(pure)
+    requires(words.len >= n)
+{
+    let mut h: u32 = seed;
+    for i in 0..n {
+        let mut k: u32 = words[i];
+        k = k *% 0xCC9E2D51u32;
+        k = rotl32(k, 15u32);
+        k = k *% 0x1B873593u32;
+        h = h ^ k;
+        h = rotl32(h, 13u32);
+        h = (h *% 5u32) +% 0xE6546B64u32;
+    }
+    h = h ^ ((n as u32) *% 4u32);
+    h = h ^ (h >> 16u32);
+    h = h *% 0x85EBCA6Bu32;
+    h = h ^ (h >> 13u32);
+    h = h *% 0xC2B2AE35u32;
+    return h ^ (h >> 16u32);
+}
+
+fn fnv1a_u32_bytes(n: u64, data: Slice<u8>) -> u32
+    effect(pure)
+    requires(data.len >= n)
+{
+    let mut h: u32 = 2166136261u32;
+    for i in 0..n {
+        h = h ^ (data[i] as u32);
+        h = h *% 16777619u32;
+    }
+    return h;
+}
+
+fn xorshift64_fill(n: u64, seed: u64, dst: inout MutSlice<u64>) -> u64
+    effect(pure)
+    requires(dst.len >= n)
+{
+    let mut s: u64 = seed;
+    if s == 0u64 { s = 0x9E3779B97F4A7C15u64; }
+    for i in 0..n {
+        s = s ^ (s << 13u64);
+        s = s ^ (s >> 7u64);
+        s = s ^ (s << 17u64);
+        dst[i] = s;
+    }
+    return s;
+}
+
+@test
+fn test_crypto_arx_and_hashes() -> u64 effect(pure) {
+    // RFC 8439 ChaCha20 quarter round test vector: (0x11111111, 0x01020304, 0x9b8d6f43, 0x01234567)
+    // Expected after 1 round: a=0xea2a92f4, b=0xcb1cf8ce, c=0x4581472e, d=0x5881c4bb
+    let qr1 = chacha_qr_checksum(0x11111111u32, 0x01020304u32, 0x9B8D6F43u32, 0x01234567u32, 1u64);
+    let expected_qr1: u32 = 0xEA2A92F4u32 ^ 0xCB1CF8CEu32 ^ 0x4581472Eu32 ^ 0x5881C4BBu32;
+    let s1 = siphash_mix(0x0706050403020100u64, 0x0F0E0D0C0B0A0908u64, 1u64, 2u64);
+    let s2 = siphash_mix(0x0706050403020100u64, 0x0F0E0D0C0B0A0908u64, 1u64, 3u64);
+    arena ws(4096u64) {
+        let words = ws.alloc_slice::<u32>(8u64);
+        let bytes = ws.alloc_slice::<u8>(4u64);
+        let rng = ws.alloc_slice::<u64>(16u64);
+        for i in 0..8u64 { words[i] = (i as u32) +% 1u32; }
+        bytes[0u64] = 97u8; bytes[1u64] = 98u8; bytes[2u64] = 99u8; bytes[3u64] = 100u8;
+        let m3 = murmur3_u32_stream(8u64, words, 42u32);
+        let fnv = fnv1a_u32_bytes(4u64, bytes);
+        let last_r = xorshift64_fill(16u64, 123456789u64, rng);
+        if qr1 == expected_qr1 && s1 != s2 && m3 != 0u32 && fnv == 0xCE3479BDu32 && last_r == rng[15u64] {
+            return 0u64;
+        }
+    }
+    return 1u64;
+}

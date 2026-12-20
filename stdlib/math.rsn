@@ -1,0 +1,171 @@
+module stdlib::math;
+
+// Verified scalar arithmetic, bit-manipulation, hashing, and floating-point helpers with embedded RaisinTT proofs.
+
+theorem bv64_add_zero(x: u64) : (x +% 0u64) == x := by bv_norm;
+theorem bv64_zero_add(x: u64) : (0u64 +% x) == x := by bv_norm;
+theorem bv64_sub_zero(x: u64) : (x -% 0u64) == x := by bv_norm;
+theorem bv64_sub_self(x: u64) : (x -% x) == 0u64 := by bv_norm;
+theorem bv64_xor_self(x: u64) : (x ^ x) == 0u64 := by bv_norm;
+theorem bv64_and_self(x: u64) : (x & x) == x := by bv_norm;
+theorem bv64_or_self(x: u64) : (x | x) == x := by bv_norm;
+theorem bv64_add_comm(x: u64, y: u64) : (x +% y) == (y +% x) := by bv_norm;
+theorem bv64_mul_comm(x: u64, y: u64) : (x *% y) == (y *% x) := by bv_norm;
+theorem bv32_add_zero(x: u32) : (x +% 0u32) == x := by bv_norm;
+theorem bv32_xor_self(x: u32) : (x ^ x) == 0u32 := by bv_norm;
+theorem bv32_add_comm(x: u32, y: u32) : (x +% y) == (y +% x) := by bv_norm;
+theorem nat_align64_const : (63 + 1) == 64 := by refl;
+theorem nat_fnv_stride : (8 * 8 + 0) == 64 := by refl;
+
+fn min_u64(a: u64, b: u64) -> u64 effect(pure) {
+    if a < b { return a; }
+    return b;
+}
+
+fn max_u64(a: u64, b: u64) -> u64 effect(pure) {
+    if a > b { return a; }
+    return b;
+}
+
+fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 effect(pure) {
+    let t = max_u64(v, lo);
+    return min_u64(t, hi);
+}
+
+fn min_i64(a: i64, b: i64) -> i64 effect(pure) {
+    if a < b { return a; }
+    return b;
+}
+
+fn max_i64(a: i64, b: i64) -> i64 effect(pure) {
+    if a > b { return a; }
+    return b;
+}
+
+fn abs_i64_wrap(x: i64) -> i64 effect(pure) {
+    if x < 0i64 { return 0i64 -% x; }
+    return x;
+}
+
+fn min_i32(a: i32, b: i32) -> i32 effect(pure) {
+    if a < b { return a; }
+    return b;
+}
+
+fn max_i32(a: i32, b: i32) -> i32 effect(pure) {
+    if a > b { return a; }
+    return b;
+}
+
+fn rotl_u64(x: u64, r: u64) -> u64 effect(pure) {
+    let k: u64 = r & 63u64;
+    if k == 0u64 { return x; }
+    return (x << k) | (x >> (64u64 -% k));
+}
+
+fn rotr_u64(x: u64, r: u64) -> u64 effect(pure) {
+    let k: u64 = r & 63u64;
+    if k == 0u64 { return x; }
+    return (x >> k) | (x << (64u64 -% k));
+}
+
+fn rotl_u32(x: u32, r: u32) -> u32 effect(pure) {
+    let k: u32 = r & 31u32;
+    if k == 0u32 { return x; }
+    return (x << k) | (x >> (32u32 -% k));
+}
+
+fn align_up_64(n: u64) -> u64 effect(pure) {
+    return (n +% 63u64) & (~63u64);
+}
+
+fn is_pow2_u64(n: u64) -> bool effect(pure) {
+    if n == 0u64 { return false; }
+    return (n & (n -% 1u64)) == 0u64;
+}
+
+fn popcount_u64(mut x: u64) -> u64 effect(pure) {
+    let mut c: u64 = 0u64;
+    while x != 0u64 {
+        x = x & (x -% 1u64);
+        c = c +% 1u64;
+    }
+    return c;
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 effect(pure) {
+    while b != 0u64 {
+        let r: u64 = a % b;
+        a = b;
+        b = r;
+    }
+    return a;
+}
+
+fn splitmix64(x: u64) -> u64 effect(pure) {
+    let mut z: u64 = x +% 0x9E3779B97F4A7C15u64;
+    z = (z ^ (z >> 30u64)) *% 0xBF58476D1CE4E5B9u64;
+    z = (z ^ (z >> 27u64)) *% 0x94D049BB133111EBu64;
+    return z ^ (z >> 31u64);
+}
+
+fn fnv1a_step_u64(acc: u64, word: u64) -> u64 effect(pure) {
+    return (acc ^ word) *% 1099511628211u64;
+}
+
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 effect(pure) {
+    return a + (b - a) * t;
+}
+
+fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 effect(pure) {
+    if x < lo { return lo; }
+    if x > hi { return hi; }
+    return x;
+}
+
+fn quadratic_disc_f64(a: f64, b: f64, c: f64) -> f64 effect(pure) {
+    return b * b - 4.0 * a * c;
+}
+
+@test
+fn test_math_clamp_and_bits() -> u64 effect(pure) {
+    let c1 = clamp_u64(5u64, 10u64, 20u64);
+    let c2 = clamp_u64(25u64, 10u64, 20u64);
+    let c3 = clamp_u64(15u64, 10u64, 20u64);
+    let r1 = rotr_u64(rotl_u64(0x123456789ABCDEF0u64, 13u64), 13u64);
+    let pc = popcount_u64(0xF0F0F0F00F0F0F0Fu64);
+    let g = gcd_u64(1071u64, 462u64);
+    let al = align_up_64(65u64);
+    let p2 = is_pow2_u64(64u64) && !is_pow2_u64(65u64);
+    if c1 == 10u64 && c2 == 20u64 && c3 == 15u64 && r1 == 0x123456789ABCDEF0u64 && pc == 32u64 && g == 21u64 && al == 128u64 && p2 {
+        return 0u64;
+    }
+    return 1u64;
+}
+
+@test
+fn test_math_signed_and_float() -> u64 effect(pure) {
+    let mn = min_i64(-100i64, 42i64);
+    let mx = max_i64(-100i64, 42i64);
+    let ab = abs_i64_wrap(-99i64);
+    let m32 = min_i32(-5i32, -9i32);
+    let x32 = max_i32(-5i32, -9i32);
+    let l = lerp_f32(2.0f32, 10.0f32, 0.25f32);
+    let cl = clamp_f32(-3.0f32, 0.0f32, 1.0f32);
+    let d = quadratic_disc_f64(1.0, -5.0, 6.0);
+    if mn == -100i64 && mx == 42i64 && ab == 99i64 && m32 == -9i32 && x32 == -5i32 && l == 4.0f32 && cl == 0.0f32 && d == 1.0 {
+        return 0u64;
+    }
+    return 1u64;
+}
+
+@test
+fn test_math_splitmix_and_fnv() -> u64 effect(pure) {
+    let h1 = splitmix64(0u64);
+    let h2 = splitmix64(1u64);
+    let f1 = fnv1a_step_u64(1469598103934665603u64, 42u64);
+    if h1 != h2 && f1 != 0u64 {
+        return 0u64;
+    }
+    return 1u64;
+}

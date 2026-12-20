@@ -274,110 +274,25 @@ impl ProofEnv {
         m
     }
 
-    /// F06 + R3-7: Checked multi-hop Bellman-Ford DBM closure returning explicit `DbmVerdict`!
-    /// Phase 1 runs ALL-NODE super-source negative-cycle detection (catches disconnected cycles too!)
-    /// BEFORE any `(a == b)` shortcut; Phase 2 computes single-source shortest path from `a` to `b`.
+    /// F06 + R3-7 + P1-06: Checked multi-hop Bellman-Ford DBM closure returning explicit `DbmVerdict`!
+    /// Delegates to canonical `decide_dbm_edges` matching `kernel.rs` AND `StateMachines.lean` 1:1.
     pub fn proves_diff_verdict(&self, a: VReg, b: VReg, limit: i128) -> DbmVerdict {
-        if !in_dbm_range(limit) {
-            return DbmVerdict::UnknownOverflow;
-        }
-        let mut nodes: Vec<VReg> = Vec::new();
-        let mut node_idx: HashMap<VReg, usize> = HashMap::new();
-        let mut add_node = |v: VReg| -> usize {
-            if let Some(&i) = node_idx.get(&v) {
-                i
-            } else {
-                let i = nodes.len();
-                nodes.push(v);
-                node_idx.insert(v, i);
-                i
-            }
-        };
-        let src = add_node(a);
-        let dst = add_node(b);
-        let mut edges: Vec<(usize, usize, i128)> = Vec::with_capacity(self.diffs.len());
-        for (&(u, v), &w) in &self.diffs {
-            if !in_dbm_range(w) { return DbmVerdict::UnknownOverflow; }
-            let ui = add_node(u);
-            let vi = add_node(v);
-            edges.push((ui, vi, w));
-        }
-        let n = nodes.len();
-        if n > 128 {
-            return DbmVerdict::UnknownOverflow;
-        }
-
-        // Phase 1 (R3-7 + F10): Unified all-node super-source backward Bellman-Ford matching
-        // `kernel.rs` AND `StateMachines.lean` (`dbmDecideQuery`) 1:1 (`n` rounds + 1 fixpoint check)!
-        let mut cyc_dist: Vec<i128> = vec![0i128; n];
-        for _ in 0..n {
-            let mut changed = false;
-            for &(u, v, w) in &edges {
-                let Some(nd) = cyc_dist[v].checked_add(w) else { return DbmVerdict::UnknownOverflow; };
-                if !in_dbm_range(nd) { return DbmVerdict::UnknownOverflow; }
-                if nd < cyc_dist[u] {
-                    cyc_dist[u] = nd;
-                    changed = true;
+        let mut sorted: Vec<(u32, u32, i128)> = self.diffs.iter().map(|(&(u, v), &w)| (u, v, w)).collect();
+        sorted.sort_unstable();
+        match decide_dbm_edges(&sorted, a, b, limit) {
+            DbmVerdict::NotEntailed => {
+                // Checked interval fallback (only after global DBM consistency confirmed!)
+                if let (Some(ia), Some(ib)) = (self.intervals.get(&a), self.intervals.get(&b)) {
+                    if let Some(d) = ia.hi.checked_sub(ib.lo) {
+                        if in_dbm_range(d) && d <= limit {
+                            return DbmVerdict::Entailed(Vec::new());
+                        }
+                    }
                 }
+                DbmVerdict::NotEntailed
             }
-            if !changed { break; }
+            other => other,
         }
-        for &(u, v, w) in &edges {
-            let Some(nd) = cyc_dist[v].checked_add(w) else { return DbmVerdict::UnknownOverflow; };
-            if !in_dbm_range(nd) { return DbmVerdict::UnknownOverflow; }
-            if nd < cyc_dist[u] {
-                return DbmVerdict::Inconsistent;
-            }
-        }
-
-        if a == b {
-            return if 0 <= limit { DbmVerdict::Entailed(Vec::new()) } else { DbmVerdict::NotEntailed };
-        }
-
-        // Phase 2 (F10): Unified backward single-source shortest path from `dst` to `src` (`n` rounds)
-        // matching `StateMachines.lean` (`relaxN nodes.length edges [(b, 0)]`) & `kernel.rs` 1:1!
-        let mut dist: Vec<Option<i128>> = vec![None; n];
-        let mut next_hop: Vec<Option<(usize, i128)>> = vec![None; n];
-        dist[dst] = Some(0);
-        for _ in 0..n {
-            let mut changed = false;
-            for &(u, v, w) in &edges {
-                let Some(dv) = dist[v] else { continue; };
-                let Some(nd) = dv.checked_add(w) else { return DbmVerdict::UnknownOverflow; };
-                if !in_dbm_range(nd) { return DbmVerdict::UnknownOverflow; }
-                if dist[u].map_or(true, |cur| nd < cur) {
-                    dist[u] = Some(nd);
-                    next_hop[u] = Some((v, w));
-                    changed = true;
-                }
-            }
-            if !changed { break; }
-        }
-        if let Some(best) = dist[src] {
-            if best <= limit {
-                let mut path = Vec::new();
-                let mut cur = src;
-                let mut guard = 0usize;
-                while cur != dst && guard <= n {
-                    guard += 1;
-                    let Some((nxt, w)) = next_hop[cur] else { return DbmVerdict::NotEntailed; };
-                    path.push((nodes[cur], nodes[nxt], w));
-                    cur = nxt;
-                }
-                if cur == dst {
-                    return DbmVerdict::Entailed(path);
-                }
-            }
-        }
-        // Checked interval fallback (only after global DBM consistency confirmed!)
-        if let (Some(ia), Some(ib)) = (self.intervals.get(&a), self.intervals.get(&b)) {
-            if let Some(d) = ia.hi.checked_sub(ib.lo) {
-                if in_dbm_range(d) && d <= limit {
-                    return DbmVerdict::Entailed(Vec::new());
-                }
-            }
-        }
-        DbmVerdict::NotEntailed
     }
 
     pub fn proves_diff_witness(&self, a: VReg, b: VReg, limit: i128) -> Option<Vec<(VReg, VReg, i128)>> {
@@ -431,6 +346,108 @@ pub struct ProofSummary {
     pub elapsed_us: u64,
 }
 
+pub fn decide_dbm_edges(raw_edges: &[(u32, u32, i128)], a: u32, b: u32, limit: i128) -> DbmVerdict {
+    if !in_dbm_range(limit) {
+        return DbmVerdict::UnknownOverflow;
+    }
+    for &(_, _, w) in raw_edges {
+        if !in_dbm_range(w) {
+            return DbmVerdict::UnknownOverflow;
+        }
+    }
+    let mut nodes: Vec<u32> = Vec::new();
+    let mut node_idx: HashMap<u32, usize> = HashMap::new();
+    let mut add_node = |v: u32| -> usize {
+        if let Some(&i) = node_idx.get(&v) {
+            i
+        } else {
+            let i = nodes.len();
+            nodes.push(v);
+            node_idx.insert(v, i);
+            i
+        }
+    };
+    let src = add_node(a);
+    let dst = add_node(b);
+    let mut edges: Vec<(usize, usize, i128)> = Vec::with_capacity(raw_edges.len());
+    for &(u, v, w) in raw_edges {
+        let ui = add_node(u);
+        let vi = add_node(v);
+        edges.push((ui, vi, w));
+    }
+    let n = nodes.len();
+    if n > 128 {
+        return DbmVerdict::UnknownOverflow;
+    }
+
+    // Phase 1 (P1-06): Exact `n`-round relaxation + full mutating 1-round check matching Lean `relaxOnceAll` 1:1!
+    let mut cyc_dist: Vec<i128> = vec![0i128; n];
+    for _ in 0..n {
+        let mut changed = false;
+        for &(u, v, w) in &edges {
+            let Some(nd) = cyc_dist[v].checked_add(w) else { return DbmVerdict::UnknownOverflow; };
+            if !in_dbm_range(nd) { return DbmVerdict::UnknownOverflow; }
+            if nd < cyc_dist[u] {
+                cyc_dist[u] = nd;
+                changed = true;
+            }
+        }
+        if !changed { break; }
+    }
+    let mut any_improved = false;
+    for &(u, v, w) in &edges {
+        let Some(nd) = cyc_dist[v].checked_add(w) else { return DbmVerdict::UnknownOverflow; };
+        if !in_dbm_range(nd) { return DbmVerdict::UnknownOverflow; }
+        if nd < cyc_dist[u] {
+            cyc_dist[u] = nd;
+            any_improved = true;
+        }
+    }
+    if any_improved {
+        return DbmVerdict::Inconsistent;
+    }
+
+    if a == b {
+        return if 0 <= limit { DbmVerdict::Entailed(Vec::new()) } else { DbmVerdict::NotEntailed };
+    }
+
+    // Phase 2: Backward single-source shortest path from `dst` to `src` (`n` rounds).
+    let mut dist: Vec<Option<i128>> = vec![None; n];
+    let mut next_hop: Vec<Option<(usize, i128)>> = vec![None; n];
+    dist[dst] = Some(0);
+    for _ in 0..n {
+        let mut changed = false;
+        for &(u, v, w) in &edges {
+            let Some(dv) = dist[v] else { continue; };
+            let Some(nd) = dv.checked_add(w) else { return DbmVerdict::UnknownOverflow; };
+            if !in_dbm_range(nd) { return DbmVerdict::UnknownOverflow; }
+            if dist[u].map_or(true, |cur| nd < cur) {
+                dist[u] = Some(nd);
+                next_hop[u] = Some((v, w));
+                changed = true;
+            }
+        }
+        if !changed { break; }
+    }
+    if let Some(best) = dist[src] {
+        if best <= limit {
+            let mut path = Vec::new();
+            let mut cur = src;
+            let mut guard = 0usize;
+            while cur != dst && guard <= n {
+                guard += 1;
+                let Some((nxt, w)) = next_hop[cur] else { return DbmVerdict::NotEntailed; };
+                path.push((nodes[cur], nodes[nxt], w));
+                cur = nxt;
+            }
+            if cur == dst {
+                return DbmVerdict::Entailed(path);
+            }
+        }
+    }
+    DbmVerdict::NotEntailed
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CmpDef {
     pub op: BinOp,
@@ -445,10 +462,11 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
 
     let fn_effects: HashMap<String, EffectKind> =
         module.funcs.iter().map(|f| (f.name.clone(), f.effect)).collect();
+    // P0-03: Include `MirType::Arena(_)` in formal `inout` exclusivity tracking (not just Slice/Table!)
     let fn_inout_counts: HashMap<String, Vec<bool>> = module.funcs.iter()
         .map(|f| (
             f.name.clone(),
-            f.params.iter().map(|p| p.is_inout && (p.ty.is_slice_like() || matches!(p.ty, MirType::Table { .. }))).collect(),
+            f.params.iter().map(|p| p.is_inout && (p.ty.is_slice_like() || matches!(p.ty, MirType::Table { .. } | MirType::Arena(_)))).collect(),
         ))
         .collect();
     let extern_effects: HashMap<String, EffectKind> =
@@ -457,7 +475,7 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
         .map(|(k, v)| (
             k.clone(),
             v.param_tys.iter().zip(v.param_inouts.iter())
-                .map(|(t, &io)| io && (t.is_slice_like() || matches!(t, MirType::Table { .. })))
+                .map(|(t, &io)| io && (t.is_slice_like() || matches!(t, MirType::Table { .. } | MirType::Arena(_))))
                 .collect(),
         ))
         .collect();
@@ -495,7 +513,8 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
                                 }
                             }
                         }
-                        MirInst::Call { dst: Some(d), args, is_extern: false, .. }
+                        // P0-02: Propagate Arena parameter origins through BOTH internal AND extern Arena-returning calls!
+                        MirInst::Call { dst: Some(d), args, .. }
                             if matches!(f.vreg_types[*d as usize], MirType::Arena(_)) =>
                         {
                             let mut inherited = Vec::new();
@@ -1161,8 +1180,13 @@ fn prove_fn(
                     env.disjoint_pairs.insert((*a, *b));
                     env.disjoint_pairs.insert((*b, *a));
                 }
-                MirInst::Load { dst, base, index, elem, bounds, align, span, .. } => {
+                MirInst::Load { dst, base, index, elem, bounds, align, alias, span, .. } => {
                     summary.total_mem_ops += 1;
+                    // P0-01: Write authoritative prover provenance back to MIR Load `alias` for sound vectorization!
+                    *alias = match env.provs.get(base) {
+                        Some(Provenance::Owned(id)) => AliasClass::NoAlias(*id),
+                        _ => AliasClass::MayAlias,
+                    };
                     if let Some(rn) = env.is_handle_reset(*base) {
                         errs.push(Diagnostic::err(
                             "E_ARENA_USE_AFTER_RESET",
@@ -1197,8 +1221,13 @@ fn prove_fn(
                         env.intervals.insert(*dst, Interval { lo: plo, hi: phi });
                     }
                 }
-                MirInst::Store { base, index, elem, bounds, align, span, .. } => {
+                MirInst::Store { base, index, elem, bounds, align, alias, span, .. } => {
                     summary.total_mem_ops += 1;
+                    // P0-01: Write authoritative prover provenance back to MIR Store `alias` for sound vectorization!
+                    *alias = match env.provs.get(base) {
+                        Some(Provenance::Owned(id)) => AliasClass::NoAlias(*id),
+                        _ => AliasClass::MayAlias,
+                    };
                     if let Some(rn) = env.is_handle_reset(*base) {
                         errs.push(Diagnostic::err(
                             "E_ARENA_USE_AFTER_RESET",
@@ -1229,8 +1258,12 @@ fn prove_fn(
                         *align = AlignProof::Unaligned;
                     }
                 }
-                MirInst::SimdLoad { dst, base, index, ty, bounds, align, span, .. } => {
+                MirInst::SimdLoad { dst, base, index, ty, bounds, align, alias, span, .. } => {
                     summary.total_mem_ops += 1;
+                    *alias = match env.provs.get(base) {
+                        Some(Provenance::Owned(id)) => AliasClass::NoAlias(*id),
+                        _ => AliasClass::MayAlias,
+                    };
                     if let Some(rn) = env.is_handle_reset(*base) {
                         errs.push(Diagnostic::err(
                             "E_ARENA_USE_AFTER_RESET",
@@ -1262,8 +1295,12 @@ fn prove_fn(
                     }
                     env.kill_vreg(*dst);
                 }
-                MirInst::SimdStore { base, index, ty, bounds, align, span, .. } => {
+                MirInst::SimdStore { base, index, ty, bounds, align, alias, span, .. } => {
                     summary.total_mem_ops += 1;
+                    *alias = match env.provs.get(base) {
+                        Some(Provenance::Owned(id)) => AliasClass::NoAlias(*id),
+                        _ => AliasClass::MayAlias,
+                    };
                     if let Some(rn) = env.is_handle_reset(*base) {
                         errs.push(Diagnostic::err(
                             "E_ARENA_USE_AFTER_RESET",
@@ -1328,7 +1365,7 @@ fn prove_fn(
                     };
                     if let Some(inouts) = inouts_opt {
                         let inout_args: Vec<VReg> = args.iter().zip(inouts.iter())
-                            .filter(|(_, &io)| io)
+                            .filter(|(&a, &io)| io && !matches!(f.vreg_types.get(a as usize), Some(MirType::Arena(_))))
                             .map(|(&a, _)| a)
                             .collect();
                         for i in 0..inout_args.len() {
@@ -1443,6 +1480,30 @@ fn prove_fn(
                             }
                         }
                     } else {
+                        // P0-03: Also enforce duplicate `inout Arena` exclusivity on extern calls!
+                        if let Some(inouts) = extern_inout_counts.get(callee) {
+                            for i in 0..args.len() {
+                                if !matches!(f.vreg_types.get(args[i] as usize), Some(MirType::Arena(_))) { continue; }
+                                for j in (i + 1)..args.len() {
+                                    if !matches!(f.vreg_types.get(args[j] as usize), Some(MirType::Arena(_))) { continue; }
+                                    let either_inout = inouts.get(i).copied().unwrap_or(false)
+                                        || inouts.get(j).copied().unwrap_or(false);
+                                    if !either_inout { continue; }
+                                    let overlaps = args[i] == args[j]
+                                        || match (env.region_origins.get(&args[i]), env.region_origins.get(&args[j])) {
+                                            (Some(r1), Some(r2)) => r1.iter().any(|rn| r2.contains(rn)),
+                                            _ => false,
+                                        };
+                                    if overlaps {
+                                        errs.push(Diagnostic::err(
+                                            "E_ALIAS_DUPLICATE_INOUT",
+                                            format!("aliasing Arena passed to multiple arena params of extern '{}' with inout exclusivity", callee),
+                                            *span,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                         // F02 + P0-1: Unknown/extern call taking an Arena may reset it — reject sibling overlap, leased reset & invalidate!
                         for (ri, &arg_v) in args.iter().enumerate() {
                             if matches!(f.vreg_types.get(arg_v as usize), Some(MirType::Arena(_))) {
@@ -1470,13 +1531,12 @@ fn prove_fn(
                         }
                     }
                     if let Some(d) = dst {
-                        // F02: Propagate dynamic region origins for returned slices, tables, AND returned Arenas (`id(a) -> Arena`)!
-                        let inherited_origins: HashSet<String> = if !*is_extern
-                            && matches!(
-                                f.vreg_types[*d as usize],
-                                MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. } | MirType::Arena(_)
-                            )
-                        {
+                        // F02 + P0-02: Propagate dynamic region origins for returned slices, tables, AND Arenas
+                        // across BOTH internal AND extern calls (`extern "C" fn identity(a: Arena) -> Arena`!)!
+                        let inherited_origins: HashSet<String> = if matches!(
+                            f.vreg_types[*d as usize],
+                            MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. } | MirType::Arena(_)
+                        ) {
                             let mut set = HashSet::new();
                             for &a in args.iter() {
                                 if let Some(os) = env.region_origins.get(&a) {
@@ -1492,7 +1552,8 @@ fn prove_fn(
                             if let Some(&pr) = extern_rets.get(callee) {
                                 env.provs.insert(*d, pr);
                             }
-                        } else if !inherited_origins.is_empty() {
+                        }
+                        if !inherited_origins.is_empty() {
                             env.region_origins.insert(*d, inherited_origins);
                         }
                     }
@@ -1636,12 +1697,11 @@ fn transfer_block_readonly(
                     }
                 }
                 if let Some(d) = dst {
-                    let inherited_origins: HashSet<String> = if !*is_extern
-                        && matches!(
-                            vreg_types[*d as usize],
-                            MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. } | MirType::Arena(_)
-                        )
-                    {
+                    // P0-02: Propagate input region origins across BOTH internal AND extern calls in CFG fixpoint!
+                    let inherited_origins: HashSet<String> = if matches!(
+                        vreg_types[*d as usize],
+                        MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. } | MirType::Arena(_)
+                    ) {
                         let mut set = HashSet::new();
                         for &a in args {
                             if let Some(os) = env.region_origins.get(&a) {
@@ -1657,7 +1717,8 @@ fn transfer_block_readonly(
                         if let Some(&pr) = extern_rets.get(callee) {
                             env.provs.insert(*d, pr);
                         }
-                    } else if !inherited_origins.is_empty() {
+                    }
+                    if !inherited_origins.is_empty() {
                         env.region_origins.insert(*d, inherited_origins);
                     }
                 }

@@ -9,78 +9,54 @@ revision: v3.3
 budget_enforcement: empirical
 ```
 
-> Shared Ring-0 (`0` external crates) compiler core consumed by BOTH `x86` (native backend + benchmarks) and `ver` (Lean 4 formal verification + differential/mutation oracles), strictly satisfying Rule-of-Two and zero reverse dependencies.
+> Shared Ring-0 (`0` external crates, `0` Python) `.rsn` language frontend, interprocedural static prover, pass-isolated SSA optimizer, deterministic `RaisinTT` proof kernel, and dogfooded `.rsn` standard/twin test corpus consumed by BOTH `x86` (native backend + 5-way differential/benchmark runner) and `ver` (Lean 4.29 formal verification + Rust↔Lean conformance + compiler-pass mutation oracle), strictly satisfying Rule-of-Two and zero reverse dependencies.
 
 ## Checklist
 
-- [x] [PLT-001] Ring-0 Arena-Allocated Frontend, Typechecker, Auto-SoA `Table<T>` / `Arena` / `simd<T,N>` Lowering, Contiguous `FlatSSA-MIR`, and Bit-Exact `RefEval` Interpreter (`platform/raisin_core/`)
+- [x] [PLT-001] Unified `.rsn` Zero-Copy Frontend, Exhaustive Typechecker, `FlatSSA-MIR` Lowering, and Shared-Buffer Offset-View `RefEval` (`platform/raisin_core/`): Parse Systems Items + Native `.rsn` `theorem`/`by` Proofs + `@test`/`@expect_err`/`@expect_trap` Directives; Close `P0-04` (Strict `Bool`-Only `&&`/`||`, Reject Non-Primitive Unary Ops Without `I64` Fabrication, Real `StructLit` & `enum`/`match` Lowering); Add Isolated `lexer`/`parser` Unit Suites & Exhaustive `PrimType × Op / Cast` Matrix; Extend `RefEval` with Shared Backing Allocations & Overlapping Sub-Slice Views
   - layer: L1
   - depends_on: [top#M-001]
   - owned_paths: platform/raisin_core/, verify/gates/PLT-001.sh
   - oracle: verify/gates/PLT-001.sh
   - tier: T2
   - budget: loc<4800
-  - est_loc: 3200
-  - estimate_basis: anchored to vuro platform/vuro_v15_unified (4,419 LOC): lexer/parser FlatAST (~900) + typeck/Auto-SoA/Arena/SIMD (~1,000) + FlatSSA-MIR lowering (~700) + RefEval + unit tests (~600)
-  - capability: raisin_core_frontend_flatir
+  - est_loc: 4150
+  - estimate_basis: measured platform/raisin_core baseline (3,904 LOC across lexer/parser/ast/mir/ref_eval/diag) + unified .rsn theorem/@test grammar, StructLit/enum lowering, shared-buffer RefEval, and isolated lexer/parser/type-matrix unit tests (~246 net delta LOC after dead-fallback cleanup)
+  - capability: raisin_unified_rsn_frontend_refeval
   - canon: [C-VURO-CORE, C-LEARN-OPT]
 
-- [x] [PLT-002] Ring-0 Always-On `<3 ms` Decidable `i128`-DBM/Interval/Static-`@r`-Region/Provenance-Alias/Effect Static Prover, Mid-End SSA Optimizer (ConstFold, GVN/CSE, LICM, StrengthRed, BoundsStrip, LoopFusion, Aligned/Unaligned AVX-512/AVX2 Auto-Vec), and SHA-256 Per-Function Incremental Cache (`platform/raisin_prove_opt/`)
+- [x] [PLT-002] Interprocedural `i128`-DBM / Returned-Arena `@r` / Exclusivity / Vector-Alias Static Prover, Pass-Isolated `O0`/`O2`/`O3` Flat-Vec SSA Optimizer, and Authenticated SHA-256 Incremental Cache (`platform/raisin_prove_opt/`): Close `P0-01` (Export Prover `NoAlias` vs `ExternMayAlias` Annotations to MIR Loops/MemOps), `P0-02` (Propagate Input `@r` Arena Origins Across `extern "C"` & Internal Return Values/Copies/Branches), `P0-03` (Enforce `MirType::Arena` `inout` Exclusivity Without `reset()`), `P1-06` (Canonical DBM Negative-Cycle vs Overflow Precedence), `P1-08` (Multi-Block FIPS 180-4 SHA-256 + Authenticated `(magic, ver, len, sha256)` Atomic Cache), and `P2` (Distinct `O2` vs `O3` Pipeline + Full-Operand CopyProp/Coalesce + Per-Pass Isolation Entrypoints)
   - layer: L2
   - depends_on: [PLT-001]
   - owned_paths: platform/raisin_prove_opt/, verify/gates/PLT-002.sh
   - oracle: verify/gates/PLT-002.sh
   - tier: T2
   - budget: loc<4800
-  - est_loc: 2900
-  - estimate_basis: anchored to vuro platform/linear_contract_checker (3,147 LOC): i128 DBM/@r region/provenance/effect prover (~1,200) + SSA opt/fusion/auto-vec (~1,100) + SHA-256 incremental cache + tests (~600)
-  - capability: raisin_static_prover_ssa_opt
-  - canon: [C-VURO-CORE, C-LEARN-OPT, C-RATTLE-GAP]
+  - est_loc: 3450
+  - estimate_basis: measured platform/raisin_prove_opt baseline (2,601 LOC across prover.rs/opt.rs/cache.rs/lib.rs) + returned-arena provenance, Arena inout exclusivity, vector alias tagging, per-pass O2/O3 isolation harness, and authenticated cache (~850 delta LOC)
+  - capability: raisin_interproc_prover_and_isolated_opt
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-RATTLE-GAP, C-NGP-EXP]
 
-- [x] [PLT-003] Ring-0 Better-Lean Dependent-Type & Proof Kernel (`RaisinTT` in `platform/raisin_tt/`): arena hash-consed dependent product/lambda/inductive/`Eq`/`Nat`/`BitVec` typechecker, O(1) WHNF cache, built-in certified `dbm_decide` & `bv_norm` decision oracles, parallel multi-threaded batch checking, content-addressed proof cache, and standalone Lean 4 certificate exporter (`--export-lean`)
+- [x] [PLT-003] Deterministic Parallel `.rsn` Proof Kernel & Full-Fidelity Lean 4.29 Exporter (`RaisinTT` in `platform/raisin_tt/`): Elaborate Native `.rsn` `theorem`/`by` & Contract Obligations Directly (Zero Separate `.rtt` Vaporware); Close `P1-05` (Global Pre-Batch Symbol Uniqueness & Topological Dependency Check Ensuring Identical Verdicts Across `--threads 1..N+1`), `P1-06` (Exact DBM Verdict Parity with `prover.rs` & Lean 4.29), and `P2` (Fine-Grained Universe `imax`, Nested-Binder De Bruijn Capture Avoidance, `Symm`/`Trans`, `env_gen` WHNF Invalidation, and Symbolic-Shift/Sparse-Var `export_to_lean4` Verified Live by `lean`)
   - layer: L2
-  - depends_on: [PLT-002]
+  - depends_on: [PLT-001, PLT-002]
   - owned_paths: platform/raisin_tt/, verify/gates/PLT-003.sh
   - oracle: verify/gates/PLT-003.sh
   - tier: T2
   - budget: loc<4500
-  - est_loc: 2400
-  - estimate_basis: Ring-0 arena hash-consed kernel (~850) + WHNF/defeq/inductive checker (~650) + dbm_decide/bv_norm + parallel cache + Lean 4 emitter & tests (~900)
-  - capability: raisintt_better_lean_kernel
+  - est_loc: 2350
+  - estimate_basis: measured platform/raisin_tt baseline (1,202 LOC across kernel.rs/batch.rs/lib.rs) + .rsn theorem elaborator bridge, global deterministic batch scheduler, full export_to_lean4 coverage, and fine-grained binder/WHNF/thread-invariance tests (~1,150 delta LOC)
+  - capability: raisintt_deterministic_rsn_proof_kernel
   - canon: [C-VURO-CORE, C-RATTLE-GAP]
 
-- [x] [PLT-004] Cycle 2 Zero-HashMap Flat-Vec Compiler & Proof Engine Upgrade (`H2.4`): replace per-block `HashMap`/`HashSet` in `raisin_prove_opt` with dense `Vec`-indexed bitsets/tables, pre-size `AstArena`/`MirFn` slabs, add `BranchlessSelect` (`cmov`) diamond recognizer + `Crc32cStream` pattern metadata for 3-way parallel hardware CRC folding (`<2.2 ms` cold 2KL compile)
-  - layer: L5
-  - depends_on: [top#M-002, PLT-001, PLT-002]
-  - owned_paths: platform/raisin_core/, platform/raisin_prove_opt/, verify/gates/PLT-004.sh
+- [x] [PLT-004] Dogfooded `.rsn` Standard Verification Library & Fine-Grained 1-Mutation Twin `.rsn` Corpus (`stdlib/`, `tests/`): Author ≥3,000 LOC of Real `.rsn` Modules Covering Auto-SoA `Table<T>`, `@r` `Arena` Lifecycle & Returned Aliases, Portable `simd<T,N>`, `RaisinTT` `theorem` Suites, Optimizer Pass Fixtures, Overlapping-Slice Views (`{-VL,-1,0,+1,+VL}`), Tail Boundary Lengths (`0..193`), Runtime `@expect_trap` Cases, and Paired Positive/Negative 1-Mutation `@expect_err("E_CODE", line, col)` Twins (`P1-07`)
+  - layer: L3
+  - depends_on: [PLT-001, PLT-002, PLT-003]
+  - owned_paths: stdlib/, tests/, verify/gates/PLT-004.sh
   - oracle: verify/gates/PLT-004.sh
   - tier: T2
   - budget: loc<4800
-  - est_loc: 3400
-  - estimate_basis: measured platform/raisin_core + platform/raisin_prove_opt incremental flat-Vec refactor (~500 delta over 2,700 existing LOC)
-  - capability: raisin_zero_hashmap_flat_pipeline
-  - canon: [C-NGP-EXP, C-LEARN-OPT, C-VURO-CORE]
-
-- [x] [PLT-005] Cycle 3 Zero-Copy Frontend & Safe Single-Def MIR Copy-Coalescing (`H3.1`): eliminate per-identifier `String` allocations & `HashMap` scope lookups in `raisin_core` (`parser.rs`, `mir.rs`) and add safe single-use SSA copy-coalescing in `raisin_prove_opt` (`<2.3 ms` cold 2KL compile, 30%+ fewer MIR copies)
-  - layer: L7
-  - depends_on: [top#M-003, PLT-004]
-  - owned_paths: platform/raisin_core/, platform/raisin_prove_opt/, verify/gates/PLT-005.sh
-  - oracle: verify/gates/PLT-005.sh
-  - tier: T2
-  - budget: loc<4800
-  - est_loc: 3750
-  - estimate_basis: measured platform/raisin_core + platform/raisin_prove_opt (~3,400 LOC) + fast flat scope/interner + safe copy-coalescing pass (~350 delta LOC)
-  - capability: raisin_zero_copy_frontend_coalesce
-  - canon: [C-NGP-EXP, C-LEARN-OPT, C-VURO-CORE]
-
-- [x] [PLT-006] NGP-Boost R1–R3 Ring-0 Frontend, Interprocedural Prover, and `RaisinTT` Soundness Hardening (`F01`–`F10`, `P0-1`, `P0-3`–`P0-6`): duplicate decl rejection, checked contracts/casts/conditions/indices/`.len`, lexical `lease` LIFO return unwinding + balanced-stack check, interprocedural cross-param arena reset & duplicate `inout` alias rejection, exact `RefEval` IEEE-754/physical-64B parity, full 128-bit DBM proposition reification, and unified compact-node super-source Bellman-Ford DBM parity across `prover.rs` & `kernel.rs`
-  - layer: L9
-  - depends_on: [top#M-004, PLT-005, PLT-003]
-  - owned_paths: platform/raisin_core/, platform/raisin_prove_opt/, platform/raisin_tt/, verify/gates/PLT-006.sh
-  - oracle: verify/gates/PLT-006.sh
-  - tier: T2
-  - budget: loc<4800
-  - est_loc: 3900
-  - estimate_basis: incremental soundness hardening delta across platform/raisin_core (~1,150 LOC), platform/raisin_prove_opt (~1,650 LOC), platform/raisin_tt (~1,050 LOC), and gate script (~50 LOC)
-  - capability: raisin_ngp_r3_sound_prover_and_tt
-  - canon: [C-NGP-EXP, C-VURO-CORE, C-RATTLE-GAP]
+  - est_loc: 3600
+  - estimate_basis: dogfooded stdlib/*.rsn (~750 LOC: slice/arena/simd/crc/math contracts & theorems) + tests/{frontend,prover,opt,backend,tt,traps}/*.rsn (~2,780 LOC across >=180 fine-grained @test & 1-mutation twin .rsn fixtures) + verify/gates/PLT-004.sh (~70 LOC)
+  - capability: raisin_stdlib_and_twin_rsn_corpus
+  - canon: [C-VURO-CORE, C-NGP-EXP, C-RATTLE-GAP]

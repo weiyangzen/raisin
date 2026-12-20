@@ -1,0 +1,16 @@
+module twin::p0_04_enum_exhaustive_ok;
+enum Color { Red, Green, Blue }
+fn code(c: Color) -> u32 effect(pure) {
+    let mut r: u32 = 0u32;
+    match c {
+        Color::Red => { r = 1u32; }
+        Color::Green => { r = 2u32; }
+        Color::Blue => { r = 3u32; }
+    }
+    return r;
+}
+@test
+fn run() -> u64 effect(pure) {
+    if code(Color::Blue) == 3u32 { return 0u64; }
+    return 1u64;
+}

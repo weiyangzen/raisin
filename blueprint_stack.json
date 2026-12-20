@@ -1,6 +1,6 @@
 {
   "schema_version": "b3ehive-blueprint-stack/v1",
-  "stack_id": "raisin-v3_3-stack",
+  "stack_id": "raisin-v3_3-rsn-native-stack",
   "owned_paths_policy": "dag_ordered",
   "budget_enforcement": "empirical",
   "min_loc_per_learn_file": 60,
@@ -13,10 +13,7 @@
     "L4",
     "L5",
     "L6",
-    "L7",
-    "L8",
-    "L9",
-    "L10"
+    "L7"
   ],
   "blueprints": [
     {
@@ -51,21 +48,27 @@
   "mandatory_leaf_deps": [
     "plt#PLT-001",
     "plt#PLT-002",
-    "plt#PLT-003"
+    "plt#PLT-003",
+    "plt#PLT-004"
   ],
   "promoted_capabilities": [
-    "raisin_core_frontend_flatir",
-    "raisin_static_prover_ssa_opt",
-    "raisintt_better_lean_kernel",
-    "raisin_zero_hashmap_flat_pipeline",
-    "raisin_zero_copy_frontend_coalesce",
-    "raisin_ngp_r3_sound_prover_and_tt"
+    "raisin_unified_rsn_frontend_refeval",
+    "raisin_interproc_prover_and_isolated_opt",
+    "raisintt_deterministic_rsn_proof_kernel",
+    "raisin_stdlib_and_twin_rsn_corpus"
   ],
   "boundaries": {
     "platform_root": "platform",
     "leaf_roots": {
       "x86": "targets/x86_backend",
       "ver": "targets/formal_verify"
-    }
+    },
+    "code_extensions": [
+      ".rs",
+      ".rsn",
+      ".lean",
+      ".c",
+      ".h"
+    ]
   }
 }

@@ -1,0 +1,6 @@
+@expect_err("E_SIMD_BOUNDS_UNPROVEN", 4, 21)
+module twin::simd_bounds_err;
+fn load16(s: Slice<f32>) -> f32 effect(pure) requires(s.len >= 15) {
+    let v: v16f32 = simd::load(s, 0u64);
+    return simd::hsum(v);
+}

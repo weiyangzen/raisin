@@ -1,0 +1,5 @@
+@expect_err("E_UNARY_NON_PRIMITIVE", 4, 12)
+module twin::p0_04_neg_slice_err;
+fn f(s: Slice<u32>) -> i64 effect(pure) {
+    return -s;
+}

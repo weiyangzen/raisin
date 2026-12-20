@@ -1,0 +1,437 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Exhaustive Decoded Disassembly Oracle (`objdump -d -M intel`), ELF64 `ET_REL` Relocation
+//! Verification (`R_X86_64_PLT32`, addend `-4`, `SHN_UNDEF`), and Fail-Closed CLI Audit (`X86-001`).
+
+#[cfg(test)]
+mod oracle_tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    use crate::asm_x86::{Cond, CpuTarget, Reg, X86Asm};
+    use crate::elf64::{emit_elf64_exec, emit_elf64_obj};
+    use crate::lower_x86::{compile_module_x86, CompiledFnInfo, CompiledModule};
+    use crate::{parse_build_args, parse_check_args, parse_prove_args};
+    use raisin_core::compile_to_mir;
+    use raisin_prove_opt::{optimize_module, prove_module, OptLevel};
+
+    const ALL_GPRS: [Reg; 16] = [
+        Reg::Rax, Reg::Rcx, Reg::Rdx, Reg::Rbx,
+        Reg::Rsp, Reg::Rbp, Reg::Rsi, Reg::Rdi,
+        Reg::R8, Reg::R9, Reg::R10, Reg::R11,
+        Reg::R12, Reg::R13, Reg::R14, Reg::R15,
+    ];
+
+    fn gpr_name64(r: Reg) -> &'static str {
+        match r {
+            Reg::Rax => "rax", Reg::Rcx => "rcx", Reg::Rdx => "rdx", Reg::Rbx => "rbx",
+            Reg::Rsp => "rsp", Reg::Rbp => "rbp", Reg::Rsi => "rsi", Reg::Rdi => "rdi",
+            Reg::R8 => "r8", Reg::R9 => "r9", Reg::R10 => "r10", Reg::R11 => "r11",
+            Reg::R12 => "r12", Reg::R13 => "r13", Reg::R14 => "r14", Reg::R15 => "r15",
+        }
+    }
+
+    fn find_objdump() -> String {
+        for cand in ["objdump", "llvm-objdump"] {
+            if let Ok(out) = Command::new(cand).arg("--version").output() {
+                if out.status.success() {
+                    return cand.to_string();
+                }
+            }
+        }
+        panic!("system disassembler (objdump / llvm-objdump) is required for X86-001 oracle");
+    }
+
+    fn temp_path(tag: &str, ext: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        let pid = std::process::id();
+        p.push(format!("raisin_x86_oracle_{}_{}.{}", pid, tag, ext));
+        p
+    }
+
+    /// Disassemble an ELF64 `ET_REL` object via `objdump -d -M intel` and return every decoded
+    /// instruction text (stripped of address & hex bytes), failing immediately on any `(bad)`,
+    /// `<unknown>`, or `.byte` decode artifact.
+    fn disassemble_and_check_clean(obj_bytes: &[u8], tag: &str) -> Vec<String> {
+        let objdump = find_objdump();
+        let path = temp_path(tag, "o");
+        fs::write(&path, obj_bytes).expect("write temp .o");
+        let out = Command::new(&objdump)
+            .args(["-d", "-M", "intel", "--no-show-raw-insn"])
+            .arg(&path)
+            .output()
+            .expect("invoke objdump");
+        let _ = fs::remove_file(&path);
+        assert!(
+            out.status.success(),
+            "objdump failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut insns = Vec::new();
+        for line in stdout.lines() {
+            // With `--no-show-raw-insn`, both Apple llvm-objdump and GNU objdump emit strictly
+            // one line per decoded instruction: "<hex_addr>:\t<mnemonic> <operands>"
+            let trimmed = line.trim_start();
+            let Some((addr_part, rest)) = trimmed.split_once(':') else { continue };
+            if addr_part.is_empty() || !addr_part.chars().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            let insn = rest.trim().to_ascii_lowercase();
+            if insn.is_empty() {
+                continue;
+            }
+            assert!(
+                !insn.contains("(bad)")
+                    && !insn.contains("<unknown>")
+                    && !insn.starts_with(".byte")
+                    && !insn.starts_with("db "),
+                "disassembler rejected emitted bytes at line `{}`",
+                line
+            );
+            insns.push(insn);
+        }
+        assert!(!insns.is_empty(), "objdump produced zero instructions:\n{}", stdout);
+        insns
+    }
+
+    fn wrap_asm_as_obj(asm: X86Asm, fn_name: &str) -> Vec<u8> {
+        let len = asm.code.len();
+        let cm = CompiledModule {
+            code: asm.code,
+            funcs: vec![CompiledFnInfo {
+                name: fn_name.to_string(),
+                export_sym: fn_name.to_string(),
+                offset: 0,
+                size: len,
+                vectorized_loops: 0,
+                used_avx: true,
+            }],
+            main_offset: Some(0),
+            reloc_calls: asm.reloc_calls,
+        };
+        emit_elf64_obj(&cm)
+    }
+
+    fn norm_ws(s: &str) -> String {
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn oracle_decodes_all_gprs_addressing_modes_and_sib_edges() {
+        let mut a = X86Asm::new();
+        let mut expected: Vec<(&'static str, String)> = Vec::new();
+
+        // 1. Every GPR rax..r15 as base with disp=0, disp8=-128, disp8=+127, disp32=+0x1234, disp32=-0x1234
+        for &base in &ALL_GPRS {
+            let bname = gpr_name64(base);
+            // mov_load64(rax, base, 0) — critically checks rbp/r13 disp0 (NOT RIP-relative!) and rsp/r12 SIB!
+            a.mov_load64(Reg::Rax, base, 0);
+            expected.push(("mov", format!("[{}]", bname)));
+
+            // mov_store64(base, -128, r15)
+            a.mov_store64(base, -128, Reg::R15);
+            expected.push(("mov", format!("r15")));
+
+            // mov_load64(r14, base, 127)
+            a.mov_load64(Reg::R14, base, 127);
+            expected.push(("mov", format!("r14")));
+
+            // lea_disp(r13, base, 0x1234)
+            a.lea_disp(Reg::R13, base, 0x1234);
+            expected.push(("lea", format!("r13")));
+
+            // mov_load64(rbx, base, -0x1234)
+            a.mov_load64(Reg::Rbx, base, -0x1234);
+            expected.push(("mov", format!("rbx")));
+        }
+
+        // 2. SIB addressing with tricky bases (rsp, rbp, r12, r13) and indices (r12, r13, r15, rcx) across scales 1, 2, 4, 8
+        for &(base, idx, scale, eb) in &[
+            (Reg::Rsp, Reg::R12, 1u8, 1u32),
+            (Reg::Rbp, Reg::R13, 4u8, 4u32),
+            (Reg::R12, Reg::R15, 8u8, 8u32),
+            (Reg::R13, Reg::Rcx, 4u8, 4u32),
+            (Reg::Rdi, Reg::R12, 8u8, 8u32),
+        ] {
+            a.mov_load_sib(Reg::R11, base, idx, scale, eb);
+            expected.push((if eb == 1 { "movzx" } else { "mov" }, gpr_name64(base).to_string()));
+            a.mov_store_sib(base, idx, scale, Reg::R10, eb);
+            expected.push(("mov", gpr_name64(base).to_string()));
+        }
+
+        // 3. Core scalar ALU / shift / div / cmov / setcc / movsxd / crc32 / syscall / ud2
+        a.add_rr(Reg::R12, Reg::R15); expected.push(("add", "r12".into()));
+        a.sub_rr(Reg::R13, Reg::Rbp); expected.push(("sub", "r13".into()));
+        a.imul_rr(Reg::R14, Reg::R11, true); expected.push(("imul", "r14".into()));
+        a.imul_rri32(Reg::R9, Reg::R8, 1000, true); expected.push(("imul", "r9".into()));
+        a.movsxd(Reg::R10, Reg::R12); expected.push(("movsxd", "r10".into()));
+        a.cmovcc(Cond::Le, Reg::R15, Reg::R14); expected.push(("cmovle", "r15".into()));
+        a.shift_cl(4, Reg::R13, true); expected.push(("shl", "r13".into()));
+        a.shift_imm(7, Reg::R11, 3, true); expected.push(("sar", "r11".into()));
+        a.crc32c_u8(Reg::Rax, Reg::R12); expected.push(("crc32", "eax".into()));
+        a.crc32c_u64(Reg::R14, Reg::R15); expected.push(("crc32", "r14".into()));
+        a.crc32c_u64_disp(Reg::R13, Reg::R12, 64); expected.push(("crc32", "r13".into()));
+        a.crc32c_u64_disp(Reg::R9, Reg::Rbp, 0); expected.push(("crc32", "r9".into()));
+        a.pclmulqdq_xmm(15, 14, 0x11); expected.push(("pclmul", "xmm15".into()));
+        a.pclmulqdq_xmm(8, 3, 0x00); expected.push(("pclmul", "xmm8".into()));
+        a.syscall(); expected.push(("syscall", String::new()));
+        a.ud2(); expected.push(("ud2", String::new()));
+        a.ret(); expected.push(("ret", String::new()));
+
+        a.finalize().unwrap();
+        let obj = wrap_asm_as_obj(a, "oracle_gprs");
+        let insns = disassemble_and_check_clean(&obj, "gprs");
+        assert_eq!(
+            insns.len(),
+            expected.len(),
+            "decoded instruction count mismatch (possible merged/garbled encoding!)\ngot:\n{}",
+            insns.join("\n")
+        );
+        for (i, ((exp_mnem, exp_sub), got)) in expected.iter().zip(insns.iter()).enumerate() {
+            let g = norm_ws(got);
+            assert!(
+                g.starts_with(exp_mnem),
+                "insn #{}: expected mnemonic `{}`, got `{}`",
+                i, exp_mnem, g
+            );
+            // Critical check: disp=0 on rbp/r13 MUST NOT decode as RIP-relative!
+            assert!(
+                !g.contains("rip"),
+                "insn #{}: unexpected RIP-relative decode `{}` (rbp/r13 disp0 bug!)",
+                i, g
+            );
+            if !exp_sub.is_empty() {
+                assert!(
+                    g.contains(exp_sub.as_str()) || (exp_sub == "[rbp]" && g.contains("[rbp")) || (exp_sub == "[r13]" && g.contains("[r13")),
+                    "insn #{}: expected operand substring `{}`, got `{}`",
+                    i, exp_sub, g
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oracle_decodes_sse_vex_avx2_and_evex_avx512_zmm0_to_zmm31_k1_to_k7() {
+        let mut a = X86Asm::new();
+        let mut expected: Vec<(&'static str, &'static str)> = Vec::new();
+
+        // Scalar SSE FP including xmm8..xmm15 & f64/f32 conversions
+        a.movd_x_r(15, Reg::R14); expected.push(("movd", "xmm15"));
+        a.movq_x_r(12, Reg::R13); expected.push(("movq", "xmm12"));
+        a.movq_r_x(Reg::R11, 12); expected.push(("movq", "r11"));
+        a.movss_load(10, Reg::R13, 0); expected.push(("movss", "xmm10"));
+        a.movss_store(Reg::R12, -16, 10); expected.push(("movss", "xmm10"));
+        a.movsd_load_sib(9, Reg::Rbp, Reg::R12); expected.push(("movsd", "xmm9"));
+        a.movsd_store_sib(Reg::R13, Reg::R15, 9); expected.push(("movsd", "xmm9"));
+        a.addss(11, 15); expected.push(("addss", "xmm11"));
+        a.mulsd(8, 14); expected.push(("mulsd", "xmm8"));
+        a.ucomiss(12, 13); expected.push(("ucomiss", "xmm12"));
+        a.ucomisd(14, 15); expected.push(("ucomisd", "xmm14"));
+        a.cvtss2sd(9, 10); expected.push(("cvtss2sd", "xmm9"));
+        a.cvtsd2ss(10, 9); expected.push(("cvtsd2ss", "xmm10"));
+        a.cvtsi2sd64(13, Reg::R15); expected.push(("cvtsi2sd", "xmm13"));
+        a.cvttsd2si64(Reg::R14, 13); expected.push(("cvttsd2si", "r14"));
+        a.vfmadd231ss(15, 14, 13); expected.push(("vfmadd231ss", "xmm15"));
+
+        // VEX AVX2 (ymm0..ymm15)
+        a.vbroadcastss_ymm(15, 12); expected.push(("vbroadcastss", "ymm15"));
+        a.vmov_load_sib_scale_ymm(14, Reg::R13, Reg::R12, 4, 32).unwrap(); expected.push(("vmovups", "ymm14"));
+        a.vmov_store_sib_scale_ymm(Reg::Rbp, Reg::R15, 8, -32, 14).unwrap(); expected.push(("vmovups", "ymm14"));
+        a.vmovups_load_disp_ymm(11, Reg::R12, 0); expected.push(("vmovups", "ymm11"));
+        a.vmovups_store_disp_ymm(Reg::R13, 0, 11); expected.push(("vmovups", "ymm11"));
+        a.vps_bin_ymm(0x58, 13, 14, 15); expected.push(("vaddps", "ymm13"));
+        a.vfmadd231ps_ymm(12, 13, 14); expected.push(("vfmadd231ps", "ymm12"));
+        a.vsqrtps_ymm(10, 11); expected.push(("vsqrtps", "ymm10"));
+        a.vpi32_bin_ymm(0xFE, 9, 10, 11); expected.push(("vpaddd", "ymm9"));
+        a.vpmulld_ymm(8, 9, 10); expected.push(("vpmulld", "ymm8"));
+        a.vextractf128(14, 15, 1); expected.push(("vextractf128", "ymm15"));
+
+        // EVEX AVX-512 opmasks k1..k7 + zmm0..zmm31 in reg, vvvv, AND rm!
+        for k in 1u8..=7u8 {
+            a.kmovw_kr(k, Reg::R11); expected.push(("kmovw", "r11d"));
+            a.kmovw_rk(Reg::R12, k); expected.push(("kmovw", "r12d"));
+        }
+        // EVEX compressed disp8*64 (`+64` = 0x40, `-64`, `+8128` = 0x1fc0) vs disp32 (`+4`, `+68`, `+8192`)
+        a.vmovups_load_disp_zmm(29, Reg::R13, 0); expected.push(("vmovups", "zmm29"));
+        a.vmovups_load_disp_zmm(30, Reg::R12, 64); expected.push(("vmovups", "zmm30"));
+        a.vmovups_load_disp_zmm(31, Reg::Rsp, 68); expected.push(("vmovups", "zmm31"));
+        a.vmovups_store_disp_zmm(Reg::Rbp, -64, 24); expected.push(("vmovups", "zmm24"));
+        a.vmovups_store_disp_zmm(Reg::R13, 8192, 16); expected.push(("vmovups", "zmm16"));
+
+        // Masked SIB load/store across zmm16..zmm31 and k1..k7 with zeroing & aligned/unaligned
+        a.vmov_load_sib_scale_zmm(28, Reg::R12, Reg::R15, 4, 64, false, 3, true).unwrap(); expected.push(("vmovups", "zmm28"));
+        a.vmov_load_sib_scale_zmm(19, Reg::Rbp, Reg::R13, 8, 128, true, 5, false).unwrap(); expected.push(("vmovaps", "zmm19"));
+        a.vmov_store_sib_scale_zmm(Reg::R13, Reg::R12, 4, 0, 27, false, 7).unwrap(); expected.push(("vmovups", "zmm27"));
+        a.vmovdqu32_load_sib_zmm(26, Reg::R13, Reg::R14, 4, true); expected.push(("vmovdqu32", "zmm26"));
+        a.vmovdqu32_store_sib_zmm(Reg::R12, Reg::R15, 25, 6); expected.push(("vmovdqu32", "zmm25"));
+
+        // Register-register EVEX testing high ZMMs (16..31) in dst, src1 (vvvv), AND src2 (rm / EVEX.X)!
+        a.vbroadcastss_zmm(31, 22); expected.push(("vbroadcastss", "zmm31"));
+        a.vps_bin_zmm(0x58, 31, 25, 19); expected.push(("vaddps", "zmm19"));
+        a.vps_bin_zmm(0x59, 17, 30, 29); expected.push(("vmulps", "zmm29"));
+        a.vfmadd231ps_zmm(28, 21, 31); expected.push(("vfmadd231ps", "zmm31"));
+        a.vsqrtps_zmm(23, 27); expected.push(("vsqrtps", "zmm27"));
+        a.vcmpps_k_zmm(5, 24, 30, 1); expected.push(("vcmpps", "k5"));
+        a.vmovaps_masked_zmm(29, 18, 5); expected.push(("vmovaps", "zmm18"));
+        a.vpi32_bin_zmm(0xFE, 20, 26, 31); expected.push(("vpaddd", "zmm31"));
+        a.vpmulld_zmm(22, 16, 28); expected.push(("vpmulld", "zmm28"));
+        // Regression check for our EVEX.X fix on vextractf32x4 with dst_xmm >= 16!
+        a.vextractf32x4(23, 29, 3); expected.push(("vextractf32x4", "xmm23"));
+        a.vzeroupper(); expected.push(("vzeroupper", ""));
+        a.ret(); expected.push(("ret", ""));
+
+        a.finalize().unwrap();
+        let obj = wrap_asm_as_obj(a, "oracle_simd");
+        let insns = disassemble_and_check_clean(&obj, "simd");
+        assert_eq!(
+            insns.len(),
+            expected.len(),
+            "SIMD decoded instruction count mismatch!\ngot:\n{}",
+            insns.join("\n")
+        );
+        for (i, ((exp_mnem, exp_sub), got)) in expected.iter().zip(insns.iter()).enumerate() {
+            let g = norm_ws(got);
+            assert!(
+                g.starts_with(exp_mnem) || (*exp_mnem == "vcmpps" && g.starts_with("vcmpltps")),
+                "simd insn #{}: expected mnemonic `{}`, got `{}`",
+                i, exp_mnem, g
+            );
+            if !exp_sub.is_empty() {
+                assert!(
+                    g.contains(exp_sub),
+                    "simd insn #{}: expected operand `{}` in `{}`",
+                    i, exp_sub, g
+                );
+            }
+        }
+        // Explicitly assert EVEX compressed disp8*64 decoded to exact byte offset 0x40 and disp32 to 0x44 / 0x2000!
+        let joined = insns.join("\n");
+        assert!(joined.contains("+ 0x40]") || joined.contains("+0x40]"), "EVEX disp8*64 (+64) missing:\n{}", joined);
+        assert!(joined.contains("+ 0x44]") || joined.contains("+0x44]"), "EVEX disp32 (+68) missing:\n{}", joined);
+        assert!(joined.contains("+ 0x2000]") || joined.contains("+0x2000]"), "EVEX disp32 (+8192) missing:\n{}", joined);
+        assert!(
+            joined.contains("{k3}{z}") || joined.contains("{k3} {z}"),
+            "EVEX opmask+zeroing missing:\n{}",
+            joined
+        );
+        assert!(joined.contains("{k7}"), "EVEX store opmask k7 missing:\n{}", joined);
+    }
+
+    #[test]
+    fn oracle_verifies_et_rel_relocations_and_cpu_target_distinction() {
+        let src_ext = r#"
+module m_reloc;
+extern fn ext_mul3(x: u64) -> u64 effect(io);
+fn call_ext(x: u64) -> u64 effect(io) {
+    return ext_mul3(x) +% 7u64;
+}
+"#;
+        let mut mir = compile_to_mir(src_ext).unwrap();
+        prove_module(&mut mir).unwrap();
+        optimize_module(&mut mir, OptLevel::O3);
+        let compiled = compile_module_x86(&mir, CpuTarget::Avx2, OptLevel::O3).unwrap();
+        assert!(emit_elf64_exec(&compiled).is_err());
+        let obj = emit_elf64_obj(&compiled);
+
+        // Verify clean disassembly AND objdump -r relocation entry R_X86_64_PLT32 with addend -4
+        let _ = disassemble_and_check_clean(&obj, "reloc_disasm");
+        let objdump = find_objdump();
+        let path = temp_path("reloc_check", "o");
+        fs::write(&path, &obj).unwrap();
+        let rel_out = Command::new(&objdump).args(["-r"]).arg(&path).output().unwrap();
+        assert!(rel_out.status.success());
+        let rel_txt = String::from_utf8_lossy(&rel_out.stdout);
+        assert!(
+            rel_txt.contains("R_X86_64_PLT32")
+                && rel_txt.contains("ext_mul3")
+                && (rel_txt.contains("-0x4") || rel_txt.contains("-0x0000000000000004")),
+            "missing expected R_X86_64_PLT32 ext_mul3-0x4 relocation:\n{}",
+            rel_txt
+        );
+
+        // On Linux x86-64, actually link this ET_REL with a C driver defining `ext_mul3` and execute it!
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let c_path = temp_path("reloc_driver", "c");
+            let exe_path = temp_path("reloc_driver", "bin");
+            fs::write(
+                &c_path,
+                "#include <stdint.h>\n#include <stdio.h>\nuint64_t ext_mul3(uint64_t x){return x*3ULL;}\nextern uint64_t call_ext(uint64_t x);\nint main(void){uint64_t r=call_ext(11ULL); if(r!=40ULL){fprintf(stderr,\"got %llu\\n\",(unsigned long long)r); return 1;} return 0;}\n",
+            ).unwrap();
+            let cc_st = Command::new("cc")
+                .args(["-O2", "-no-pie"])
+                .arg(&c_path)
+                .arg(&path)
+                .arg("-o")
+                .arg(&exe_path)
+                .status()
+                .expect("cc link ET_REL");
+            assert!(cc_st.success(), "cc failed to link ET_REL with R_X86_64_PLT32");
+            let run_st = Command::new(&exe_path).status().expect("run linked bin");
+            assert!(run_st.success(), "C-linked ET_REL execution returned wrong value");
+            let _ = fs::remove_file(&c_path);
+            let _ = fs::remove_file(&exe_path);
+        }
+        let _ = fs::remove_file(&path);
+
+        // Verify Scalar vs AVX2 vs AVX-512 produce byte-distinct ET_REL outputs with clean disassembly
+        let src_vec = r#"
+module m_targets;
+struct Particle { x: f32, vx: f32 }
+fn step_vec(n: u64, dt: f32, p: inout Table<Particle>) -> void
+    effect(pure)
+    requires(p.len >= n)
+{
+    for i in 0..n {
+        p[i].x = p[i].x + p[i].vx * dt;
+    }
+}
+"#;
+        let mut mir_s = compile_to_mir(src_vec).unwrap();
+        prove_module(&mut mir_s).unwrap();
+        optimize_module(&mut mir_s, OptLevel::O3);
+        let obj_scalar = emit_elf64_obj(&compile_module_x86(&mir_s, CpuTarget::Scalar, OptLevel::O3).unwrap());
+        let obj_avx2 = emit_elf64_obj(&compile_module_x86(&mir_s, CpuTarget::Avx2, OptLevel::O3).unwrap());
+        let obj_avx512 = emit_elf64_obj(&compile_module_x86(&mir_s, CpuTarget::Avx512, OptLevel::O3).unwrap());
+        assert_ne!(obj_scalar, obj_avx2, "scalar and avx2 ET_REL must differ");
+        assert_ne!(obj_avx2, obj_avx512, "avx2 and avx512 ET_REL must differ");
+        let dis_avx2 = disassemble_and_check_clean(&obj_avx2, "targets_avx2").join("\n");
+        let dis_avx512 = disassemble_and_check_clean(&obj_avx512, "targets_avx512").join("\n");
+        assert!(dis_avx2.contains("ymm") && !dis_avx2.contains("zmm"), "AVX2 output must use ymm and never zmm:\n{}", dis_avx2);
+        assert!(dis_avx512.contains("zmm"), "AVX-512 output must use zmm:\n{}", dis_avx512);
+    }
+
+    #[test]
+    fn cli_parser_fails_closed_on_unknown_and_malformed_flags() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
+
+        // Valid forms: both `--flag val` and `--flag=val`
+        let b1 = parse_build_args(&s(&["foo.rsn", "--cpu=avx2", "--opt=O2", "--emit=obj", "-o", "out.o", "--xray"])).unwrap();
+        assert_eq!(b1.cpu, CpuTarget::Avx2);
+        assert_eq!(b1.opt, OptLevel::O2);
+        assert!(b1.emit_obj);
+        assert!(b1.xray);
+
+        let b2 = parse_build_args(&s(&["foo.rsn", "--cpu", "scalar", "--opt", "O0", "--emit", "bin", "-o=a.out"])).unwrap();
+        assert_eq!(b2.cpu, CpuTarget::Scalar);
+        assert_eq!(b2.opt, OptLevel::O0);
+        assert!(!b2.emit_obj);
+
+        // P1-01: Unknown / malformed flags MUST return Err (never silently ignored!)
+        assert!(parse_build_args(&s(&["foo.rsn", "--bogus"])).is_err());
+        assert!(parse_build_args(&s(&["foo.rsn", "--cpu=avx999"])).is_err());
+        assert!(parse_build_args(&s(&["foo.rsn", "--cpu"])).is_err());
+        assert!(parse_build_args(&s(&["foo.rsn", "--opt=O9"])).is_err());
+        assert!(parse_build_args(&s(&["foo.rsn", "--emit=wasm"])).is_err());
+        assert!(parse_build_args(&s(&["a.rsn", "b.rsn"])).is_err());
+
+        assert!(parse_check_args(&s(&["foo.rsn", "--json"])).is_ok());
+        assert!(parse_check_args(&s(&["foo.rsn", "--unknown"])).is_err());
+
+        assert!(parse_prove_args(&s(&["foo.rsn", "--threads=4", "--export-lean=out.lean"])).is_ok());
+        assert!(parse_prove_args(&s(&["--bench=100", "--threads", "2"])).is_ok());
+        assert!(parse_prove_args(&s(&["--threads=0"])).is_err());
+        assert!(parse_prove_args(&s(&["--unknown-flag"])).is_err());
+    }
+}

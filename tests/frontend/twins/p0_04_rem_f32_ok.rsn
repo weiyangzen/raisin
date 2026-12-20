@@ -1,0 +1,9 @@
+module twin::p0_04_rem_f32_ok;
+fn f(a: u32, b: u32) -> u32 effect(pure) requires(b >= 1) {
+    return a % b;
+}
+@test
+fn run() -> u64 effect(pure) {
+    if f(10u32, 3u32) == 1u32 { return 0u64; }
+    return 1u64;
+}

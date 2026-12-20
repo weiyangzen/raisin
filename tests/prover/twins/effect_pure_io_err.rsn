@@ -1,0 +1,6 @@
+@expect_err("E_EFFECT_VIOLATION", 5, 5)
+module twin::effect_pure_io_err;
+extern "C" fn log_u64(x: u64) -> void effect(io);
+fn caller(x: u64) -> void effect(pure) {
+    log_u64(x);
+}

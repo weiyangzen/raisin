@@ -1,0 +1,11 @@
+module twin::p0_02_extern_arena_id_ok;
+extern "C" fn identity(a: Arena) -> Arena effect(io);
+fn resetprobe(a: inout Arena) -> u32 effect(io) {
+    let b = identity(a);
+    let s = a.alloc_slice::<u32>(1u64);
+    s[0u64] = 1u32;
+    b.reset();
+    let t = a.alloc_slice::<u32>(1u64);
+    t[0u64] = 123u32;
+    return t[0u64];
+}

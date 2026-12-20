@@ -1,0 +1,9 @@
+module twin::p0_04_add_bool_ok;
+fn f(a: u32, b: u32) -> u32 effect(pure) {
+    return a +% b;
+}
+@test
+fn run() -> u64 effect(pure) {
+    if f(2u32, 3u32) == 5u32 { return 0u64; }
+    return 1u64;
+}

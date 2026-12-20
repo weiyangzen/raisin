@@ -1,4 +1,4 @@
-# Raisin — Formal Verification & Mutation-Kill Leaf Blueprint (`ver`)
+# Raisin — Lean 4.29 Formal Kernel, Conformance & Pass-Mutation Leaf Blueprint (`ver`)
 
 ```yaml
 blueprint_id: ver
@@ -9,50 +9,50 @@ revision: v3.3
 budget_enforcement: empirical
 ```
 
-> Leaf blueprint owning Lean 4 formal specifications & proofs (`0 sorry`, strict standard-axiom allowlist), Alive2-style per-program `MirTV` emitter, executable `X86Refinement` semantic model, and mandatory `>= 16/16` Compiler Mutation-Kill Gate. Strictly zero sibling imports from `x86`.
+> Leaf blueprint owning Lean 4.29 formal specifications & proofs (`0 sorry`, strict standard-axiom allowlist `{propext, Classical.choice, Quot.sound}`), the **Zero-Python `raisin-verify` Native Formal Tool** (`coverage`, `conformance`, `witness`, `regression`, `mutate`), executable Rust ↔ Lean 142-cell / DBM / BitVec / `RaisinTT` trace conformance, and genuine compiler-pass fault-injection mutation testing. Strictly zero Python scripts and zero sibling imports from `x86`.
 
 ## Checklist
 
-- [x] [VER-001] Lean 4 Formal Kernel (`AntiCartesian.lean`, `LeanEquivSuperset.lean`, `MirTV.lean`, `X86Refinement.lean` — 0 `sorry`, strict 3-axiom allowlist proving `RaisinTT` core equivalence & conservative superset over Lean 4 plus MIR & x86-64 refinement), Real Per-Program Lean Witness Emitter (`raisin_verify`), and Mandatory `16/16` Compiler Mutation-Kill Gate
+- [x] [VER-001] Lean 4.29 Core Equivalence, Conservative Superset & Overlap/Arena-Sound Pipeline Refinement Kernel (`formal/Specs/`): `0 sorry`, Standard Axioms Only Across `AntiCartesian.lean`, `StateMachines.lean`, `LeanEquivSuperset.lean`, `MirTV.lean`, `X86Refinement.lean`, and `PipelineRefinement.lean`; Align Executable Lean Transitions Bit-for-Bit with Rust Returned-Arena `@r` Invalidation (`P0-02`), `inout Arena` Exclusivity (`P0-03`), Overlap-Guarded Vectorization (`P0-01`), Canonical DBM Negative-Cycle vs Overflow Precedence (`P1-06`), and Multi-Block Loop/Memory Pipeline Refinement (`P1-09`)
   - layer: L3
   - depends_on: [plt#PLT-001, plt#PLT-002, plt#PLT-003]
-  - owned_paths: formal/, targets/formal_verify/raisin_verify/, verify/gates/VER-001.sh
+  - owned_paths: formal/, verify/gates/VER-001.sh
   - oracle: verify/gates/VER-001.sh
   - tier: T3
-  - budget: loc<4800
-  - est_loc: 3400
-  - estimate_basis: anchored to vuro formal/V15Specs + platform/verify_ir_tv (4,203 LOC): Lean specs/proofs incl LeanEquivSuperset (~1,450) + per-program MirTV/X86Refinement witness emitter (~1,150) + 16-bug mutation-kill suite & gate (~800)
-  - canon: [C-VURO-CORE, C-RATTLE-GAP]
+  - budget: loc<4900
+  - est_loc: 4450
+  - estimate_basis: incremental formal/Specs alignment & multi-block pipeline/arena/overlap/DBM-precedence theorems across 6 Lean modules (~4,380 active spec/proof scope) + verify/gates/VER-001.sh (~70 LOC)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
 
-- [x] [VER-002] Cycle 2 Lean 4.29 Soundness Extension (`CMOV` branchless refinement, GPR register-allocation preservation, `crc32c` XOR-linearity folding theorem in `X86Refinement.lean`, `0 sorry`) + Expanded `20/20` Compiler Mutation-Kill Gate
-  - layer: L5
-  - depends_on: [top#M-002, VER-001, plt#PLT-004]
-  - owned_paths: formal/, targets/formal_verify/raisin_verify/, verify/gates/VER-002.sh
+- [x] [VER-002] Anti-Cartesian Typed Linear Cell Partition (`TypedCoverage.lean` + `coverage_obligations.json` Schema v3 Across All 8 Multi-Hop Machines) & Zero-Python Native Coverage Oracle Verifier (`raisin-verify coverage --self-test`): Delete `verify/check_coverage.py`; Emit & Kernel-Check `CoverageOracle.lean` with Exact Manifest Bijection, 17-Conjunct Master Theorem Type Assertion, and Exact-Set `#print axioms` Audit; Close `P1-02` by Executing Real 4/4 Corrupted-Manifest Negative Self-Tests (`delete_row`, `mutate_guard`, `string_bool`, `spoof_master_theorem`) Inside `raisin-verify coverage --self-test`
+  - layer: L4
+  - depends_on: [VER-001, plt#PLT-002, plt#PLT-003]
+  - owned_paths: formal/, targets/formal_verify/raisin_verify/, verify/check_coverage.py, verify/gates/VER-002.sh
   - oracle: verify/gates/VER-002.sh
   - tier: T3
   - budget: loc<4800
-  - est_loc: 3800
-  - estimate_basis: existing VER-001 (~1,150 LOC) + CMOV/regalloc/CRC-linearity Lean proofs (~200 LOC) + 4 new mutation tests (~150 LOC)
-  - canon: [C-NGP-EXP, C-VURO-CORE]
+  - est_loc: 3850
+  - estimate_basis: TypedCoverage.lean + coverage_obligations.json updates (~3,100 LOC) + native Ring-0 raisin-verify coverage & 4/4 negative self-test runner (~680 LOC, replacing deleted 420-LOC verify/check_coverage.py) + verify/gates/VER-002.sh (~70 LOC)
+  - canon: [C-VURO-CORE, C-NGP-EXP]
 
-- [x] [VER-003] Cycle 3 Lean 4.29 Formal Soundness (`x86_inverted_loop_equiv`, `x86_licm_const_hoist_sound`, `x86_copy_coalesce_sound` in `X86Refinement.lean`, `0 sorry`, standard axioms only) + Expanded `24/24` Compiler Mutation-Kill Gate
-  - layer: L7
-  - depends_on: [top#M-003, VER-002, plt#PLT-005]
+- [x] [VER-003] Executable Rust ↔ Lean 4.29 Shared-Corpus Trace Conformance & Multi-Block `.rsn` Witness Verifier (`raisin-verify conformance` & `raisin-verify witness`): Close `P1-06` & `P1-09` by Feeding Identical Serialized Fixtures (All Applicable 142 Typed Cells, Permuted/Disconnected/Overflow DBM Graphs Including `[(0,0,-1),(1,0,2-2^100)]`, `BitVec32`/`BitVec64` Full Op Matrix, `RaisinTT` Nested-Binder Shift/Subst/WHNF Cases, and Multi-Block `.rsn` Corpus Programs) Through Both Production Rust and `lake env lean --run`, Asserting 100% Verdict & State Equality
+  - layer: L4
+  - depends_on: [VER-002, plt#PLT-004]
   - owned_paths: formal/, targets/formal_verify/raisin_verify/, verify/gates/VER-003.sh
   - oracle: verify/gates/VER-003.sh
   - tier: T3
-  - budget: loc<4800
-  - est_loc: 4100
-  - estimate_basis: existing VER-002 (~1,500 LOC) + inverted-loop/LICM/copy-coalesce Lean proofs (~180 LOC) + 4 new mutation tests (~140 LOC)
-  - canon: [C-NGP-EXP, C-VURO-CORE]
+  - budget: loc<4500
+  - est_loc: 2450
+  - estimate_basis: executable Lean JSON/TSV conformance runner in formal/Specs/ConformanceRunner.lean (~650 LOC) + Rust raisin-verify conformance & multi-block .rsn Lean witness emitter (~1,720 LOC) + verify/gates/VER-003.sh (~80 LOC)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
 
-- [x] [VER-004] NGP-Boost R1–R3 Lean 4.29 Full Anti-Cartesian Linear Coverage (`142` Typed Cells: `101` Reachable + `41` Unreachable across `8` Multi-Hop State Machines, `354` Public / `442` Total Theorems, `0 sorry`, Standard Axioms Only), Fail-Closed `check_coverage.py` (`221/221` Exact-Set Axiom Audits + 17-Conjunct Canonical Master Lock + 4/4 Negative Self-Tests), Architectural RSP Coherence & Column-Pointer Transfer, Positive Lean 4.29 Disproof (`M64`), and `80/80` Mutation-Kill Gate
-  - layer: L9
-  - depends_on: [top#M-004, VER-003, plt#PLT-006]
-  - owned_paths: formal/, targets/formal_verify/raisin_verify/, verify/check_coverage.py, verify/gates/VER-004.sh
+- [x] [VER-004] Individually Selectable 1-Mutation-Twin Regression Suite & Genuine Compiler-Pass Fault-Injection Mutation-Kill Harness (`raisin-verify regression` & `raisin-verify mutate`): Delete `verify/ngp_boost/score_oracle.py`; Close `P1-07` & `P2` by Splitting Monolithic `mutation_kill_80_of_80` into Individually Addressable Exact-`(ErrorCode, Span)` + Compiling-Positive-Twin Checks (Fixing `M67` & All `.is_err()` False Positives), Injecting ≥32 Live Compiler-Pass Mutants Across Typeck/Prover/SSA-Opt/`RaisinTT`, and Enforcing `0` Surviving Mutants Against the `.rsn` Corpus
+  - layer: L6
+  - depends_on: [top#M-002, VER-003, plt#PLT-004]
+  - owned_paths: targets/formal_verify/raisin_verify/, verify/ngp_boost/, verify/gates/VER-004.sh
   - oracle: verify/gates/VER-004.sh
   - tier: T3
-  - budget: loc<4800
-  - est_loc: 4600
-  - estimate_basis: Schema v3 TypedCoverage + StateMachines + PipelineRefinement + CoverageOracle + check_coverage.py + 80/80 mutation suite incremental delta (~4,600 LOC)
+  - budget: loc<4600
+  - est_loc: 2750
+  - estimate_basis: refactored per-ID exact-diagnostic + positive-twin regression runner (~1,450 LOC) + >=32 live compiler-pass fault-injection mutant trials & native Ring-0 oracle scorer (~1,220 LOC, replacing deleted 166-LOC score_oracle.py) + verify/gates/VER-004.sh (~80 LOC)
   - canon: [C-NGP-EXP, C-VURO-CORE, C-RATTLE-GAP]

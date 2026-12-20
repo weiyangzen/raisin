@@ -1,0 +1,11 @@
+module twin::law1_recursive_ok;
+struct Node { next_idx: u32, val: i32 }
+fn f(t: inout Table<Node>) -> u64 effect(pure) { return t.len; }
+@test
+fn run() -> u64 effect(pure) {
+    arena ws(4096u64) {
+        let t = ws.alloc_table::<Node>(3u64);
+        if f(t) == 3u64 { return 0u64; }
+    }
+    return 1u64;
+}

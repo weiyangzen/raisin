@@ -1,0 +1,20 @@
+module twin::contract_caller_ok;
+fn sum_first(n: u64, s: Slice<u32>) -> u32 effect(pure) requires(n >= 1) requires(s.len >= n) {
+    let mut acc: u32 = 0u32;
+    for i in 0..n {
+        acc = acc +% s[i];
+    }
+    return acc;
+}
+fn caller(s: Slice<u32>) -> u32 effect(pure) requires(s.len >= 4) {
+    return sum_first(4u64, s);
+}
+@test
+fn run() -> u64 effect(pure) {
+    arena ws(4096u64) {
+        let s = ws.alloc_slice::<u32>(4u64);
+        for i in 0..4u64 { s[i] = 22u32; }
+        if caller(s) == 88u32 { return 0u64; }
+    }
+    return 1u64;
+}

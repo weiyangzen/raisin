@@ -1,0 +1,6 @@
+@expect_err("E_TYPE_MISMATCH", 4, 5)
+module twin::m67_store_type_err;
+fn f(s: inout MutSlice<f32>) -> u64 effect(pure) requires(s.len >= 1) {
+    s[0u64] = 1065353216u64;
+    return 0u64;
+}

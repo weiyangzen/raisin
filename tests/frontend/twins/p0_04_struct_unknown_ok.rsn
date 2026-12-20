@@ -1,0 +1,11 @@
+module twin::p0_04_struct_unknown_ok;
+struct S { x: i32, y: i32 }
+fn f() -> i32 effect(pure) {
+    let s = S { x: 4i32, y: 5i32 };
+    return s.x +% s.y;
+}
+@test
+fn run() -> u64 effect(pure) {
+    if f() == 9i32 { return 0u64; }
+    return 1u64;
+}

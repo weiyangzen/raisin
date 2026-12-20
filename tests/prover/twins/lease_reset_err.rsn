@@ -1,0 +1,10 @@
+@expect_err("E_LEASE_RESET", 7, 10)
+module twin::lease_reset_err;
+fn f(a: inout Arena) -> u32 effect(pure) {
+    let s = a.alloc_slice::<u32>(4u64);
+    s[0u64] = 11u32;
+    lease(s) {
+        a.reset();
+    }
+    return 0u32;
+}

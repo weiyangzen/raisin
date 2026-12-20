@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Parallel Batch Proof Checker, `.rtt` Parser, and Standalone Lean 4 Certificate Exporter.
+//! Deterministic Parallel Batch Proof Checker, Native `.rsn` Theorem Elaborator, and Standalone Lean 4.29 Certificate Exporter.
 
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
+use raisin_core::{MirBvExpr, MirModule, MirTheoremKind};
 use crate::kernel::*;
 
 #[derive(Debug, Clone)]
@@ -28,6 +30,21 @@ pub enum BvAst {
 }
 
 impl BvAst {
+    pub fn from_mir(e: &MirBvExpr) -> Self {
+        match e {
+            MirBvExpr::Var(i) => BvAst::Var(*i as u32),
+            MirBvExpr::Const(v) => BvAst::Lit(*v),
+            MirBvExpr::Add(l, r) => BvAst::Bin(BvOp::Add, Box::new(Self::from_mir(l)), Box::new(Self::from_mir(r))),
+            MirBvExpr::Sub(l, r) => BvAst::Bin(BvOp::Sub, Box::new(Self::from_mir(l)), Box::new(Self::from_mir(r))),
+            MirBvExpr::Mul(l, r) => BvAst::Bin(BvOp::Mul, Box::new(Self::from_mir(l)), Box::new(Self::from_mir(r))),
+            MirBvExpr::And(l, r) => BvAst::Bin(BvOp::And, Box::new(Self::from_mir(l)), Box::new(Self::from_mir(r))),
+            MirBvExpr::Or(l, r) => BvAst::Bin(BvOp::Or, Box::new(Self::from_mir(l)), Box::new(Self::from_mir(r))),
+            MirBvExpr::Xor(l, r) => BvAst::Bin(BvOp::Xor, Box::new(Self::from_mir(l)), Box::new(Self::from_mir(r))),
+            MirBvExpr::Shl(l, r) => BvAst::Bin(BvOp::Shl, Box::new(Self::from_mir(l)), Box::new(Self::from_mir(r))),
+            MirBvExpr::Shr(l, r) => BvAst::Bin(BvOp::Shr, Box::new(Self::from_mir(l)), Box::new(Self::from_mir(r))),
+        }
+    }
+
     pub fn lower(&self, arena: &mut Arena, width: u8) -> TermId {
         match self {
             BvAst::Lit(v) => arena.mk(Term::BvLit { width, val: *v }),
@@ -43,7 +60,7 @@ impl BvAst {
     pub fn to_lean(&self, width: u8, vars: &[String]) -> String {
         match self {
             BvAst::Lit(v) => format!("({}#{})", mask_bv(width, *v), width),
-            BvAst::Var(i) => vars[*i as usize].clone(),
+            BvAst::Var(i) => vars.get(*i as usize).cloned().unwrap_or_else(|| format!("v{}", i)),
             BvAst::Bin(op, l, r) => {
                 let sym = match op {
                     BvOp::Add => "+", BvOp::Sub => "-", BvOp::Mul => "*",
@@ -54,11 +71,38 @@ impl BvAst {
                     if let BvAst::Lit(k) = r.as_ref() {
                         return format!("({} {} {})", l.to_lean(width, vars), sym, k % width as u64);
                     }
+                    return format!("({} {} ({}.toNat % {}))", l.to_lean(width, vars), sym, r.to_lean(width, vars), width);
                 }
                 format!("({} {} {})", l.to_lean(width, vars), sym, r.to_lean(width, vars))
             }
         }
     }
+}
+
+/// Elaborate native `.rsn` `theorem` declarations from a `MirModule` into `RaisinTT` `ProofObligation`s.
+pub fn obligations_from_mir(module: &MirModule) -> Vec<ProofObligation> {
+    module.theorems.iter().map(|th| {
+        let kind = match &th.kind {
+            MirTheoremKind::NatEq { lhs_expr, rhs_expr } => ObligationKind::CoreEq {
+                lhs_expr: lhs_expr.clone(),
+                rhs_expr: rhs_expr.clone(),
+                ty_name: "Nat".into(),
+            },
+            MirTheoremKind::BvIdentity { width, vars, lhs, rhs } => ObligationKind::BvIdentity {
+                width: *width,
+                vars: vars.clone(),
+                lhs: BvAst::from_mir(lhs),
+                rhs: BvAst::from_mir(rhs),
+            },
+            MirTheoremKind::DbmEntail { hyps, goal_a, goal_b, goal_c } => ObligationKind::DbmEntail {
+                hyps: hyps.clone(),
+                goal_a: *goal_a,
+                goal_b: *goal_b,
+                goal_c: *goal_c,
+            },
+        };
+        ProofObligation { name: th.name.clone(), kind }
+    }).collect()
 }
 
 #[derive(Debug, Clone)]
@@ -70,42 +114,73 @@ pub struct BatchResult {
     pub threads_used: usize,
 }
 
-/// Check a batch of proof obligations in parallel across CPU threads (Ring-0 `std::thread::scope`).
+/// P1-05: Thread-count-invariant parallel batch checker (`std::thread::scope`).
+/// Runs a global declaration-uniqueness pre-pass BEFORE worker sharding so `--threads ∈ {0,1,2,4,N,N+1}`
+/// ALWAYS yield bit-identical passed/failed sets and deterministic failure order!
 pub fn check_batch_parallel(obligations: &[ProofObligation], threads: usize) -> BatchResult {
     let t0 = std::time::Instant::now();
-    let nthreads = threads.max(1).min(obligations.len().max(1));
-    let chunk_size = (obligations.len() + nthreads - 1) / nthreads;
+    let total = obligations.len();
+    if total == 0 {
+        return BatchResult {
+            checked: 0,
+            passed: 0,
+            failed: Vec::new(),
+            elapsed_us: t0.elapsed().as_micros() as u64,
+            threads_used: 1,
+        };
+    }
 
-    let mut per_thread: Vec<(usize, Vec<(String, String)>)> = Vec::with_capacity(nthreads);
-    std::thread::scope(|s| {
-        let mut handles = Vec::with_capacity(nthreads);
-        for chunk in obligations.chunks(chunk_size.max(1)) {
-            handles.push(s.spawn(move || {
-                let mut arena = Arena::new();
-                let mut passed = 0usize;
-                let mut failed = Vec::new();
-                for ob in chunk {
-                    match check_one(&mut arena, ob) {
-                        Ok(()) => passed += 1,
-                        Err(e) => failed.push((ob.name.clone(), e)),
+    // Global uniqueness pre-pass (guarantees duplicate declarations reject identically regardless of thread count!)
+    let mut seen_names: HashSet<&str> = HashSet::with_capacity(total);
+    let mut outcomes: Vec<Option<Result<(), String>>> = vec![None; total];
+    let mut unique_indices: Vec<usize> = Vec::with_capacity(total);
+    for (idx, ob) in obligations.iter().enumerate() {
+        if !seen_names.insert(ob.name.as_str()) {
+            outcomes[idx] = Some(Err(format!("duplicate declaration '{}'", ob.name)));
+        } else {
+            unique_indices.push(idx);
+        }
+    }
+
+    let nthreads = threads.max(1).min(unique_indices.len().max(1));
+    let chunk_size = (unique_indices.len() + nthreads - 1) / nthreads;
+
+    let mut per_thread: Vec<Vec<(usize, Result<(), String>)>> = Vec::with_capacity(nthreads);
+    if !unique_indices.is_empty() {
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(nthreads);
+            for chunk in unique_indices.chunks(chunk_size.max(1)) {
+                handles.push(s.spawn(move || {
+                    let mut arena = Arena::new();
+                    let mut local = Vec::with_capacity(chunk.len());
+                    for &idx in chunk {
+                        local.push((idx, check_one(&mut arena, &obligations[idx])));
                     }
-                }
-                (passed, failed)
-            }));
+                    local
+                }));
+            }
+            for h in handles {
+                per_thread.push(h.join().unwrap());
+            }
+        });
+    }
+
+    for batch_res in per_thread {
+        for (idx, r) in batch_res {
+            outcomes[idx] = Some(r);
         }
-        for h in handles {
-            per_thread.push(h.join().unwrap());
-        }
-    });
+    }
 
     let mut passed = 0usize;
     let mut failed = Vec::new();
-    for (p, f) in per_thread {
-        passed += p;
-        failed.extend(f);
+    for (idx, res) in outcomes.into_iter().enumerate() {
+        match res.unwrap_or_else(|| Err("internal missing verdict".into())) {
+            Ok(()) => passed += 1,
+            Err(e) => failed.push((obligations[idx].name.clone(), e)),
+        }
     }
     BatchResult {
-        checked: obligations.len(),
+        checked: total,
         passed,
         failed,
         elapsed_us: t0.elapsed().as_micros() as u64,
@@ -176,16 +251,24 @@ pub fn export_to_lean4(module_ns: &str, obligations: &[ProofObligation]) -> Stri
                 let _ = writeln!(out, "theorem {} : ({} : {}) = ({} : {}) := rfl", ob.name, lhs_expr, ty_name, rhs_expr, ty_name);
             }
             ObligationKind::BvIdentity { width, vars, lhs, rhs } => {
+                let _ = validate_bv_width(*width);
                 let params: String = vars.iter().map(|v| format!("({} : BitVec {}) ", v, width)).collect();
                 let l = lhs.to_lean(*width, vars);
                 let r = rhs.to_lean(*width, vars);
                 let _ = writeln!(out, "theorem {} {}: {} = {} := by", ob.name, params, l, r);
-                let _ = writeln!(out, "  try simp [BitVec.add_zero, BitVec.zero_add, BitVec.sub_zero, BitVec.sub_self, BitVec.xor_self, BitVec.add_comm, BitVec.mul_comm, BitVec.and_self, BitVec.or_self]");
+                let _ = writeln!(out, "  try simp [BitVec.add_zero, BitVec.zero_add, BitVec.sub_zero, BitVec.sub_self, BitVec.xor_self, BitVec.xor_zero, BitVec.zero_xor, BitVec.xor_assoc, BitVec.add_comm, BitVec.mul_comm, BitVec.and_self, BitVec.or_self]");
                 let _ = writeln!(out, "  try bv_omega");
             }
             ObligationKind::DbmEntail { hyps, goal_a, goal_b, goal_c } => {
-                let max_v = hyps.iter().flat_map(|&(a, b, _)| [a, b]).chain([*goal_a, *goal_b]).max().unwrap_or(0);
-                let params: String = (0..=max_v).map(|i| format!("(x{} : Int) ", i)).collect();
+                // P2: Bind ONLY actually occurring sparse node IDs (never 0..=max_v explosion!)
+                let mut used_nodes = BTreeSet::new();
+                for &(a, b, _) in hyps {
+                    used_nodes.insert(a);
+                    used_nodes.insert(b);
+                }
+                used_nodes.insert(*goal_a);
+                used_nodes.insert(*goal_b);
+                let params: String = used_nodes.iter().map(|i| format!("(x{} : Int) ", i)).collect();
                 let hyp_str: String = hyps.iter().enumerate()
                     .map(|(i, (a, b, c))| format!("(h{} : x{} - x{} <= {}) ", i, a, b, c))
                     .collect();

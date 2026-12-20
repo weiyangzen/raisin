@@ -1,0 +1,6 @@
+@expect_err("E_COND_NOT_BOOL", 4, 5)
+module twin::cond_not_bool_err;
+fn f(x: u64) -> u64 effect(pure) {
+    if x { return 1u64; }
+    return 0u64;
+}

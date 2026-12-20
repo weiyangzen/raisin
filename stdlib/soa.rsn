@@ -1,0 +1,99 @@
+module stdlib::soa;
+
+// Verified Auto-SoA Table<T> data structures and vectorized/scalar batch kernels.
+
+struct Vec3 { x: f32, y: f32, z: f32 }
+struct Particle { pos: Vec3, vel: Vec3, mass: f32 }
+struct Sphere { cx: f32, cy: f32, cz: f32, r2: f32 }
+struct OrderRow { price: i64, qty: u64, side: u32 }
+
+theorem soa_particle_cols : (3 + 3 + 1) == 7 := by refl;
+theorem soa_sphere_cols : (3 + 1) == 4 := by refl;
+
+@fast_math
+fn particle_euler_step(n: u64, dt: f32, p: inout Table<Particle>) -> void
+    effect(pure)
+    requires(p.len >= n)
+{
+    for i in 0..n {
+        p[i].pos.x = p[i].pos.x + p[i].vel.x * dt;
+        p[i].pos.y = p[i].pos.y + p[i].vel.y * dt;
+        p[i].pos.z = p[i].pos.z + p[i].vel.z * dt;
+    }
+}
+
+@fast_math
+fn ray_sphere_disc(
+    n: u64,
+    dx: f32,
+    dy: f32,
+    dz: f32,
+    spheres: Table<Sphere>,
+    out_disc: inout MutSlice<f32>,
+) -> void
+    effect(pure)
+    requires(spheres.len >= n)
+    requires(out_disc.len >= n)
+{
+    for i in 0..n {
+        let cx: f32 = spheres[i].cx;
+        let cy: f32 = spheres[i].cy;
+        let cz: f32 = spheres[i].cz;
+        let r2: f32 = spheres[i].r2;
+        let b: f32 = cx * dx + cy * dy + cz * dz;
+        let c: f32 = cx * cx + cy * cy + cz * cz - r2;
+        out_disc[i] = b * b - c;
+    }
+}
+
+fn order_notional_buy(n: u64, rows: Table<OrderRow>) -> i64
+    effect(pure)
+    requires(rows.len >= n)
+{
+    let mut total: i64 = 0i64;
+    for i in 0..n {
+        if rows[i].side == 1u32 {
+            total = total +% (rows[i].price *% (rows[i].qty as i64));
+        }
+    }
+    return total;
+}
+
+@test
+fn test_soa_particle_odd_length() -> u64 effect(pure) {
+    arena ws(65536u64) {
+        let p = ws.alloc_table::<Particle>(33u64);
+        for i in 0..33u64 {
+            p[i].pos.x = (i as f32);
+            p[i].pos.y = 1.0f32;
+            p[i].pos.z = -1.0f32;
+            p[i].vel.x = 2.0f32;
+            p[i].vel.y = 4.0f32;
+            p[i].vel.z = -2.0f32;
+            p[i].mass = 1.0f32;
+        }
+        particle_euler_step(33u64, 0.5f32, p);
+        if p[0u64].pos.x == 1.0f32 && p[32u64].pos.x == 33.0f32 && p[32u64].pos.y == 3.0f32 && p[32u64].pos.z == -2.0f32 {
+            return 0u64;
+        }
+    }
+    return 1u64;
+}
+
+@test
+fn test_soa_orders() -> u64 effect(pure) {
+    arena ws(16384u64) {
+        let rows = ws.alloc_table::<OrderRow>(6u64);
+        for i in 0..6u64 {
+            rows[i].price = 100i64 +% ((i as i64) *% 10i64);
+            rows[i].qty = i +% 1u64;
+            rows[i].side = (i as u32) & 1u32;
+        }
+        // Buy rows: i=1 (110*2=220), i=3 (130*4=520), i=5 (150*6=900) => 1640
+        let total = order_notional_buy(6u64, rows);
+        if total == 1640i64 {
+            return 0u64;
+        }
+    }
+    return 1u64;
+}
