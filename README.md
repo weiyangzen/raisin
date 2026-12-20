@@ -11,7 +11,7 @@
 [![Silicon Verified](https://img.shields.io/badge/Silicon-Zen%204%20AVX--512%20%26%20EPYC%20AVX2-f97316.svg)](#unified-benchmark--assurance-grand-table)
 [![b3ehive Certified](https://img.shields.io/badge/b3ehive%20v3.3-15%2F15%20Certified-14b8a6.svg)](docs/00_Master_Blueprint.md)
 
-[Why Raisin](#why-raisin) · [Unified `.rsn` Showcase](#unified-rsn-in-60-seconds) · [Grand Table](#unified-benchmark--assurance-grand-table) · [Architecture](#architecture) · [Quick Start](#quick-start) · [License (MITNC)](#license)
+[Why Raisin](#why-raisin) · [Unified `.rsn` Showcase](#unified-rsn-in-60-seconds) · [Developer Guide](docs/GUIDE.md) · [Grand Table](#unified-benchmark--assurance-grand-table) · [Architecture](#architecture) · [Quick Start](#quick-start) · [License (MITNC)](#license)
 
 </div>
 
@@ -86,6 +86,19 @@ fn test_physics_arena_zero_alloc() -> u64 effect(pure) {
 }
 ```
 
+### Language Ergonomics & Developer Guide
+
+New to `.rsn`? Read the **[10-Minute Language Usability & Developer Guide (`docs/GUIDE.md`)](docs/GUIDE.md)** and run the verified starter programs in [`examples/`](examples/):
+
+- **Zero-Ceremony Safety**: No Rust `'a` lifetime annotations or borrow-checker fighting — lexical `arena ws(cap) { ... }`, `lease(a) { ... }`, `a.reset()`, and `inout` exclusivity handle memory statically.
+- **Gradual Verification (`@verify(strict)` vs `@verify(checked)`)**: Write `requires(s.len >= n)` for zero-cost statically proven hot paths, or add `@verify(checked)` while prototyping to get safe automatic runtime trap checks instead of UB.
+- **Explicit, Predictable Syntax**: Explicit widths & wrapping (`+%`, `-%`, `*%`), `.len` field access, strict boolean conditions, local SROA structs (`Table<T>` across functions), exhaustive `match`, and a 10-entry **Compiler Error → 1-Line Fix** cookbook in [`docs/GUIDE.md`](docs/GUIDE.md#4-common-compiler-errors--1-line-fixes).
+- **Runnable Starters**:
+  - [`examples/01_basics_types_and_match.rsn`](examples/01_basics_types_and_match.rsn) — types, SROA structs, exhaustive `match`, `@verify(strict)` vs `@verify(checked)`, `main()`, `@test`
+  - [`examples/02_arena_soa_and_simd.rsn`](examples/02_arena_soa_and_simd.rsn) — Auto-SoA `Table<T>`, portable `v8f32` SIMD, lexical `arena`, `lease`, `reset()`, C-ABI `@export`
+  - [`examples/03_proofs_traps_and_lean.rsn`](examples/03_proofs_traps_and_lean.rsn) — inline `RaisinTT` `theorem ... := by ...;` proofs, Lean 4.29 export, `@expect_trap`
+- **Honest Scope & Self-Hosting**: See [`docs/GUIDE.md#5`](docs/GUIDE.md#5-honest-current-scope-v02--self-hosting-roadmap) for current v0.2 boundaries (no `String`/`Vec`/generics/multi-file `import` yet; Ring-0 Rust host compiler today with a 5-step path to full 3-stage self-hosting).
+
 ---
 
 ## Unified Benchmark & Assurance Grand Table
@@ -156,6 +169,7 @@ flowchart LR
 
 ```text
 raisin/
+├── examples/                       # 3 runnable starter walkthroughs (basics/match, Arena+SoA+SIMD, proofs+traps)
 ├── stdlib/                         # 8 verified .rsn stdlib modules (math, slice, arena, soa, simd, crc, algorithms, crypto_hash)
 ├── tests/                          # 77 .rsn tests (34 1-mutation twin pairs, backend, opt, prover, runtime_traps, RaisinTT)
 ├── benchmarks/workloads/           # b2_physics.rsn .. b6_exprc.rsn (with inline RaisinTT theorems)
@@ -170,7 +184,7 @@ raisin/
 │   └── formal_verify/
 │       └── raisin_verify/          # `raisin-verify` CLI (coverage / conformance / witness / regression / mutate / score)
 ├── formal/                         # Lean 4.29 Init-only specs & proofs (8 modules + ConformanceRunner + CoverageOracle)
-├── docs/                           # LANGUAGE_SPEC.md, 4 b3ehive v3.3 blueprints & Gantt projections, grill baselines
+├── docs/                           # GUIDE.md (developer ergonomics), LANGUAGE_SPEC.md, 4 b3ehive v3.3 blueprints & Gantts
 └── verify/                         # 15 zero-Python shell gates, dual-host receipts, wave2_xray.md, GRAND_TABLE.md
 ```
 

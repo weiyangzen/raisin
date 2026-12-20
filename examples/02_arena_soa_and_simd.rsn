@@ -1,0 +1,108 @@
+module examples::arena_soa_simd;
+
+// 02: High-Performance Systems Patterns — zero-alloc lexical `arena`, `lease`,
+// Law-1 Auto-SoA `Table<T>`, portable `simd::*`, and C-ABI `@export`.
+
+struct Vec3 { x: f32, y: f32, z: f32 }
+struct Body { pos: Vec3, vel: Vec3, mass: f32 }
+
+// Write normal struct indexing (`bodies[i].pos.x`); Raisin lays out `Table<Body>` as
+// 7 contiguous 64B-aligned columns and auto-vectorizes to AVX-512 / AVX2 with masked tails.
+@fast_math
+@export("example_integrate_bodies")
+fn integrate_bodies(n: u64, dt: f32, bodies: inout Table<Body>) -> void
+    effect(pure)
+    requires(bodies.len >= n)
+{
+    for i in 0..n {
+        bodies[i].pos.x = bodies[i].pos.x + bodies[i].vel.x * dt;
+        bodies[i].pos.y = bodies[i].pos.y + bodies[i].vel.y * dt;
+        bodies[i].pos.z = bodies[i].pos.z + bodies[i].vel.z * dt;
+    }
+}
+
+// Portable explicit SIMD (`v8f32` works natively on BOTH AVX2 and AVX-512) with static DBM proof.
+// `requires(a.len >= n_vec + 8)` lets the prover certify `i + 8 <= len` for every `simd::load(a, i)`.
+fn dot_v8_blocks(a: Slice<f32>, b: Slice<f32>, n_vec: u64, n_total: u64) -> f32
+    effect(pure)
+    requires(a.len >= n_vec + 8)
+    requires(b.len >= n_vec + 8)
+    requires(a.len >= n_total)
+    requires(b.len >= n_total)
+{
+    let mut acc: f32 = 0.0f32;
+    for i in 0..n_vec step 8 {
+        let va: v8f32 = simd::load(a, i);
+        let vb: v8f32 = simd::load(b, i);
+        let prod: v8f32 = simd::fma(va, vb, simd::broadcast(0.0f32));
+        acc = acc + simd::hsum(prod);
+    }
+    for i in n_vec..n_total {
+        acc = acc + a[i] * b[i];
+    }
+    return acc;
+}
+
+// Zero-alloc scratch arena pattern: `lease(a)` forbids `a.reset()` while working on slices,
+// and `a.reset()` reclaims memory in O(1) once the lease exits.
+fn scratch_prefix_xor(src: Slice<u32>, dst: inout MutSlice<u32>, scratch: inout Arena) -> u32
+    effect(pure)
+    requires(dst.len >= src.len)
+{
+    let n = src.len;
+    let mut checksum: u32 = 0u32;
+    lease(scratch) {
+        let tmp = scratch.alloc_slice::<u32>(n);
+        for i in 0..n {
+            let v = src[i] ^ 0xA5A5A5A5u32;
+            tmp[i] = v;
+            dst[i] = v;
+            checksum = checksum ^ tmp[i];
+        }
+    }
+    scratch.reset(); // Safe after lease ends; any use of `tmp` below would fail `E_ARENA_USE_AFTER_RESET`.
+    return checksum;
+}
+
+@test
+fn test_soa_and_simd_and_arena() -> u64 effect(pure) {
+    arena ws(65536u64) {
+        // 1. Auto-SoA odd length (19 exercises SIMD main loop + exact tail)
+        let bodies = ws.alloc_table::<Body>(19u64);
+        for i in 0..19u64 {
+            bodies[i].pos.x = 1.0f32;
+            bodies[i].pos.y = 2.0f32;
+            bodies[i].pos.z = 3.0f32;
+            bodies[i].vel.x = 4.0f32;
+            bodies[i].vel.y = -2.0f32;
+            bodies[i].vel.z = 6.0f32;
+            bodies[i].mass = 1.0f32;
+        }
+        integrate_bodies(19u64, 0.5f32, bodies);
+
+        // 2. Portable SIMD dot product (16 elements = one v8f32 block [0..8) + scalar [8..16))
+        let x = ws.alloc_slice::<f32>(16u64);
+        let y = ws.alloc_slice::<f32>(16u64);
+        for i in 0..16u64 {
+            x[i] = 2.0f32;
+            y[i] = 3.0f32;
+        }
+        let d = dot_v8_blocks(x, y, 8u64, 16u64); // 16 * 6.0 = 96.0
+
+        // 3. Nested scratch arena + lease + reset
+        let s_in = ws.alloc_slice::<u32>(4u64);
+        let s_out = ws.alloc_slice::<u32>(4u64);
+        for i in 0..4u64 { s_in[i] = (i as u32) +% 1u32; }
+        let mut h: u32 = 0u32;
+        arena sub(4096u64) {
+            h = scratch_prefix_xor(s_in, s_out, sub);
+        }
+        // (1^M)^(2^M)^(3^M)^(4^M) = 1^2^3^4 = 4
+        if bodies[18u64].pos.x == 3.0f32 && bodies[18u64].pos.y == 1.0f32
+            && d == 96.0f32 && h == 4u32
+        {
+            return 0u64;
+        }
+    }
+    return 1u64;
+}

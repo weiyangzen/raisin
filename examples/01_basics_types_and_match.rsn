@@ -1,0 +1,86 @@
+module examples::basics;
+
+// 01: Everyday Raisin (.rsn) — types, wrapping arithmetic, flat structs, exhaustive match,
+// contracts (`requires`/`ensures`), `@verify(strict)` vs `@verify(checked)`, and built-in `@test`.
+
+struct Point { x: i32, y: i32 }
+struct Box2D { min: Point, max: Point }
+
+enum Op { Add, Sub, Mul, Xor }
+
+// Across function boundaries, structs are passed via Auto-SoA `Table<T>` (or scalar fields),
+// while local `struct` values use zero-cost SROA with full value semantics.
+fn box_area_from_table(boxes: Table<Box2D>, idx: u64) -> i64
+    effect(pure)
+    requires(idx < boxes.len)
+{
+    let w: i64 = (boxes[idx].max.x -% boxes[idx].min.x) as i64;
+    let h: i64 = (boxes[idx].max.y -% boxes[idx].min.y) as i64;
+    return w *% h;
+}
+
+// Exhaustive match: omitting any variant of `Op` is a compile-time error (`E_MATCH_NON_EXHAUSTIVE`).
+fn apply_op(op: Op, a: u32, b: u32) -> u32 effect(pure) {
+    let mut out: u32 = 0u32;
+    match op {
+        Op::Add => { out = a +% b; }
+        Op::Sub => { out = a -% b; }
+        Op::Mul => { out = a *% b; }
+        Op::Xor => { out = a ^ b; }
+    }
+    return out;
+}
+
+// Default `@verify(strict)`: prover statically proves `d != 0` from `requires(d > 0)` (zero runtime cost).
+fn safe_div_strict(a: u64, d: u64) -> u64
+    effect(pure)
+    requires(d > 0)
+{
+    return a / d;
+}
+
+// Escape hatch `@verify(checked)`: when you don't want to write a proof yet,
+// Raisin inserts exact runtime safety checks (trapping safely instead of UB).
+@verify(checked)
+fn safe_get_checked(s: Slice<u32>, idx: u64) -> u32 effect(pure) {
+    return s[idx];
+}
+
+// Standalone entry point (`raisin run examples/01_basics_types_and_match.rsn`): exits with 0.
+fn main() -> u64 effect(pure) {
+    let p1 = Point { x: 2i32, y: 3i32 };
+    let mut b = Box2D { min: p1, max: Point { x: 8i32, y: 10i32 } };
+    let area: i64 = ((b.max.x -% b.min.x) as i64) *% ((b.max.y -% b.min.y) as i64); // 6 * 7 = 42
+    b.min.x = 0i32; // Value semantics: `p1.x` remains 2
+    let r = apply_op(Op::Add, 20u32, 22u32); // 42
+    let q = safe_div_strict(84u64, 2u64);    // 42
+    if p1.x == 2i32 && area == 42i64 && r == 42u32 && q == 42u64 {
+        return 0u64;
+    }
+    return 1u64;
+}
+
+// Built-in unit test (`raisin test examples/01_basics_types_and_match.rsn`).
+@test
+fn test_basics_and_checked_slice() -> u64 effect(pure) {
+    arena tmp(4096u64) {
+        let s = tmp.alloc_slice::<u32>(4u64);
+        s[0u64] = 10u32;
+        s[1u64] = 20u32;
+        s[2u64] = 30u32;
+        s[3u64] = 40u32;
+        let v = safe_get_checked(s, 2u64);
+
+        let boxes = tmp.alloc_table::<Box2D>(1u64);
+        boxes[0u64].min.x = 2i32;
+        boxes[0u64].min.y = 3i32;
+        boxes[0u64].max.x = 8i32;
+        boxes[0u64].max.y = 10i32;
+        let ta = box_area_from_table(boxes, 0u64);
+
+        if v == 30u32 && ta == 42i64 && main() == 0u64 {
+            return 0u64;
+        }
+    }
+    return 1u64;
+}

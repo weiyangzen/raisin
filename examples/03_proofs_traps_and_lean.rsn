@@ -1,0 +1,42 @@
+module examples::proofs_and_traps;
+
+// 03: Better Lean in `.rsn` — inline `RaisinTT` theorems (`by refl`, `by bv_norm`, `by dbm_decide`)
+// that check in microseconds and export 1:1 to Lean 4.29 via `raisin prove --export-lean`,
+// alongside executable `@test` and `@expect_trap` safety verification.
+
+// 1. Nat arithmetic equality (`by refl`)
+theorem cache_line_f32_lanes : (16 * 4) == 64 := by refl;
+
+// 2. Bitvector algebraic identities (`by bv_norm` — 32-bit & 64-bit)
+theorem xor_mask_involutive(x: u32, k: u32) : ((x ^ k) ^ k) == x := by bv_norm;
+theorem mul8_eq_shl3(x: u64) : (x *% 8u64) == (x << 3u64) := by bv_norm;
+theorem add_zero_id(x: u64) : (x +% 0u64) == x := by bv_norm;
+
+// 3. Difference-Bound Matrix (DBM) inequality entailment (`by dbm_decide`)
+//    If v0 - v1 <= -1 (i.e. i < n) and v1 - v2 <= 0 (i.e. n <= len), then v0 - v2 <= -1 (i.e. i < len).
+theorem bounds_transitivity : dbm([(0, 1, -1), (1, 2, 0)] |- (0, 2, -1)) := by dbm_decide;
+
+fn fast_scale8(x: u64) -> u64 effect(pure) {
+    return x *% 8u64;
+}
+
+@test
+fn test_scale8_matches_shift() -> u64 effect(pure) {
+    let x: u64 = 1234567u64;
+    if fast_scale8(x) == (x << 3u64) {
+        return 0u64;
+    }
+    return 1u64;
+}
+
+// `@expect_trap`: verifies that checked OOB traps deterministically in BOTH RefEval and Native x86-64!
+@test
+@expect_trap
+@verify(checked)
+fn test_oob_traps_cleanly() -> u32 effect(pure) {
+    arena tmp(4096u64) {
+        let s = tmp.alloc_slice::<u32>(4u64);
+        let bad_idx: u64 = 4u64;
+        return s[bad_idx];
+    }
+}
