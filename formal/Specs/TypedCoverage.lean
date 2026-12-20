@@ -6,7 +6,7 @@ import Specs.X86Refinement
 import Specs.PipelineRefinement
 
 /-!
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 # Raisin Semantic Typed Anti-Cartesian Linear Cell & Multi-Hop Coverage Oracle (`R3-8 / F38`)
 

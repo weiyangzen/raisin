@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! `raisin` CLI — Ring-0 Verified Systems Compiler + `RaisinTT` Better-Lean Proof Kernel.
 
 pub mod asm_x86;

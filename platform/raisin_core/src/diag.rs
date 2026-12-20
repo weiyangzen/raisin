@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Structured JSON-ready diagnostics and source spans for Raisin Ring-0.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

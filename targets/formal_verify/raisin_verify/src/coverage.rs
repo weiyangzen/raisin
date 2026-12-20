@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Zero-Python Mechanical Typed Anti-Cartesian Linear Cell & Multi-Hop Lean 4.29 Coverage Oracle
 //! Verifier (`raisin-verify coverage [--self-test]`), replacing `verify/check_coverage.py` (`VER-002`).
 //!

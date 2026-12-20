@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # Gate [M-003]: Wave-2 Zero-Python Silicon Roofline, Live Pass-Mutation Kill & Public Release Closure
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"

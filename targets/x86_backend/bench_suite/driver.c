@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Native Linux x86-64 ABBA/BAAB Interleaved Benchmark Harness + P1-03 NaN-Safe Full-Column & Odd-Tail Parity + Roofline GB/s
 #define _GNU_SOURCE
 #include <stdio.h>

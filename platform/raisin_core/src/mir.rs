@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Typed Auto-SoA FlatSSA-MIR, Provenance/Region tracking, and AST -> MIR Lowering.
 
 use std::collections::{BTreeMap, HashMap, HashSet};

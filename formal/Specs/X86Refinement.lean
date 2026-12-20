@@ -1,5 +1,5 @@
 /-!
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 # Raisin Formal Specification — Concrete Byte-Stack `X86CFG` Machine 7 (`R3-10 / F33–F35 / F43`)
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Ring-0 FIPS 180-4 SHA-256 Content-Addressed Per-Function Incremental Cache (0 external crates).
 
 use std::fs;

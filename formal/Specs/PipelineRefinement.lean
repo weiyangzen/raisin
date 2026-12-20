@@ -1,5 +1,5 @@
 /-!
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 # Raisin Formal Specification — Concrete 4-Stage End-to-End Compositional `Pipeline` Refinement Machine 8 (`R3-10 / F37 / F44`)
 

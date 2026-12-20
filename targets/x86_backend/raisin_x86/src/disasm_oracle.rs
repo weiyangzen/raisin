@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Exhaustive Decoded Disassembly Oracle (`objdump -d -M intel`), ELF64 `ET_REL` Relocation
 //! Verification (`R_X86_64_PLT32`, addend `-4`, `SHN_UNDEF`), and Fail-Closed CLI Audit (`X86-001`).
 

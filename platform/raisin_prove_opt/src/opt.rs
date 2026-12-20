@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Cycle 2 Zero-HashMap Flat-Vec Mid-End Optimizer (`H2.4`):
 //! Replaces all per-block `HashMap`/`HashSet` with dense `VReg`-indexed `Vec` tables,
 //! adds dead-copy folding, power-of-two strength reduction, and single-pass flat-bitset DCE.

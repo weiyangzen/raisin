@@ -1,5 +1,5 @@
 /-!
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 # RaisinTT ("Better Lean") — Complete Term Equivalence, Derived Substitution, Multi-Step β/ζ/δ/BV Subject Reduction & Superset Soundness
 

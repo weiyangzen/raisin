@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # Gate [X86-004]: Zero-Python Native `raisin bench` & `raisin table --verify` + P1-03 Hardened driver.c
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"

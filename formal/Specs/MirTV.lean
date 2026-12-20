@@ -1,5 +1,5 @@
 /-!
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 # Raisin Formal Specification — Trap-Preserving MirTV (BV8/BV32/BV64) & Real-Substitution `OptSSA` Machine 5 (`R3-9 / F26 / F42`)
 

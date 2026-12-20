@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Raisin Ring-0 Always-On Static Prover, Mid-End Optimizer, and SHA-256 Incremental Cache.
 
 pub mod cache;

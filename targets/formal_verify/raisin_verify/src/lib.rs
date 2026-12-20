@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Per-program Alive2-style Lean 4 Witness Emitter + Individually Selectable Regression & Live Pass-Mutation Engine.
 
 pub mod conformance;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Deterministic Parallel Batch Proof Checker, Native `.rsn` Theorem Elaborator, and Standalone Lean 4.29 Certificate Exporter.
 
 use std::collections::{BTreeSet, HashSet};

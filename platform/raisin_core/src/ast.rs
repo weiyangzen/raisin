@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Flat Arena-Indexed AST (`ExprId`/`StmtId` u32 handles) for Raisin.
 
 use crate::diag::Span;

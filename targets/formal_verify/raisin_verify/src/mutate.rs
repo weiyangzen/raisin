@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Genuine Compiler-Pass Fault-Injection Mutation-Kill Harness & Zero-Python Native Formal Oracle Scorer (`VER-004`).
 //!
 //! Replaces legacy Python `verify/ngp_boost/score_oracle.py` and proves that the live `.rsn` corpus

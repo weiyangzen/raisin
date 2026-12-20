@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Executable Rust <-> Lean 4.29 Shared-Corpus Trace Conformance (`raisin-verify conformance`)
 //! and Multi-Block `.rsn` Lean 4.29 Witness Verifier (`raisin-verify witness`) (`VER-003`).
 

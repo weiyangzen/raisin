@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Raisin Ring-0 Compiler Core: Zero-copy Lexer, Arena FlatAST Parser,
 //! Auto-SoA FlatSSA-MIR Lowering, and Bit-Exact RefEval Interpreter.
 

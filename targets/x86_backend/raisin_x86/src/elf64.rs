@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Direct Ring-0 In-Memory Linux x86-64 ELF64 Writer:
 //! 1. Standalone freestanding static executable (`ET_EXEC`, zero `as`/`ld`/`libc`, ~4 KiB!)
 //! 2. Relocatable ELF64 object (`ET_REL` `.o`, full `.symtab`/`.strtab` for `objdump -d` & C-ABI linking!)

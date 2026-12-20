@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Ring-0 Native Unified Per-Column Medal (`🏅 🥈 🥉`) Grand Table Renderer & Mechanical Linter.
 //!
 //! Replaces legacy Python `render_grand_table.py` with zero external crates:

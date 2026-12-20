@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Hash-Consed Arena Dependent-Type Kernel (`RaisinTT`) — Shared Core Equivalent to Lean 4 Core
 //! + Conservative Superset Decision Oracles (`dbm_decide`, `bv_norm`).
 

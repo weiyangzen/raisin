@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Direct Ring-0 x86-64 + SSE4.2 + AVX2 (VEX) + AVX-512 (EVEX) Machine-Code Assembler.
 //! Zero external assembler (`as`/`nasm`); emits verified exact instruction byte streams directly.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Ring-0 Zero-Python `.rsn` Corpus Verifier (`PLT-004`):
 //! Validates every `.rsn` file under `stdlib/` and `tests/`:
 //! - Enforces >= 3,000 LOC of real `.rsn` source;

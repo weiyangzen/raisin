@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Fair Idiomatic Rust (`rustc -C opt-level=3 -C target-cpu=native`) benchmark peers
 //! matching B2..B6 bit-for-bit on the same x86-64 CPU.
 

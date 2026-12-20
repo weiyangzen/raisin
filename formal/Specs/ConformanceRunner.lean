@@ -4,7 +4,7 @@ import Specs.X86Refinement
 import Specs.TypedCoverage
 
 /-!
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 # Executable Lean 4.29 Shared-Corpus Conformance Runner (`VER-003`)
 

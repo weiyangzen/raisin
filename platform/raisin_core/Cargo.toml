@@ -2,7 +2,7 @@
 name = "raisin_core"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0"
+license-file = "../../LICENSE"
 
 [dependencies]
 # Ring-0: strictly ZERO external crates.io dependencies.

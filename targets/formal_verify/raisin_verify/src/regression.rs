@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Individually Selectable 1-Mutation-Twin Regression Suite (`VER-004`, closes `P1-07`).
 //!
 //! Splits the legacy monolithic `mutation_kill_80_of_80` into 84 individually addressable

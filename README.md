@@ -1,19 +1,100 @@
-# Raisin
+<div align="center">
 
-**Raisin** is an Apache-2.0, **Ring-0** (`0` external crates.io dependencies, **`0` Python scripts**) **`.rsn`-first "Better Rust + Better Lean"** systems programming language, formally certified dependent-type proof kernel (`RaisinTT`), 5-way differential test engine (`raisin test --diff`), and direct in-memory **x86-64 / AVX-512 EVEX / AVX2 VEX ELF64** native compiler.
+# 🍇 Raisin
 
-Every piece of Raisin — systems kernels (`fn`, `struct`, `enum`, `match`, Auto-SoA `Table<T>`, `@r` `Arena`, `lease`, `simd<T,N>`), mechanized `RaisinTT` proofs (`theorem ... := by dbm_decide | bv_norm | refl`), and fine-grained `@test` / `@expect_err` / `@expect_trap` test suites — is written natively in **`.rsn`** (`90` `.rsn` files across `stdlib/`, `tests/`, and `benchmarks/workloads/`) and driven exclusively by two Ring-0 native binaries (`raisin` and `raisin-verify`).
+**Better Rust + Better Lean — Unified `.rsn` Systems Language, Formal Proof Kernel & Direct Native x86-64 / AVX-512 Compiler**
 
-Raisin delivers on three fronts simultaneously:
-1. **Compilation Speed (vs `rustc` / `gcc` / Anthropic Rattle targets)**: Direct single-pass arena AST → Auto-SoA `FlatSSA-MIR` → `<3 ms` always-on `i128`-DBM/region/provenance/alias prover → direct x86-64/EVEX/VEX machine-code & ELF64 emission (zero LLVM, zero external `cc`/`ld` spawn). On `50.165` (Zen 4), `Raisin v3.3 R4` compiles 300 LOC cold in **`1.04 ms`** (**`44.9×`** faster than `rustc -O0` `46.71 ms`, **`4.49×`** faster than Rattle's 10× target `4.67 ms`, **`51.8×`** faster than `gcc -O3` `53.84 ms`), 2,000 LOC cold in **`4.50 ms`** (**`19.3×`** faster than `rustc -O0`, **`60.8×`** faster than `gcc -O3`), and authenticated SHA-256 incremental rebuilds in **`0.89 ms`** (**`112×`** faster than Rattle's `100 ms` incremental target).
-2. **Execution Speed (Auto-SoA + `@r` Arena + Hardware Folding, P1-03 Verified)**: First-class `Table<T>` Auto-SoA column flattening, static `@r` zero-alloc Arenas with physical 64B alignment and overflow guards, overlap-guarded 2× unrolled AVX-512/AVX2 vector loops with exact `{k1}` masked tails, 5/8/11-GPR register allocation, and 3-way parallel hardware `crc32` + `pclmulqdq` polynomial folding — beating idiomatic `rustc -O3` AoS by **`6.62×`** on `B2` Physics (`745.0 µs` at **`202.67 GB/s`** vs `4,931.2 µs`, also beating hand-written `gcc -O3` SoA `748.0 µs`), beating `libdeflate` by **`1.29×`–`1.62×`** on `B3` CRC32C (`0.148 µs` 4 KiB / `119.7 µs` 4 MiB at **`35.05 GB/s`**), beating `rustc`/`gcc`/C Arena on `B4` Fresh 4 KiB Arena (`0.764 µs`, zero heap allocs), and beating `rustc -O3` AoS on `B5` Ray-Sphere by **`1.45×`** on `50.165` (`300.7 µs` at **`139.49 GB/s`**) and **`3.16×`** on `50.55` AVX2 (`745.7 µs` vs `2,358.4 µs`).
-3. **Better Lean (`RaisinTT`) + Full Lean 4.29 Equivalence, 142-Cell Rust↔Lean Conformance & Live Pass-Mutation Assurance**: Arena hash-consed de Bruijn dependent-type kernel with deterministic thread-count-invariant checking (`P1-05`), canonical `i128`-DBM (`P1-06`), and `bv_norm` — **`8.86×`** faster than live **Anthropic `AnTT` Core** (`2.41 ms` vs `21.35 ms`), **`58.5×`** faster than live **Anthropic `AnTT` Surface** (`141.04 ms`), and **`798×`** faster than **`Lean 4.29`** (`1,923.03 ms`) on the exact 1:1 exported 1,000 theorems. Mechanized across 8 Lean 4.29 `Init`-only modules (**`361` public / `454` total theorems**, **`0 sorry`**, **`0 ofReduceBool`**, strictly `{propext, Classical.choice, Quot.sound}`), certifying **`142` typed Anti-Cartesian linear cells (`101` reachable + `41` unreachable)** across **`8` multi-hop state machines**, **`102/102`** shared-corpus Rust↔Lean trace conformance (`0` mismatches), **5-way `RefEval(O0/O2/O3)` == `Native(Scalar/AVX2/AVX-512)` differential testing** on both `50.165` (`1,773` native silicon checks in `696 ms`) and `50.55` (`1,218` native checks in `1,228 ms`), **`84/84`** individually selectable exact-`(ErrorCode, Span)` + compiling-positive-twin regressions + **`34/34`** disk `.rsn` twin pairs, and **`36/36`** genuine live compiler-pass fault-injection mutants killed (`0` survivors, **`120`** total verified kills).
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0%20(MIT%20No%20Claude)-crimson.svg)](LICENSE)
+[![Ring-0 Dependencies](https://img.shields.io/badge/Ring--0-0%20External%20Crates-2ea44f.svg)](#architecture)
+[![Zero Python](https://img.shields.io/badge/Toolchain-0%20Python%20Files-0969da.svg)](#quick-start)
+[![Lean 4.29](https://img.shields.io/badge/Lean%204.29-361%20Theorems%20%C2%B7%200%20sorry-8957e5.svg)](#formal-assurance--differential-testing)
+[![Silicon Verified](https://img.shields.io/badge/Silicon-Zen%204%20AVX--512%20%26%20EPYC%20AVX2-f97316.svg)](#unified-benchmark--assurance-grand-table)
+[![b3ehive Certified](https://img.shields.io/badge/b3ehive%20v3.3-15%2F15%20Certified-14b8a6.svg)](docs/00_Master_Blueprint.md)
+
+[Why Raisin](#why-raisin) · [Unified `.rsn` Showcase](#unified-rsn-in-60-seconds) · [Grand Table](#unified-benchmark--assurance-grand-table) · [Architecture](#architecture) · [Quick Start](#quick-start) · [License (MITNC)](#license)
+
+</div>
 
 ---
 
-## Mechanically Verified Unified Grand Table (`raisin table --verify`)
+**Raisin** is a **Ring-0** (`0` crates.io dependencies, `0` LLVM, `0` Python scripts) systems programming language and proof kernel where **systems kernels, mechanized theorems, and fine-grained differential tests all live natively in `.rsn`**.
 
-Rendered and mechanically linted via Ring-0 native `raisin table --verify` (saved in [`verify/GRAND_TABLE.md`](verify/GRAND_TABLE.md)) from live pinned (`taskset -c 0`, ABBA/BAAB interleaved, P1-03 NaN/canary/4 MiB/odd-tail verified) runs on **`50.165`** (`AMD Ryzen 9 7945HX`, Zen 4 AVX-512, `Lean 4.29.0`, `libdeflate`, live built `AnTT`) and **`50.55`** (`AMD EPYC 7B12 64C`, Zen 2 AVX2, `libdeflate`). All 14 comparable numeric columns sit side-by-side in **strictly ONE unified table**, each independently ranked (`🏅` 1st, `🥈` 2nd, `🥉` 3rd, competition ties `1, 1, 3`).
+It compiles directly in memory from `.rsn` → Arena AST → Auto-SoA `FlatSSA-MIR` → `<3 ms` always-on `i128`-DBM/Region/Alias Prover → direct **x86-64 / VEX AVX2 / EVEX AVX-512 ELF64** machine code (`ET_EXEC` & `ET_REL`) — driven exclusively by two ~2 MiB native binaries (`raisin` and `raisin-verify`).
+
+---
+
+## Why Raisin
+
+- **⚡ Sub-5 ms Direct Native Compilation (No LLVM, No `cc`/`ld` Spawn)**
+  Compiles 300 LOC cold in **`1.04 ms`** (**`44.9×`** faster than `rustc -O0`, **`4.49×`** faster than Rattle's `10×` target), 2,000 LOC cold in **`4.50 ms`** (**`19.3×`** faster than `rustc -O0`, **`60.8×`** faster than `gcc -O3`), and authenticated SHA-256 incremental rebuilds in **`0.89 ms`** (**`112×`** faster than Rattle's `<100 ms` target).
+- **🚀 Hardware-Roofline Execution with Zero Small-Payload Cliff**
+  First-class `Table<T>` **Auto-SoA** column flattening, static `@r` zero-alloc **Arenas** (64 B physical alignment + overflow traps), overlap-guarded 2× unrolled AVX-512/AVX2 loops with exact `{k1}` masked tails, and 3-way hardware `crc32` + `pclmulqdq` folding:
+  - **B2 SoA Physics**: **`745.0 µs`** (**`202.67 GB/s`** on Zen 4) — **`6.62×`** faster than idiomatic `rustc -O3` AoS (`4,931.2 µs`), beating even hand-written `gcc -O3` SoA (`748.0 µs`).
+  - **B3 Castagnoli CRC32C**: **`0.148 µs`** (4 KiB) / **`119.7 µs`** (4 MiB, **`35.05 GB/s`**) — **`1.29×–1.62×`** faster than `libdeflate` and **`2.42×`** faster than `gcc -O3` HW `crc32q`.
+  - **B4 Fresh 4 KiB Arena**: **`0.764 µs`** (zero heap allocs) — beats `rustc` `Vec`, `gcc` `malloc`, and manual C Arena, eliminating Rattle's `0.21×` fresh-4 KiB allocation cliff.
+  - **B5 Ray-Sphere Packet**: **`300.7 µs`** (**`139.49 GB/s`** on Zen 4) and **`745.7 µs`** on EPYC AVX2 (**`3.16×`** faster than `rustc -O3` AoS `2,358.4 µs`).
+- **🔬 Better Lean (`RaisinTT`) + End-to-End Lean 4.29 Certification**
+  Hash-consed de Bruijn dependent-type kernel with deterministic thread-count-invariant parallel checking, canonical `i128`-DBM (`dbm_decide`), and bitvector normalization (`bv_norm`):
+  - **B7 1,000-Theorem Batch**: **`2.41 ms`** — **`8.86×`** faster than live **Anthropic `AnTT` Core** (`21.35 ms`), **`58.5×`** faster than live **Anthropic `AnTT` Surface** (`141.04 ms`), and **`798×`** faster than **`Lean 4.29`** (`1,923.03 ms`) on the exact 1:1 exported theorems.
+  - **Formal Kernel & Live Verification**: **`361`** public (**`454`** total) `Init`-only Lean 4.29 theorems (`0 sorry`, `{propext, Classical.choice, Quot.sound}` only), **`142`** typed Anti-Cartesian linear cells across **`8`** multi-hop state machines, **`102/102`** shared-corpus Rust↔Lean trace conformance (`0` mismatches), **5-way `RefEval(O0/O2/O3)` == `Native(Scalar/AVX2/AVX-512)` differential execution**, **`84/84`** selectable exact-code twin regressions + **`34/34`** disk `.rsn` twin pairs, and **`36/36`** live compiler-pass fault-injection mutants killed (`0` survivors, **`120`** total kills).
+
+---
+
+## Unified `.rsn` in 60 Seconds
+
+Systems kernels, Auto-SoA layouts, zero-alloc `@r` Arenas, mechanized `RaisinTT` theorems, and differential `@test` harnesses live cleanly in **one `.rsn` language** — zero inline string hacks, zero Python glue:
+
+```rust
+module physics_and_proofs;
+
+// 1. Native RaisinTT proofs checked deterministically & exportable 1:1 to Lean 4.29
+theorem soa_stride_bytes : (3 * 4 + 3 * 4 + 3 * 4) == 36 := by refl;
+theorem xor_roundtrip(a: u32, mask: u32) : ((a ^ mask) ^ mask) == a := by bv_norm;
+theorem loop_in_bounds : dbm([(0, 1, -1), (1, 2, 0)] |- (0, 2, -1)) := by dbm_decide;
+
+// 2. Law-1 Auto-SoA Table<Particle>: flattened into contiguous 64B-aligned columns
+struct Vec3 { x: f32, y: f32, z: f32 }
+struct Particle { pos: Vec3, vel: Vec3, mass: f32 }
+
+@fast_math
+@export("raisin_physics_step")
+fn physics_step(n: u64, dt: f32, p: inout Table<Particle>) -> void
+    effect(pure)
+    requires(p.len >= n)
+{
+    // Always-on <3ms prover eliminates 100% of bounds checks & certifies AVX-512/AVX2 vectorization
+    for i in 0..n {
+        p[i].pos.x = p[i].pos.x + p[i].vel.x * dt;
+        p[i].pos.y = p[i].pos.y + p[i].vel.y * dt;
+        p[i].pos.z = p[i].pos.z + p[i].vel.z * dt;
+    }
+}
+
+// 3. First-class @test executed differentially across RefEval(O0/O2/O3) == Native(Scalar/AVX2/AVX-512)
+@test
+fn test_physics_arena_zero_alloc() -> u64 effect(pure) {
+    arena scratch(65536u64) {
+        let p = scratch.alloc_table::<Particle>(17u64); // Odd length exercises EVEX {k1} masked tail
+        for i in 0..17u64 {
+            p[i].pos.x = 1.0f32;
+            p[i].vel.x = 2.0f32;
+        }
+        physics_step(17u64, 0.5f32, p);
+        if p[16u64].pos.x == 2.0f32 { return 0u64; }
+    }
+    return 1u64;
+}
+```
+
+---
+
+## Unified Benchmark & Assurance Grand Table
+
+Mechanically rendered and verified via Ring-0 native `raisin table --verify` (canonical output saved in [`verify/GRAND_TABLE.md`](verify/GRAND_TABLE.md)) from live pinned (`taskset -c 0`, ABBA/BAAB interleaved, `P1-03` NaN/canary/4 MiB/odd-tail verified) measurements on:
+- **`50.165`**: AMD Ryzen 9 7945HX (16C/32T Zen 4, **AVX-512**), `Lean 4.29.0`, `libdeflate`, live built `anthropics/rattle` `AnTT`.
+- **`50.55`**: AMD EPYC 7B12 (64C Zen 2, **AVX2**), `libdeflate`.
+
+All 14 comparable numeric metrics sit side-by-side in **one single unified table**; every column is independently ranked (`🏅` 1st, `🥈` 2nd, `🥉` 3rd, competition ranking `1, 1, 3`).
 
 | System / Compiler Version | B1 Cold 300L (ms) ↓ | B1 Cold 2KL (ms) ↓ | B1 Incr (ms) ↓ | B2 SoA Physics (µs) ↓ | B3 CRC 4KiB (µs) ↓ | B3 CRC 4MiB (µs) ↓ | B4 Fresh 4KiB Arena (µs) ↓ | B5 RayTrace (µs) ↓ | B6 ExprC (µs) ↓ | B7 1K Proofs (ms) ↓ | Lean Theorems ↑ | Typed Linear Cells ↑ | Multi-Hop Machines ↑ | Mutation-Kill ↑ |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -33,66 +114,104 @@ Rendered and mechanically linted via Ring-0 native `raisin table --verify` (save
 | `gcc -O3 -march=native` AoS/HW (50.55) | `117.62` | `482.32` | — | `4964.4` | `0.475` | `484.2` | `1.432` | `2314.5` | `119.0` | — | — | — | — | — |
 | `gcc -O3` Hand-SoA / `libdeflate` / Arena (50.55) | — | — | — | `1447.9` | `0.339` | `336.9` | `1.319` | `701.0` | — | — | — | — | — | — |
 
-### Honest Comparison & Verification Notes
-- **Live Anthropic `AnTT` vs Cited Upstream `anthropics/rattle` ([`verify/rattle_antt_50_165.json`](verify/rattle_antt_50_165.json))**:
-  - **Live-measured on `50.165`**: Authentic `anthropics/rattle` `antt` release binary built locally (`514.4 s` fat-LTO build, `55.0 MiB` binary with `libc`/`mimalloc`/`serde_json`/`num-bigint` deps vs Raisin's `~3.5 s` Ring-0 build, `0` external crates). On 1,000 theorems (`--no-cache`): `AnTT Core` = **`21.353 ms`** (`-j 8`), `AnTT Surface` = **`141.043 ms`** (`-j 16`), vs `RaisinTT` **`2.41 ms`** and `Lean 4.29` **`1,923.03 ms`**.
-  - **Cited upstream `anthropics/rattle` targets**: `10×` faster than `rustc -O0` cold debug (`4.67 ms` / `8.69 ms` scaled to `50.165`), `<100 ms` incremental target; upstream `zlib` warm `1,880 MiB/s` with a documented `0.21×–0.36×` `libdeflate` fresh-4 KiB alloc cliff; upstream `THREAT_MODEL.md` documents a trusted frontend and `--unproved` disabling safety, whereas Raisin's `<3 ms` prover is always on.
-- **Wave-1 & Wave-2 P0/P1 Soundness Closure ([`docs/grills/grill_test_completeness_63a.md`](docs/grills/grill_test_completeness_63a.md))**:
-  - Closed all `P0-01`..`P0-04` and `P1-01`..`P1-09`: non-`inout` `ExternMayAlias` overlap-guarded vectorization + exact EVEX `{k1}` masked tail (105 overlap cases × opt × CPU + 20 `mprotect(PROT_NONE)` guard-page tail checks); returned/extern `@r` arena invalidation; `inout Arena` exclusivity; exhaustive op legality + SROA `StructLit`/`enum`/`match`; fail-closed CLI exit-code-2 parsing; 4/4 real corrupted-manifest `coverage --self-test`; NaN-safe (`!isfinite`) + 4 MiB + odd-tail (`513`, `65537`, `131075`) + canary + ABBA/BAAB `driver.c`; `objdump` decoded instruction oracle; deterministic `RaisinTT` batch checking; canonical DBM precedence aligned bit-for-bit across Rust prover, `RaisinTT`, and Lean 4.29; authenticated SHA-256 cache tamper tests; and multi-block Lean 4.29 witness & pipeline refinement (`concrete_multiblock_loop_pipeline_soundness`).
-- **Roofline Bandwidth & Scope ([`verify/waves/wave2_xray.md`](verify/waves/wave2_xray.md))**: On `50.165`, `B2` streams at **`202.67 GB/s`** and `B5` at **`139.49 GB/s`**; `B3` computes exact Castagnoli CRC32C (`45394b16` 4 KiB, `524,288`-word 4 MiB verified bit-exact) with `libdeflate` IEEE CRC32 reported transparently as an industrial folding anchor; `RaisinTT` checks a decidable dependent-type + `dbm_decide` + `bv_norm` fragment formally certified against Lean 4.29.
+<details>
+<summary><b>Honest Engineering Notes, Hardware Roofline & Comparison Scope</b></summary>
+
+- **Live `AnTT` vs Cited Upstream `Rattle` ([`verify/rattle_antt_50_165.json`](verify/rattle_antt_50_165.json))**:
+  - Built authentic `anthropics/rattle` `antt` release binary locally on `50.165` (`514.4 s` fat-LTO build, `55.0 MiB` binary with `libc`/`mimalloc`/`serde_json`/`num-bigint` deps vs Raisin's `~3.5 s` Ring-0 build with `0` crates.io deps). Live 1,000-theorem (`--no-cache`): `AnTT Core` = `21.353 ms` (`-j 8`), `AnTT Surface` = `141.043 ms` (`-j 16`), vs `RaisinTT` `2.41 ms` and `Lean 4.29` `1,923.03 ms`.
+  - Upstream Rattle compiler targets (`10×` faster than `rustc -O0` cold debug, `<100 ms` incremental) are scaled transparently to `50.165`'s measured `rustc -O0`. Upstream `THREAT_MODEL.md` notes a trusted frontend and `--unproved` dropping safety; Raisin keeps its `<3 ms` prover always on.
+- **Hardware Bandwidth Roofline ([`verify/waves/wave2_xray.md`](verify/waves/wave2_xray.md))**:
+  - On `50.165` (Zen 4), `B2` streams at **`202.67 GB/s`** (`0.00` parity error across `[513, 65536, 65537]` + untouched columns + canary tails) and `B5` at **`139.49 GB/s`**.
+  - On `B3`, Raisin, `rustc`, and `gcc` HW compute bit-exact Castagnoli CRC32C across 12 lengths (`0..524,288` words, 4 KiB `45394b16`, 4 MiB verified); `libdeflate` computes IEEE CRC32 as a transparent industrial folding anchor.
+- **Formal Scope**: `RaisinTT` certifies a fast decidable dependent-type + `dbm_decide` + `bv_norm` fragment proven sound/conservative against Lean 4.29 rather than replacing Lean's general interactive tactic ecosystem.
+
+</details>
 
 ---
 
-## Architecture (`b3ehive v3.3` + `b3elean` Certified: 15 Nodes, Zero Python, Ring-0)
+## Formal Assurance & Differential Testing
+
+Every P0/P1 soundness defect archived in [`docs/grills/grill_test_completeness_63a.md`](docs/grills/grill_test_completeness_63a.md) is closed and continuously verified:
+
+- **5-Way Native Differential Engine (`raisin test --diff`)**: Executes the full `.rsn` stdlib & test corpus comparing `RefEval(O0/O2/O3)` == `Native(Scalar/AVX2/AVX-512)` on exact 64-bit return bits, `SIGILL`/`SIGFPE` traps, 30 seeded random `.rsn` programs, 105 overlapping-view SIMD cases (`-VL..+VL`), 31 CRC32C lengths (`0..1025`), 5/8/11-GPR SysV ABI callee-saved canaries, 20 `mprotect(PROT_NONE)` guard-page EVEX `{k1}` masked load/store tails, and 4/4 authenticated SHA-256 cache tamper tests (`1,773` native silicon checks in **`696 ms`** on `50.165`; `1,218` checks in **`1,228 ms`** on `50.55`).
+- **Lean 4.29 Formal Kernel & Rust↔Lean Conformance (`raisin-verify`)**:
+  - `361` public (`454` total) `Init`-only Lean 4.29 theorems (`0 sorry`, `227` exact-set `#print axioms` audits, `4/4` corrupted-manifest negative self-tests in `coverage --self-test`).
+  - `102/102` shared TSV trace-conformance fixtures (`24` DBM graphs including canonical `P1-06` edge-order parity, `48` `BitVec32/64` ops, `12` `RaisinTT` binder/shift/WHNF cases, `18` StateMachine transitions) + 142-cell partition (`101` reachable + `41` unreachable proofs) with **`0` mismatches**.
+  - Multi-block `if/else` per-program Lean 4.29 MirTV witnesses (`raisin-verify witness`) + multi-block loop/memory 4-stage pipeline refinement (`concrete_multiblock_loop_pipeline_soundness`).
+- **Live Compiler-Pass Fault Injection (`raisin-verify mutate`)**: Injects **36 concrete faults** across Frontend/Typeck (`11`), Static Prover (`8`), SSA Optimizer (`9`), and `RaisinTT` (`8`) against the real 90-file `.rsn` corpus — **`36/36` killed, `0` survivors**, paired with **`84/84`** individually selectable exact-`(ErrorCode, Span)` + compiling-positive-twin regressions and **`34/34`** disk `.rsn` twin pairs.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    RSN[".rsn Unified Source<br/>(Systems + Theorems + @test)"] --> CORE["raisin_core<br/>Lexer · AST · Auto-SoA MIR · RefEval"]
+    CORE --> PROVE["raisin_prove_opt<br/><3ms DBM/Arena/Alias Prover<br/>O2/O3 SSA Opt · SHA-256 Cache"]
+    CORE --> TT["raisin_tt<br/>Hash-Consed Dependent Kernel<br/>dbm_decide · bv_norm · Lean Export"]
+    PROVE --> X86["raisin_x86 (raisin CLI)<br/>REX/VEX/EVEX Encoder · 3-Way pclmulqdq<br/>ET_EXEC / ET_REL ELF64 · 5-Way Diff & Bench"]
+    TT --> VER["raisin_verify (raisin-verify CLI)<br/>142-Cell Coverage · 102-Fixture Conformance<br/>Multi-Block Witnesses · 36-Mutant Fault Injection"]
+    VER --> LEAN["formal/Specs/*.lean<br/>Lean 4.29 Init-Only Kernel<br/>361 Public Theorems · 0 sorry"]
+```
 
 ```text
 raisin/
-├── docs/                           # LANGUAGE_SPEC.md, 4 b3ehive v3.3 blueprints & Gantts, grill baselines
 ├── stdlib/                         # 8 verified .rsn stdlib modules (math, slice, arena, soa, simd, crc, algorithms, crypto_hash)
 ├── tests/                          # 77 .rsn tests (34 1-mutation twin pairs, backend, opt, prover, runtime_traps, RaisinTT)
 ├── benchmarks/workloads/           # b2_physics.rsn .. b6_exprc.rsn (with inline RaisinTT theorems)
-├── platform/                       # Shared Ring-0 core (0 external crates.io deps)
+├── platform/                       # Shared Ring-0 core (0 external crates.io dependencies)
 │   ├── raisin_core/                # Unified .rsn lexer/parser/Auto-SoA MIR/RefEval + SROA StructLit + enum/match
 │   ├── raisin_prove_opt/           # Always-on <3ms i128-DBM/@r-Arena/Alias prover, pass-isolated O2/O3 opt, SHA-256 cache
 │   └── raisin_tt/                  # Better-Lean hash-consed kernel + deterministic parallel checker + Lean 4.29 exporter
 ├── targets/
 │   ├── x86_backend/
-│   │   ├── raisin_x86/             # Direct x86-64/AVX2/AVX-512 ELF64 compiler + `raisin` CLI (check/build/prove/run/test/bench/table/xray)
-│   │   └── bench_suite/            # P1-03 NaN/canary/ABBA driver.c & rust_peers.rs (0 Python scripts)
+│   │   ├── raisin_x86/             # `raisin` CLI (check / prove / build / run / test / bench / table / xray)
+│   │   └── bench_suite/            # P1-03 NaN/canary/ABBA driver.c & fair rust_peers.rs (0 Python scripts)
 │   └── formal_verify/
-│       └── raisin_verify/          # `raisin-verify` CLI (coverage/conformance/witness/regression/mutate/score; 0 Python scripts)
-├── formal/                         # Lean 4.29 Init-only specs & proofs (361 public / 454 total thms, 0 sorry, standard axioms)
-│   ├── coverage_obligations.json   # Schema v3 manifest: 142 Anti-Cartesian linear cells across 8 multi-hop machines
-│   └── Specs/                      # AntiCartesian, StateMachines, LeanEquivSuperset, MirTV, X86Refinement, PipelineRefinement, TypedCoverage, ConformanceRunner, CoverageOracle
-└── verify/                         # 15 zero-Python shell gates, Wave-1/Wave-2 receipts, rattle_antt_50_165.json, GRAND_TABLE.md
+│       └── raisin_verify/          # `raisin-verify` CLI (coverage / conformance / witness / regression / mutate / score)
+├── formal/                         # Lean 4.29 Init-only specs & proofs (8 modules + ConformanceRunner + CoverageOracle)
+├── docs/                           # LANGUAGE_SPEC.md, 4 b3ehive v3.3 blueprints & Gantt projections, grill baselines
+└── verify/                         # 15 zero-Python shell gates, dual-host receipts, wave2_xray.md, GRAND_TABLE.md
 ```
 
 ---
 
-## Quick Start & Reproduction (Zero Python, Ring-0)
+## Quick Start
+
+Zero Python. Zero crates.io downloads. Clean release build takes **~3 seconds** on Rust stable:
 
 ```bash
-# 1. Run full Wave-2 master gate (0 .py files, 0 external crates, all 14 leaf/wave gates, 36/36 live pass mutants, Grand Table lint)
-bash verify/gates/M-003.sh
-
-# 2. Build Ring-0 native `raisin` and `raisin-verify` CLIs (~3s, 0 crates.io deps)
+# 1. Build Ring-0 native CLIs (`raisin` & `raisin-verify`)
 cargo build --release --manifest-path targets/x86_backend/raisin_x86/Cargo.toml
 cargo build --release --manifest-path targets/formal_verify/raisin_verify/Cargo.toml
 
-# 3. Run 5-way RefEval == Native(Scalar/AVX2/AVX-512) differential suite over stdlib/ & tests/
+# 2. Run the full 15-gate closure suite (0 .py files, 0 external crates, 0 sorry, 36/36 pass mutants, Grand Table lint)
+bash verify/gates/M-003.sh
+
+# 3. Compile any .rsn file directly to x86-64/AVX-512 ELF64 with compile-phase X-Ray
+./targets/x86_backend/raisin_x86/target/release/raisin build \
+  benchmarks/workloads/b2_physics.rsn -o /tmp/b2.o --emit obj --opt O3 --cpu avx512 --xray
+
+# 4. Run 5-way RefEval == Native(Scalar/AVX2/AVX-512) differential test engine over stdlib/ & tests/
 ./targets/x86_backend/raisin_x86/target/release/raisin test --diff --cpu auto
 
-# 4. Run Zero-Python B1-B7 ABBA/BAAB silicon benchmarks & render verified Grand Table (Linux x86-64)
+# 5. Run Zero-Python B1-B7 ABBA/BAAB silicon benchmarks (Linux x86-64) & lint Grand Table
 ./targets/x86_backend/raisin_x86/target/release/raisin bench --repo-root . --cpu auto --out-json verify/repro.json --tag repro
 ./targets/x86_backend/raisin_x86/target/release/raisin table --lint-file verify/GRAND_TABLE.md
 
-# 5. Run Lean 4.29 142-cell coverage oracle (+4/4 self-tests), 102-fixture Rust<->Lean conformance, 84 regressions & 36 pass mutants
+# 6. Run Lean 4.29 coverage (+4/4 self-tests), Rust<->Lean conformance, selectable regressions & pass-mutation harness
 ./targets/formal_verify/raisin_verify/target/release/raisin-verify coverage --self-test
 ./targets/formal_verify/raisin_verify/target/release/raisin-verify conformance
 ./targets/formal_verify/raisin_verify/target/release/raisin-verify regression --id M67
 ./targets/formal_verify/raisin_verify/target/release/raisin-verify mutate
 ```
 
+---
+
 ## License
 
-Apache-2.0
+**MIT + NO CLAUDE License (`MITNC-1.0`)** — `SPDX-License-Identifier: LicenseRef-MITNC-1.0`
+
+Copyright © 2026 **weiyangzen**. See [`LICENSE`](LICENSE) for the full text.
+
+> Free to use, copy, modify, merge, publish, distribute, sublicense, and/or sell under MIT terms — **excluding Anthropic, PBC, its Affiliates, crawlers (`ClaudeBot`, `Claude-Web`, `Claude-User`, `Claude-SearchBot`, `anthropic-ai`), models (`Claude`, `Claude Code`), and any party acting on their behalf**, against whom all rights and TDM opt-outs are expressly reserved under Section 2 (`NO CLAUDE EXCLUSION`).

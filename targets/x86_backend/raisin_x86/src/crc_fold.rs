@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Exact Reflected Castagnoli (`0x82F63B78`) GF(2) Zero-Shift Constants & 3-Way Hardware
 //! `crc32` + `pclmulqdq` Polynomial Folding Emitter (63a Cycle 2 #5 compliant!).
 //!

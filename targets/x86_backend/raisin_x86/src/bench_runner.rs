@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Ring-0 Native Silicon Benchmark Driver (`raisin bench`):
 //! Replaces legacy Python `run_bench.py` with zero external crates:
 //! - Compiles `.rsn` workloads (`B2`..`B6`) directly to `ET_REL` `.o` + proves inline `.rsn` theorems via `RaisinTT`

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # Gate [VER-004]: Zero-Python Selectable Twin Regression Suite (`M01..M84`) + Live 36-Mutant Pass Fault-Injection
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"

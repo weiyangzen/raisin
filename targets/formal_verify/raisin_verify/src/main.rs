@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Zero-Python Ring-0 Formal Verification CLI (`raisin-verify`):
 //!   - `raisin-verify coverage [--self-test] [--formal-dir DIR] [--json-out PATH]`
 //!   - `raisin-verify conformance [--formal-dir DIR] [--json-out PATH]`

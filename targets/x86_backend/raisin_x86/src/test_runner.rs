@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Zero-Python Native `.rsn` Test & 5-Way Differential Execution Engine (`raisin test [--diff]`).
 //!
 //! Compares `RefEval(O0) == RefEval(O2) == RefEval(O3) == Native(Scalar/AVX2/AVX-512)` on:

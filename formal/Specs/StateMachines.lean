@@ -1,5 +1,5 @@
 /-!
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 # Raisin Executable Finite-Width Anti-Cartesian Multi-Hop State Machines (`F30`–`F32`, `F38`–`F41`)
 

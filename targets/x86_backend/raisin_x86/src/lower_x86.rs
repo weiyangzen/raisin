@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Cycle 2 MIR -> Native x86-64 / AVX2 / AVX-512 Lowering:
 //! - H2.1: Weighted Physical GPR Register Allocator (11 GPRs leaf / 5 callee-saved w/ calls;
 //!         rax/rcx/rdx permanently reserved as fixed/scratch per 63a #1 & #2) + immediate ALU/shift/imul

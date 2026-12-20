@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! RaisinTT — Ring-0 "Better Lean" Dependent-Type & Proof Kernel (0 external crates).
 
 pub mod batch;

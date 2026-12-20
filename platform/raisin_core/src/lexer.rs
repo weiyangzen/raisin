@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Zero-copy byte-slice arena lexer for Raisin (unified .rsn systems + theorem + @test grammar).
 
 use crate::diag::{Diagnostic, Span};

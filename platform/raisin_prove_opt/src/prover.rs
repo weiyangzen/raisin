@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Always-On `<3 ms` Decidable Static Prover (NGP-Boost Round 2 Hardened: F01–F06, F01.a, F01.b, F05.a):
 //! - Genuine CFG post-fixpoint iteration with explicit kill-on-redef (`F01`, `F01.a`) & exact start congruence (`F01.b`)
 //! - Union region-origin sets, strict LIFO lease stack, and per-region allocation epochs (`F02`)

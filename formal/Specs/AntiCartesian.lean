@@ -1,5 +1,5 @@
 /-!
-SPDX-License-Identifier: Apache-2.0
+SPDX-License-Identifier: LicenseRef-MITNC-1.0
 
 # Raisin Formal Specification — Anti-Cartesian Soundness Laws & Checked `Table<T>` Auto-SoA Layout
 
