@@ -73,8 +73,8 @@ fi
 TMP_GT="$(mktemp /tmp/raisin_gt_check.XXXXXX.md)"
 trap 'rm -f "$TMP_GT"' EXIT
 "$RBIN" table \
-  --input "Raisin v3.3 R4 (50.165 AVX-512)=$ROOT/verify/bench_r4_50_165.json" \
-  --input "Raisin v3.3 R4 (50.55 AVX2)=$ROOT/verify/bench_r4_50_55.json" \
+  --input "Raisin v0.2 Wave-2 (50.165 AVX-512)=$ROOT/verify/bench_r4_50_165.json" \
+  --input "Raisin v0.2 Wave-2 (50.55 AVX2)=$ROOT/verify/bench_r4_50_55.json" \
   --input "Raisin NGP-Boost R3 (50.165 AVX-512)=$ROOT/verify/bench_ngp_r3_50_165.json" \
   --input "Raisin NGP-Boost R3 (50.55 AVX2)=$ROOT/verify/bench_ngp_r3_50_55.json" \
   --peer "50.165=$ROOT/verify/bench_r4_50_165.json" \

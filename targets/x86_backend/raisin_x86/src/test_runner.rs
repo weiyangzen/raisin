@@ -565,7 +565,7 @@ fn main() -> u64 effect(pure) {
     };
     let cdir = tmp_dir.join("cache_tamper_test");
     let _ = fs::create_dir_all(&cdir);
-    let key = sha256_hex(b"raisin-v3.3-r4|cache_probe");
+    let key = sha256_hex(b"raisin-v0.3|cache_probe");
     let cache = IncrementalCache::open(&cdir);
     cache.put(&key, &elf);
 

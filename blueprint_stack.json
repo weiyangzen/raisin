@@ -1,6 +1,6 @@
 {
   "schema_version": "b3ehive-blueprint-stack/v1",
-  "stack_id": "raisin-v3_3-rsn-native-stack",
+  "stack_id": "raisin-rsn-native-stack",
   "owned_paths_policy": "dag_ordered",
   "budget_enforcement": "empirical",
   "min_loc_per_learn_file": 60,

@@ -1,5 +1,5 @@
 {
-  "oracle_version": "v3_3_r4_native",
+  "oracle_version": "raisin_v0_2_native",
   "oracle_passed": true,
   "composite_score": 100.00,
   "axis1_soundness_and_pass_mutations": 25.00,

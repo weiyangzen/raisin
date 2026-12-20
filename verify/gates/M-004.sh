@@ -85,8 +85,8 @@ trap 'rm -f "$TMP_GT"' EXIT
 "$RBIN" table --schema v03 \
   --input "Raisin v0.3 Wave-3 (50.165 AVX-512)=$ROOT/verify/bench_v03_50_165.json" \
   --input "Raisin v0.3 Wave-3 (50.55 AVX2)=$ROOT/verify/bench_v03_50_55.json" \
-  --input "Raisin v3.3 R4 (50.165 AVX-512)=$ROOT/verify/bench_r4_50_165.json" \
-  --input "Raisin v3.3 R4 (50.55 AVX2)=$ROOT/verify/bench_r4_50_55.json" \
+  --input "Raisin v0.2 Wave-2 (50.165 AVX-512)=$ROOT/verify/bench_r4_50_165.json" \
+  --input "Raisin v0.2 Wave-2 (50.55 AVX2)=$ROOT/verify/bench_r4_50_55.json" \
   --peer "50.165=$ROOT/verify/bench_v03_50_165.json" \
   --peer "50.55=$ROOT/verify/bench_v03_50_55.json" \
   --rattle-antt "$ROOT/verify/rattle_antt_50_165.json" \

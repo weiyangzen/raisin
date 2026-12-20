@@ -353,7 +353,7 @@ fn formal_for_label(
             return f.clone();
         }
     }
-    if low.contains("v3.3") || low.contains("r4") || low.contains("wave-2") || low.contains("wave2") {
+    if low.contains("v0.2") || low.contains("r4") || low.contains("wave-2") || low.contains("wave2") {
         if let Some(f) = formal_latest {
             return f.clone();
         }
