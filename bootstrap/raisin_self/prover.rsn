@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin v0.3 Self-Hosted Compiler — Module 3/6: Static Prover & Canonical Symbol Sorter (`bootstrap/raisin_self/prover.rsn`)
+module prover;
+
+import ./lexer;
+import ./parser;
+
+// Check statements recursively for:
+// 1. `break` / `continue` strictly inside a loop (`loop_depth > 0`)
+// 2. `os::*` calls strictly inside `effect(io)` functions
+@verify(checked)
+fn check_expr_effects(mem8: Slice<u8>, mem64: inout MutSlice<u64>, eid: u64, eff: u64) -> void effect(pure) {
+    if eid == 0u64 || mem64[HDR_ERR_CODE] != 0u64 { return; }
+    let tag: u64 = node_get(mem64, eid, 0u64);
+    if tag == ND_EXPR_BIN {
+        check_expr_effects(mem8, mem64, node_get(mem64, eid, 2u64), eff);
+        check_expr_effects(mem8, mem64, node_get(mem64, eid, 3u64), eff);
+        return;
+    }
+    if tag == ND_EXPR_UNARY {
+        check_expr_effects(mem8, mem64, node_get(mem64, eid, 2u64), eff);
+        return;
+    }
+    if tag == ND_EXPR_LEN || tag == ND_EXPR_CAST {
+        check_expr_effects(mem8, mem64, node_get(mem64, eid, 1u64), eff);
+        return;
+    }
+    if tag == ND_EXPR_INDEX {
+        check_expr_effects(mem8, mem64, node_get(mem64, eid, 1u64), eff);
+        check_expr_effects(mem8, mem64, node_get(mem64, eid, 2u64), eff);
+        return;
+    }
+    if tag == ND_EXPR_SUBSL {
+        check_expr_effects(mem8, mem64, node_get(mem64, eid, 1u64), eff);
+        check_expr_effects(mem8, mem64, node_get(mem64, eid, 2u64), eff);
+        check_expr_effects(mem8, mem64, node_get(mem64, eid, 3u64), eff);
+        return;
+    }
+    if tag == ND_EXPR_ALLOC {
+        check_expr_effects(mem8, mem64, node_get(mem64, eid, 4u64), eff);
+        return;
+    }
+    if tag == ND_EXPR_CALL {
+        let moff: u64 = node_get(mem64, eid, 1u64);
+        let mlen: u64 = node_get(mem64, eid, 2u64);
+        if mlen == 2u64 && str_eq_lit(mem8, moff, mlen, "os") && eff != EFF_IO {
+            mem64[HDR_ERR_CODE] = 3003u64; // E_EFFECT_VIOLATION
+            return;
+        }
+        let mut a: u64 = node_get(mem64, eid, 5u64);
+        while a != 0u64 {
+            check_expr_effects(mem8, mem64, node_get(mem64, a, 1u64), eff);
+            a = node_get(mem64, a, 7u64);
+        }
+    }
+}
+
+@verify(checked)
+fn check_stmts(mem8: Slice<u8>, mem64: inout MutSlice<u64>, head: u64, ldepth: u64) -> void effect(pure) {
+    let eff: u64 = mem64[HDR_CUR_EFF];
+    let mut s: u64 = head;
+    while s != 0u64 && mem64[HDR_ERR_CODE] == 0u64 {
+        let tag: u64 = node_get(mem64, s, 0u64);
+        if tag == ND_STMT_BREAK && ldepth == 0u64 {
+            mem64[HDR_ERR_CODE] = 3001u64; // E_BREAK_OUTSIDE_LOOP
+            return;
+        }
+        if tag == ND_STMT_CONT && ldepth == 0u64 {
+            mem64[HDR_ERR_CODE] = 3002u64; // E_CONTINUE_OUTSIDE_LOOP
+            return;
+        }
+        if tag == ND_STMT_LET {
+            check_expr_effects(mem8, mem64, node_get(mem64, s, 5u64), eff);
+        } else if tag == ND_STMT_ASSIGN {
+            check_expr_effects(mem8, mem64, node_get(mem64, s, 3u64), eff);
+        } else if tag == ND_STMT_STORE {
+            check_expr_effects(mem8, mem64, node_get(mem64, s, 3u64), eff);
+            check_expr_effects(mem8, mem64, node_get(mem64, s, 4u64), eff);
+        } else if tag == ND_STMT_IF {
+            check_expr_effects(mem8, mem64, node_get(mem64, s, 1u64), eff);
+            check_stmts(mem8, mem64, node_get(mem64, s, 2u64), ldepth);
+            check_stmts(mem8, mem64, node_get(mem64, s, 3u64), ldepth);
+        } else if tag == ND_STMT_WHILE {
+            check_expr_effects(mem8, mem64, node_get(mem64, s, 1u64), eff);
+            check_stmts(mem8, mem64, node_get(mem64, s, 2u64), ldepth +% 1u64);
+        } else if tag == ND_STMT_FOR {
+            check_expr_effects(mem8, mem64, node_get(mem64, s, 3u64), eff);
+            check_expr_effects(mem8, mem64, node_get(mem64, s, 4u64), eff);
+            check_stmts(mem8, mem64, node_get(mem64, s, 5u64), ldepth +% 1u64);
+        } else if tag == ND_STMT_ARENA {
+            check_expr_effects(mem8, mem64, node_get(mem64, s, 3u64), eff);
+            check_stmts(mem8, mem64, node_get(mem64, s, 4u64), ldepth);
+        } else if tag == ND_STMT_RET || tag == ND_STMT_EXPR {
+            check_expr_effects(mem8, mem64, node_get(mem64, s, 1u64), eff);
+        }
+        s = node_get(mem64, s, 7u64);
+    }
+}
+
+// Prove module invariants + build canonical lexicographically sorted `FN_ORDER_BASE`
+// (permutation-confluent canonical emission, matching `V03Soundness.canonSort_perm_eq`).
+@verify(checked)
+fn prove_and_sort(mem8: Slice<u8>, mem64: inout MutSlice<u64>) -> u64 effect(pure) {
+    let fcnt: u64 = mem64[HDR_FN_CNT];
+    let mut found_main: bool = false;
+    let mut i: u64 = 0u64;
+    while i < fcnt {
+        let fb: u64 = FN_BASE +% i *% 8u64;
+        let noff: u64 = mem64[fb];
+        let nlen: u64 = mem64[fb +% 1u64];
+        // Duplicate fn check
+        let mut j: u64 = 0u64;
+        while j < i {
+            let jb: u64 = FN_BASE +% j *% 8u64;
+            if str_eq_pool(mem8, noff, nlen, mem64[jb], mem64[jb +% 1u64]) {
+                mem64[HDR_ERR_CODE] = 3004u64; // E_DUP_FN
+                return 3004u64;
+            }
+            j = j +% 1u64;
+        }
+        if str_eq_lit(mem8, noff, nlen, "main") {
+            mem64[HDR_MAIN_FN] = i;
+            found_main = true;
+        }
+        mem64[HDR_CUR_EFF] = mem64[fb +% 4u64];
+        check_stmts(mem8, mem64, mem64[fb +% 5u64], 0u64);
+        if mem64[HDR_ERR_CODE] != 0u64 { return mem64[HDR_ERR_CODE]; }
+        mem64[FN_ORDER_BASE +% i] = i;
+        i = i +% 1u64;
+    }
+    if !found_main {
+        mem64[HDR_ERR_CODE] = 3005u64; // E_NO_MAIN
+        return 3005u64;
+    }
+    // Canonical insertion sort of `FN_ORDER_BASE[0..fcnt]` by lexicographic fn name!
+    let mut k: u64 = 1u64;
+    while k < fcnt {
+        let key_fn: u64 = mem64[FN_ORDER_BASE +% k];
+        let kb: u64 = FN_BASE +% key_fn *% 8u64;
+        let koff: u64 = mem64[kb];
+        let klen: u64 = mem64[kb +% 1u64];
+        let mut pos: u64 = k;
+        while pos > 0u64 {
+            let prev_fn: u64 = mem64[FN_ORDER_BASE +% pos -% 1u64];
+            let pb: u64 = FN_BASE +% prev_fn *% 8u64;
+            if str_lt_pool(mem8, koff, klen, mem64[pb], mem64[pb +% 1u64]) {
+                mem64[FN_ORDER_BASE +% pos] = prev_fn;
+                pos = pos -% 1u64;
+            } else {
+                break;
+            }
+        }
+        mem64[FN_ORDER_BASE +% pos] = key_fn;
+        k = k +% 1u64;
+    }
+    return 0u64;
+}

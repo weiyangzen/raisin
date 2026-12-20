@@ -14,8 +14,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use raisin_core::{
-    eval_fn, lex, lower_module, parse, BinOp, BoundsProof, EvalHeap, MirInst, MirModule,
-    MirTerm, PrimType, UnaryOp,
+    compile_file_to_mir, eval_fn, lex, lower_module, parse, BinOp, BoundsProof, EvalHeap, MirInst,
+    MirModule, MirTerm, PrimType, UnaryOp,
 };
 use raisin_prove_opt::{optimize_module, prove_module, OptLevel};
 use raisin_tt::{
@@ -45,8 +45,9 @@ pub struct MutateReport {
 }
 
 struct CorpusFile {
+    path: PathBuf,
     rel: String,
-    src: String,
+    _src: String,
     expect_err: Option<String>,
     mir: Option<MirModule>,
 }
@@ -70,7 +71,7 @@ fn collect_rsn(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
 
 fn load_corpus(repo_root: &Path) -> Result<Vec<CorpusFile>, String> {
     let mut paths = Vec::new();
-    for sub in ["stdlib", "tests", "benchmarks/workloads"] {
+    for sub in ["stdlib", "tests", "benchmarks/workloads", "examples"] {
         let d = repo_root.join(sub);
         if d.is_dir() {
             collect_rsn(&d, repo_root, &mut paths);
@@ -89,14 +90,16 @@ fn load_corpus(repo_root: &Path) -> Result<Vec<CorpusFile>, String> {
         let src = fs::read_to_string(&p).map_err(|e| format!("read {}: {}", p.display(), e))?;
         let expect_err = parse_expect_err_header(&src).map(|(c, _, _)| c);
         let mir = if expect_err.is_none() || rel.ends_with("proofs_err.rsn") {
-            lex(&src)
-                .ok()
-                .and_then(|t| parse(&src, &t).ok())
-                .and_then(|a| lower_module(&a).ok())
+            compile_file_to_mir(&p).ok().map(|(m, _)| m).or_else(|| {
+                lex(&src)
+                    .ok()
+                    .and_then(|t| parse(&src, &t).ok())
+                    .and_then(|a| lower_module(&a).ok())
+            })
         } else {
             None
         };
-        corpus.push(CorpusFile { rel, src, expect_err, mir });
+        corpus.push(CorpusFile { path: p, rel, _src: src, expect_err, mir });
     }
     Ok(corpus)
 }
@@ -173,10 +176,9 @@ fn kill_diag_suppression_mutant(corpus: &[CorpusFile], suppressed_code: &str) ->
             continue;
         }
         // Baseline MUST genuinely reject with `suppressed_code`:
-        let baseline_diags = match lex(&cf.src)
-            .and_then(|t| parse(&cf.src, &t))
-            .and_then(|a| lower_module(&a))
-            .and_then(|mut m| prove_module(&mut m).map(|_| ()))
+        let baseline_diags = match compile_file_to_mir(&cf.path)
+            .map_err(|(es, _)| es)
+            .and_then(|(mut m, _)| prove_module(&mut m).map(|_| ()))
         {
             Ok(()) => continue,
             Err(es) => es,
@@ -581,6 +583,89 @@ pub fn run_pass_mutation_suite(repo_root: &Path) -> Result<MutateReport, String>
     };
     push(&mut results, "MUT-36", "raisintt", "tt_corrupt_binder_shift_cutoff", k36);
 
+    // ========================================================================
+    // Stage 5 (VER-005): 12 Targeted Wave-3 v0.3 Live Compiler-Pass Mutants (MUT-37..MUT-48)
+    // ========================================================================
+    fn mut_v03_subslice_swap_lo_hi(m: &mut MirModule) -> bool {
+        let mut touched = false;
+        for f in &mut m.funcs {
+            for bb in &mut f.blocks {
+                for inst in &mut bb.insts {
+                    if let MirInst::SubSlice { lo, hi, .. } = inst {
+                        std::mem::swap(lo, hi);
+                        touched = true;
+                    }
+                }
+            }
+        }
+        touched
+    }
+    fn mut_v03_rodata_corrupt_byte(m: &mut MirModule) -> bool {
+        let mut touched = false;
+        for blob in &mut m.rodata {
+            if let Some(b0) = blob.first_mut() {
+                *b0 ^= 0x55;
+                touched = true;
+            }
+        }
+        touched
+    }
+    fn mut_v03_aggregate_get_shift_idx(m: &mut MirModule) -> bool {
+        let mut touched = false;
+        for f in &mut m.funcs {
+            for bb in &mut f.blocks {
+                for inst in &mut bb.insts {
+                    if let MirInst::AggregateGet { field_idx, .. } = inst {
+                        *field_idx = if *field_idx == 0 { 1 } else { 0 };
+                        touched = true;
+                    }
+                }
+            }
+        }
+        touched
+    }
+    fn mut_v03_aggregate_make_flip_tag(m: &mut MirModule) -> bool {
+        let mut touched = false;
+        for f in &mut m.funcs {
+            for bb in &mut f.blocks {
+                for inst in &mut bb.insts {
+                    if let MirInst::AggregateMake { fields, .. } = inst {
+                        if fields.len() >= 2 {
+                            fields.swap(0, 1);
+                            touched = true;
+                        }
+                    }
+                }
+            }
+        }
+        touched
+    }
+
+    push(&mut results, "MUT-37", "v03_lowering", "v03_subslice_swap_lo_hi",
+         kill_mir_mutant(&corpus, mut_v03_subslice_swap_lo_hi, true));
+    push(&mut results, "MUT-38", "v03_lowering", "v03_rodata_corrupt_byte",
+         kill_mir_mutant(&corpus, mut_v03_rodata_corrupt_byte, true));
+    push(&mut results, "MUT-39", "v03_lowering", "v03_aggregate_get_shift_idx",
+         kill_mir_mutant(&corpus, mut_v03_aggregate_get_shift_idx, true));
+    push(&mut results, "MUT-40", "v03_lowering", "v03_aggregate_make_flip_tag",
+         kill_mir_mutant(&corpus, mut_v03_aggregate_make_flip_tag, true));
+    push(&mut results, "MUT-41", "v03_prover", "v03_prover_skip_subslice_bounds",
+         kill_diag_suppression_mutant(&corpus, "E_SUBSLICE_BOUNDS_UNPROVEN"));
+    push(&mut results, "MUT-42", "v03_frontend", "v03_frontend_skip_match_exhaustiveness",
+         kill_diag_suppression_mutant(&corpus, "E_MATCH_NON_EXHAUSTIVE"));
+    push(&mut results, "MUT-43", "v03_frontend", "v03_frontend_skip_match_pattern_arity",
+         kill_diag_suppression_mutant(&corpus, "E_MATCH_PATTERN_ARITY"));
+    push(&mut results, "MUT-44", "v03_frontend", "v03_frontend_skip_import_cycle_check",
+         kill_diag_suppression_mutant(&corpus, "E_IMPORT_CYCLE"));
+    push(&mut results, "MUT-45", "v03_frontend", "v03_frontend_skip_extern_abi_gate",
+         kill_diag_suppression_mutant(&corpus, "E_EXTERN_ABI_UNSUPPORTED"));
+    push(&mut results, "MUT-46", "v03_frontend", "v03_frontend_skip_generic_constraint",
+         kill_diag_suppression_mutant(&corpus, "E_GENERIC_CONSTRAINT"));
+    push(&mut results, "MUT-47", "v03_frontend", "v03_frontend_skip_break_outside_loop",
+         kill_diag_suppression_mutant(&corpus, "E_BREAK_OUTSIDE_LOOP"));
+    push(&mut results, "MUT-48", "v03_frontend", "v03_frontend_skip_continue_outside_loop",
+         kill_diag_suppression_mutant(&corpus, "E_CONTINUE_OUTSIDE_LOOP"));
+
     let total_mutants = results.len();
     let killed = results.iter().filter(|r| r.killed).count();
     let survivors = total_mutants - killed;
@@ -693,6 +778,8 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         "concrete_pipeline_e2e_soundness",
         "master_cross_machine_soundness",
         "concrete_multiblock_loop_pipeline_soundness",
+        "linear_scan_interference_refines_mir",
+        "master_v03_cross_machine_soundness",
     ];
     let found_mh = multihop_markers.iter().filter(|m| has_thm(m)).count();
 
@@ -715,10 +802,30 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         "x86_masked_store_inactive_byte_mem_preserved",
         "concrete_corrupt_spill_breaks_refinement",
         "cross_machine_invariant_transfer",
+        "subslice_odd_offset_clears_aligned64",
+        "subslice_buggy_preserve_align_faults",
+        "subslice_buggy_readonly_alias_corrupts",
+        "tagged_union_match_total",
+        "tagged_union_missing_variant_unhandled",
+        "linear_scan_rcx_across_syscall_corrupts",
+        "canonSort_perm_eq",
+        "unsorted_emission_breaks_determinism",
     ];
     let found_fid = fidelity_markers.iter().filter(|m| has_thm(m)).count();
 
-    let machines_covered = cov.machines.len();
+    let v03_cells = manifest_val
+        .get("v03_obligations")
+        .and_then(|v| v.as_arr())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let v03_unreach = manifest_val
+        .get("v03_obligations")
+        .and_then(|v| v.as_arr())
+        .map(|a| a.iter().filter(|x| x.get("reachable").and_then(|b| b.as_bool()) == Some(false)).count())
+        .unwrap_or(0);
+    let machines_covered = cov.machines.len() + if v03_cells > 0 { 1 } else { 0 };
+    let total_typed_cells = cov.total_cells + v03_cells;
+    let total_unreach_cells = cov.unreachable_cells + v03_unreach;
     let axioms_clean = cov.schema_version >= 3 && cov.total_axiom_audits >= 220;
     let all_ok = axioms_clean
         && reg_passed == reg_total
@@ -766,9 +873,9 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         pub_thm_total,
         pub_thm_total,
         all_thm_total,
-        cov.total_cells,
+        total_typed_cells,
         machines_covered,
-        cov.unreachable_cells,
+        total_unreach_cells,
         axioms_clean,
         found_mh,
         multihop_markers.len(),

@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_IMPORT_CYCLE")
+module v03_import_cycle_err;
+import ./import_cycle_err;
+fn bad() -> u64 effect(pure) { return 0u64; }

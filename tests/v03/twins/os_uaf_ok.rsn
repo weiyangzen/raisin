@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v03_os_uaf_ok;
+fn ok(a: inout Arena) -> i64 effect(io) {
+    let s: MutSlice<u8> = a.alloc_slice::<u8>(8u64);
+    let n: i64 = os::stdout_write(s);
+    a.reset();
+    return n;
+}

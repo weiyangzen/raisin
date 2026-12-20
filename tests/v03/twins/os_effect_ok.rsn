@@ -1,0 +1,3 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v03_os_effect_ok;
+fn ok() -> i64 effect(io) { return os::stdout_write("ok\n"); }

@@ -51,6 +51,8 @@ Starter walkthroughs:
 - [`examples/01_basics_types_and_match.rsn`](../examples/01_basics_types_and_match.rsn) — types, wrapping arithmetic, local SROA structs, `Table<T>` passing, exhaustive `match`, `@verify(strict)` vs `@verify(checked)`, `main()`, and `@test`.
 - [`examples/02_arena_soa_and_simd.rsn`](../examples/02_arena_soa_and_simd.rsn) — Auto-SoA `Table<Body>`, portable `v8f32` SIMD (`simd::load`/`fma`/`hsum`), lexical `arena`, `lease`, `reset()`, and C-ABI `@export`.
 - [`examples/03_proofs_traps_and_lean.rsn`](../examples/03_proofs_traps_and_lean.rsn) — inline `theorem ... := by refl | bv_norm | dbm_decide;` proofs, Lean 4.29 export, `@test`, and `@expect_trap`.
+- [`examples/04_cli_json_tool.rsn`](../examples/04_cli_json_tool.rsn) — multi-file `import stdlib::{str,json,os}`, `.rodata` byte-strings, sub-slices `out[pos..64]`, `const`, and freestanding OS I/O (`effect(io)`).
+- [`examples/05_generics_and_payload_enums.rsn`](../examples/05_generics_and_payload_enums.rsn) — `PrimType`-monomorphized generics (`max_prim<T>`, `ArenaBuf<T>`), tagged-union payload `enum` + exhaustive destructuring `match`, `inout Struct`, and `stdlib::hashmap`.
 
 ---
 
@@ -67,43 +69,65 @@ Raisin has **no silent mixed-width integer promotions** (a top source of C bugs)
   - Use `+`, `-`, `*` for arithmetic; signed `i32`/`i64` right shift `>>` is arithmetic (sign-preserving), unsigned `u8`/`u32`/`u64` `>>` is logical (zero-filling).
 - **Strict booleans**: `if` and `while` conditions **must** be `bool` (`if x != 0u32`, never `if x`), and `&&` / `||` / `!` operate strictly on `bool` (bitwise NOT is `~x`).
 
-### 3.2 Variables, Slices & Length
+### 3.2 Variables, Constants, Byte-Strings, Slices & Sub-Slices
 - **Immutable by default**: `let x: u64 = 10u64;` vs mutable `let mut acc: u64 = 0u64;`.
-- **Slices**:
+- **Compile-time constants & byte-chars**:
+  ```rust
+  const MAGIC: u8 = b'R';
+  const ELF_HDR: Slice<u8> = b"\x7fELF\n";
+  ```
+- **Byte-string literals (`.rodata`)**: `"hello\n"` and `b"\x7fELF"` both evaluate to immutable `Slice<u8>` backed by deduplicated read-only `.rodata` blobs (`\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, `\xHH` escapes).
+- **Slices & Sub-Slices (`s[lo..hi]`)**:
   - `Slice<T>` — read-only view (`s[i]` reads; writing fails `E_IMMUT_SLICE`).
   - `MutSlice<T>` — mutable view; mark parameter `inout MutSlice<T>` when the callee needs exclusive no-alias access (unlocks zero-overhead AVX-512/AVX2 auto-vectorization!).
+  - **Zero-copy sub-slices**: `s[lo..hi]`, `s[..hi]`, `s[lo..]` create a bounded view `(ptr + lo * elem_bytes, hi - lo)` preserving exact root provenance, arena lifetime (`reset()` invalidation), and immutability while clearing `Aligned64` on non-64B-aligned offsets. Overlapping sub-slices `f(s[0..16], s[4..20])` passed alongside an `inout` parameter are statically rejected (`E_ALIAS_DUPLICATE_INOUT`).
 - **`.len` is a field, not a method**: write `s.len` and `table.len` (never `s.len()`).
 
-### 3.3 Structs, Auto-SoA `Table<T>`, Enums & Exhaustive `match`
-- **Local structs (SROA value semantics)**:
+### 3.3 Structs, Auto-SoA `Table<T>`, Payload Enums, Generics & Multi-File `import`
+- **Structs (SROA value & `inout Struct` across internal functions)**:
   ```rust
-  struct Point { x: i32, y: i32 }
-  struct Box2D { min: Point, max: Point }
+  struct Pair<T> { a: T, b: T }
 
-  let p = Point { x: 2i32, y: 3i32 };
-  let mut b = Box2D { min: p, max: Point { x: 8i32, y: 10i32 } };
-  b.min.x = 0i32; // Value semantics: `p.x` stays 2!
-  ```
-- **Passing structs across functions**: in v0.2, pass aggregates across function boundaries via **`Table<T>`** (Auto-SoA) or scalar parameters — direct by-value struct parameters are rejected with `E_STRUCT_VALUE_ABI` so large aggregates are never silently copied on the stack.
-- **Enums & exhaustive `match`**:
-  ```rust
-  enum Op { Add, Sub, Mul, Xor }
-
-  match op {
-      Op::Add => { r = a +% b; }
-      Op::Sub => { r = a -% b; }
-      Op::Mul => { r = a *% b; }
-      Op::Xor => { r = a ^ b; }
+  fn swap_pair<T>(p: inout Pair<T>) -> void effect(pure) {
+      let tmp: T = p.a;
+      p.a = p.b;
+      p.b = tmp;
   }
   ```
-  Forgetting any variant is a compile-time error (`E_MATCH_NON_EXHAUSTIVE`). Integer `match` supports literal arms plus `_ => { ... }`.
+  Flat structs (including `Slice<T>` / `MutSlice<T>` fields like `ArenaBuf<T>` and `HashMap64`) can be passed by value, mutated via `inout Struct`, and returned across internal functions via zero-GC scalarization. At `extern "C"` boundaries, raw structs, payload enums, `Table<T>`, SIMD, and generics are explicitly rejected (`E_EXTERN_ABI_UNSUPPORTED` / `E_EXTERN_SIMD_ABI`) so C FFI stays unambiguous.
+- **Tagged-union payload `enum` & exhaustive destructuring `match`**:
+  ```rust
+  enum Tok {
+      Ident(u32, u32),
+      Int(u64),
+      Eof,
+  }
 
-### 3.4 Loops
+  match tok {
+      Tok::Ident(start, len) => { ... }
+      Tok::Int(val) => { ... }
+      Tok::Eof => { ... }
+  }
+  ```
+  Forgetting any variant is a compile-time error (`E_MATCH_NON_EXHAUSTIVE`); wrong binding counts fail `E_MATCH_PATTERN_ARITY`. Pure unit enums remain zero-overhead 32-bit tags.
+- **Zero-cost `PrimType`-monomorphized generics**: `struct ArenaBuf<T>` and `fn max_prim<T>(a: T, b: T) -> T` specialize deterministically at compile time (`max_prim::<u64>(...)`, `ArenaBuf::<u32>`).
+- **Multi-file `import` (canonical-path DAG)**:
+  ```rust
+  import stdlib::str;
+  import stdlib::json;
+  import ./lexer as lex;
+  ```
+  Diamond imports are deduplicated by canonical path; circular imports fail `E_IMPORT_CYCLE` with cross-file caret diagnostics (`--> file.rsn:line:col`).
+
+### 3.4 Loops (`for`, `while`, `break`, `continue`)
 ```rust
 for i in 0..n { ... }          // Half-open [0, n)
 for i in 0..=n { ... }         // Inclusive [0, n]
 for i in 0..n step 8 { ... }   // Strided loop (step must be u64 and non-zero)
-while i < n { ... }            // General loop
+while i < n {                  // General loop with break / continue
+    if skip { continue; }
+    if done { break; }
+}
 ```
 
 ### 3.5 Gradual Verification: `@verify(strict)` vs `@verify(checked)`
@@ -166,36 +190,54 @@ fn process(src: Slice<u32>, dst: inout MutSlice<u32>, scratch: inout Arena) -> u
 | Diagnostic Code | Why It Happened | 1-Line Fix |
 | :--- | :--- | :--- |
 | `E_BOUNDS_UNPROVEN` | `s[i]` wasn't statically proven `< s.len` in `@verify(strict)`. | Add `requires(s.len >= n)` (or `if i < s.len { ... }`), or tag `@verify(checked)` while prototyping. |
+| `E_SUBSLICE_BOUNDS_UNPROVEN` | `s[lo..hi]` wasn't statically proven `0 <= lo <= hi <= s.len`. | Add `requires(s.len >= hi)` / `if hi <= s.len` or tag `@verify(checked)`. |
 | `E_SIMD_BOUNDS_UNPROVEN` | `simd::load(s, i)` needs proof `i + VL <= s.len`. | Use `requires(s.len >= n_vec + 8)` with `for i in 0..n_vec step 8` (use `+ 16` for `v16f32`). |
 | `E_DIV_BY_ZERO_POSSIBLE` | Divisor `d` could be `0`. | Add `requires(d > 0)` or guard with `if d != 0u64 { ... }`. |
 | `E_DIV_OVERFLOW_POSSIBLE` | Signed `i32`/`i64` division could hit `INT_MIN / -1`. | Add `requires(d > 0)` (or guard `d != -1i64` / `a != i64_min`). |
-| `E_ARENA_USE_AFTER_RESET` | Used a slice/table after `a.reset()` (including via alias/callee). | Read/finish using `s` before `a.reset()`, or allocate fresh after `reset()`. |
-| `E_ALIAS_DUPLICATE_INOUT` | Passed the same slice/table/arena twice to `inout` params (`f(x, x)`). | Pass distinct buffers/arenas, or make read-only parameters non-`inout` `Slice<T>`. |
-| `E_ALIAS_EXTERN_UNCHECKED` | Passed two `extern`-sourced mutable slices to `inout` params. | Insert `disjoint_check(a, b);` before the call. |
-| `E_STRUCT_VALUE_ABI` | Passed a `struct` directly as a function parameter. | Pass a `Table<MyStruct>` (Auto-SoA) or pass scalar fields directly. |
+| `E_ARENA_USE_AFTER_RESET` | Used a slice/sub-slice/table after `a.reset()` (including via alias/callee). | Read/finish using `s` before `a.reset()`, or allocate fresh after `reset()`. |
+| `E_ALIAS_DUPLICATE_INOUT` | Passed aliasing slice/sub-slice/arena roots alongside an `inout` param (`f(s[0..16], s[4..20])`). | Pass distinct non-aliasing buffers/arenas or prove disjointness via `disjoint_check(a, b);`. |
+| `E_ALIAS_EXTERN_UNCHECKED` | Passed an `extern`-sourced or non-`inout` slice alongside an `inout` param. | Insert `disjoint_check(a, b);` before the call. |
+| `E_EXTERN_ABI_UNSUPPORTED` | Used raw `struct`, payload `enum`, `Table<T>`, or generics in `extern "C"`. | Use primitive scalars, `Slice<T>`, `MutSlice<T>`, or `Arena` at C FFI boundaries. |
+| `E_GENERIC_CONSTRAINT` | Instantiated a generic with a non-primitive type argument. | Pass a non-void primitive (`u8`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64`, `bool`). |
+| `E_IMPORT_CYCLE` | Circular `import` dependency between `.rsn` modules. | Move shared declarations into a lower acyclic module. |
 | `E_BINOP_TYPE_MISMATCH` | Mixed integer widths (e.g. `u8 + u64` or unsuffixed mismatch). | Add explicit suffix (`1u64`) or cast (`(a as u64) +% b`). |
 | `E_MATCH_NON_EXHAUSTIVE` | `match` on an `enum` or integer missed a variant / `_` arm. | Handle every enum variant explicitly, or add `_ => { ... }` for integers. |
 
 ---
 
-## 5. Honest Current Scope (v0.2) & Self-Hosting Roadmap
+## 5. General-Purpose Standard Library & v0.3 Architecture
 
-### What Works Great Today
-- Numerical, physics, DSP, ray-tracing, hashing/CRC, parsing, and scratch-arena systems kernels compiled directly to x86-64 / AVX2 / AVX-512 ELF64 (`ET_EXEC` standalone binaries or `ET_REL` `.o` files linked into C/Rust).
-- Native inline proofs (`RaisinTT`) + Lean 4.29 export + built-in 5-way differential `@test` / `@expect_trap` suites.
+### Built-In `stdlib/` Modules
+- **`stdlib::buf`** (`ArenaBuf<T>`) — bounded-slab copy-on-grow generic dynamic buffer (`buf_new`, `buf_push`, `buf_get`, `buf_set`, `buf_view`).
+- **`stdlib::str`** — zero-copy byte/UTF-8 scanning & formatting (`str_eq`, `str_starts_with`, `str_find_byte`, `str_trim_ws`, `str_parse_u64`, `str_fmt_u64`, `str_copy`).
+- **`stdlib::hashmap`** (`HashMap64`) — open-addressed linear-probing `u64 -> u64` FNV-1a table with power-of-two masking.
+- **`stdlib::os`** — freestanding Linux CLI & file I/O (`os::arg_count`, `os::arg_len`, `os::arg_copy`, `os::read_file`, `os::write_file`, `os::stdout_write`, `os::stderr_write`, `os::exit`, all `effect(io)`-gated and rejecting embedded `\0` / paths `>= 4096`).
+- **`stdlib::json`** (`JsonStats`) — zero-copy single-pass JSON structural scanner.
+- Plus Wave-1/2 systems modules: `stdlib::slice`, `stdlib::arena`, `stdlib::soa`, `stdlib::simd`, `stdlib::crc`, `stdlib::math`, `stdlib::crypto_hash`, `stdlib::algorithms`.
 
-### Not Yet Implemented in v0.2
-- No heap-allocated standard collections (`String`, `Vec<T>`, `HashMap<K, V>`) or generic functions (`fn foo<T>`).
-- No byte-string literals (`"..."` / `b"..."` → `Slice<u8>`) or `.rodata` section emission yet.
-- No multi-file `import` syntax (multi-module builds currently link `.o` files via `--emit obj`).
-- No built-in `argc`/`argv` or OS file-I/O stdlib wrappers yet (file/terminal I/O currently goes through `extern "C"`).
-- No recursive/boxed ADTs (`enum Expr { Add(Box<Expr>, Box<Expr>) }`) and no LSP / IDE plugin yet.
+### Self-Hosting & 3-Stage Bit-Exact Bootstrap (`bootstrap/raisin_self/`)
+Raisin v0.3 ships a **modular 6-file self-hosted compiler written purely in `.rsn`** under [`bootstrap/raisin_self/`](../bootstrap/raisin_self/):
+- `lexer.rsn` — SoA slab layout constants, string pool, and tokenizer
+- `parser.rsn` — recursive-descent AST builder into flat `u64` slab nodes
+- `prover.rsn` — static effect/loop/duplicate-fn prover + canonical lexicographic symbol-table sort (`canonSort_perm_eq`)
+- `codegen_x86.rsn` — direct Ring-0 x86-64 machine-code emitter + freestanding Linux `os::*` syscalls
+- `elf64.rsn` — deterministic 3-segment ELF64 `ET_EXEC` writer (`.text` RX + `.rodata` R + `.bss` RW, zero timestamps/paths)
+- `main.rsn` — CLI driver & recursive multi-file `import ./` loader
 
-### Can Raisin Self-Host Like C (`gcc`/`tcc`) and Java (`javac`)?
-**Not yet in v0.2** — the current compiler (`~12.6K` LOC core, `0` external crates) is written in Ring-0 Rust — **but its architecture is explicitly designed to self-host cleanly**. Because the compiler core already uses flat arena indices (`ExprId`, `StmtId`, `VReg`, `BlockId`) with zero LLVM and zero GC, reaching a full 3-stage bootstrap (`Stage-0 Rust` → `Stage-1 .rsn` → `Stage-2 .rsn` bit-identical ELF64) requires exactly **5 concrete additions**:
+Run a complete 3-stage bit-exact fixed-point bootstrap on any Linux x86-64 host:
+```bash
+# Stage-0 (Rust Ring-0 `raisin`) -> Stage-1
+./targets/x86_backend/raisin_x86/target/release/raisin build \
+  bootstrap/raisin_self/main.rsn -o /tmp/raisin-stage1 --emit elf --opt O3 --cpu avx2
+chmod +x /tmp/raisin-stage1
 
-1. **Byte-string literals & `.rodata` ELF64 emission**: `b"..."` / `"..."` lowered to `Slice<u8>` in a read-only ELF64 segment (needed for lexer keywords, diagnostic strings, and ELF headers).
-2. **`argc`/`argv` + minimal OS file I/O**: pass Linux startup `argc`/`argv` into `main` and provide tiny `read_file`/`write_file` wrappers (either via direct Linux syscalls or a 50-line `extern "C"` runtime shim).
-3. **Sub-slice views (`s[lo..hi]`) & growable `ArenaBuf<T>`**: needed for token streams, AST/MIR tables, and variable-length machine-code byte buffers on arbitrary input sizes.
-4. **Multi-file `import` resolution**: allow splitting a self-hosted compiler cleanly across `lexer.rsn`, `parser.rsn`, `prover.rsn`, `asm_x86.rsn`, and `elf64.rsn`.
-5. **Lightweight tagged-union / `inout Struct` ergonomics** (optional quality-of-life; flat `enum Tag` + `Table<Node>` already works identically to the current Rust `AstArena`).
+# Stage-1 -> Stage-2 (~4.56 ms on Zen 4 / ~8.78 ms on EPYC)
+/tmp/raisin-stage1 build bootstrap/raisin_self/main.rsn -o /tmp/raisin-stage2
+chmod +x /tmp/raisin-stage2
+
+# Stage-2 -> Stage-3 (bit-exact fixed-point!)
+/tmp/raisin-stage2 build bootstrap/raisin_self/main.rsn -o /tmp/raisin-stage3
+sha256sum /tmp/raisin-stage2 /tmp/raisin-stage3
+cmp /tmp/raisin-stage2 /tmp/raisin-stage3 && echo "Stage-2 == Stage-3 BIT-EXACT!"
+```
+Both AMD Zen 4 (`50.165`) and AMD EPYC Zen 2 (`50.55`) produce the **exact same cross-host fixed-point SHA-256** (`6a26d5734211ae07cbbd091130071f54e88cf5d0aae2f112cd7134a96c128593`, `131,690` bytes), and `raisin-stage2` compiles unseen external `.rsn` programs (`fib`, `collatz`, freestanding `os::stdout_write` + `Arena` + `SubSlice`) with bit-exact stdout & exit-code parity against Stage-0. Recursive heap-boxed ADTs and an IDE LSP server remain out of scope for Ring-0 v0.3.

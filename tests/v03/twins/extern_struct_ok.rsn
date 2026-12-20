@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v03_extern_struct_ok;
+extern "C" fn c_fn(x: u64) -> u64 effect(io);
+fn ok() -> u64 effect(io) { return c_fn(1u64); }

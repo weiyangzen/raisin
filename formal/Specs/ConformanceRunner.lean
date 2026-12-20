@@ -2,6 +2,7 @@ import Specs.StateMachines
 import Specs.LeanEquivSuperset
 import Specs.X86Refinement
 import Specs.TypedCoverage
+import Specs.V03Soundness
 
 /-!
 SPDX-License-Identifier: LicenseRef-MITNC-1.0
@@ -20,6 +21,7 @@ equivalence across Rust and Lean.
 open RaisinFormal.StateMachines
 open RaisinFormal.LeanEquivSuperset
 open RaisinFormal.X86Refinement
+open RaisinFormal.V03Soundness
 
 private def parseIntStr (s : String) : Option Int :=
   s.trimAscii.toString.toInt?
@@ -229,6 +231,82 @@ private def runOverlapCase (fields : List String) : String :=
       | _, _, _ => "parse_err"
   | _ => "unknown_overlap"
 
+private def runV03Case (fields : List String) : String :=
+  match fields with
+  | ["subslice", genS, parGenS, parLoS, parLenS, ebS, parMutS, parAlS, loS, hiS, wantMutS] =>
+      match parseNatStr genS, parseNatStr parGenS, parseNatStr parLoS, parseNatStr parLenS,
+            parseNatStr ebS, parseNatStr loS, parseNatStr hiS with
+      | some ag, some pg, some plo, some plen, some eb, some lo, some hi =>
+          let parent : SubSliceView := ⟨1, plo, plen, eb, pg, parMutS == "1", parAlS == "1"⟩
+          match v03MkSubSlice ag parent lo hi (wantMutS == "1") with
+          | .ok sub => s!"ok:{sub.lo}:{sub.len}:{sub.aligned64}:{sub.isMut}"
+          | .errOob => "err_oob"
+          | .errStale => "err_stale"
+          | .errImmut => "err_immut"
+      | _, _, _, _, _, _, _ => "parse_err"
+  | ["alias", r1S, lo1S, len1S, r2S, lo2S, len2S, in1S, in2S] =>
+      match parseNatStr r1S, parseNatStr lo1S, parseNatStr len1S,
+            parseNatStr r2S, parseNatStr lo2S, parseNatStr len2S with
+      | some r1, some lo1, some len1, some r2, some lo2, some len2 =>
+          let a : SubSliceView := ⟨r1, lo1, len1, 4, 0, in1S == "1", false⟩
+          let b : SubSliceView := ⟨r2, lo2, len2, 4, 0, in2S == "1", false⟩
+          if v03CheckCallAlias a b (in1S == "1") (in2S == "1") then "ok" else "err_alias"
+      | _, _, _, _, _, _ => "parse_err"
+  | ["enum_match", numVS, hasWildS, tagS, payloadS, armsS] =>
+      match parseNatStr numVS, parseNatStr tagS, parseIntStr payloadS with
+      | some numV, some tag, some pay =>
+          let arms : List MatchArm :=
+            (armsS.splitOn ";").filterMap (fun s =>
+              match s.splitOn "," with
+              | [ts, ks] =>
+                  match parseNatStr ts, parseIntStr ks with
+                  | some t, some k => some ⟨t, k⟩
+                  | _, _ => none
+              | _ => none)
+          let wild : Option Int := if hasWildS == "1" then some 0 else none
+          let exh := v03IsExhaustiveMatch numV arms wild
+          let res := match v03EvalMatch arms wild ⟨tag, pay⟩ with
+                     | some r => toString r
+                     | none => "none"
+          s!"exh={exh}:res={res}"
+      | _, _, _ => "parse_err"
+  | ["regalloc", caseName] =>
+      match caseName with
+      | "valid_spill_syscall" =>
+          let ok := v03CheckLinearScan
+            [(⟨0, 0, 4⟩, .reg regRbx), (⟨1, 1, 4⟩, .spill 0), (⟨2, 2, 4⟩, .spill 1)]
+            [(2, syscallClobbers)]
+          if ok then "ok" else "err"
+      | "overlap_same_reg" =>
+          let ok := v03CheckLinearScan
+            [(⟨0, 0, 3⟩, .reg regRbx), (⟨1, 1, 3⟩, .reg regRbx)] []
+          if ok then "ok" else "err"
+      | "overlap_same_spill" =>
+          let ok := v03CheckLinearScan
+            [(⟨0, 0, 3⟩, .spill 0), (⟨1, 1, 3⟩, .spill 0)] []
+          if ok then "ok" else "err"
+      | "rcx_across_syscall" =>
+          let ok := v03CheckLinearScan
+            [(⟨0, 0, 3⟩, .reg regRcx), (⟨1, 1, 3⟩, .reg regRax)] [(1, syscallClobbers)]
+          if ok then "ok" else "err"
+      | "r11_across_syscall" =>
+          let ok := v03CheckLinearScan
+            [(⟨0, 0, 3⟩, .reg regR11)] [(1, syscallClobbers)]
+          if ok then "ok" else "err"
+      | "rdx_across_call" =>
+          let ok := v03CheckLinearScan
+            [(⟨0, 0, 3⟩, .reg regRdx)] [(1, callClobbers)]
+          if ok then "ok" else "err"
+      | _ => "unknown_regalloc"
+  | ["boot_perm", cpuS, symsS] =>
+      match parseNatStr cpuS with
+      | some cpu =>
+          let syms := (symsS.splitOn ",").filterMap parseNatStr
+          let out := v03CanonEmitElf syms cpu
+          String.intercalate "," (out.map toString)
+      | none => "parse_err"
+  | _ => "unknown_v03"
+
 private def processLine (line : String) : String :=
   let fs := line.splitOn "\t"
   match fs with
@@ -254,6 +332,8 @@ private def processLine (line : String) : String :=
       s!"RESULT\t{id}\t{runArenaCase rest}"
   | "SM_OVF" :: id :: rest =>
       s!"RESULT\t{id}\t{runOverlapCase rest}"
+  | "V03" :: id :: rest =>
+      s!"RESULT\t{id}\t{runV03Case rest}"
   | _ => ""
 
 def main : IO Unit := do

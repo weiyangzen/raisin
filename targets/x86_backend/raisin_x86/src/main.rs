@@ -8,6 +8,7 @@ mod disasm_oracle;
 pub mod elf64;
 pub mod grand_table;
 pub mod lower_x86;
+pub mod regalloc;
 pub mod test_runner;
 
 use std::env;
@@ -18,11 +19,14 @@ use std::time::Instant;
 use asm_x86::CpuTarget;
 use elf64::{emit_elf64_exec, emit_elf64_obj};
 use lower_x86::compile_module_x86;
-use raisin_core::{eval_fn, lex, lower_module, parse, EvalHeap};
+use raisin_core::{
+    compile_file_to_mir, eval_fn, lex, load_program_from_file, lower_module, parse, EvalHeap,
+    LoadedProgram, SourceMap,
+};
 use raisin_prove_opt::{optimize_module, prove_module, sha256_hex, IncrementalCache, OptLevel};
 use raisin_tt::{
-    check_batch_parallel, export_to_lean4, generate_benchmark_suite, obligations_from_mir,
-    ProofObligation,
+    batch::dedup_obligations, check_batch_parallel, export_to_lean4, generate_benchmark_suite,
+    obligations_from_mir, ProofObligation,
 };
 
 #[derive(Debug, Clone)]
@@ -276,14 +280,14 @@ fn cmd_check(args: &[String]) {
     let mut total_static = 0usize;
     let mut total_aligned = 0usize;
     for f in &files {
-        let src = fs::read_to_string(f).unwrap_or_else(|e| {
-            eprintln!("read {}: {}", f.display(), e);
-            std::process::exit(1);
-        });
-        let toks = match lex(&src) { Ok(t) => t, Err(es) => exit_diags(&es, opts.json) };
-        let ast = match parse(&src, &toks) { Ok(a) => a, Err(es) => exit_diags(&es, opts.json) };
-        let mut mir = match lower_module(&ast) { Ok(m) => m, Err(es) => exit_diags(&es, opts.json) };
-        let sum = match prove_module(&mut mir) { Ok(s) => s, Err(es) => exit_diags(&es, opts.json) };
+        let (mut mir, sm) = match compile_file_to_mir(f) {
+            Ok(v) => v,
+            Err((es, sm)) => exit_diags_with_map(&es, Some(&sm), opts.json),
+        };
+        let sum = match prove_module(&mut mir) {
+            Ok(s) => s,
+            Err(es) => exit_diags_with_map(&es, Some(&sm), opts.json),
+        };
         total_prove_us += sum.elapsed_us as u128;
         total_mem += sum.total_mem_ops;
         total_static += sum.static_proven_ops;
@@ -314,11 +318,34 @@ fn cmd_build(args: &[String]) {
         std::process::exit(1);
     });
 
+    let has_imports = src.contains("import ");
     let t_total = Instant::now();
-    // v3.3-r4: Authenticated incremental cache salted with semantic compiler version, target, opt, emit mode.
-    let cache_key = sha256_hex(
-        format!("raisin-v3.3-r4|{:?}|{:?}|{}|{}", opts.opt, opts.cpu, opts.emit_obj, src).as_bytes(),
-    );
+    // v0.3: Authenticated incremental cache salted with semantic compiler version, target, opt, emit mode.
+    // Single-file fast path hashes `src` directly (preserving sub-millisecond B1 speed); multi-file imports
+    // load the transitive DAG first and hash every resolved file so edits to imported modules never return stale cache.
+    let mut preloaded_imports: Option<(LoadedProgram, u128)> = None;
+    let cache_key = if !has_imports {
+        sha256_hex(
+            format!("raisin-v0.3|{:?}|{:?}|{}|{}", opts.opt, opts.cpu, opts.emit_obj, src).as_bytes(),
+        )
+    } else {
+        let tl = Instant::now();
+        let loaded = match load_program_from_file(Path::new(&opts.input), None) {
+            Ok(v) => v,
+            Err((es, sm)) => exit_diags_with_map(&es, Some(&sm), opts.xray),
+        };
+        let load_us = tl.elapsed().as_micros();
+        let mut combined = format!("raisin-v0.3|{:?}|{:?}|{}|", opts.opt, opts.cpu, opts.emit_obj);
+        for sf in &loaded.source_map.files {
+            combined.push_str(&sf.path);
+            combined.push('\0');
+            combined.push_str(&sf.source);
+            combined.push('\0');
+        }
+        let k = sha256_hex(combined.as_bytes());
+        preloaded_imports = Some((loaded, load_us));
+        k
+    };
     if let Some(ref cdir) = opts.cache_dir {
         let cache = IncrementalCache::open(cdir);
         if let Some(cached_bytes) = cache.get(&cache_key) {
@@ -331,20 +358,31 @@ fn cmd_build(args: &[String]) {
         }
     }
 
-    let t0 = Instant::now();
-    let toks = match lex(&src) { Ok(t) => t, Err(es) => exit_diags(&es, true) };
-    let lex_us = t0.elapsed().as_micros();
+    let (lex_us, parse_us, mir_us, mut mir, sm) = if let Some((loaded, load_us)) = preloaded_imports {
+        let t2 = Instant::now();
+        let m = match lower_module(&loaded.ast) {
+            Ok(m) => m,
+            Err(es) => exit_diags_with_map(&es, Some(&loaded.source_map), opts.xray),
+        };
+        (0u128, load_us, t2.elapsed().as_micros(), m, loaded.source_map)
+    } else {
+        let mut sm = SourceMap::new();
+        sm.add_file(opts.input.clone(), src.clone());
+        let t0 = Instant::now();
+        let toks = match lex(&src) { Ok(t) => t, Err(es) => exit_diags_with_map(&es, Some(&sm), opts.xray) };
+        let lex_us = t0.elapsed().as_micros();
 
-    let t1 = Instant::now();
-    let ast = match parse(&src, &toks) { Ok(a) => a, Err(es) => exit_diags(&es, true) };
-    let parse_us = t1.elapsed().as_micros();
+        let t1 = Instant::now();
+        let ast = match parse(&src, &toks) { Ok(a) => a, Err(es) => exit_diags_with_map(&es, Some(&sm), opts.xray) };
+        let parse_us = t1.elapsed().as_micros();
 
-    let t2 = Instant::now();
-    let mut mir = match lower_module(&ast) { Ok(m) => m, Err(es) => exit_diags(&es, true) };
-    let mir_us = t2.elapsed().as_micros();
+        let t2 = Instant::now();
+        let m = match lower_module(&ast) { Ok(m) => m, Err(es) => exit_diags_with_map(&es, Some(&sm), opts.xray) };
+        (lex_us, parse_us, t2.elapsed().as_micros(), m, sm)
+    };
 
     let t3 = Instant::now();
-    let proof_sum = match prove_module(&mut mir) { Ok(s) => s, Err(es) => exit_diags(&es, true) };
+    let proof_sum = match prove_module(&mut mir) { Ok(s) => s, Err(es) => exit_diags_with_map(&es, Some(&sm), opts.xray) };
     let prove_us = t3.elapsed().as_micros();
 
     let t4 = Instant::now();
@@ -399,16 +437,13 @@ fn cmd_prove(args: &[String]) {
         });
         let mut all = Vec::new();
         for f in &files {
-            let src = fs::read_to_string(f).unwrap_or_else(|e| {
-                eprintln!("read {}: {}", f.display(), e);
-                std::process::exit(1);
-            });
-            let toks = match lex(&src) { Ok(t) => t, Err(es) => exit_diags(&es, true) };
-            let ast = match parse(&src, &toks) { Ok(a) => a, Err(es) => exit_diags(&es, true) };
-            let mir = match lower_module(&ast) { Ok(m) => m, Err(es) => exit_diags(&es, true) };
+            let (mir, _sm) = match compile_file_to_mir(f) {
+                Ok(v) => v,
+                Err((es, sm)) => exit_diags_with_map(&es, Some(&sm), true),
+            };
             all.extend(obligations_from_mir(&mir));
         }
-        all
+        dedup_obligations(all)
     } else {
         generate_benchmark_suite(opts.bench_n.unwrap_or(1000))
     };
@@ -474,11 +509,11 @@ fn cmd_run(args: &[String]) {
         i += 1;
     }
     let file = input.unwrap_or_else(|| { eprintln!("missing input .rsn file"); std::process::exit(2); });
-    let src = fs::read_to_string(&file).unwrap_or_else(|e| { eprintln!("read {}: {}", file, e); std::process::exit(1); });
-    let toks = match lex(&src) { Ok(t) => t, Err(es) => exit_diags(&es, false) };
-    let ast = match parse(&src, &toks) { Ok(a) => a, Err(es) => exit_diags(&es, false) };
-    let mut mir = match lower_module(&ast) { Ok(m) => m, Err(es) => exit_diags(&es, false) };
-    let _ = match prove_module(&mut mir) { Ok(s) => s, Err(es) => exit_diags(&es, false) };
+    let (mut mir, sm) = match compile_file_to_mir(Path::new(&file)) {
+        Ok(v) => v,
+        Err((es, sm)) => exit_diags_with_map(&es, Some(&sm), false),
+    };
+    let _ = match prove_module(&mut mir) { Ok(s) => s, Err(es) => exit_diags_with_map(&es, Some(&sm), false) };
     optimize_module(&mut mir, opt);
     if use_ref || !(cfg!(target_os = "linux") && cfg!(target_arch = "x86_64")) {
         let mut heap = EvalHeap::default();
@@ -506,10 +541,15 @@ fn write_output(path: &str, bytes: &[u8], make_exec: bool) {
     }
 }
 
-fn exit_diags(diags: &[raisin_core::Diagnostic], json: bool) -> ! {
+fn exit_diags_with_map(diags: &[raisin_core::Diagnostic], sm: Option<&SourceMap>, json: bool) -> ! {
     for d in diags {
-        if json { eprintln!("{}", d.to_json()); }
-        else { eprintln!("{}:{}:{}: {}", d.code, d.span.line, d.span.col, d.message); }
+        if json {
+            eprintln!("{}", d.to_json());
+        } else if let Some(map) = sm {
+            eprintln!("{}", d.format_with_source(map));
+        } else {
+            eprintln!("{}:{}:{}: {}", d.code, d.span.line, d.span.col, d.message);
+        }
     }
     std::process::exit(1);
 }
@@ -914,5 +954,103 @@ fn trap_sel(flag: u64, x: u64, d: u64) -> u64 effect(pure) {
         // Check trap_sel section specifically does not emit cmov
         let trap_sec = d_cm.split("<trap_sel>").nth(1).unwrap_or("");
         assert!(!trap_sec.contains("cmov"), "div arm MUST NOT speculate via cmov:\n{}", trap_sec);
+    }
+
+    #[test]
+    fn x86_005_noalias_mayalias_guard_zero_loop_spills_and_fma() {
+        use raisin_core::compile_to_mir;
+        use std::process::Command;
+
+        let disasm = |obj: &[u8], tag: &str| -> String {
+            let p = std::env::temp_dir().join(format!("raisin_x86_005_{}_{}.o", std::process::id(), tag));
+            fs::write(&p, obj).unwrap();
+            let out = Command::new("objdump").args(["-d", "-M", "intel"]).arg(&p).output().unwrap();
+            let _ = fs::remove_file(&p);
+            assert!(out.status.success());
+            let s = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            assert!(!s.contains("(bad)") && !s.contains("<unknown>"), "bad disasm in {}:\n{}", tag, s);
+            s
+        };
+
+        // 1. Soundness regression: `(AliasClass::NoAlias, AliasClass::MayAlias)` MUST emit runtime overlap guard!
+        // Here `d` is `inout MutSlice<f32>` (NoAlias) while `s` is `MutSlice<f32>` (MayAlias) — could alias `d` if caller violates C-ABI or passes aliased ptrs.
+        let src_nm = r#"
+module m_noalias_mayalias;
+fn mix_nm(a: inout Arena, ext: MutSlice<f32>, n: u64) -> void
+    effect(pure)
+    requires(ext.len >= n)
+{
+    let loc: MutSlice<f32> = a.alloc_slice::<f32>(n);
+    for i in 0..n {
+        ext[i] = loc[i] + 1.0f32;
+    }
+}
+"#;
+        let mut mir_nm = compile_to_mir(src_nm).unwrap();
+        prove_module(&mut mir_nm).unwrap();
+        optimize_module(&mut mir_nm, OptLevel::O3);
+        let c_nm = compile_module_x86(&mir_nm, CpuTarget::Avx512, OptLevel::O3).unwrap();
+        assert_eq!(c_nm.funcs[0].vectorized_loops, 1);
+        let d_nm = disasm(&emit_elf64_obj(&c_nm), "nm_512");
+        assert!(d_nm.contains("neg") && d_nm.contains("movss") && d_nm.contains("zmm"),
+            "X86-005 (NoAlias, MayAlias) MUST emit runtime overlap guard + scalar fallback + zmm path:\n{}", d_nm);
+
+        // 2. B6 ExprC MUST compile with ZERO `[rbp-` loop-body spills!
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let b6_src = fs::read_to_string(repo_root.join("benchmarks/workloads/b6_exprc.rsn")).unwrap();
+        let mut mir_b6 = compile_to_mir(&b6_src).unwrap();
+        prove_module(&mut mir_b6).unwrap();
+        optimize_module(&mut mir_b6, OptLevel::O3);
+        let c_b6 = compile_module_x86(&mir_b6, CpuTarget::Avx512, OptLevel::O3).unwrap();
+        let d_b6 = disasm(&emit_elf64_obj(&c_b6), "b6_512");
+        // Parse `(addr, text)` per instruction and compute loop span `[min_back_target, max_back_addr]`.
+        let mut insns: Vec<(u64, &str)> = Vec::new();
+        for line in d_b6.lines() {
+            let t = line.trim();
+            if let Some((addr_s, rest)) = t.split_once(':') {
+                if !addr_s.is_empty() && addr_s.chars().all(|c| c.is_ascii_hexdigit()) {
+                    if let Ok(addr) = u64::from_str_radix(addr_s, 16) {
+                        insns.push((addr, rest));
+                    }
+                }
+            }
+        }
+        let mut loop_lo = u64::MAX;
+        let mut loop_hi = 0u64;
+        for &(addr, rest) in &insns {
+            let ops = rest.split_once('\t').map(|(_, r)| r).unwrap_or("");
+            // GNU objdump puts a second `\t` between hex bytes and mnemonic; LLVM puts `\t` between mnemonic and operand.
+            let mut toks = ops.split_whitespace()
+                .skip_while(|t| t.len() == 2 && t.chars().all(|c| c.is_ascii_hexdigit()));
+            let mnem = toks.next().unwrap_or("");
+            if mnem.starts_with('j') {
+                if let Some(tgt_s) = toks.next() {
+                    let clean = tgt_s.trim_start_matches("0x");
+                    if let Ok(tgt) = u64::from_str_radix(clean, 16) {
+                        if tgt < addr {
+                            loop_lo = loop_lo.min(tgt);
+                            loop_hi = loop_hi.max(addr);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(loop_lo < loop_hi, "B6 ExprC must contain a loop:\n{}", d_b6);
+        let b6_loop_spills = insns.iter()
+            .filter(|&&(a, rest)| a >= loop_lo && a <= loop_hi && (rest.contains("[rbp-") || rest.contains("[rbp -")))
+            .count();
+        assert_eq!(b6_loop_spills, 0, "X86-005 B6 ExprC must have 0 loop-body stack spills:\n{}", d_b6);
+
+        // 3. B5 RayTrace `@fast_math` MUST emit general DAG `vfmadd`/`vfmsub` on AVX-512 & AVX2!
+        let b5_src = fs::read_to_string(repo_root.join("benchmarks/workloads/b5_raytrace.rsn")).unwrap();
+        let mut mir_b5 = compile_to_mir(&b5_src).unwrap();
+        prove_module(&mut mir_b5).unwrap();
+        optimize_module(&mut mir_b5, OptLevel::O3);
+        for (cpu, tag) in [(CpuTarget::Avx512, "b5_512"), (CpuTarget::Avx2, "b5_avx2")] {
+            let c_b5 = compile_module_x86(&mir_b5, cpu, OptLevel::O3).unwrap();
+            let d_b5 = disasm(&emit_elf64_obj(&c_b5), tag);
+            assert!(d_b5.contains("vfmadd") && d_b5.contains("vfmsub"),
+                "X86-005 B5 ({:?}) must emit vfmadd + vfmsub:\n{}", cpu, d_b5);
+        }
     }
 }

@@ -1,0 +1,12 @@
+{
+  "host": "sansha-165",
+  "isa": "x86_64-avx512",
+  "modules": ["lexer.rsn", "parser.rsn", "prover.rsn", "codegen_x86.rsn", "elf64.rsn", "main.rsn"],
+  "stage1_sha256": "8942d881e6d5237e856723304f1050d44bde26f465bbdac73a341a61145a52b9",
+  "stage2_sha256": "6a26d5734211ae07cbbd091130071f54e88cf5d0aae2f112cd7134a96c128593",
+  "stage3_sha256": "6a26d5734211ae07cbbd091130071f54e88cf5d0aae2f112cd7134a96c128593",
+  "stage2_bytes": 131690,
+  "fixedpoint_equal": true,
+  "unseen_external_programs": ["ext1_fib(exit=89)", "ext2_collatz(exit=111)", "ext3_cli_arena(exit=42,stdout=RAISIN-V03-BOOT-OK)"],
+  "external_parity_passed": true
+}

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-//! Flat Arena-Indexed AST (`ExprId`/`StmtId` u32 handles) for Raisin.
+//! Flat Arena-Indexed AST (`ExprId`/`StmtId` u32 handles) for Raisin v0.3.
 
 use crate::diag::Span;
 
@@ -56,8 +56,25 @@ pub struct TheoremDef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportDecl {
+    /// Logical path segments (e.g. `["stdlib", "str"]` or `[".", "lexer"]` or `["..", "common", "util"]`).
+    pub path: Vec<String>,
+    pub is_relative: bool,
+    pub alias: Option<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstDef {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub value: ExprId,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MatchPat {
-    Variant { enum_name: Option<String>, variant: String },
+    Variant { enum_name: Option<String>, variant: String, bindings: Vec<String> },
     Int(i64),
     Wildcard,
 }
@@ -87,6 +104,7 @@ pub struct FieldDef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructDef {
     pub name: String,
+    pub type_params: Vec<String>,
     pub fields: Vec<FieldDef>,
     pub span: Span,
 }
@@ -118,6 +136,7 @@ pub struct Param {
 pub struct ExternFnDef {
     pub abi: String,
     pub name: String,
+    pub type_params: Vec<String>,
     pub params: Vec<Param>,
     pub ret: TypeExpr,
     pub effect: EffectKind,
@@ -128,6 +147,7 @@ pub struct ExternFnDef {
 pub struct FnDef {
     pub attrs: Vec<Attr>,
     pub name: String,
+    pub type_params: Vec<String>,
     pub params: Vec<Param>,
     pub ret: TypeExpr,
     pub effect: EffectKind,
@@ -169,6 +189,7 @@ pub enum ExprKind {
     IntLit { value: u64, suffix: Option<String> },
     FloatLit { value: f64, is_f32: bool },
     BoolLit(bool),
+    ByteStrLit(Vec<u8>),
     Ident(String),
     Unary { op: UnaryOp, expr: ExprId },
     Binary { op: BinOp, lhs: ExprId, rhs: ExprId },
@@ -177,7 +198,8 @@ pub enum ExprKind {
     MethodCall { receiver: ExprId, method: String, type_args: Vec<TypeExpr>, args: Vec<ExprId> },
     Field { base: ExprId, field: String },
     Index { base: ExprId, index: ExprId },
-    StructLit { name: String, fields: Vec<(String, ExprId)> },
+    SubSlice { base: ExprId, lo: ExprId, hi: ExprId },
+    StructLit { name: String, type_args: Vec<TypeExpr>, fields: Vec<(String, ExprId)> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -201,6 +223,8 @@ pub enum StmtKind {
         body: Vec<StmtId>,
     },
     While { cond: ExprId, invariants: Vec<ExprId>, body: Vec<StmtId> },
+    Break,
+    Continue,
     Match { scrutinee: ExprId, arms: Vec<MatchArm> },
     Lease { targets: Vec<String>, body: Vec<StmtId> },
     ArenaScope { name: String, cap_bytes: ExprId, body: Vec<StmtId> },
@@ -212,6 +236,8 @@ pub enum StmtKind {
 pub struct AstArena {
     pub module_name: String,
     pub module_attrs: Vec<Attr>,
+    pub imports: Vec<ImportDecl>,
+    pub consts: Vec<ConstDef>,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
     pub externs: Vec<ExternFnDef>,

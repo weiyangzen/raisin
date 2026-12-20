@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::buf;
+
+// Bounded-slab copy-on-grow ArenaBuf<T: PrimType> for general-purpose systems programming.
+struct ArenaBuf<T> {
+    data: MutSlice<T>,
+    len: u64,
+    cap: u64,
+}
+
+theorem buf_grow_double(cap: u64) : (cap *% 2u64) == (cap << 1u64) := by bv_norm;
+theorem buf_bounds_trans : dbm([(0, 1, -1), (1, 2, 0)] |- (0, 2, -1)) := by dbm_decide;
+
+fn buf_new<T>(a: inout Arena, init_cap: u64) -> ArenaBuf<T>
+    effect(pure)
+    requires(init_cap > 0)
+{
+    let backing: MutSlice<T> = a.alloc_slice::<T>(init_cap);
+    return ArenaBuf::<T> { data: backing, len: 0u64, cap: init_cap };
+}
+
+@verify(checked)
+fn buf_push<T>(a: inout Arena, b: inout ArenaBuf<T>, val: T) -> void
+    effect(pure)
+{
+    if b.len >= b.cap {
+        let mut new_cap: u64 = b.cap *% 2u64;
+        if new_cap == 0u64 {
+            new_cap = 8u64;
+        }
+        let next: MutSlice<T> = a.alloc_slice::<T>(new_cap);
+        let old_len: u64 = b.len;
+        for i in 0..old_len {
+            next[i] = b.data[i];
+        }
+        b.data = next;
+        b.cap = new_cap;
+    }
+    let idx: u64 = b.len;
+    b.data[idx] = val;
+    b.len = idx +% 1u64;
+}
+
+@verify(checked)
+fn buf_get<T>(b: ArenaBuf<T>, idx: u64) -> T
+    effect(pure)
+{
+    return b.data[idx];
+}
+
+@verify(checked)
+fn buf_set<T>(b: inout ArenaBuf<T>, idx: u64, val: T) -> void
+    effect(pure)
+{
+    b.data[idx] = val;
+}
+
+@verify(checked)
+fn buf_view<T>(b: ArenaBuf<T>) -> Slice<T>
+    effect(pure)
+{
+    return b.data[0..b.len];
+}
+
+@test
+fn test_arena_buf_grow_and_sum() -> u64 effect(pure) {
+    arena a(65536u64) {
+        let mut b: ArenaBuf<u64> = buf_new::<u64>(a, 4u64);
+        for i in 0..10u64 {
+            buf_push::<u64>(a, b, i *% 3u64);
+        }
+        if b.len != 10u64 { return 1u64; }
+        if b.cap != 16u64 { return 2u64; }
+        let mut sum: u64 = 0u64;
+        let view: Slice<u64> = buf_view::<u64>(b);
+        for i in 0..view.len {
+            sum = sum +% view[i];
+        }
+        // 3 * (0 + 1 + ... + 9) = 3 * 45 = 135
+        if sum != 135u64 { return 3u64; }
+    }
+    return 0u64;
+}

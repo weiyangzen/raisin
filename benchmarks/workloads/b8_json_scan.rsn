@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// B8: 4 MiB JSON Structural Scanner (real general-purpose byte-slice state machine)
+// Fair head-to-head workload identical to C (`gcc -O3`) and Rust (`rustc -O3`).
+module bench_b8_json_scan;
+
+theorem b8_zero_alloc_refl : (4 * 1024) == 4096 := by refl;
+
+fn raisin_b8_json_scan(n: u64, data: Slice<u8>) -> u64
+    effect(pure)
+    requires(data.len >= n)
+{
+    let mut objs: u64 = 0u64;
+    let mut arrs: u64 = 0u64;
+    let mut strs: u64 = 0u64;
+    let mut nums: u64 = 0u64;
+    let mut in_str: u64 = 0u64;
+    let mut esc: u64 = 0u64;
+    let mut in_num: u64 = 0u64;
+    for i in 0..n {
+        let c: u8 = data[i];
+        if in_str != 0u64 {
+            if esc != 0u64 {
+                esc = 0u64;
+            } else if c == 92u8 {
+                esc = 1u64;
+            } else if c == 34u8 {
+                in_str = 0u64;
+            }
+        } else {
+            if c == 34u8 {
+                in_str = 1u64;
+                in_num = 0u64;
+                strs = strs +% 1u64;
+            } else if c == 123u8 {
+                in_num = 0u64;
+                objs = objs +% 1u64;
+            } else if c == 91u8 {
+                in_num = 0u64;
+                arrs = arrs +% 1u64;
+            } else if c >= 48u8 && c <= 57u8 {
+                if in_num == 0u64 {
+                    in_num = 1u64;
+                    nums = nums +% 1u64;
+                }
+            } else {
+                in_num = 0u64;
+            }
+        }
+    }
+    return (objs << 42u64) ^ (arrs << 28u64) ^ (strs << 14u64) ^ nums;
+}

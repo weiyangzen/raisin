@@ -153,6 +153,37 @@ impl SoaLayout {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirStructLayout {
+    pub struct_name: String,
+    pub fields: Vec<(String, MirType)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirVariantLayout {
+    pub name: String,
+    pub payload_tys: Vec<MirType>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirEnumLayout {
+    pub enum_name: String,
+    pub variants: Vec<MirVariantLayout>,
+    pub max_payload_slots: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OsOp {
+    ArgCount,
+    ArgLen,
+    ArgCopy,
+    ReadFile,
+    WriteFile,
+    StdoutWrite,
+    StderrWrite,
+    Exit,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BoundsProof {
     Unproven,
@@ -273,6 +304,30 @@ pub enum MirInst {
     Call { dst: Option<VReg>, callee: String, args: Vec<VReg>, ret_ty: MirType, is_extern: bool, span: Span },
     /// Structured counted-loop marker preserved for DBM prover, loop fusion, and auto-vectorization.
     LoopHint { header: BlockId, iv: VReg, start: VReg, end: VReg, step: i64, inclusive: bool },
+    /// v0.3: Read-only `.rodata` byte slice (`Slice<u8>`) with exact static length.
+    RodataSlice { dst: VReg, len_dst: VReg, rodata_id: u32, len: u64 },
+    /// v0.3: Sub-slice view `base[lo..hi]` preserving root provenance, region origins & exact view length `hi - lo`.
+    SubSlice {
+        dst: VReg,
+        len_dst: VReg,
+        base: VReg,
+        lo: VReg,
+        hi: VReg,
+        elem: PrimType,
+        is_mut: bool,
+        bounds: BoundsProof,
+        align: AlignProof,
+        alias: AliasClass,
+        span: Span,
+    },
+    /// v0.3: Freestanding Linux OS I/O syscall (`effect(io)`).
+    OsCall { dst: Option<VReg>, op: OsOp, args: Vec<VReg>, span: Span },
+    /// v0.3: Pack flat fields into internal SROA struct or tagged-union payload enum aggregate.
+    AggregateMake { dst: VReg, fields: Vec<VReg>, ty: MirType },
+    /// v0.3: Extract field/tag/payload slot from internal SROA struct or tagged-union payload enum aggregate.
+    AggregateGet { dst: VReg, agg: VReg, field_idx: u32, ty: MirType },
+    /// v0.3: Write mutated `inout Struct` aggregate back to caller slot on function exit.
+    InoutWriteBack { param: VReg, val: VReg, ty: MirType },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -355,24 +410,45 @@ pub struct MirExternFn {
 pub struct MirModule {
     pub name: String,
     pub structs: BTreeMap<String, SoaLayout>,
+    pub struct_layouts: BTreeMap<String, MirStructLayout>,
+    pub enums: BTreeMap<String, MirEnumLayout>,
+    pub rodata: Vec<Vec<u8>>,
     pub externs: BTreeMap<String, MirExternFn>,
     pub funcs: Vec<MirFn>,
     pub theorems: Vec<MirTheorem>,
     pub expect_err: Option<(String, Option<u32>, Option<u32>)>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum ConstVal {
+    Int(PrimType, u64),
+    Float(PrimType, u64),
+    Bool(bool),
+    Bytes(u32, u64),
+}
+
+struct FnSig {
+    params: Vec<(MirType, bool)>,
+    ret_ty: MirType,
+}
+
 /// Lower an `AstArena` into typechecked, Auto-SoA-flattened `MirModule`.
 pub fn lower_module(ast: &AstArena) -> Result<MirModule, Vec<Diagnostic>> {
+    let mono_cow = crate::mono::monomorphize_ast(ast)?;
+    let ast = mono_cow.as_ref();
     let mut errs = Vec::new();
-    // P0-5 / F03: Reject duplicate struct, enum, extern, and function declarations BEFORE building lookup maps!
-    let mut struct_defs: HashMap<&str, &StructDef> = HashMap::new();
+    let mut rodata: Vec<Vec<u8>> = Vec::new();
+    let mut rodata_dedup: FastMap<Vec<u8>, u32> = HashMap::with_hasher(BuildHasherDefault::default());
+
+    // Reject duplicate struct, enum, extern, const, and function declarations BEFORE building lookup maps.
+    let mut struct_defs: HashMap<&str, &StructDef> = HashMap::with_capacity(ast.structs.len());
     for s in &ast.structs {
         if struct_defs.insert(s.name.as_str(), s).is_some() {
             errs.push(Diagnostic::err("E_DUP_STRUCT", format!("duplicate struct declaration '{}'", s.name), s.span));
         }
     }
-    let mut enum_defs: HashSet<&str> = HashSet::new();
-    let mut enum_tags: HashMap<String, Vec<String>> = HashMap::new();
+    let mut enum_defs: HashSet<&str> = HashSet::with_capacity(ast.enums.len());
+    let mut enum_tags: HashMap<String, Vec<String>> = HashMap::with_capacity(ast.enums.len());
     for e in &ast.enums {
         if !enum_defs.insert(e.name.as_str()) {
             errs.push(Diagnostic::err("E_DUP_ENUM", format!("duplicate enum declaration '{}'", e.name), e.span));
@@ -382,65 +458,109 @@ pub fn lower_module(ast: &AstArena) -> Result<MirModule, Vec<Diagnostic>> {
             errs.push(Diagnostic::err("E_DUP_TYPE", format!("enum '{}' collides with struct of the same name", e.name), e.span));
             continue;
         }
-        let mut vnames = Vec::new();
+        let mut vnames = Vec::with_capacity(e.variants.len());
         let mut seen_v = HashSet::new();
         for v in &e.variants {
             if !seen_v.insert(v.name.as_str()) {
                 errs.push(Diagnostic::err("E_DUP_ENUM_VARIANT", format!("duplicate variant '{}' in enum '{}'", v.name, e.name), v.span));
-            }
-            if !v.payload.is_empty() {
-                errs.push(Diagnostic::err("E_ENUM_PAYLOAD_UNSUPPORTED", format!("payload variant '{}::{}' is unsupported; use unit enum tags or flat structs", e.name, v.name), v.span));
             }
             vnames.push(v.name.clone());
         }
         enum_tags.insert(e.name.clone(), vnames);
     }
 
-    // 1. Compute Auto-SoA layouts and enforce Anti-Cartesian Law 1 (no recursive structs in Table<T>).
+    // 1a. Compute general SROA struct layouts (rejecting recursion) & Table-eligible Auto-SoA layouts.
     let mut structs = BTreeMap::new();
+    let mut struct_layouts = BTreeMap::new();
     let mut seen_struct_flat: HashSet<&str> = HashSet::new();
+    let struct_names_set: HashSet<&str> = struct_defs.keys().copied().collect();
+    // First validate recursion & build MirStructLayout for every struct
     for s in &ast.structs {
         if !seen_struct_flat.insert(s.name.as_str()) {
             continue;
         }
-        let mut cols = Vec::new();
         let mut visiting = HashSet::new();
         visiting.insert(s.name.as_str());
-        if flatten_struct(&s.name, "", &struct_defs, &enum_defs, &mut visiting, &mut cols, s.span, &mut errs) {
-            structs.insert(s.name.clone(), SoaLayout { struct_name: s.name.clone(), columns: cols });
+        if check_struct_acyclic(&s.name, &struct_defs, &mut visiting, s.span, &mut errs) {
+            let mut fields_out = Vec::with_capacity(s.fields.len());
+            let mut seen_fields: HashSet<&str> = HashSet::new();
+            let mut ok = true;
+            for f in &s.fields {
+                if !seen_fields.insert(f.name.as_str()) {
+                    errs.push(Diagnostic::err("E_DUP_STRUCT_FIELD", format!("duplicate field '{}' in struct '{}'", f.name, s.name), f.span));
+                    ok = false;
+                    break;
+                }
+                let fty = resolve_type_names(&f.ty, &struct_names_set, &enum_defs, Provenance::Owned(0), &mut errs);
+                fields_out.push((f.name.clone(), fty));
+            }
+            if ok {
+                struct_layouts.insert(s.name.clone(), MirStructLayout { struct_name: s.name.clone(), fields: fields_out });
+            }
+            // Also compute Auto-SoA layout if every leaf field is Table-compatible (Prim or unit Enum or nested Table-flat Struct).
+            let mut cols = Vec::new();
+            let mut v2 = HashSet::new();
+            v2.insert(s.name.as_str());
+            if try_flatten_soa_struct(&s.name, "", &struct_defs, &enum_defs, ast, &mut v2, &mut cols) {
+                structs.insert(s.name.clone(), SoaLayout { struct_name: s.name.clone(), columns: cols });
+            }
         }
     }
 
-    // 2. Collect function & extern signatures.
+    // 1b. Build enum layouts (unit tags vs tagged-union payload enums).
+    let mut enums = BTreeMap::new();
+    for e in &ast.enums {
+        if enums.contains_key(&e.name) { continue; }
+        let mut variants = Vec::with_capacity(e.variants.len());
+        let mut max_payload_slots = 0usize;
+        for v in &e.variants {
+            let mut ptys = Vec::with_capacity(v.payload.len());
+            for pte in &v.payload {
+                let pty = resolve_type_names(pte, &struct_names_set, &enum_defs, Provenance::Owned(0), &mut errs);
+                if pty == MirType::Prim(PrimType::Void) {
+                    errs.push(Diagnostic::err("E_ENUM_PAYLOAD_TYPE", format!("payload variant '{}::{}' cannot have void payload", e.name, v.name), pte.span));
+                }
+                ptys.push(pty);
+            }
+            max_payload_slots = max_payload_slots.max(ptys.len());
+            variants.push(MirVariantLayout { name: v.name.clone(), payload_tys: ptys });
+        }
+        enums.insert(e.name.clone(), MirEnumLayout { enum_name: e.name.clone(), variants, max_payload_slots });
+    }
+
+    // 1c. Evaluate module-level `const` declarations.
+    let mut const_vals: FastMap<&str, ConstVal> = HashMap::with_hasher(BuildHasherDefault::default());
+    for c in &ast.consts {
+        if const_vals.contains_key(c.name.as_str()) {
+            errs.push(Diagnostic::err("E_DUP_CONST", format!("duplicate const declaration '{}'", c.name), c.span));
+            continue;
+        }
+        let cty = resolve_type_full(&c.ty, &structs, &struct_layouts, &enum_defs, Provenance::Owned(0), &mut errs);
+        if let Some(cv) = eval_const_expr(ast, c.value, &cty, &const_vals, &mut rodata, &mut rodata_dedup, &mut errs) {
+            const_vals.insert(c.name.as_str(), cv);
+        }
+    }
+
+    // 2. Collect extern & internal function signatures into dense FnId Vec tables!
     let mut externs = BTreeMap::new();
     for ex in &ast.externs {
         if externs.contains_key(&ex.name) {
             errs.push(Diagnostic::err("E_DUP_EXTERN", format!("duplicate extern declaration '{}'", ex.name), ex.span));
             continue;
         }
-        let mut ptys = Vec::new();
-        let mut pinouts = Vec::new();
+        if !ex.type_params.is_empty() {
+            errs.push(Diagnostic::err("E_EXTERN_ABI_UNSUPPORTED", format!("extern function '{}' cannot be generic", ex.name), ex.span));
+        }
+        let mut ptys = Vec::with_capacity(ex.params.len());
+        let mut pinouts = Vec::with_capacity(ex.params.len());
         for p in &ex.params {
-            let pt = resolve_type(&p.ty, &structs, &enum_defs, Provenance::ExternMayAlias, &mut errs);
-            if matches!(pt, MirType::Simd(_)) {
-                errs.push(Diagnostic::err(
-                    "E_EXTERN_SIMD_ABI",
-                    format!("extern function '{}' parameter '{}' has unsupported SIMD ABI type {:?}", ex.name, p.name, pt),
-                    p.span,
-                ));
-            }
+            let pt = resolve_type_full(&p.ty, &structs, &struct_layouts, &enum_defs, Provenance::ExternMayAlias, &mut errs);
+            check_extern_abi_type(&ex.name, Some(&p.name), &pt, &enums, p.span, &mut errs);
             ptys.push(pt);
             pinouts.push(p.is_inout);
         }
-        // 63a Grill #1 + F03 + Turn-4 F06: extern returns carry ExternMayAlias and cannot cross scalar SysV ABI with SIMD!
-        let rty = resolve_type(&ex.ret, &structs, &enum_defs, Provenance::ExternMayAlias, &mut errs);
-        if matches!(rty, MirType::Simd(_)) {
-            errs.push(Diagnostic::err(
-                "E_EXTERN_SIMD_ABI",
-                format!("extern function '{}' return type {:?} is unsupported across scalar SysV ABI", ex.name, rty),
-                ex.span,
-            ));
-        }
+        let rty = resolve_type_full(&ex.ret, &structs, &struct_layouts, &enum_defs, Provenance::ExternMayAlias, &mut errs);
+        check_extern_abi_type(&ex.name, None, &rty, &enums, ex.span, &mut errs);
         externs.insert(ex.name.clone(), MirExternFn {
             abi: ex.abi.clone(),
             name: ex.name.clone(),
@@ -451,26 +571,45 @@ pub fn lower_module(ast: &AstArena) -> Result<MirModule, Vec<Diagnostic>> {
         });
     }
 
-    let mut fn_sigs: FastMap<&str, (Vec<(MirType, bool)>, MirType, EffectKind)> =
+    // Dense FnId Vec table (single FastMap<&str, usize> + Vec<FnSig>, zero String clones on hot path!)
+    let mut fn_id_map: FastMap<&str, usize> =
         HashMap::with_capacity_and_hasher(ast.funcs.len(), BuildHasherDefault::default());
+    let mut fn_sigs: Vec<FnSig> = Vec::with_capacity(ast.funcs.len());
     for f in &ast.funcs {
-        if fn_sigs.contains_key(f.name.as_str()) || externs.contains_key(&f.name) {
+        if fn_id_map.contains_key(f.name.as_str()) || externs.contains_key(&f.name) {
             errs.push(Diagnostic::err("E_DUP_FN", format!("duplicate function declaration '{}'", f.name), f.span));
             continue;
         }
         let mut ptys = Vec::with_capacity(f.params.len());
         for (idx, p) in f.params.iter().enumerate() {
-            let t = resolve_type(&p.ty, &structs, &enum_defs, Provenance::Owned(idx as u32 + 1), &mut errs);
+            let t = resolve_type_full(&p.ty, &structs, &struct_layouts, &enum_defs, Provenance::Owned(idx as u32 + 1), &mut errs);
             ptys.push((t, p.is_inout));
         }
-        let rty = resolve_type(&f.ret, &structs, &enum_defs, Provenance::Owned(0), &mut errs);
-        fn_sigs.insert(f.name.as_str(), (ptys, rty, f.effect));
+        let rty = resolve_type_full(&f.ret, &structs, &struct_layouts, &enum_defs, Provenance::Owned(0), &mut errs);
+        let fid = fn_sigs.len();
+        fn_id_map.insert(f.name.as_str(), fid);
+        fn_sigs.push(FnSig { params: ptys, ret_ty: rty });
     }
 
     // 3. Lower each function to FlatSSA-MIR.
     let mut funcs = Vec::with_capacity(ast.funcs.len());
     for f in &ast.funcs {
-        let mut low = FnLower::new(ast, &struct_defs, &structs, &enum_defs, &enum_tags, &externs, &fn_sigs, &mut errs);
+        let mut low = FnLower::new(
+            ast,
+            &struct_defs,
+            &structs,
+            &struct_layouts,
+            &enum_defs,
+            &enum_tags,
+            &enums,
+            &const_vals,
+            &externs,
+            &fn_id_map,
+            &fn_sigs,
+            &mut rodata,
+            &mut rodata_dedup,
+            &mut errs,
+        );
         let mf = low.lower_fn(f);
         funcs.push(mf);
     }
@@ -496,10 +635,212 @@ pub fn lower_module(ast: &AstArena) -> Result<MirModule, Vec<Diagnostic>> {
     }
 
     if errs.is_empty() {
-        Ok(MirModule { name: ast.module_name.clone(), structs, externs, funcs, theorems, expect_err })
+        Ok(MirModule { name: ast.module_name.clone(), structs, struct_layouts, enums, rodata, externs, funcs, theorems, expect_err })
     } else {
         Err(errs)
     }
+}
+
+fn check_extern_abi_type(
+    fn_name: &str,
+    param_name: Option<&str>,
+    ty: &MirType,
+    enums: &BTreeMap<String, MirEnumLayout>,
+    span: Span,
+    errs: &mut Vec<Diagnostic>,
+) {
+    match ty {
+        MirType::Simd(_) => {
+            let msg = match param_name {
+                Some(p) => format!("extern function '{}' parameter '{}' has unsupported SIMD ABI type {:?}", fn_name, p, ty),
+                None => format!("extern function '{}' return type {:?} is unsupported across scalar SysV ABI", fn_name, ty),
+            };
+            errs.push(Diagnostic::err("E_EXTERN_SIMD_ABI", msg, span));
+        }
+        MirType::Struct(sn) => {
+            errs.push(Diagnostic::err(
+                "E_EXTERN_ABI_UNSUPPORTED",
+                format!("extern function '{}' cannot cross C ABI with raw struct '{}'", fn_name, sn),
+                span,
+            ));
+        }
+        MirType::Table { struct_name, .. } => {
+            errs.push(Diagnostic::err(
+                "E_EXTERN_ABI_UNSUPPORTED",
+                format!("extern function '{}' cannot cross C ABI with Auto-SoA Table<{}>", fn_name, struct_name),
+                span,
+            ));
+        }
+        MirType::Enum(en) if enums.get(en).is_some_and(|l| l.max_payload_slots > 0) => {
+            errs.push(Diagnostic::err(
+                "E_EXTERN_ABI_UNSUPPORTED",
+                format!("extern function '{}' cannot cross C ABI with payload enum '{}'", fn_name, en),
+                span,
+            ));
+        }
+        _ => {}
+    }
+}
+
+fn check_struct_acyclic<'a>(
+    name: &'a str,
+    defs: &HashMap<&'a str, &'a StructDef>,
+    visiting: &mut HashSet<&'a str>,
+    span: Span,
+    errs: &mut Vec<Diagnostic>,
+) -> bool {
+    let Some(sd) = defs.get(name) else { return false; };
+    for f in &sd.fields {
+        if defs.contains_key(f.ty.name.as_str()) {
+            if !visiting.insert(f.ty.name.as_str()) {
+                errs.push(Diagnostic::err(
+                    "E_LAW1_RECURSIVE_STRUCT",
+                    format!("recursive struct '{}' violates Anti-Cartesian Law 1 for Auto-SoA Table<T>", f.ty.name),
+                    span,
+                ).with_hint("Use flat non-recursive structs inside Table<T> or index handles via u32."));
+                return false;
+            }
+            let ok = check_struct_acyclic(f.ty.name.as_str(), defs, visiting, span, errs);
+            visiting.remove(f.ty.name.as_str());
+            if !ok { return false; }
+        }
+    }
+    true
+}
+
+fn try_flatten_soa_struct<'a>(
+    name: &'a str,
+    prefix: &str,
+    defs: &HashMap<&'a str, &'a StructDef>,
+    enums: &HashSet<&'a str>,
+    ast: &'a AstArena,
+    visiting: &mut HashSet<&'a str>,
+    out: &mut Vec<SoaColumn>,
+) -> bool {
+    let Some(sd) = defs.get(name) else { return false; };
+    let mut seen_fields: HashSet<&str> = HashSet::new();
+    for f in &sd.fields {
+        if !seen_fields.insert(f.name.as_str()) {
+            return false;
+        }
+        let path = if prefix.is_empty() { f.name.clone() } else { format!("{}.{}", prefix, f.name) };
+        if let Some(p) = PrimType::from_name(&f.ty.name) {
+            if p == PrimType::Void { return false; }
+            let col_index = out.len() as u32;
+            out.push(SoaColumn { path, elem: p, col_index });
+        } else if defs.contains_key(f.ty.name.as_str()) {
+            if !visiting.insert(f.ty.name.as_str()) { return false; }
+            let ok = try_flatten_soa_struct(f.ty.name.as_str(), &path, defs, enums, ast, visiting, out);
+            visiting.remove(f.ty.name.as_str());
+            if !ok { return false; }
+        } else if enums.contains(f.ty.name.as_str()) {
+            let is_unit_enum = ast.enums.iter().find(|e| e.name == f.ty.name)
+                .is_some_and(|e| e.variants.iter().all(|v| v.payload.is_empty()));
+            if !is_unit_enum { return false; }
+            let col_index = out.len() as u32;
+            out.push(SoaColumn { path, elem: PrimType::U32, col_index });
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn eval_const_expr(
+    ast: &AstArena,
+    eid: ExprId,
+    expected_ty: &MirType,
+    consts: &FastMap<&str, ConstVal>,
+    rodata: &mut Vec<Vec<u8>>,
+    rodata_dedup: &mut FastMap<Vec<u8>, u32>,
+    errs: &mut Vec<Diagnostic>,
+) -> Option<ConstVal> {
+    let node = ast.expr(eid);
+    match &node.kind {
+        ExprKind::IntLit { value, suffix } => {
+            let p = suffix.as_deref().and_then(PrimType::from_name).unwrap_or_else(|| match expected_ty {
+                MirType::Prim(hp) if hp.is_int() => *hp,
+                _ => PrimType::U64,
+            });
+            Some(ConstVal::Int(p, *value))
+        }
+        ExprKind::FloatLit { value, is_f32 } => {
+            let p = if *is_f32 || matches!(expected_ty, MirType::Prim(PrimType::F32)) { PrimType::F32 } else { PrimType::F64 };
+            let bits = if p == PrimType::F32 { (*value as f32).to_bits() as u64 } else { value.to_bits() };
+            Some(ConstVal::Float(p, bits))
+        }
+        ExprKind::BoolLit(b) => Some(ConstVal::Bool(*b)),
+        ExprKind::ByteStrLit(bytes) => {
+            let id = intern_rodata(bytes, rodata, rodata_dedup);
+            Some(ConstVal::Bytes(id, bytes.len() as u64))
+        }
+        ExprKind::Ident(name) => {
+            if let Some(cv) = consts.get(name.as_str()) {
+                Some(cv.clone())
+            } else {
+                errs.push(Diagnostic::err("E_CONST_EVAL", format!("undefined constant '{}' in const expression", name), node.span));
+                None
+            }
+        }
+        ExprKind::Unary { op, expr } => {
+            let v = eval_const_expr(ast, *expr, expected_ty, consts, rodata, rodata_dedup, errs)?;
+            match (*op, v) {
+                (UnaryOp::Neg, ConstVal::Int(p, x)) if p.is_signed() => Some(ConstVal::Int(p, x.wrapping_neg())),
+                (UnaryOp::BitNot, ConstVal::Int(p, x)) => Some(ConstVal::Int(p, !x)),
+                (UnaryOp::Not, ConstVal::Bool(b)) => Some(ConstVal::Bool(!b)),
+                (UnaryOp::Neg, ConstVal::Float(PrimType::F32, bits)) => Some(ConstVal::Float(PrimType::F32, (-f32::from_bits(bits as u32)).to_bits() as u64)),
+                (UnaryOp::Neg, ConstVal::Float(PrimType::F64, bits)) => Some(ConstVal::Float(PrimType::F64, (-f64::from_bits(bits)).to_bits())),
+                _ => {
+                    errs.push(Diagnostic::err("E_CONST_EVAL", "unsupported unary op in const expression", node.span));
+                    None
+                }
+            }
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            let lv = eval_const_expr(ast, *lhs, expected_ty, consts, rodata, rodata_dedup, errs)?;
+            let rv = eval_const_expr(ast, *rhs, expected_ty, consts, rodata, rodata_dedup, errs)?;
+            if let (ConstVal::Int(p, a), ConstVal::Int(_, b)) = (lv, rv) {
+                let res = match op {
+                    BinOp::Add | BinOp::AddWrap => a.wrapping_add(b),
+                    BinOp::Sub | BinOp::SubWrap => a.wrapping_sub(b),
+                    BinOp::Mul | BinOp::MulWrap => a.wrapping_mul(b),
+                    BinOp::Div if b != 0 => if p.is_signed() { ((a as i64).wrapping_div(b as i64)) as u64 } else { a / b },
+                    BinOp::Rem if b != 0 => if p.is_signed() { ((a as i64).wrapping_rem(b as i64)) as u64 } else { a % b },
+                    BinOp::BitAnd => a & b,
+                    BinOp::BitOr => a | b,
+                    BinOp::BitXor => a ^ b,
+                    BinOp::Shl => a.wrapping_shl((b & 63) as u32),
+                    BinOp::Shr => a.wrapping_shr((b & 63) as u32),
+                    _ => {
+                        errs.push(Diagnostic::err("E_CONST_EVAL", "unsupported binary op in const expression", node.span));
+                        return None;
+                    }
+                };
+                Some(ConstVal::Int(p, res))
+            } else {
+                errs.push(Diagnostic::err("E_CONST_EVAL", "non-integer binary op in const expression", node.span));
+                None
+            }
+        }
+        _ => {
+            errs.push(Diagnostic::err("E_CONST_EVAL", "expression is not a compile-time constant", node.span));
+            None
+        }
+    }
+}
+
+fn intern_rodata(
+    bytes: &[u8],
+    rodata: &mut Vec<Vec<u8>>,
+    dedup: &mut FastMap<Vec<u8>, u32>,
+) -> u32 {
+    if let Some(&id) = dedup.get(bytes) {
+        return id;
+    }
+    let id = rodata.len() as u32;
+    rodata.push(bytes.to_vec());
+    dedup.insert(bytes.to_vec(), id);
+    id
 }
 
 fn lower_theorem(ast: &AstArena, th: &TheoremDef, errs: &mut Vec<Diagnostic>) -> Option<MirTheorem> {
@@ -622,61 +963,9 @@ fn lower_bv_expr(ast: &AstArena, eid: ExprId, vars: &[String], width: u8, errs: 
     }
 }
 
-fn flatten_struct<'a>(
-    name: &'a str,
-    prefix: &str,
-    defs: &HashMap<&'a str, &'a StructDef>,
-    enums: &HashSet<&'a str>,
-    visiting: &mut HashSet<&'a str>,
-    out: &mut Vec<SoaColumn>,
-    span: Span,
-    errs: &mut Vec<Diagnostic>,
-) -> bool {
-    let Some(sd) = defs.get(name) else { return false; };
-    let mut seen_fields: HashSet<&str> = HashSet::new();
-    for f in &sd.fields {
-        if !seen_fields.insert(f.name.as_str()) {
-            errs.push(Diagnostic::err(
-                "E_DUP_STRUCT_FIELD",
-                format!("duplicate field '{}' in struct '{}'", f.name, name),
-                f.span,
-            ));
-            return false;
-        }
-        let path = if prefix.is_empty() { f.name.clone() } else { format!("{}.{}", prefix, f.name) };
-        if let Some(p) = PrimType::from_name(&f.ty.name) {
-            let col_index = out.len() as u32;
-            out.push(SoaColumn { path, elem: p, col_index });
-        } else if defs.contains_key(f.ty.name.as_str()) {
-            if !visiting.insert(f.ty.name.as_str()) {
-                errs.push(Diagnostic::err(
-                    "E_LAW1_RECURSIVE_STRUCT",
-                    format!("recursive struct '{}' violates Anti-Cartesian Law 1 for Auto-SoA Table<T>", f.ty.name),
-                    span,
-                ).with_hint("Use flat non-recursive structs inside Table<T> or index handles via u32."));
-                return false;
-            }
-            let ok = flatten_struct(f.ty.name.as_str(), &path, defs, enums, visiting, out, span, errs);
-            visiting.remove(f.ty.name.as_str());
-            if !ok { return false; }
-        } else if enums.contains(f.ty.name.as_str()) {
-            let col_index = out.len() as u32;
-            out.push(SoaColumn { path, elem: PrimType::U32, col_index });
-        } else {
-            errs.push(Diagnostic::err(
-                "E_TYPE_FIELD",
-                format!("unsupported field type '{}' in struct '{}'", f.ty.name, name),
-                f.span,
-            ));
-            return false;
-        }
-    }
-    true
-}
-
-fn resolve_type(
+fn resolve_type_names(
     te: &TypeExpr,
-    structs: &BTreeMap<String, SoaLayout>,
+    struct_names: &HashSet<&str>,
     enums: &HashSet<&str>,
     prov: Provenance,
     errs: &mut Vec<Diagnostic>,
@@ -698,7 +987,6 @@ fn resolve_type(
             MirType::Prim(PrimType::Void)
         }
         "Slice" => {
-            // F07: Reject missing or unknown Slice<T> element types instead of silently defaulting to u8!
             let elem = match te.args.first().and_then(|a| PrimType::from_name(&a.name)) {
                 Some(p) if p != PrimType::Void => p,
                 _ => {
@@ -713,7 +1001,76 @@ fn resolve_type(
             MirType::Slice { elem, region: te.region.clone(), prov }
         }
         "MutSlice" => {
-            // F07: Reject missing or unknown MutSlice<T> element types instead of silently defaulting to u8!
+            let elem = match te.args.first().and_then(|a| PrimType::from_name(&a.name)) {
+                Some(p) if p != PrimType::Void => p,
+                _ => {
+                    errs.push(Diagnostic::err(
+                        "E_TYPE_SLICE_ELEM",
+                        format!("invalid or unknown MutSlice element type in '{:?}'", te.args.first().map(|a| &a.name)),
+                        te.span,
+                    ));
+                    return MirType::Prim(PrimType::Void);
+                }
+            };
+            MirType::MutSlice { elem, region: te.region.clone(), prov }
+        }
+        "Table" => {
+            let sn = te.args.first().map(|a| a.name.clone()).unwrap_or_default();
+            MirType::Table { struct_name: sn, region: te.region.clone(), prov }
+        }
+        "Arena" => MirType::Arena(te.region.clone()),
+        other => {
+            if struct_names.contains(other) {
+                MirType::Struct(other.to_string())
+            } else if enums.contains(other) {
+                MirType::Enum(other.to_string())
+            } else {
+                errs.push(Diagnostic::err("E_TYPE_UNKNOWN", format!("unknown type '{}'", other), te.span));
+                MirType::Prim(PrimType::I64)
+            }
+        }
+    }
+}
+
+fn resolve_type_full(
+    te: &TypeExpr,
+    structs: &BTreeMap<String, SoaLayout>,
+    struct_layouts: &BTreeMap<String, MirStructLayout>,
+    enums: &HashSet<&str>,
+    prov: Provenance,
+    errs: &mut Vec<Diagnostic>,
+) -> MirType {
+    if let Some(p) = PrimType::from_name(&te.name) {
+        return MirType::Prim(p);
+    }
+    if let Some(sv) = SimdType::from_alias(&te.name) {
+        return MirType::Simd(sv);
+    }
+    match te.name.as_str() {
+        "simd" => {
+            if te.args.len() == 2 {
+                if let (Some(elem), Ok(lanes)) = (PrimType::from_name(&te.args[0].name), te.args[1].name.parse::<u8>()) {
+                    return MirType::Simd(SimdType { elem, lanes });
+                }
+            }
+            errs.push(Diagnostic::err("E_TYPE_SIMD", "invalid simd<T, N> type", te.span));
+            MirType::Prim(PrimType::Void)
+        }
+        "Slice" => {
+            let elem = match te.args.first().and_then(|a| PrimType::from_name(&a.name)) {
+                Some(p) if p != PrimType::Void => p,
+                _ => {
+                    errs.push(Diagnostic::err(
+                        "E_TYPE_SLICE_ELEM",
+                        format!("invalid or unknown Slice element type in '{:?}'", te.args.first().map(|a| &a.name)),
+                        te.span,
+                    ));
+                    return MirType::Prim(PrimType::Void);
+                }
+            };
+            MirType::Slice { elem, region: te.region.clone(), prov }
+        }
+        "MutSlice" => {
             let elem = match te.args.first().and_then(|a| PrimType::from_name(&a.name)) {
                 Some(p) if p != PrimType::Void => p,
                 _ => {
@@ -736,7 +1093,7 @@ fn resolve_type(
         }
         "Arena" => MirType::Arena(te.region.clone()),
         other => {
-            if structs.contains_key(other) {
+            if struct_layouts.contains_key(other) || structs.contains_key(other) {
                 MirType::Struct(other.to_string())
             } else if enums.contains(other) {
                 MirType::Enum(other.to_string())
@@ -752,19 +1109,29 @@ struct FnLower<'a> {
     ast: &'a AstArena,
     struct_defs: &'a HashMap<&'a str, &'a StructDef>,
     structs: &'a BTreeMap<String, SoaLayout>,
+    struct_layouts: &'a BTreeMap<String, MirStructLayout>,
     enums: &'a HashSet<&'a str>,
     enum_tags: &'a HashMap<String, Vec<String>>,
+    enum_layouts: &'a BTreeMap<String, MirEnumLayout>,
+    const_vals: &'a FastMap<&'a str, ConstVal>,
     externs: &'a BTreeMap<String, MirExternFn>,
-    fn_sigs: &'a FastMap<&'a str, (Vec<(MirType, bool)>, MirType, EffectKind)>,
+    fn_id_map: &'a FastMap<&'a str, usize>,
+    fn_sigs: &'a [FnSig],
+    rodata: &'a mut Vec<Vec<u8>>,
+    rodata_dedup: &'a mut FastMap<Vec<u8>, u32>,
     errs: &'a mut Vec<Diagnostic>,
     vreg_types: Vec<MirType>,
     vreg_names: HashMap<VReg, String>,
     /// SROA local struct field map: struct-typed `VReg` -> `(field_name -> field_vreg)`
     struct_fields: HashMap<VReg, HashMap<String, VReg>>,
-    /// Flat push/pop local variable scope stack: `(name, vreg, is_mut)` (63a Cycle 3 #1: zero HashMap, exact block shadowing!)
+    /// `inout Struct` parameters to write back before every `Return`
+    inout_struct_params: Vec<(VReg, String)>,
+    /// Flat push/pop local variable scope stack: `(name, vreg, is_mut)`
     vars: Vec<(&'a str, VReg, bool)>,
-    /// P0-6 / F04: Active lexical `lease(...)` scopes to unwind in reverse order before every `return`!
+    /// Active lexical `lease(...)` scopes to unwind in reverse order before every `return`/`break`/`continue`
     lexical_leases: Vec<(Vec<VReg>, Span)>,
+    /// Active loop targets `(continue_bb, break_bb, lease_depth)`
+    loop_stack: Vec<(BlockId, BlockId, usize)>,
     blocks: Vec<MirBlock>,
     cur_bb: BlockId,
     next_alias: u32,
@@ -777,21 +1144,30 @@ impl<'a> FnLower<'a> {
         ast: &'a AstArena,
         struct_defs: &'a HashMap<&'a str, &'a StructDef>,
         structs: &'a BTreeMap<String, SoaLayout>,
+        struct_layouts: &'a BTreeMap<String, MirStructLayout>,
         enums: &'a HashSet<&'a str>,
         enum_tags: &'a HashMap<String, Vec<String>>,
+        enum_layouts: &'a BTreeMap<String, MirEnumLayout>,
+        const_vals: &'a FastMap<&'a str, ConstVal>,
         externs: &'a BTreeMap<String, MirExternFn>,
-        fn_sigs: &'a FastMap<&'a str, (Vec<(MirType, bool)>, MirType, EffectKind)>,
+        fn_id_map: &'a FastMap<&'a str, usize>,
+        fn_sigs: &'a [FnSig],
+        rodata: &'a mut Vec<Vec<u8>>,
+        rodata_dedup: &'a mut FastMap<Vec<u8>, u32>,
         errs: &'a mut Vec<Diagnostic>,
     ) -> Self {
         let mut blocks = Vec::with_capacity(4);
         blocks.push(MirBlock { id: 0, insts: Vec::with_capacity(32), term: MirTerm::Goto(u32::MAX) });
         Self {
-            ast, struct_defs, structs, enums, enum_tags, externs, fn_sigs, errs,
+            ast, struct_defs, structs, struct_layouts, enums, enum_tags, enum_layouts, const_vals,
+            externs, fn_id_map, fn_sigs, rodata, rodata_dedup, errs,
             vreg_types: Vec::with_capacity(32),
-            vreg_names: HashMap::with_capacity(8),
+            vreg_names: HashMap::new(),
             struct_fields: HashMap::new(),
+            inout_struct_params: Vec::new(),
             vars: Vec::with_capacity(16),
             lexical_leases: Vec::new(),
+            loop_stack: Vec::new(),
             blocks,
             cur_bb: 0,
             next_alias: 1,
@@ -866,21 +1242,21 @@ impl<'a> FnLower<'a> {
         }
 
         let mut params = Vec::with_capacity(f.params.len());
+        let mut struct_params_to_unpack: Vec<(VReg, String, bool)> = Vec::new();
         for p in &f.params {
             let alias_id = self.next_alias;
             self.next_alias += 1;
-            // P0-01: Non-`inout` Slice/MutSlice/Table parameters may alias caller views unless proven disjoint!
             let param_prov = if p.is_inout { Provenance::Owned(alias_id) } else { Provenance::ExternMayAlias };
-            let ty = resolve_type(&p.ty, self.structs, self.enums, param_prov, self.errs);
-            if matches!(ty, MirType::Struct(_)) {
-                self.errs.push(Diagnostic::err("E_STRUCT_VALUE_ABI", format!("struct parameter '{}' must be passed via Table<T>", p.name), p.span));
-            }
+            let ty = resolve_type_full(&p.ty, self.structs, self.struct_layouts, self.enums, param_prov, self.errs);
             let ty = if let MirType::Arena(None) = ty { MirType::Arena(Some(p.name.clone())) } else { ty };
             let vreg = self.alloc_vreg(ty.clone(), Some(&p.name));
             let len_vreg = if matches!(ty, MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. }) {
                 let lv = self.alloc_vreg(MirType::Prim(PrimType::U64), Some(&format!("{}.len", p.name)));
                 Some(lv)
             } else { None };
+            if let MirType::Struct(ref sn) = ty {
+                struct_params_to_unpack.push((vreg, sn.clone(), p.is_inout));
+            }
             self.vars.push((p.name.as_str(), vreg, p.is_mut || p.is_inout));
             let alias_class = if p.is_inout { AliasClass::NoAlias(alias_id) } else { AliasClass::MayAlias };
             params.push(MirParam {
@@ -892,17 +1268,25 @@ impl<'a> FnLower<'a> {
                 alias_class,
             });
         }
-
-        let ret_ty = resolve_type(&f.ret, self.structs, self.enums, Provenance::Owned(0), self.errs);
-        if matches!(ret_ty, MirType::Struct(_)) {
-            self.errs.push(Diagnostic::err("E_STRUCT_VALUE_ABI", format!("function '{}' cannot return raw struct by value; use Table<T> or scalars", f.name), f.span));
+        // Unpack internal Struct parameters into zero-overhead local SROA field vregs
+        for (pvr, sn, is_inout) in struct_params_to_unpack {
+            self.unpack_agg_into_sroa(pvr, pvr, &sn);
+            if is_inout {
+                self.inout_struct_params.push((pvr, sn));
+            }
         }
+
+        let ret_ty = resolve_type_full(&f.ret, self.structs, self.struct_layouts, self.enums, Provenance::Owned(0), self.errs);
         self.cur_ret_ty = ret_ty.clone();
         let requires: Vec<ContractExpr> = f.requires.iter().map(|&e| self.lower_contract(e)).collect();
         let ensures: Vec<ContractExpr> = f.ensures.iter().map(|&e| self.lower_contract(e)).collect();
 
         for &s in &f.body {
             self.lower_stmt(s);
+        }
+        // Emit implicit inout struct write-backs on void fallthrough before closing open blocks
+        if self.is_unterminated(self.cur_bb) && ret_ty == MirType::Prim(PrimType::Void) && !self.inout_struct_params.is_empty() {
+            self.emit_inout_struct_writebacks();
         }
         // F04: Compute reachable blocks from entry 0 and reject reachable non-void fallthrough!
         let nbb = self.blocks.len();
@@ -1010,7 +1394,13 @@ impl<'a> FnLower<'a> {
                 let v = self.validate_contract_int_lit(*value, suffix.as_deref(), false, sp);
                 ContractExpr::Int(v)
             }
-            ExprKind::Ident(s) => ContractExpr::Var(s.clone()),
+            ExprKind::Ident(s) => {
+                if let Some(ConstVal::Int(_, v)) = self.const_vals.get(s.as_str()) {
+                    ContractExpr::Int(*v as i128)
+                } else {
+                    ContractExpr::Var(s.clone())
+                }
+            }
             ExprKind::Field { base, field } if field == "len" => {
                 if let ExprKind::Ident(s) = &self.ast.expr(*base).kind {
                     ContractExpr::Len(s.clone())
@@ -1065,7 +1455,7 @@ impl<'a> FnLower<'a> {
         let st = self.ast.stmt(sid);
         match &st.kind {
             StmtKind::Let { name, is_mut, ty, value } => {
-                let expected = ty.as_ref().map(|t| resolve_type(t, self.structs, self.enums, Provenance::Owned(0), self.errs));
+                let expected = ty.as_ref().map(|t| resolve_type_full(t, self.structs, self.struct_layouts, self.enums, Provenance::Owned(0), self.errs));
                 let val_r = self.lower_expr(*value, expected.as_ref());
                 let actual_ty = self.vreg_types[val_r as usize].clone();
                 if let Some(exp) = &expected {
@@ -1073,7 +1463,6 @@ impl<'a> FnLower<'a> {
                         self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", format!("let '{}' type mismatch: expected {:?}, got {:?}", name, exp, actual_ty), st.span));
                     }
                 }
-                // F02: Preserve inferred arena region identity through explicit `: Arena` annotations!
                 let vty = match (expected, actual_ty) {
                     (Some(MirType::Arena(None)), MirType::Arena(actual_reg)) => MirType::Arena(actual_reg),
                     (Some(exp), _) => exp,
@@ -1082,6 +1471,8 @@ impl<'a> FnLower<'a> {
                 let dst = self.alloc_vreg(vty.clone(), Some(name.as_str()));
                 if self.struct_fields.contains_key(&val_r) {
                     self.clone_sroa_struct(val_r, dst);
+                } else if let MirType::Struct(ref sn) = vty {
+                    self.unpack_agg_into_sroa(val_r, dst, sn);
                 } else {
                     self.emit(MirInst::Copy { dst, src: val_r, ty: vty });
                 }
@@ -1171,12 +1562,13 @@ impl<'a> FnLower<'a> {
                 let header_bb = self.new_block();
                 let body_bb = self.new_block();
                 let exit_bb = self.new_block();
+                let has_cont = body_has_continue(self.ast, body);
+                let latch_bb = if has_cont { Some(self.new_block()) } else { None };
 
                 if let Some(sv) = step_lit {
                     self.emit(MirInst::LoopHint { header: header_bb, iv, start: s_r, end: e_r, step: sv, inclusive: *inclusive });
                     self.terminate(MirTerm::Goto(header_bb));
                 } else {
-                    // F01: Dynamic guard against nonliteral zero step so it traps cleanly instead of infinite loop!
                     let zero_r = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
                     self.emit(MirInst::ConstInt { dst: zero_r, ty: PrimType::U64, val: 0 });
                     let is_zero = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
@@ -1194,12 +1586,21 @@ impl<'a> FnLower<'a> {
                 self.terminate(MirTerm::Branch { cond, then_bb: body_bb, else_bb: exit_bb });
 
                 self.cur_bb = body_bb;
+                let cont_target = latch_bb.unwrap_or(header_bb);
+                self.loop_stack.push((cont_target, exit_bb, self.lexical_leases.len()));
                 for &s in body { self.lower_stmt(s); }
+                self.loop_stack.pop();
+
+                if let Some(lbb) = latch_bb {
+                    if self.is_unterminated(self.cur_bb) {
+                        self.terminate(MirTerm::Goto(lbb));
+                    }
+                    self.cur_bb = lbb;
+                }
                 if self.is_unterminated(self.cur_bb) {
                     let next_iv = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
                     self.emit(MirInst::Binary { dst: next_iv, op: BinOp::AddWrap, lhs: iv, rhs: step_r, ty: PrimType::U64, no_overflow_proven: true });
                     if *inclusive || step_lit != Some(1) {
-                        // F01: Exit cleanly on unsigned latch wrap (`next_iv < iv`) so loop NEVER wraps back to 0!
                         let wrapped = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
                         self.emit(MirInst::Binary { dst: wrapped, op: BinOp::Lt, lhs: next_iv, rhs: iv, ty: PrimType::U64, no_overflow_proven: true });
                         self.emit(MirInst::Copy { dst: iv, src: next_iv, ty: MirType::Prim(PrimType::U64) });
@@ -1232,12 +1633,36 @@ impl<'a> FnLower<'a> {
 
                 self.cur_bb = body_bb;
                 let saved_scope = self.vars.len();
+                self.loop_stack.push((header_bb, exit_bb, self.lexical_leases.len()));
                 for &s in body { self.lower_stmt(s); }
+                self.loop_stack.pop();
                 self.vars.truncate(saved_scope);
                 if self.is_unterminated(self.cur_bb) {
                     self.terminate(MirTerm::Goto(header_bb));
                 }
                 self.cur_bb = exit_bb;
+            }
+            StmtKind::Break => {
+                if let Some(&(_, break_bb, lease_depth)) = self.loop_stack.last() {
+                    let unwind: Vec<(Vec<VReg>, Span)> = self.lexical_leases[lease_depth..].iter().rev().cloned().collect();
+                    for (tv, lsp) in unwind {
+                        self.emit(MirInst::LeaseExit { targets: tv, span: lsp });
+                    }
+                    self.terminate(MirTerm::Goto(break_bb));
+                } else {
+                    self.errs.push(Diagnostic::err("E_BREAK_OUTSIDE_LOOP", "`break` used outside of a loop", st.span));
+                }
+            }
+            StmtKind::Continue => {
+                if let Some(&(cont_bb, _, lease_depth)) = self.loop_stack.last() {
+                    let unwind: Vec<(Vec<VReg>, Span)> = self.lexical_leases[lease_depth..].iter().rev().cloned().collect();
+                    for (tv, lsp) in unwind {
+                        self.emit(MirInst::LeaseExit { targets: tv, span: lsp });
+                    }
+                    self.terminate(MirTerm::Goto(cont_bb));
+                } else {
+                    self.errs.push(Diagnostic::err("E_CONTINUE_OUTSIDE_LOOP", "`continue` used outside of a loop", st.span));
+                }
             }
             StmtKind::Match { scrutinee, arms } => {
                 let sv = self.lower_expr(*scrutinee, None);
@@ -1249,6 +1674,16 @@ impl<'a> FnLower<'a> {
                         self.errs.push(Diagnostic::err("E_MATCH_SCRUTINEE", format!("match scrutinee must be an enum or integer, got {:?}", other), st.span));
                         return;
                     }
+                };
+                let is_payload_enum = enum_name_opt.as_ref()
+                    .and_then(|en| self.enum_layouts.get(en))
+                    .is_some_and(|l| l.max_payload_slots > 0);
+                let tag_vreg = if is_payload_enum {
+                    let tv = self.alloc_vreg(MirType::Prim(PrimType::U32), None);
+                    self.emit(MirInst::AggregateGet { dst: tv, agg: sv, field_idx: 0, ty: MirType::Prim(PrimType::U32) });
+                    tv
+                } else {
+                    sv
                 };
                 let merge_bb = self.new_block();
                 let mut seen_tags: HashSet<i64> = HashSet::new();
@@ -1267,7 +1702,7 @@ impl<'a> FnLower<'a> {
                                 self.terminate(MirTerm::Goto(merge_bb));
                             }
                         }
-                        MatchPat::Variant { enum_name, variant } => {
+                        MatchPat::Variant { enum_name, variant, bindings } => {
                             let Some(ref expected_enum) = enum_name_opt else {
                                 self.errs.push(Diagnostic::err("E_MATCH_PATTERN", "enum variant pattern used on non-enum match scrutinee", arm.span));
                                 continue;
@@ -1282,6 +1717,17 @@ impl<'a> FnLower<'a> {
                                 self.errs.push(Diagnostic::err("E_ENUM_UNKNOWN_VARIANT", format!("unknown variant '{}::{}'", expected_enum, variant), arm.span));
                                 continue;
                             };
+                            let payload_tys: Vec<MirType> = self.enum_layouts.get(expected_enum)
+                                .and_then(|el| el.variants.get(tag_idx))
+                                .map(|vl| vl.payload_tys.clone())
+                                .unwrap_or_default();
+                            if bindings.len() != payload_tys.len() {
+                                self.errs.push(Diagnostic::err(
+                                    "E_MATCH_PATTERN_ARITY",
+                                    format!("variant '{}::{}' expects {} payload binding(s), got {}", expected_enum, variant, payload_tys.len(), bindings.len()),
+                                    arm.span,
+                                ));
+                            }
                             let tag_val = tag_idx as i64;
                             if !seen_tags.insert(tag_val) {
                                 self.errs.push(Diagnostic::err("E_MATCH_DUP_ARM", format!("duplicate match arm for '{}::{}'", expected_enum, variant), arm.span));
@@ -1289,12 +1735,22 @@ impl<'a> FnLower<'a> {
                             let c_reg = self.alloc_vreg(MirType::Prim(PrimType::U32), None);
                             self.emit(MirInst::ConstInt { dst: c_reg, ty: PrimType::U32, val: tag_idx as u64 });
                             let eq_r = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
-                            self.emit(MirInst::Binary { dst: eq_r, op: BinOp::Eq, lhs: sv, rhs: c_reg, ty: PrimType::U32, no_overflow_proven: true });
+                            self.emit(MirInst::Binary { dst: eq_r, op: BinOp::Eq, lhs: tag_vreg, rhs: c_reg, ty: PrimType::U32, no_overflow_proven: true });
                             let arm_bb = self.new_block();
                             let next_bb = if ai + 1 < arms.len() { self.new_block() } else { merge_bb };
                             self.terminate(MirTerm::Branch { cond: eq_r, then_bb: arm_bb, else_bb: next_bb });
                             self.cur_bb = arm_bb;
                             let saved = self.vars.len();
+                            // Bind destructured payload fields in arm scope!
+                            for (bi, (bname, pty)) in bindings.iter().zip(payload_tys.iter()).enumerate() {
+                                if bname == "_" { continue; }
+                                let bv = self.alloc_vreg(pty.clone(), Some(bname.as_str()));
+                                self.emit(MirInst::AggregateGet { dst: bv, agg: sv, field_idx: (bi + 1) as u32, ty: pty.clone() });
+                                if let MirType::Struct(ref sn) = pty {
+                                    self.unpack_agg_into_sroa(bv, bv, sn);
+                                }
+                                self.vars.push((bname.as_str(), bv, false));
+                            }
                             for &s in &arm.body { self.lower_stmt(s); }
                             self.vars.truncate(saved);
                             if self.is_unterminated(self.cur_bb) {
@@ -1376,12 +1832,11 @@ impl<'a> FnLower<'a> {
                 self.vars.truncate(saved_scope);
             }
             StmtKind::Return { value } => {
-                // F04 + P0-6: Validate every return statement against `self.cur_ret_ty`, evaluate return value
-                // while leases are still live, then unwind all active lexical leases in LIFO order before returning!
                 let ret_hint = self.cur_ret_ty.clone();
                 let unwind_frames: Vec<(Vec<VReg>, Span)> = self.lexical_leases.iter().rev().cloned().collect();
                 match (value, &ret_hint) {
                     (None, MirType::Prim(PrimType::Void)) => {
+                        self.emit_inout_struct_writebacks();
                         for (tv, lsp) in unwind_frames {
                             self.emit(MirInst::LeaseExit { targets: tv, span: lsp });
                         }
@@ -1402,32 +1857,32 @@ impl<'a> FnLower<'a> {
                             "cannot return a value from void function",
                             st.span,
                         ));
+                        self.emit_inout_struct_writebacks();
                         for (tv, lsp) in unwind_frames {
                             self.emit(MirInst::LeaseExit { targets: tv, span: lsp });
                         }
                         self.terminate(MirTerm::Return(None));
                     }
                     (Some(e), expected) => {
-                        let rv = self.lower_expr(*e, Some(expected));
-                        let actual = self.vreg_types[rv as usize].clone();
-                        let compatible = match (&actual, expected) {
-                            (MirType::Prim(a), MirType::Prim(b)) => a == b,
-                            (MirType::Simd(a), MirType::Simd(b)) => a == b,
-                            (MirType::Slice { elem: a, .. }, MirType::Slice { elem: b, .. }) => a == b,
-                            (MirType::MutSlice { elem: a, .. }, MirType::MutSlice { elem: b, .. }) => a == b,
-                            (MirType::Table { struct_name: a, .. }, MirType::Table { struct_name: b, .. }) => a == b,
-                            (MirType::Struct(a), MirType::Struct(b)) => a == b,
-                            (MirType::Enum(a), MirType::Enum(b)) => a == b,
-                            (MirType::Arena(_), MirType::Arena(_)) => true,
-                            _ => false,
-                        };
-                        if !compatible {
+                        let raw_rv = self.lower_expr(*e, Some(expected));
+                        let actual = self.vreg_types[raw_rv as usize].clone();
+                        if !Self::types_compatible(&actual, expected) {
                             self.errs.push(Diagnostic::err(
                                 "E_RET_TYPE_MISMATCH",
                                 format!("return expression type {:?} does not match declared return type {:?}", actual, expected),
                                 st.span,
                             ));
                         }
+                        let rv = if let MirType::Struct(ref sn) = expected {
+                            if self.struct_fields.contains_key(&raw_rv) {
+                                self.pack_sroa_to_agg(raw_rv, sn)
+                            } else {
+                                raw_rv
+                            }
+                        } else {
+                            raw_rv
+                        };
+                        self.emit_inout_struct_writebacks();
                         for (tv, lsp) in unwind_frames {
                             self.emit(MirInst::LeaseExit { targets: tv, span: lsp });
                         }
@@ -1457,6 +1912,16 @@ impl<'a> FnLower<'a> {
                 let vty = self.vreg_types[vr as usize].clone();
                 if !Self::types_compatible(&vty, &dty) {
                     self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", format!("assignment to '{}' type mismatch: expected {:?}, got {:?}", name, dty, vty), span));
+                }
+                if let MirType::Struct(ref sn) = dty {
+                    if op == AssignOp::Assign {
+                        if self.struct_fields.contains_key(&vr) {
+                            self.copy_sroa_into_existing(vr, dst);
+                        } else {
+                            self.copy_agg_into_existing_sroa(vr, dst, sn);
+                        }
+                        return;
+                    }
                 }
                 let final_r = self.apply_assign_op(dst, vr, op, &dty);
                 self.emit(MirInst::Copy { dst, src: final_r, ty: dty });
@@ -1611,6 +2076,91 @@ impl<'a> FnLower<'a> {
         }
     }
 
+    fn copy_sroa_into_existing(&mut self, src: VReg, dst: VReg) {
+        if let (Some(smap), Some(dmap)) = (self.struct_fields.get(&src).cloned(), self.struct_fields.get(&dst).cloned()) {
+            for (fname, svr) in smap {
+                if let Some(&dvr) = dmap.get(&fname) {
+                    if self.struct_fields.contains_key(&svr) && self.struct_fields.contains_key(&dvr) {
+                        self.copy_sroa_into_existing(svr, dvr);
+                    } else {
+                        let ty = self.vreg_types[dvr as usize].clone();
+                        self.emit(MirInst::Copy { dst: dvr, src: svr, ty });
+                    }
+                }
+            }
+        }
+    }
+
+    fn pack_sroa_to_agg(&mut self, vr: VReg, struct_name: &str) -> VReg {
+        let Some(layout) = self.struct_layouts.get(struct_name) else { return vr; };
+        let field_defs = layout.fields.clone();
+        let fmap = self.struct_fields.get(&vr).cloned().unwrap_or_default();
+        let mut packed_fields = Vec::with_capacity(field_defs.len());
+        for (fname, fty) in field_defs {
+            let fvr = match fmap.get(&fname).copied() {
+                Some(r) => {
+                    if let MirType::Struct(ref inner) = fty {
+                        if self.struct_fields.contains_key(&r) {
+                            self.pack_sroa_to_agg(r, inner)
+                        } else { r }
+                    } else { r }
+                }
+                None => {
+                    let z = self.alloc_vreg(fty.clone(), None);
+                    if let MirType::Prim(p) = fty {
+                        self.emit(MirInst::ConstInt { dst: z, ty: p, val: 0 });
+                    }
+                    z
+                }
+            };
+            packed_fields.push(fvr);
+        }
+        let dst = self.alloc_vreg(MirType::Struct(struct_name.to_string()), None);
+        self.emit(MirInst::AggregateMake { dst, fields: packed_fields, ty: MirType::Struct(struct_name.to_string()) });
+        dst
+    }
+
+    fn unpack_agg_into_sroa(&mut self, agg_vr: VReg, dst_vr: VReg, struct_name: &str) {
+        let Some(layout) = self.struct_layouts.get(struct_name) else { return; };
+        let field_defs = layout.fields.clone();
+        let mut fmap = HashMap::with_capacity(field_defs.len());
+        for (idx, (fname, fty)) in field_defs.into_iter().enumerate() {
+            let fvr = self.alloc_vreg(fty.clone(), None);
+            self.emit(MirInst::AggregateGet { dst: fvr, agg: agg_vr, field_idx: idx as u32, ty: fty.clone() });
+            if let MirType::Struct(ref inner) = fty {
+                self.unpack_agg_into_sroa(fvr, fvr, inner);
+            }
+            fmap.insert(fname, fvr);
+        }
+        self.struct_fields.insert(dst_vr, fmap);
+    }
+
+    fn copy_agg_into_existing_sroa(&mut self, agg_vr: VReg, dst_vr: VReg, struct_name: &str) {
+        let Some(layout) = self.struct_layouts.get(struct_name) else { return; };
+        let field_defs = layout.fields.clone();
+        let dmap = self.struct_fields.get(&dst_vr).cloned().unwrap_or_default();
+        for (idx, (fname, fty)) in field_defs.into_iter().enumerate() {
+            if let Some(&dvr) = dmap.get(&fname) {
+                if let MirType::Struct(ref inner) = fty {
+                    let inner_name = inner.clone();
+                    let tmp = self.alloc_vreg(fty.clone(), None);
+                    self.emit(MirInst::AggregateGet { dst: tmp, agg: agg_vr, field_idx: idx as u32, ty: fty });
+                    self.copy_agg_into_existing_sroa(tmp, dvr, &inner_name);
+                } else {
+                    self.emit(MirInst::AggregateGet { dst: dvr, agg: agg_vr, field_idx: idx as u32, ty: fty });
+                }
+            }
+        }
+    }
+
+    fn emit_inout_struct_writebacks(&mut self) {
+        let params = self.inout_struct_params.clone();
+        for (pvr, sn) in params {
+            let packed = self.pack_sroa_to_agg(pvr, &sn);
+            self.emit(MirInst::InoutWriteBack { param: pvr, val: packed, ty: MirType::Struct(sn) });
+        }
+    }
+
     fn resolve_local_struct_field(&self, eid: ExprId) -> Option<(VReg, bool)> {
         let mut chain = Vec::new();
         let mut cur = eid;
@@ -1696,15 +2246,60 @@ impl<'a> FnLower<'a> {
                 self.emit(MirInst::ConstBool { dst, val: *b });
                 dst
             }
+            ExprKind::ByteStrLit(bytes) => {
+                let rodata_id = intern_rodata(bytes, self.rodata, self.rodata_dedup);
+                let len = bytes.len() as u64;
+                let dst = self.alloc_vreg(MirType::Slice { elem: PrimType::U8, region: None, prov: Provenance::Owned(0x8000_0000 | rodata_id) }, None);
+                let len_dst = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                self.emit(MirInst::RodataSlice { dst, len_dst, rodata_id, len });
+                dst
+            }
             ExprKind::Ident(name) => {
                 if let Some((r, _)) = self.lookup_var(name) {
                     r
+                } else if let Some(cv) = self.const_vals.get(name.as_str()).cloned() {
+                    match cv {
+                        ConstVal::Int(p, v) => {
+                            let dst = self.alloc_vreg(MirType::Prim(p), None);
+                            self.emit(MirInst::ConstInt { dst, ty: p, val: v });
+                            dst
+                        }
+                        ConstVal::Float(p, bits) => {
+                            let dst = self.alloc_vreg(MirType::Prim(p), None);
+                            self.emit(MirInst::ConstFloat { dst, ty: p, bits });
+                            dst
+                        }
+                        ConstVal::Bool(b) => {
+                            let dst = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
+                            self.emit(MirInst::ConstBool { dst, val: b });
+                            dst
+                        }
+                        ConstVal::Bytes(rodata_id, len) => {
+                            let dst = self.alloc_vreg(MirType::Slice { elem: PrimType::U8, region: None, prov: Provenance::Owned(0x8000_0000 | rodata_id) }, None);
+                            let len_dst = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                            self.emit(MirInst::RodataSlice { dst, len_dst, rodata_id, len });
+                            dst
+                        }
+                    }
                 } else if let Some((en, var)) = name.split_once("::") {
                     if let Some(variants) = self.enum_tags.get(en) {
                         if let Some(tag) = variants.iter().position(|v| v == var) {
-                            let dst = self.alloc_vreg(MirType::Enum(en.to_string()), None);
-                            self.emit(MirInst::ConstInt { dst, ty: PrimType::U32, val: tag as u64 });
-                            return dst;
+                            let layout = self.enum_layouts.get(en);
+                            let expected_arity = layout.and_then(|l| l.variants.get(tag)).map(|v| v.payload_tys.len()).unwrap_or(0);
+                            if expected_arity > 0 {
+                                self.errs.push(Diagnostic::err("E_ENUM_PAYLOAD_ARITY", format!("payload variant '{}' requires {} argument(s)", name, expected_arity), sp));
+                            }
+                            if layout.is_some_and(|l| l.max_payload_slots > 0) {
+                                let tag_r = self.alloc_vreg(MirType::Prim(PrimType::U32), None);
+                                self.emit(MirInst::ConstInt { dst: tag_r, ty: PrimType::U32, val: tag as u64 });
+                                let dst = self.alloc_vreg(MirType::Enum(en.to_string()), None);
+                                self.emit(MirInst::AggregateMake { dst, fields: vec![tag_r], ty: MirType::Enum(en.to_string()) });
+                                return dst;
+                            } else {
+                                let dst = self.alloc_vreg(MirType::Enum(en.to_string()), None);
+                                self.emit(MirInst::ConstInt { dst, ty: PrimType::U32, val: tag as u64 });
+                                return dst;
+                            }
                         } else {
                             self.errs.push(Diagnostic::err("E_ENUM_UNKNOWN_VARIANT", format!("unknown enum variant '{}'", name), sp));
                         }
@@ -1879,7 +2474,7 @@ impl<'a> FnLower<'a> {
                 }
             }
             ExprKind::Cast { expr, ty } => {
-                let target_ty = resolve_type(ty, self.structs, self.enums, Provenance::Owned(0), self.errs);
+                let target_ty = resolve_type_full(ty, self.structs, self.struct_layouts, self.enums, Provenance::Owned(0), self.errs);
                 let sr = self.lower_expr(*expr, None);
                 let src_ty = self.vreg_types[sr as usize].clone();
                 let from = match src_ty {
@@ -1911,6 +2506,9 @@ impl<'a> FnLower<'a> {
             ExprKind::Field { base, field } => {
                 if field == "len" {
                     let br = self.lower_expr(*base, None);
+                    if let Some(&fvr) = self.struct_fields.get(&br).and_then(|m| m.get("len")) {
+                        return fvr;
+                    }
                     let bty = self.vreg_types[br as usize].clone();
                     if !matches!(bty, MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. }) {
                         self.errs.push(Diagnostic::err(
@@ -2064,7 +2662,37 @@ impl<'a> FnLower<'a> {
             ExprKind::Call { callee, args, .. } => {
                 self.lower_call(callee, args, hint, sp)
             }
-            ExprKind::StructLit { name, fields } => {
+            ExprKind::SubSlice { base, lo, hi } => {
+                let br = self.lower_expr(*base, None);
+                let lor = self.lower_expr(*lo, Some(&MirType::Prim(PrimType::U64)));
+                let hir = self.lower_expr(*hi, Some(&MirType::Prim(PrimType::U64)));
+                if self.vreg_types[lor as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", format!("sub-slice start must have type u64, got {:?}", self.vreg_types[lor as usize]), sp));
+                }
+                if self.vreg_types[hir as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", format!("sub-slice end must have type u64, got {:?}", self.vreg_types[hir as usize]), sp));
+                }
+                let bty = self.vreg_types[br as usize].clone();
+                // F-01: SubSlice inherits EXACT root provenance, region, and mutability (NEVER mints fresh Owned ID!)
+                let (elem, is_mut, dst_ty, alias) = match bty {
+                    MirType::Slice { elem, region, prov } => (elem, false, MirType::Slice { elem, region, prov }, prov_to_alias(prov)),
+                    MirType::MutSlice { elem, region, prov } => (elem, true, MirType::MutSlice { elem, region, prov }, prov_to_alias(prov)),
+                    other => {
+                        self.errs.push(Diagnostic::err("E_SUBSLICE_BASE", format!("sub-slicing requires Slice<T> or MutSlice<T>, got {:?}", other), sp));
+                        let z = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                        self.emit(MirInst::ConstInt { dst: z, ty: PrimType::U64, val: 0 });
+                        return z;
+                    }
+                };
+                let dst = self.alloc_vreg(dst_ty, None);
+                let len_dst = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                self.emit(MirInst::SubSlice {
+                    dst, len_dst, base: br, lo: lor, hi: hir, elem, is_mut,
+                    bounds: BoundsProof::Unproven, align: AlignProof::Unaligned, alias, span: sp,
+                });
+                dst
+            }
+            ExprKind::StructLit { name, fields, .. } => {
                 // P0-04: Validate and lower flat struct literals via zero-overhead SROA (NEVER silently emit ConstInt(0)!)
                 let Some(sd) = self.struct_defs.get(name.as_str()).copied() else {
                     self.errs.push(Diagnostic::err("E_UNKNOWN_STRUCT", format!("unknown struct '{}' in struct literal", name), sp));
@@ -2074,7 +2702,7 @@ impl<'a> FnLower<'a> {
                 };
                 let mut expected_fields: HashMap<&str, MirType> = HashMap::new();
                 for fd in &sd.fields {
-                    let fty = resolve_type(&fd.ty, self.structs, self.enums, Provenance::Owned(0), self.errs);
+                    let fty = resolve_type_full(&fd.ty, self.structs, self.struct_layouts, self.enums, Provenance::Owned(0), self.errs);
                     expected_fields.insert(fd.name.as_str(), fty);
                 }
                 let mut lowered_map: HashMap<String, VReg> = HashMap::new();
@@ -2316,12 +2944,116 @@ impl<'a> FnLower<'a> {
                 self.emit(MirInst::SimdSelect { dst, mask: m, a, b, ty: st });
                 return dst;
             }
+            "os::arg_count" if args.is_empty() => {
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::ArgCount, args: vec![], span: sp });
+                return dst;
+            }
+            "os::arg_len" if args.len() == 1 => {
+                let idx = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::U64)));
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::ArgLen, args: vec![idx], span: sp });
+                return dst;
+            }
+            "os::arg_copy" if args.len() == 2 => {
+                let idx = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::U64)));
+                let dst_buf = self.lower_expr(args[1], None);
+                if !matches!(self.vreg_types[dst_buf as usize], MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::arg_copy arg 1 requires MutSlice<u8>", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::ArgCopy, args: vec![idx, dst_buf], span: sp });
+                return dst;
+            }
+            "os::read_file" if args.len() == 2 => {
+                let path = self.lower_expr(args[0], None);
+                let dst_buf = self.lower_expr(args[1], None);
+                if !matches!(self.vreg_types[path as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::read_file arg 0 requires Slice<u8>", sp));
+                }
+                if !matches!(self.vreg_types[dst_buf as usize], MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::read_file arg 1 requires MutSlice<u8>", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::ReadFile, args: vec![path, dst_buf], span: sp });
+                return dst;
+            }
+            "os::write_file" if args.len() == 2 => {
+                let path = self.lower_expr(args[0], None);
+                let data = self.lower_expr(args[1], None);
+                if !matches!(self.vreg_types[path as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::write_file arg 0 requires Slice<u8>", sp));
+                }
+                if !matches!(self.vreg_types[data as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::write_file arg 1 requires Slice<u8>", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::WriteFile, args: vec![path, data], span: sp });
+                return dst;
+            }
+            "os::stdout_write" | "os::stderr_write" if args.len() == 1 => {
+                let op = if callee == "os::stdout_write" { OsOp::StdoutWrite } else { OsOp::StderrWrite };
+                let data = self.lower_expr(args[0], None);
+                if !matches!(self.vreg_types[data as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", format!("{} arg 0 requires Slice<u8>", callee), sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op, args: vec![data], span: sp });
+                return dst;
+            }
+            "os::exit" if args.len() == 1 => {
+                let code = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::I32)));
+                self.emit(MirInst::OsCall { dst: None, op: OsOp::Exit, args: vec![code], span: sp });
+                return self.alloc_vreg(MirType::Prim(PrimType::Void), None);
+            }
             _ => {}
         }
 
-        // User function or extern call (F08: strict arity + argument type & mutability validation!)
+        // Payload enum variant constructor: `Enum::Variant(p0, p1, ...)`
+        if let Some((en, var)) = callee.split_once("::") {
+            if let Some(elayout) = self.enum_layouts.get(en) {
+                if let Some((tag_idx, vlay)) = elayout.variants.iter().enumerate().find(|(_, v)| v.name == var) {
+                    let ptys = vlay.payload_tys.clone();
+                    if args.len() != ptys.len() {
+                        self.errs.push(Diagnostic::err(
+                            "E_ENUM_PAYLOAD_ARITY",
+                            format!("variant '{}::{}' expects {} payload argument(s), got {}", en, var, ptys.len(), args.len()),
+                            sp,
+                        ));
+                    }
+                    let tag_r = self.alloc_vreg(MirType::Prim(PrimType::U32), None);
+                    self.emit(MirInst::ConstInt { dst: tag_r, ty: PrimType::U32, val: tag_idx as u64 });
+                    let mut fields = Vec::with_capacity(1 + ptys.len());
+                    fields.push(tag_r);
+                    for (i, &ae) in args.iter().enumerate() {
+                        let exp_opt = ptys.get(i);
+                        let raw_arg = self.lower_expr(ae, exp_opt);
+                        let arg_vr = if let Some(exp_ty) = exp_opt {
+                            let act_ty = self.vreg_types[raw_arg as usize].clone();
+                            if !Self::types_compatible(&act_ty, exp_ty) {
+                                self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", format!("variant '{}::{}' arg {} type mismatch: expected {:?}, got {:?}", en, var, i, exp_ty, act_ty), sp));
+                            }
+                            if let MirType::Struct(ref sn) = exp_ty {
+                                if self.struct_fields.contains_key(&raw_arg) {
+                                    self.pack_sroa_to_agg(raw_arg, sn)
+                                } else { raw_arg }
+                            } else { raw_arg }
+                        } else { raw_arg };
+                        fields.push(arg_vr);
+                    }
+                    let dst = self.alloc_vreg(MirType::Enum(en.to_string()), None);
+                    self.emit(MirInst::AggregateMake { dst, fields, ty: MirType::Enum(en.to_string()) });
+                    return dst;
+                }
+            }
+        }
+
+        // User function or extern call (dense FnId lookup + internal SROA struct / inout Struct ABI!)
         let mut arg_regs = Vec::with_capacity(args.len());
-        let (ret_ty, is_extern) = if let Some((ps, r, _)) = self.fn_sigs.get(callee).cloned() {
+        let mut inout_struct_writebacks: Vec<(VReg, VReg, String)> = Vec::new();
+        let (ret_ty, is_extern) = if let Some(&fid) = self.fn_id_map.get(callee) {
+            let ps = self.fn_sigs[fid].params.clone();
+            let r = self.fn_sigs[fid].ret_ty.clone();
             if args.len() != ps.len() {
                 self.errs.push(Diagnostic::err(
                     "E_CALL_ARITY",
@@ -2331,19 +3063,35 @@ impl<'a> FnLower<'a> {
             }
             for (i, &ae) in args.iter().enumerate() {
                 let exp_opt = ps.get(i).map(|(t, _)| t);
-                let r_arg = self.lower_expr(ae, exp_opt);
-                if let Some((exp_ty, _)) = ps.get(i) {
-                    let act_ty = &self.vreg_types[r_arg as usize];
-                    if !Self::types_compatible(act_ty, exp_ty) {
-                        let code = if matches!((act_ty, exp_ty), (MirType::Slice { .. }, MirType::MutSlice { .. })) {
+                let raw_arg = self.lower_expr(ae, exp_opt);
+                let mut passed_arg = raw_arg;
+                if let Some((exp_ty, is_io)) = ps.get(i) {
+                    let act_ty = self.vreg_types[raw_arg as usize].clone();
+                    if !Self::types_compatible(&act_ty, exp_ty) {
+                        let code = if matches!((&act_ty, exp_ty), (MirType::Slice { .. }, MirType::MutSlice { .. })) {
                             "E_IMMUT_SLICE"
                         } else {
                             "E_CALL_ARG_TYPE"
                         };
                         self.errs.push(Diagnostic::err(code, format!("call '{}' arg {} type mismatch: expected {:?}, got {:?}", callee, i, exp_ty, act_ty), sp));
                     }
+                    if let MirType::Struct(ref sn) = exp_ty {
+                        if self.struct_fields.contains_key(&raw_arg) {
+                            passed_arg = self.pack_sroa_to_agg(raw_arg, sn);
+                            if *is_io {
+                                if let ExprKind::Ident(vname) = &self.ast.expr(ae).kind {
+                                    if let Some((_, is_mut)) = self.lookup_var(vname) {
+                                        if !is_mut {
+                                            self.errs.push(Diagnostic::err("E_IMMUT_ASSIGN", format!("cannot pass immutable struct '{}' to inout param", vname), sp));
+                                        }
+                                    }
+                                }
+                                inout_struct_writebacks.push((passed_arg, raw_arg, sn.clone()));
+                            }
+                        }
+                    }
                 }
-                arg_regs.push(r_arg);
+                arg_regs.push(passed_arg);
             }
             (r, false)
         } else if let Some(ex) = self.externs.get(callee).cloned() {
@@ -2379,8 +3127,32 @@ impl<'a> FnLower<'a> {
             Some(self.alloc_vreg(ret_ty.clone(), None))
         };
         self.emit(MirInst::Call { dst, callee: callee.to_string(), args: arg_regs, ret_ty, is_extern, span: sp });
+        for (agg_vr, orig_struct_vr, sn) in inout_struct_writebacks {
+            self.copy_agg_into_existing_sroa(agg_vr, orig_struct_vr, &sn);
+        }
         dst.unwrap_or_else(|| self.alloc_vreg(MirType::Prim(PrimType::Void), None))
     }
+}
+
+fn body_has_continue(ast: &AstArena, stmts: &[StmtId]) -> bool {
+    for &sid in stmts {
+        match &ast.stmt(sid).kind {
+            StmtKind::Continue => return true,
+            StmtKind::If { then_body, else_body, .. } => {
+                if body_has_continue(ast, then_body) || body_has_continue(ast, else_body) { return true; }
+            }
+            StmtKind::Match { arms, .. } => {
+                if arms.iter().any(|a| body_has_continue(ast, &a.body)) { return true; }
+            }
+            StmtKind::Lease { body, .. } | StmtKind::ArenaScope { body, .. } => {
+                if body_has_continue(ast, body) { return true; }
+            }
+            // Inner loops capture their own `continue`, not ours!
+            StmtKind::ForRange { .. } | StmtKind::While { .. } => {}
+            _ => {}
+        }
+    }
+    false
 }
 
 fn prov_to_alias(p: Provenance) -> AliasClass {

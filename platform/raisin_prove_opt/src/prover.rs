@@ -8,7 +8,25 @@
 //! - Checked multi-hop Bellman-Ford DBM closure returning explicit `DbmVerdict` & path witnesses (`F06`)
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use raisin_core::*;
+
+#[derive(Default)]
+struct FnvHasher(u64);
+impl Hasher for FnvHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 { 0xcbf29ce484222325u64 } else { self.0 };
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3u64);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn finish(&self) -> u64 { self.0 }
+}
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FnvHasher>>;
 
 const MAX_DBM_ABS: i128 = 1i128 << 100;
 
@@ -455,143 +473,180 @@ pub struct CmpDef {
     pub rhs: VReg,
 }
 
+struct InterprocTables {
+    fn_id_map: FastMap<String, usize>,
+    fn_effects: Vec<EffectKind>,
+    fn_inout_flags: Vec<Vec<bool>>,
+    fn_contracts: Vec<(Vec<String>, Vec<ContractExpr>)>,
+    fn_resets: Vec<Vec<usize>>,
+    extern_effects: FastMap<String, EffectKind>,
+    extern_inout_flags: FastMap<String, Vec<bool>>,
+    extern_rets: FastMap<String, Provenance>,
+}
+
 pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnostic>> {
     let t0 = std::time::Instant::now();
     let mut errs = Vec::new();
     let mut summary = ProofSummary::default();
 
-    let fn_effects: HashMap<String, EffectKind> =
-        module.funcs.iter().map(|f| (f.name.clone(), f.effect)).collect();
-    // P0-03: Include `MirType::Arena(_)` in formal `inout` exclusivity tracking (not just Slice/Table!)
-    let fn_inout_counts: HashMap<String, Vec<bool>> = module.funcs.iter()
-        .map(|f| (
-            f.name.clone(),
-            f.params.iter().map(|p| p.is_inout && (p.ty.is_slice_like() || matches!(p.ty, MirType::Table { .. } | MirType::Arena(_)))).collect(),
-        ))
-        .collect();
-    let extern_effects: HashMap<String, EffectKind> =
-        module.externs.iter().map(|(k, v)| (k.clone(), v.effect)).collect();
-    let extern_inout_counts: HashMap<String, Vec<bool>> = module.externs.iter()
-        .map(|(k, v)| (
+    let nfuncs = module.funcs.len();
+    let mut fn_id_map: FastMap<String, usize> =
+        HashMap::with_capacity_and_hasher(nfuncs, BuildHasherDefault::default());
+    let mut fn_effects: Vec<EffectKind> = Vec::with_capacity(nfuncs);
+    let mut fn_inout_flags: Vec<Vec<bool>> = Vec::with_capacity(nfuncs);
+    let mut fn_contracts: Vec<(Vec<String>, Vec<ContractExpr>)> = Vec::with_capacity(nfuncs);
+    let mut has_any_arena = false;
+
+    for (fi, f) in module.funcs.iter().enumerate() {
+        fn_id_map.insert(f.name.clone(), fi);
+        fn_effects.push(f.effect);
+        let mut io_flags = Vec::with_capacity(f.params.len());
+        for p in &f.params {
+            if matches!(p.ty, MirType::Arena(_)) { has_any_arena = true; }
+            io_flags.push(p.is_inout && (p.ty.is_slice_like() || matches!(p.ty, MirType::Table { .. } | MirType::Arena(_))));
+        }
+        fn_inout_flags.push(io_flags);
+        if f.requires.is_empty() {
+            fn_contracts.push((Vec::new(), Vec::new()));
+        } else {
+            fn_contracts.push((f.params.iter().map(|p| p.name.clone()).collect(), f.requires.clone()));
+        }
+    }
+
+    let mut extern_effects: FastMap<String, EffectKind> =
+        HashMap::with_capacity_and_hasher(module.externs.len(), BuildHasherDefault::default());
+    let mut extern_inout_flags: FastMap<String, Vec<bool>> =
+        HashMap::with_capacity_and_hasher(module.externs.len(), BuildHasherDefault::default());
+    let mut extern_rets: FastMap<String, Provenance> =
+        HashMap::with_capacity_and_hasher(module.externs.len(), BuildHasherDefault::default());
+    for (k, v) in &module.externs {
+        extern_effects.insert(k.clone(), v.effect);
+        extern_inout_flags.insert(
             k.clone(),
             v.param_tys.iter().zip(v.param_inouts.iter())
                 .map(|(t, &io)| io && (t.is_slice_like() || matches!(t, MirType::Table { .. } | MirType::Arena(_))))
                 .collect(),
-        ))
-        .collect();
-    let extern_rets: HashMap<String, Provenance> = module.externs.iter()
-        .map(|(k, _)| (k.clone(), Provenance::ExternMayAlias))
-        .collect();
-    // R3-1/F05.b: Pre-collect function parameter names + `requires` contracts for caller-side discharge!
-    let fn_contracts: HashMap<String, (Vec<String>, Vec<ContractExpr>)> = module.funcs.iter()
-        .map(|f| (f.name.clone(), (f.params.iter().map(|p| p.name.clone()).collect(), f.requires.clone())))
-        .collect();
-    // F02: Compute TRANSITIVE may-reset effects through arena copies & call chains to fixed point!
-    let mut fn_resets_sets: HashMap<String, HashSet<usize>> = module.funcs.iter()
-        .map(|f| (f.name.clone(), HashSet::new()))
-        .collect();
-    // Precompute per-function mapping from any VReg -> set of Arena param indices that may alias it via Copy
-    let mut fn_arena_aliases: HashMap<String, HashMap<VReg, HashSet<usize>>> = HashMap::new();
-    for f in &module.funcs {
-        let mut amap: HashMap<VReg, HashSet<usize>> = HashMap::new();
-        for (pi, p) in f.params.iter().enumerate() {
-            if matches!(p.ty, MirType::Arena(_)) {
-                amap.entry(p.vreg).or_default().insert(pi);
-            }
-        }
-        let mut changed_a = true;
-        while changed_a {
-            changed_a = false;
-            for bb in &f.blocks {
-                for inst in &bb.insts {
-                    match inst {
-                        MirInst::Copy { dst, src, .. } => {
-                            if let Some(srcs) = amap.get(src).cloned() {
-                                let entry = amap.entry(*dst).or_default();
-                                for idx in srcs {
-                                    if entry.insert(idx) { changed_a = true; }
-                                }
-                            }
-                        }
-                        // P0-02: Propagate Arena parameter origins through BOTH internal AND extern Arena-returning calls!
-                        MirInst::Call { dst: Some(d), args, .. }
-                            if matches!(f.vreg_types[*d as usize], MirType::Arena(_)) =>
-                        {
-                            let mut inherited = Vec::new();
-                            for &a in args {
-                                if let Some(srcs) = amap.get(&a) {
-                                    inherited.extend(srcs.iter().copied());
-                                }
-                            }
-                            if !inherited.is_empty() {
-                                let entry = amap.entry(*d).or_default();
-                                for idx in inherited {
-                                    if entry.insert(idx) { changed_a = true; }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        // Seed direct ArenaReset and conservative unknown/extern calls taking Arena args
-        let rset = fn_resets_sets.entry(f.name.clone()).or_default();
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                match inst {
-                    MirInst::ArenaReset { arena, .. } => {
-                        if let Some(pis) = amap.get(arena) {
-                            rset.extend(pis.iter().copied());
-                        }
-                    }
-                    MirInst::Call { callee, args, is_extern, .. } if *is_extern || !fn_contracts.contains_key(callee) => {
-                        for &arg_v in args {
-                            if let Some(pis) = amap.get(&arg_v) {
-                                rset.extend(pis.iter().copied());
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        fn_arena_aliases.insert(f.name.clone(), amap);
+        );
+        extern_rets.insert(k.clone(), Provenance::ExternMayAlias);
     }
-    let mut changed_r = true;
-    while changed_r {
-        changed_r = false;
-        for f in &module.funcs {
-            let amap = &fn_arena_aliases[&f.name];
-            let mut newly_reset: Vec<usize> = Vec::new();
-            for bb in &f.blocks {
-                for inst in &bb.insts {
-                    if let MirInst::Call { callee, args, is_extern: false, .. } = inst {
-                        if let Some(cset) = fn_resets_sets.get(callee) {
-                            for &ci in cset {
-                                if let Some(&arg_v) = args.get(ci) {
+
+    // Dense Vec-indexed transitive arena-reset summary (skipped completely with 0 allocations when no Arenas exist!)
+    let mut fn_resets: Vec<Vec<usize>> = vec![Vec::new(); nfuncs];
+    if has_any_arena {
+        let mut fn_resets_sets: Vec<HashSet<usize>> = vec![HashSet::new(); nfuncs];
+        let mut fn_arena_aliases: Vec<HashMap<VReg, HashSet<usize>>> = Vec::with_capacity(nfuncs);
+        for (fi, f) in module.funcs.iter().enumerate() {
+            let mut amap: HashMap<VReg, HashSet<usize>> = HashMap::new();
+            for (pi, p) in f.params.iter().enumerate() {
+                if matches!(p.ty, MirType::Arena(_)) {
+                    amap.entry(p.vreg).or_default().insert(pi);
+                }
+            }
+            if !amap.is_empty() {
+                let mut changed_a = true;
+                while changed_a {
+                    changed_a = false;
+                    for bb in &f.blocks {
+                        for inst in &bb.insts {
+                            match inst {
+                                MirInst::Copy { dst, src, .. } => {
+                                    if let Some(srcs) = amap.get(src).cloned() {
+                                        let entry = amap.entry(*dst).or_default();
+                                        for idx in srcs {
+                                            if entry.insert(idx) { changed_a = true; }
+                                        }
+                                    }
+                                }
+                                MirInst::Call { dst: Some(d), args, .. }
+                                    if matches!(f.vreg_types[*d as usize], MirType::Arena(_)) =>
+                                {
+                                    let mut inherited = Vec::new();
+                                    for &a in args {
+                                        if let Some(srcs) = amap.get(&a) {
+                                            inherited.extend(srcs.iter().copied());
+                                        }
+                                    }
+                                    if !inherited.is_empty() {
+                                        let entry = amap.entry(*d).or_default();
+                                        for idx in inherited {
+                                            if entry.insert(idx) { changed_a = true; }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                let rset = &mut fn_resets_sets[fi];
+                for bb in &f.blocks {
+                    for inst in &bb.insts {
+                        match inst {
+                            MirInst::ArenaReset { arena, .. } => {
+                                if let Some(pis) = amap.get(arena) {
+                                    rset.extend(pis.iter().copied());
+                                }
+                            }
+                            MirInst::Call { callee, args, is_extern, .. } if *is_extern || !fn_id_map.contains_key(callee) => {
+                                for &arg_v in args {
                                     if let Some(pis) = amap.get(&arg_v) {
-                                        newly_reset.extend(pis.iter().copied());
+                                        rset.extend(pis.iter().copied());
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            fn_arena_aliases.push(amap);
+        }
+        let mut changed_r = true;
+        while changed_r {
+            changed_r = false;
+            for (fi, f) in module.funcs.iter().enumerate() {
+                let amap = &fn_arena_aliases[fi];
+                if amap.is_empty() { continue; }
+                let mut newly_reset: Vec<usize> = Vec::new();
+                for bb in &f.blocks {
+                    for inst in &bb.insts {
+                        if let MirInst::Call { callee, args, is_extern: false, .. } = inst {
+                            if let Some(&cid) = fn_id_map.get(callee) {
+                                for &ci in &fn_resets_sets[cid] {
+                                    if let Some(&arg_v) = args.get(ci) {
+                                        if let Some(pis) = amap.get(&arg_v) {
+                                            newly_reset.extend(pis.iter().copied());
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+                for pi in newly_reset {
+                    if fn_resets_sets[fi].insert(pi) { changed_r = true; }
+                }
             }
-            let cur = fn_resets_sets.entry(f.name.clone()).or_default();
-            for pi in newly_reset {
-                if cur.insert(pi) { changed_r = true; }
+        }
+        for (fi, s) in fn_resets_sets.into_iter().enumerate() {
+            if !s.is_empty() {
+                let mut v: Vec<usize> = s.into_iter().collect();
+                v.sort_unstable();
+                fn_resets[fi] = v;
             }
         }
     }
-    let fn_resets: HashMap<String, Vec<usize>> = fn_resets_sets.into_iter()
-        .map(|(k, s)| {
-            let mut v: Vec<usize> = s.into_iter().collect();
-            v.sort_unstable();
-            (k, v)
-        })
-        .collect();
+
+    let tables = InterprocTables {
+        fn_id_map,
+        fn_effects,
+        fn_inout_flags,
+        fn_contracts,
+        fn_resets,
+        extern_effects,
+        extern_inout_flags,
+        extern_rets,
+    };
 
     for f in &mut module.funcs {
         let needs_full_prover = !f.requires.is_empty() || !f.ensures.is_empty() || f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(
@@ -600,23 +655,14 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
             | MirInst::Call { .. } | MirInst::ArenaInit { .. } | MirInst::ArenaAllocSlice { .. }
             | MirInst::ArenaAllocTable { .. } | MirInst::ArenaReset { .. } | MirInst::LeaseEnter { .. }
             | MirInst::LeaseExit { .. } | MirInst::SliceLen { .. } | MirInst::DisjointCheck { .. }
+            | MirInst::RodataSlice { .. } | MirInst::SubSlice { .. } | MirInst::OsCall { .. }
+            | MirInst::AggregateMake { .. } | MirInst::AggregateGet { .. } | MirInst::InoutWriteBack { .. }
             | MirInst::Binary { op: BinOp::Div | BinOp::Rem | BinOp::Add | BinOp::Sub | BinOp::Mul, .. }
         )));
         if !needs_full_prover {
             continue;
         }
-        prove_fn(
-            f,
-            &fn_effects,
-            &fn_inout_counts,
-            &fn_contracts,
-            &fn_resets,
-            &extern_effects,
-            &extern_inout_counts,
-            &extern_rets,
-            &mut summary,
-            &mut errs,
-        );
+        prove_fn(f, &tables, &mut summary, &mut errs);
     }
     summary.elapsed_us = t0.elapsed().as_micros() as u64;
     if errs.is_empty() { Ok(summary) } else { Err(errs) }
@@ -679,7 +725,17 @@ fn refine_edge_guard(env: &mut ProofEnv, cmp: CmpDef, truth: bool) {
             if let Some(r) = ri {
                 if r.lo == r.hi {
                     let cur = env.intervals.get(&cmp.lhs).copied().unwrap_or(Interval::TOP);
-                    env.intervals.insert(cmp.lhs, Interval { lo: cur.lo.max(r.lo), hi: cur.hi });
+                    let tightened = Interval { lo: cur.lo.max(r.lo), hi: cur.hi };
+                    env.intervals.insert(cmp.lhs, tightened);
+                    // Propagate tightened lower bound to any exact equal-length alias (e.g. `SliceLen` <-> `slice_lens[s]`)!
+                    let aliases: Vec<VReg> = env.diffs.iter()
+                        .filter(|&(&(a, b), &c)| a == cmp.lhs && c == 0 && env.diffs.get(&(b, cmp.lhs)) == Some(&0))
+                        .map(|(&(_, b), _)| b)
+                        .collect();
+                    for al in aliases {
+                        let acur = env.intervals.get(&al).copied().unwrap_or(Interval::TOP);
+                        env.intervals.insert(al, Interval { lo: acur.lo.max(r.lo), hi: acur.hi });
+                    }
                 }
             }
         }
@@ -845,16 +901,9 @@ fn apply_binary_transfer(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prove_fn(
     f: &mut MirFn,
-    fn_effects: &HashMap<String, EffectKind>,
-    fn_inout_counts: &HashMap<String, Vec<bool>>,
-    fn_contracts: &HashMap<String, (Vec<String>, Vec<ContractExpr>)>,
-    fn_resets: &HashMap<String, Vec<usize>>,
-    extern_effects: &HashMap<String, EffectKind>,
-    extern_inout_counts: &HashMap<String, Vec<bool>>,
-    extern_rets: &HashMap<String, Provenance>,
+    tables: &InterprocTables,
     summary: &mut ProofSummary,
     errs: &mut Vec<Diagnostic>,
 ) {
@@ -866,7 +915,6 @@ fn prove_fn(
 
     for p in &f.params {
         name_to_vreg.insert(p.name.clone(), p.vreg);
-        // F05: Scalar parameters use exact `prim_bounds(pt)` (NOT 2^48 length cap!)
         if let MirType::Prim(pt) = p.ty {
             if let Some((lo, hi)) = prim_bounds(pt) {
                 entry_env.intervals.insert(p.vreg, Interval { lo, hi });
@@ -882,8 +930,6 @@ fn prove_fn(
         if let Some(rn) = p.ty.region_name() {
             entry_env.region_origins.entry(p.vreg).or_default().insert(rn.to_string());
         }
-        // R3-3/F03: Only `inout` parameters carry an entry `NoAlias`/`Owned` guarantee;
-        // non-`inout` slice/table parameters may alias each other unless checked!
         if let Some(prov) = p.ty.provenance() {
             if p.is_inout {
                 entry_env.provs.insert(p.vreg, prov);
@@ -893,6 +939,19 @@ fn prove_fn(
         }
         if matches!(p.ty, MirType::Table { .. }) {
             entry_env.base_aligned64.insert(p.vreg);
+        }
+    }
+    // Entry contract: every `inout` buffer param is pairwise disjoint from all other buffer params of `f`!
+    for i in 0..f.params.len() {
+        let pi = &f.params[i];
+        if !(pi.ty.is_slice_like() || matches!(pi.ty, MirType::Table { .. })) { continue; }
+        for j in (i + 1)..f.params.len() {
+            let pj = &f.params[j];
+            if !(pj.ty.is_slice_like() || matches!(pj.ty, MirType::Table { .. })) { continue; }
+            if pi.is_inout || pj.is_inout {
+                entry_env.disjoint_pairs.insert((pi.vreg, pj.vreg));
+                entry_env.disjoint_pairs.insert((pj.vreg, pi.vreg));
+            }
         }
     }
 
@@ -975,7 +1034,7 @@ fn prove_fn(
             }
         }
 
-        transfer_block_readonly(&f.blocks[bi], &f.vreg_types, fn_resets, extern_rets, &mut env);
+        transfer_block_readonly(&f.blocks[bi], &f.vreg_types, tables, &mut env);
 
         let mut succs: Vec<(usize, ProofEnv)> = Vec::new();
         match f.blocks[bi].term {
@@ -1167,7 +1226,7 @@ fn prove_fn(
                             f.span,
                         ));
                     }
-                    transfer_single_inst_non_diag(&MirInst::SliceLen { dst: *dst, slice: *slice }, &f.vreg_types, extern_rets, &mut env);
+                    transfer_single_inst_non_diag(&MirInst::SliceLen { dst: *dst, slice: *slice }, &f.vreg_types, &mut env);
                 }
                 MirInst::DisjointCheck { a, b, span } => {
                     if let Some(rn) = env.is_handle_reset(*a).or_else(|| env.is_handle_reset(*b)) {
@@ -1331,10 +1390,97 @@ fn prove_fn(
                         *align = AlignProof::Unaligned;
                     }
                 }
+                MirInst::SubSlice { dst, len_dst, base, lo, hi, elem, bounds, align, alias, span, .. } => {
+                    summary.total_mem_ops += 1;
+                    if let Some(rn) = env.is_handle_reset(*base) {
+                        errs.push(Diagnostic::err(
+                            "E_ARENA_USE_AFTER_RESET",
+                            format!("sub-slice of @{} after arena.reset()", rn),
+                            *span,
+                        ));
+                    }
+                    let (proven_ok, aligned_ok, root_prov) =
+                        apply_subslice_transfer(&mut env, *dst, *len_dst, *base, *lo, *hi, *elem);
+                    *alias = match root_prov {
+                        Provenance::Owned(id) => AliasClass::NoAlias(id),
+                        Provenance::ExternMayAlias => AliasClass::MayAlias,
+                    };
+                    *align = if aligned_ok { AlignProof::Aligned64 } else { AlignProof::Unaligned };
+                    if proven_ok {
+                        *bounds = BoundsProof::StaticProven;
+                        summary.static_proven_ops += 1;
+                        summary.dbm_witnesses += 1;
+                    } else if f.verify_mode == VerifyMode::Checked {
+                        *bounds = BoundsProof::RuntimeChecked;
+                        summary.runtime_checked_ops += 1;
+                    } else {
+                        *bounds = BoundsProof::Unproven;
+                        summary.unproven_ops += 1;
+                        errs.push(Diagnostic::err(
+                            "E_SUBSLICE_BOUNDS_UNPROVEN",
+                            "sub-slice bounds `0 <= lo <= hi <= base.len` not statically proven in @verify(strict)",
+                            *span,
+                        ));
+                    }
+                }
+                MirInst::OsCall { dst, args, span, .. } => {
+                    if effect_rank(EffectKind::Io) > effect_rank(f.effect) {
+                        errs.push(Diagnostic::err(
+                            "E_EFFECT_VIOLATION",
+                            format!("function '{}' ({:?}) cannot invoke os syscall requiring effect(io)", f.name, f.effect),
+                            *span,
+                        ));
+                    }
+                    for &a in args.iter() {
+                        if let Some(rn) = env.is_handle_reset(a) {
+                            errs.push(Diagnostic::err(
+                                "E_ARENA_USE_AFTER_RESET",
+                                format!("stale @{} handle passed to os syscall after arena.reset()", rn),
+                                *span,
+                            ));
+                        }
+                    }
+                    if let Some(d) = dst {
+                        env.kill_vreg(*d);
+                        if let Some(MirType::Prim(pt)) = f.vreg_types.get(*d as usize) {
+                            if let Some((lo, hi)) = prim_bounds(*pt) {
+                                env.intervals.insert(*d, Interval { lo, hi });
+                            }
+                        }
+                    }
+                }
+                MirInst::AggregateMake { dst, fields, .. } => {
+                    let mut merged_origins: HashSet<String> = HashSet::new();
+                    for &fv in fields.iter() {
+                        if let Some(rn) = env.is_handle_reset(fv) {
+                            errs.push(Diagnostic::err(
+                                "E_ARENA_USE_AFTER_RESET",
+                                format!("stale @{} handle packed into aggregate after arena.reset()", rn),
+                                f.span,
+                            ));
+                        }
+                        if let Some(os) = env.region_origins.get(&fv) {
+                            merged_origins.extend(os.iter().cloned());
+                        }
+                    }
+                    env.kill_vreg(*dst);
+                    if !merged_origins.is_empty() {
+                        env.region_origins.insert(*dst, merged_origins);
+                    }
+                }
+                MirInst::InoutWriteBack { val, .. } => {
+                    if let Some(rn) = env.is_handle_reset(*val) {
+                        errs.push(Diagnostic::err(
+                            "E_ARENA_USE_AFTER_RESET",
+                            format!("stale @{} handle written back through inout struct", rn),
+                            f.span,
+                        ));
+                    }
+                }
                 MirInst::Call { dst, callee, args, is_extern, span, .. } => {
-                    // F32: Unknown internal callee is NEVER silently treated as `Pure` (conservative Io + diagnostic)!
+                    let callee_id = if !*is_extern { tables.fn_id_map.get(callee).copied() } else { None };
                     let callee_eff = if *is_extern {
-                        match extern_effects.get(callee) {
+                        match tables.extern_effects.get(callee) {
                             Some(&e) => e,
                             None => {
                                 errs.push(Diagnostic::err("E_CALL_UNKNOWN", format!("unknown extern '{}'", callee), *span));
@@ -1342,8 +1488,8 @@ fn prove_fn(
                             }
                         }
                     } else {
-                        match fn_effects.get(callee) {
-                            Some(&e) => e,
+                        match callee_id {
+                            Some(cid) => tables.fn_effects[cid],
                             None => {
                                 errs.push(Diagnostic::err("E_CALL_UNKNOWN", format!("unknown callee '{}'", callee), *span));
                                 EffectKind::Io
@@ -1357,35 +1503,45 @@ fn prove_fn(
                             *span,
                         ).with_hint("Elevate caller effect(...) or refactor callee to effect(pure)."));
                     }
-                    // F03: Pairwise inout check rejecting duplicate VReg, SAME `Owned(r)` root, OR unchecked ExternMayAlias!
-                    let inouts_opt = if *is_extern {
-                        extern_inout_counts.get(callee)
+                    // F-01: Check ALL pairs `(i, j)` of slice/mut-slice/table args where AT LEAST ONE is `inout`!
+                    // Closes `(Slice, inout MutSlice)` overlapping sub-slices `f(s[0..16], s[4..20])` as well as `(inout, inout)`!
+                    let inouts_opt: Option<&[bool]> = if *is_extern {
+                        tables.extern_inout_flags.get(callee).map(Vec::as_slice)
                     } else {
-                        fn_inout_counts.get(callee)
+                        callee_id.map(|cid| tables.fn_inout_flags[cid].as_slice())
                     };
                     if let Some(inouts) = inouts_opt {
-                        let inout_args: Vec<VReg> = args.iter().zip(inouts.iter())
-                            .filter(|(&a, &io)| io && !matches!(f.vreg_types.get(a as usize), Some(MirType::Arena(_))))
-                            .map(|(&a, _)| a)
+                        let buf_args: Vec<(VReg, bool)> = args.iter().enumerate()
+                            .filter_map(|(idx, &a)| {
+                                let is_buf = f.vreg_types.get(a as usize)
+                                    .is_some_and(|t| t.is_slice_like() || matches!(t, MirType::Table { .. }));
+                                if is_buf {
+                                    Some((a, inouts.get(idx).copied().unwrap_or(false)))
+                                } else {
+                                    None
+                                }
+                            })
                             .collect();
-                        for i in 0..inout_args.len() {
-                            for j in (i + 1)..inout_args.len() {
-                                let (a, b) = (inout_args[i], inout_args[j]);
+                        for i in 0..buf_args.len() {
+                            for j in (i + 1)..buf_args.len() {
+                                let (a, io_a) = buf_args[i];
+                                let (b, io_b) = buf_args[j];
+                                if !(io_a || io_b) { continue; }
                                 let pa = env.provs.get(&a).copied().unwrap_or(Provenance::ExternMayAlias);
                                 let pb = env.provs.get(&b).copied().unwrap_or(Provenance::ExternMayAlias);
                                 let same_owned_root = matches!((pa, pb), (Provenance::Owned(r1), Provenance::Owned(r2)) if r1 == r2);
                                 if a == b || (same_owned_root && !env.disjoint_pairs.contains(&(a, b))) {
                                     errs.push(Diagnostic::err(
                                         "E_ALIAS_DUPLICATE_INOUT",
-                                        format!("aliasing slice root passed to multiple inout noalias params of '{}'", callee),
+                                        format!("aliasing slice root passed alongside inout noalias param of '{}'", callee),
                                         *span,
                                     ));
                                 } else {
-                                    let both_extern_or_may = matches!(pa, Provenance::ExternMayAlias) || matches!(pb, Provenance::ExternMayAlias);
-                                    if both_extern_or_may && !env.disjoint_pairs.contains(&(a, b)) {
+                                    let either_extern_or_may = matches!(pa, Provenance::ExternMayAlias) || matches!(pb, Provenance::ExternMayAlias);
+                                    if either_extern_or_may && !env.disjoint_pairs.contains(&(a, b)) {
                                         errs.push(Diagnostic::err(
                                             "E_ALIAS_EXTERN_UNCHECKED",
-                                            format!("ExternMayAlias slice passed to inout noalias param of '{}' without disjoint_check(a, b)", callee),
+                                            format!("ExternMayAlias slice passed alongside inout noalias param of '{}' without disjoint_check(a, b)", callee),
                                             *span,
                                         ).with_hint("Insert disjoint_check(a, b); before the call."));
                                     }
@@ -1393,7 +1549,7 @@ fn prove_fn(
                             }
                         }
                     }
-                    // R3-3/F02: Reject passing any stale post-reset arena handle to a call!
+                    // Reject passing any stale post-reset arena handle to a call!
                     for &a in args.iter() {
                         if let Some(rn) = env.is_handle_reset(a) {
                             errs.push(Diagnostic::err(
@@ -1403,9 +1559,9 @@ fn prove_fn(
                             ));
                         }
                     }
-                    // R3-1/F05.b: Discharge every callee `requires(...)` contract at call site!
                     if !*is_extern {
-                        if let Some((pnames, reqs)) = fn_contracts.get(callee) {
+                        if let Some(cid) = callee_id {
+                            let (pnames, reqs) = &tables.fn_contracts[cid];
                             if !reqs.is_empty() {
                                 let mut c_vars: HashMap<String, VReg> = HashMap::new();
                                 let mut c_lens: HashMap<String, VReg> = HashMap::new();
@@ -1425,11 +1581,7 @@ fn prove_fn(
                                     }
                                 }
                             }
-                        }
-                        // F02 + P0-1: Apply transitive callee reset summary to passed arena arguments AND reject
-                        // ANY sibling argument sharing a region origin with a reset-capable arena argument
-                        // (closes both `foo(a, s)` sibling slice UAF and `f(a, a)` duplicate arena aliasing)!
-                        if let Some(reset_idxs) = fn_resets.get(callee) {
+                            let reset_idxs = &tables.fn_resets[cid];
                             for &ri in reset_idxs {
                                 if let Some(&arg_v) = args.get(ri) {
                                     let reset_rs = env.region_origins.get(&arg_v).cloned().unwrap_or_default();
@@ -1454,9 +1606,7 @@ fn prove_fn(
                                     }
                                 }
                             }
-                        }
-                        // P0-1: Also reject aliasing Arena arguments when either formal param is `inout` (even without reset)!
-                        if let Some(inouts) = fn_inout_counts.get(callee) {
+                            let inouts = &tables.fn_inout_flags[cid];
                             for i in 0..args.len() {
                                 if !matches!(f.vreg_types.get(args[i] as usize), Some(MirType::Arena(_))) { continue; }
                                 for j in (i + 1)..args.len() {
@@ -1480,8 +1630,7 @@ fn prove_fn(
                             }
                         }
                     } else {
-                        // P0-03: Also enforce duplicate `inout Arena` exclusivity on extern calls!
-                        if let Some(inouts) = extern_inout_counts.get(callee) {
+                        if let Some(inouts) = tables.extern_inout_flags.get(callee) {
                             for i in 0..args.len() {
                                 if !matches!(f.vreg_types.get(args[i] as usize), Some(MirType::Arena(_))) { continue; }
                                 for j in (i + 1)..args.len() {
@@ -1504,7 +1653,6 @@ fn prove_fn(
                                 }
                             }
                         }
-                        // F02 + P0-1: Unknown/extern call taking an Arena may reset it — reject sibling overlap, leased reset & invalidate!
                         for (ri, &arg_v) in args.iter().enumerate() {
                             if matches!(f.vreg_types.get(arg_v as usize), Some(MirType::Arena(_))) {
                                 let reset_rs = env.region_origins.get(&arg_v).cloned().unwrap_or_default();
@@ -1531,11 +1679,9 @@ fn prove_fn(
                         }
                     }
                     if let Some(d) = dst {
-                        // F02 + P0-02: Propagate dynamic region origins for returned slices, tables, AND Arenas
-                        // across BOTH internal AND extern calls (`extern "C" fn identity(a: Arena) -> Arena`!)!
                         let inherited_origins: HashSet<String> = if matches!(
                             f.vreg_types[*d as usize],
-                            MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. } | MirType::Arena(_)
+                            MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. } | MirType::Arena(_) | MirType::Struct(_) | MirType::Enum(_)
                         ) {
                             let mut set = HashSet::new();
                             for &a in args.iter() {
@@ -1548,8 +1694,13 @@ fn prove_fn(
                             HashSet::new()
                         };
                         env.kill_vreg(*d);
+                        if let Some(MirType::Prim(pt)) = f.vreg_types.get(*d as usize) {
+                            if let Some((lo, hi)) = prim_bounds(*pt) {
+                                env.intervals.insert(*d, Interval { lo, hi });
+                            }
+                        }
                         if *is_extern {
-                            if let Some(&pr) = extern_rets.get(callee) {
+                            if let Some(&pr) = tables.extern_rets.get(callee) {
                                 env.provs.insert(*d, pr);
                             }
                         }
@@ -1559,7 +1710,7 @@ fn prove_fn(
                     }
                 }
                 _ => {
-                    transfer_single_inst_non_diag(inst, &f.vreg_types, extern_rets, &mut env);
+                    transfer_single_inst_non_diag(inst, &f.vreg_types, &mut env);
                 }
             }
         }
@@ -1619,11 +1770,84 @@ fn prove_fn(
     }
 }
 
+fn apply_subslice_transfer(
+    env: &mut ProofEnv,
+    dst: VReg,
+    len_dst: VReg,
+    base: VReg,
+    lo: VReg,
+    hi: VReg,
+    elem: PrimType,
+) -> (bool, bool, Provenance) {
+    let root_prov = env.provs.get(&base).copied().unwrap_or(Provenance::ExternMayAlias);
+    let base_origins = env.region_origins.get(&base).cloned();
+    let base_stale = env.stale_handles.contains(&base);
+    let base_aligned = env.base_aligned64.contains(&base);
+    let base_disjoint: Vec<VReg> = env.disjoint_pairs.iter()
+        .filter(|&&(a, _)| a == base)
+        .map(|&(_, b)| b)
+        .collect();
+    let parent_len = env.slice_lens.get(&base).copied();
+    let lo_iv = env.intervals.get(&lo).copied().unwrap_or(Interval::TOP);
+    let hi_iv = env.intervals.get(&hi).copied().unwrap_or(Interval::TOP);
+    let lo_stride = env.iv_stride.get(&lo).copied();
+
+    let eb = elem.byte_size().max(1) as i128;
+    let lo_nonneg = lo_iv.lo >= 0;
+    let lo_le_hi = env.proves_diff(lo, hi, 0) || (lo_iv.hi <= hi_iv.lo);
+    let hi_le_parent = parent_len.is_some_and(|pl| {
+        env.proves_diff(hi, pl, 0)
+            || env.intervals.get(&pl).is_some_and(|piv| hi_iv.hi <= piv.lo)
+    });
+    let no_wrap = hi_le_parent || (lo_iv.hi <= (u64::MAX as i128) / eb);
+    let proven_ok = lo_nonneg && lo_le_hi && hi_le_parent && no_wrap;
+
+    let aligned_ok = base_aligned && (
+        (lo_iv.lo == lo_iv.hi && lo_iv.lo >= 0 && (lo_iv.lo * eb) % 64 == 0)
+        || lo_stride.is_some_and(|(st, step)| st >= 0 && (st * eb) % 64 == 0 && (step * eb) % 64 == 0)
+    );
+
+    env.kill_vreg(dst);
+    env.kill_vreg(len_dst);
+    // F-01: SubSlice inherits EXACT root provenance (NEVER mints fresh Owned ID!)
+    env.provs.insert(dst, root_prov);
+    if let Some(os) = base_origins {
+        env.region_origins.insert(dst, os);
+    }
+    if base_stale {
+        env.stale_handles.insert(dst);
+    }
+    if aligned_ok {
+        env.base_aligned64.insert(dst);
+    }
+    for other in base_disjoint {
+        env.disjoint_pairs.insert((dst, other));
+        env.disjoint_pairs.insert((other, dst));
+    }
+
+    // Exact view length `len_dst = hi - lo`
+    env.slice_lens.insert(dst, len_dst);
+    let sub_lo = lo_iv.hi.checked_neg().and_then(|nl| hi_iv.lo.checked_add(nl)).unwrap_or(0).max(0);
+    let sub_hi = lo_iv.lo.checked_neg().and_then(|nl| hi_iv.hi.checked_add(nl))
+        .unwrap_or(MAX_CANONICAL_LEN as i128)
+        .clamp(sub_lo, MAX_CANONICAL_LEN as i128);
+    env.intervals.insert(len_dst, Interval { lo: sub_lo, hi: sub_hi });
+    if sub_lo > 0 { env.nonzero.insert(len_dst); }
+    env.set_diff(len_dst, hi, 0);
+    if lo_iv.lo == lo_iv.hi && lo_iv.lo >= 0 {
+        env.set_diff(len_dst, hi, -lo_iv.lo);
+        env.set_diff(hi, len_dst, lo_iv.lo);
+    }
+    if let Some(pl) = parent_len {
+        env.set_diff(len_dst, pl, 0);
+    }
+    (proven_ok, aligned_ok, root_prov)
+}
+
 fn transfer_block_readonly(
     bb: &MirBlock,
     vreg_types: &[MirType],
-    fn_resets: &HashMap<String, Vec<usize>>,
-    extern_rets: &HashMap<String, Provenance>,
+    tables: &InterprocTables,
     env: &mut ProofEnv,
 ) {
     for inst in &bb.insts {
@@ -1639,6 +1863,31 @@ fn transfer_block_readonly(
             }
             MirInst::SimdLoad { dst, .. } => {
                 env.kill_vreg(*dst);
+            }
+            MirInst::SubSlice { dst, len_dst, base, lo, hi, elem, .. } => {
+                apply_subslice_transfer(env, *dst, *len_dst, *base, *lo, *hi, *elem);
+            }
+            MirInst::OsCall { dst, .. } => {
+                if let Some(d) = dst {
+                    env.kill_vreg(*d);
+                    if let Some(MirType::Prim(pt)) = vreg_types.get(*d as usize) {
+                        if let Some((lo, hi)) = prim_bounds(*pt) {
+                            env.intervals.insert(*d, Interval { lo, hi });
+                        }
+                    }
+                }
+            }
+            MirInst::AggregateMake { dst, fields, .. } => {
+                let mut merged: HashSet<String> = HashSet::new();
+                for &fv in fields {
+                    if let Some(os) = env.region_origins.get(&fv) {
+                        merged.extend(os.iter().cloned());
+                    }
+                }
+                env.kill_vreg(*dst);
+                if !merged.is_empty() {
+                    env.region_origins.insert(*dst, merged);
+                }
             }
             MirInst::ArenaReset { arena, region_name, .. } => {
                 let mut targets: HashSet<String> = env.region_origins.get(arena).cloned().unwrap_or_default();
@@ -1674,8 +1923,8 @@ fn transfer_block_readonly(
             }
             MirInst::Call { dst, callee, args, is_extern, .. } => {
                 if !*is_extern {
-                    if let Some(reset_idxs) = fn_resets.get(callee) {
-                        for &ri in reset_idxs {
+                    if let Some(&cid) = tables.fn_id_map.get(callee) {
+                        for &ri in &tables.fn_resets[cid] {
                             if let Some(&arg_v) = args.get(ri) {
                                 if let Some(rs) = env.region_origins.get(&arg_v).cloned() {
                                     for rn in rs {
@@ -1697,10 +1946,9 @@ fn transfer_block_readonly(
                     }
                 }
                 if let Some(d) = dst {
-                    // P0-02: Propagate input region origins across BOTH internal AND extern calls in CFG fixpoint!
                     let inherited_origins: HashSet<String> = if matches!(
                         vreg_types[*d as usize],
-                        MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. } | MirType::Arena(_)
+                        MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. } | MirType::Arena(_) | MirType::Struct(_) | MirType::Enum(_)
                     ) {
                         let mut set = HashSet::new();
                         for &a in args {
@@ -1713,8 +1961,13 @@ fn transfer_block_readonly(
                         HashSet::new()
                     };
                     env.kill_vreg(*d);
+                    if let Some(MirType::Prim(pt)) = vreg_types.get(*d as usize) {
+                        if let Some((lo, hi)) = prim_bounds(*pt) {
+                            env.intervals.insert(*d, Interval { lo, hi });
+                        }
+                    }
                     if *is_extern {
-                        if let Some(&pr) = extern_rets.get(callee) {
+                        if let Some(&pr) = tables.extern_rets.get(callee) {
                             env.provs.insert(*d, pr);
                         }
                     }
@@ -1723,15 +1976,14 @@ fn transfer_block_readonly(
                     }
                 }
             }
-            other => transfer_single_inst_non_diag(other, vreg_types, extern_rets, env),
+            other => transfer_single_inst_non_diag(other, vreg_types, env),
         }
     }
 }
 
 fn transfer_single_inst_non_diag(
     inst: &MirInst,
-    _vreg_types: &[MirType],
-    _extern_rets: &HashMap<String, Provenance>,
+    vreg_types: &[MirType],
     env: &mut ProofEnv,
 ) {
     match inst {
@@ -1812,6 +2064,30 @@ fn transfer_single_inst_non_diag(
         MirInst::DisjointCheck { a, b, .. } => {
             env.disjoint_pairs.insert((*a, *b));
             env.disjoint_pairs.insert((*b, *a));
+        }
+        MirInst::RodataSlice { dst, len_dst, rodata_id, len } => {
+            env.kill_vreg(*dst);
+            env.kill_vreg(*len_dst);
+            env.provs.insert(*dst, Provenance::Owned(0x8000_0000 | *rodata_id));
+            env.slice_lens.insert(*dst, *len_dst);
+            env.intervals.insert(*len_dst, Interval::exact(*len as i128));
+            if *len > 0 { env.nonzero.insert(*len_dst); }
+        }
+        MirInst::AggregateGet { dst, agg, .. } => {
+            let agg_origins = env.region_origins.get(agg).cloned();
+            let agg_stale = env.stale_handles.contains(agg);
+            env.kill_vreg(*dst);
+            if let Some(os) = agg_origins {
+                env.region_origins.insert(*dst, os);
+            }
+            if agg_stale {
+                env.stale_handles.insert(*dst);
+            }
+            if let Some(MirType::Prim(pt)) = vreg_types.get(*dst as usize) {
+                if let Some((lo, hi)) = prim_bounds(*pt) {
+                    env.intervals.insert(*dst, Interval { lo, hi });
+                }
+            }
         }
         _ => {}
     }

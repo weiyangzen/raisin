@@ -105,6 +105,18 @@ pub fn obligations_from_mir(module: &MirModule) -> Vec<ProofObligation> {
     }).collect()
 }
 
+/// Deduplicate identical theorem obligations across multi-file imported `MirModule`s while preserving order.
+pub fn dedup_obligations(obligations: Vec<ProofObligation>) -> Vec<ProofObligation> {
+    let mut seen: HashSet<String> = HashSet::with_capacity(obligations.len());
+    let mut out = Vec::with_capacity(obligations.len());
+    for ob in obligations {
+        if seen.insert(ob.name.clone()) {
+            out.push(ob);
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct BatchResult {
     pub checked: usize,

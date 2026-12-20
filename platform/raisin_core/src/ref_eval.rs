@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Bit-exact `FlatSSA-MIR` reference interpreter (`RefEval`) serving as ground-truth oracle.
 
+use std::collections::BTreeMap;
 use crate::ast::{BinOp, UnaryOp};
 use crate::mir::*;
 
@@ -19,6 +20,18 @@ pub enum Val {
     /// Handle into heap buffer table (buf_id, len, col_count)
     Buf { id: usize, len: u64, cols: u32 },
     Arena { id: usize },
+    /// v0.3: Flat struct or tagged-union payload enum aggregate
+    Agg(Vec<Val>),
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct OsHostState {
+    pub args: Vec<Vec<u8>>,
+    pub vfs: BTreeMap<Vec<u8>, Vec<u8>>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: Option<i32>,
+    pub allow_host_fs: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +60,8 @@ pub struct EvalHeap {
     pub arena_bufs: Vec<Vec<usize>>,
     /// F13/R3-3: Active LIFO lease stack recording leased arena IDs!
     pub lease_stack: Vec<Vec<usize>>,
+    /// v0.3: Deterministic OS syscall host state (`args`, `vfs`, `stdout`, `stderr`, `exit_code`).
+    pub os: OsHostState,
 }
 
 impl EvalHeap {
@@ -195,10 +210,11 @@ impl EvalHeap {
 }
 
 pub fn eval_fn(module: &MirModule, fn_name: &str, args: &[Val], heap: &mut EvalHeap) -> Result<Val, String> {
-    eval_fn_depth(module, fn_name, args, heap, 0)
+    let mut owned = args.to_vec();
+    eval_fn_depth(module, fn_name, &mut owned, heap, 0)
 }
 
-fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &[Val], heap: &mut EvalHeap, depth: usize) -> Result<Val, String> {
+fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &mut [Val], heap: &mut EvalHeap, depth: usize) -> Result<Val, String> {
     if depth > 64 { return Err("recursion limit exceeded".into()); }
     let mf = module.funcs.iter().find(|f| f.name == fn_name)
         .ok_or_else(|| format!("function '{}' not found", fn_name))?;
@@ -448,12 +464,69 @@ fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &[Val], heap: &mut Eva
                     }
                 }
                 MirInst::LoopHint { .. } => {}
-                MirInst::Call { dst, callee, args, .. } => {
-                    let call_args: Vec<Val> = args.iter().map(|r| regs[*r as usize].clone()).collect();
+                MirInst::RodataSlice { dst, len_dst, rodata_id, len } => {
+                    let blob = module.rodata.get(*rodata_id as usize)
+                        .ok_or_else(|| format!("invalid rodata_id {}", rodata_id))?
+                        .clone();
+                    regs[*dst as usize] = heap.alloc_slice_from_bytes(PrimType::U8, blob);
+                    regs[*len_dst as usize] = Val::Int(*len);
+                }
+                MirInst::SubSlice { dst, len_dst, base, lo, hi, elem, .. } => {
+                    let Val::Buf { id, len: parent_len, .. } = regs[*base as usize] else {
+                        return Err("SubSlice on non-buffer".into());
+                    };
+                    heap.check_buf_live(id)?;
+                    let lo_v = as_u64(&regs[*lo as usize]);
+                    let hi_v = as_u64(&regs[*hi as usize]);
+                    if lo_v > hi_v || hi_v > parent_len {
+                        return Err(format!("OOB SubSlice [{}..{}] on len {}", lo_v, hi_v, parent_len));
+                    }
+                    let sub_len = hi_v - lo_v;
+                    let view = heap.alloc_slice_view(id, *elem, lo_v, sub_len)?;
+                    regs[*dst as usize] = view;
+                    regs[*len_dst as usize] = Val::Int(sub_len);
+                }
+                MirInst::OsCall { dst, op, args: oargs, .. } => {
+                    let res = eval_os_call(*op, oargs, &regs, heap)?;
+                    if matches!(op, OsOp::Exit) {
+                        return Ok(Val::Void);
+                    }
+                    if let Some(d) = dst {
+                        regs[*d as usize] = res;
+                    }
+                }
+                MirInst::AggregateMake { dst, fields, .. } => {
+                    let vals: Vec<Val> = fields.iter().map(|&f| regs[f as usize].clone()).collect();
+                    regs[*dst as usize] = Val::Agg(vals);
+                }
+                MirInst::AggregateGet { dst, agg, field_idx, .. } => {
+                    let Val::Agg(ref vals) = regs[*agg as usize] else {
+                        return Err("AggregateGet on non-aggregate".into());
+                    };
+                    let v = vals.get(*field_idx as usize)
+                        .ok_or_else(|| format!("AggregateGet field {} out of range ({})", field_idx, vals.len()))?
+                        .clone();
+                    regs[*dst as usize] = v;
+                }
+                MirInst::InoutWriteBack { param, val, .. } => {
+                    let updated = regs[*val as usize].clone();
+                    regs[*param as usize] = updated.clone();
+                    if let Some(pi) = mf.params.iter().position(|p| p.vreg == *param) {
+                        args[pi] = updated;
+                    }
+                }
+                MirInst::Call { dst, callee, args: cargs, .. } => {
+                    let mut call_args: Vec<Val> = cargs.iter().map(|r| regs[*r as usize].clone()).collect();
                     for a in &call_args {
                         if let Val::Buf { id, .. } = a { heap.check_buf_live(*id)?; }
                     }
-                    let r = eval_fn_depth(module, callee, &call_args, heap, depth + 1)?;
+                    let r = eval_fn_depth(module, callee, &mut call_args, heap, depth + 1)?;
+                    // Propagate `InoutWriteBack` struct mutations back to caller's argument vregs!
+                    for (arg_vr, new_val) in cargs.iter().zip(call_args.into_iter()) {
+                        if matches!(new_val, Val::Agg(_)) {
+                            regs[*arg_vr as usize] = new_val;
+                        }
+                    }
                     if let Val::Buf { id, .. } = &r { heap.check_buf_live(*id)?; }
                     if let Some(d) = dst { regs[*d as usize] = r; }
                 }
@@ -785,5 +858,96 @@ fn write_prim(b: &mut [u8], idx: usize, ty: PrimType, val: &Val) -> Result<(), S
         PrimType::F32 => write_f32(b, idx, as_f32(val)),
         PrimType::F64 => write_f64(b, idx, as_f64(val)),
         PrimType::Void => Ok(()),
+    }
+}
+
+fn read_u8_slice_exact(val: &Val, heap: &EvalHeap) -> Result<Vec<u8>, String> {
+    let Val::Buf { id, len, .. } = *val else { return Err("OS call expects Slice<u8>".into()); };
+    heap.check_buf_live(id)?;
+    let bytes = heap.buf_col_slice(id, 0)?;
+    let n = len as usize;
+    if n > bytes.len() { return Err("OS slice view OOB".into()); }
+    Ok(bytes[..n].to_vec())
+}
+
+fn eval_os_call(op: OsOp, oargs: &[VReg], regs: &[Val], heap: &mut EvalHeap) -> Result<Val, String> {
+    const EINVAL: i64 = -22;
+    const ENOENT: i64 = -2;
+    match op {
+        OsOp::ArgCount => Ok(Val::Int(heap.os.args.len() as u64)),
+        OsOp::ArgLen => {
+            let idx = as_u64(&regs[oargs[0] as usize]) as usize;
+            let len = heap.os.args.get(idx).map(|a| a.len() as u64).unwrap_or(0);
+            Ok(Val::Int(len))
+        }
+        OsOp::ArgCopy => {
+            let idx = as_u64(&regs[oargs[0] as usize]) as usize;
+            let Val::Buf { id, len, .. } = regs[oargs[1] as usize] else { return Err("arg_copy expects MutSlice<u8>".into()); };
+            heap.check_buf_live(id)?;
+            let Some(arg_bytes) = heap.os.args.get(idx).cloned() else {
+                return Ok(Val::Int(EINVAL as u64));
+            };
+            let n = arg_bytes.len().min(len as usize);
+            let dst = heap.buf_col_slice_mut(id, 0)?;
+            dst[..n].copy_from_slice(&arg_bytes[..n]);
+            Ok(Val::Int(n as i64 as u64))
+        }
+        OsOp::ReadFile => {
+            let path = read_u8_slice_exact(&regs[oargs[0] as usize], heap)?;
+            if path.is_empty() || path.len() >= 4096 || path.contains(&0) {
+                return Ok(Val::Int(EINVAL as u64));
+            }
+            let Val::Buf { id, len, .. } = regs[oargs[1] as usize] else { return Err("read_file expects MutSlice<u8>".into()); };
+            heap.check_buf_live(id)?;
+            let content = if let Some(v) = heap.os.vfs.get(&path) {
+                v.clone()
+            } else if heap.os.allow_host_fs {
+                let pstr = std::str::from_utf8(&path).map_err(|_| "non-utf8 path".to_string())?;
+                match std::fs::read(pstr) {
+                    Ok(bytes) => bytes,
+                    Err(_) => return Ok(Val::Int(ENOENT as u64)),
+                }
+            } else {
+                return Ok(Val::Int(ENOENT as u64));
+            };
+            let n = content.len().min(len as usize);
+            let dst = heap.buf_col_slice_mut(id, 0)?;
+            dst[..n].copy_from_slice(&content[..n]);
+            Ok(Val::Int(n as i64 as u64))
+        }
+        OsOp::WriteFile => {
+            let path = read_u8_slice_exact(&regs[oargs[0] as usize], heap)?;
+            if path.is_empty() || path.len() >= 4096 || path.contains(&0) {
+                return Ok(Val::Int(EINVAL as u64));
+            }
+            let data = read_u8_slice_exact(&regs[oargs[1] as usize], heap)?;
+            let n = data.len() as i64;
+            if heap.os.allow_host_fs {
+                let pstr = std::str::from_utf8(&path).map_err(|_| "non-utf8 path".to_string())?;
+                if std::fs::write(pstr, &data).is_err() {
+                    return Ok(Val::Int(ENOENT as u64));
+                }
+            } else {
+                heap.os.vfs.insert(path, data);
+            }
+            Ok(Val::Int(n as u64))
+        }
+        OsOp::StdoutWrite => {
+            let data = read_u8_slice_exact(&regs[oargs[0] as usize], heap)?;
+            let n = data.len() as i64;
+            heap.os.stdout.extend_from_slice(&data);
+            Ok(Val::Int(n as u64))
+        }
+        OsOp::StderrWrite => {
+            let data = read_u8_slice_exact(&regs[oargs[0] as usize], heap)?;
+            let n = data.len() as i64;
+            heap.os.stderr.extend_from_slice(&data);
+            Ok(Val::Int(n as u64))
+        }
+        OsOp::Exit => {
+            let code = as_u64(&regs[oargs[0] as usize]) as i32;
+            heap.os.exit_code = Some(code);
+            Ok(Val::Void)
+        }
     }
 }

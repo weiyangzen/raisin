@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// B9: 262,144-Entry Open-Addressing Linear-Probing FNV-1a HashMap (interleaved [key, val] slots)
+// Identical hash, probing, table layout, and query workload across Raisin, C (`gcc -O3`), and Rust (`rustc -O3`).
+module bench_b9_hashmap;
+
+theorem b9_table_pow2_refl : (524287 + 1) == 524288 := by refl;
+
+@verify(checked)
+fn raisin_b9_hashmap_bench(
+    n: u64,
+    keys: Slice<u64>,
+    table: inout MutSlice<u64>,
+    cap_mask: u64,
+) -> u64
+    effect(pure)
+    requires(keys.len >= n)
+{
+    let tbl_words: u64 = (cap_mask +% 1u64) << 1u64;
+    let mut z: u64 = 0u64;
+    while z < tbl_words {
+        table[z] = 0u64;
+        z = z +% 1u64;
+    }
+
+    // Phase 1: Insert N keys with value = key ^ 0x5555555555555555
+    let mut i: u64 = 0u64;
+    while i < n {
+        let k: u64 = keys[i];
+        let v: u64 = k ^ 6148914691236517205u64;
+        let mut h: u64 = (k ^ 14695981039346656037u64) *% 1099511628211u64;
+        let mut slot: u64 = (h ^ (h >> 32u64)) & cap_mask;
+        while true {
+            let idx: u64 = slot << 1u64;
+            let cur: u64 = table[idx];
+            if cur == 0u64 || cur == k {
+                table[idx] = k;
+                table[idx +% 1u64] = v;
+                break;
+            }
+            slot = (slot +% 1u64) & cap_mask;
+        }
+        i = i +% 1u64;
+    }
+
+    // Phase 2: Lookup N present keys + N/2 absent keys, accumulating XOR digest
+    let mut acc: u64 = 0u64;
+    let mut q: u64 = 0u64;
+    while q < n {
+        let k: u64 = keys[q];
+        let mut h: u64 = (k ^ 14695981039346656037u64) *% 1099511628211u64;
+        let mut slot: u64 = (h ^ (h >> 32u64)) & cap_mask;
+        while true {
+            let idx: u64 = slot << 1u64;
+            let cur: u64 = table[idx];
+            if cur == k {
+                acc = acc ^ table[idx +% 1u64];
+                break;
+            }
+            if cur == 0u64 {
+                break;
+            }
+            slot = (slot +% 1u64) & cap_mask;
+        }
+        q = q +% 1u64;
+    }
+
+    let half: u64 = n >> 1u64;
+    let mut m: u64 = 0u64;
+    while m < half {
+        let k: u64 = keys[m] ^ 12297829382473034410u64;
+        let mut h: u64 = (k ^ 14695981039346656037u64) *% 1099511628211u64;
+        let mut slot: u64 = (h ^ (h >> 32u64)) & cap_mask;
+        while true {
+            let idx: u64 = slot << 1u64;
+            let cur: u64 = table[idx];
+            if cur == k {
+                acc = acc ^ table[idx +% 1u64];
+                break;
+            }
+            if cur == 0u64 {
+                acc = acc +% 1u64;
+                break;
+            }
+            slot = (slot +% 1u64) & cap_mask;
+        }
+        m = m +% 1u64;
+    }
+    return acc;
+}

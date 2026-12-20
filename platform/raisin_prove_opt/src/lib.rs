@@ -317,4 +317,70 @@ fn f(x: u32) -> u32 effect(pure) {
             }
         }
     }
+
+    #[test]
+    fn v03_subslice_alias_aligned64_uaf_and_os_effect_soundness() {
+        // 1. Overlapping sub-slices passed to (Slice, inout MutSlice) MUST fail with E_ALIAS_DUPLICATE_INOUT!
+        let overlap_src = r#"
+module sub_alias;
+fn cp(src: Slice<u32>, dst: inout MutSlice<u32>) -> void effect(pure)
+    requires(src.len >= 16)
+    requires(dst.len >= 16)
+{
+    for i in 0..16u64 { dst[i] = src[i]; }
+}
+fn bad(s: inout MutSlice<u32>) -> void effect(pure) requires(s.len >= 32) {
+    let a: Slice<u32> = s[0..16];
+    let b: MutSlice<u32> = s[4..20];
+    cp(a, b);
+}
+"#;
+        let mut mir = compile_to_mir(overlap_src).unwrap();
+        let errs = prove_module(&mut mir).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "E_ALIAS_DUPLICATE_INOUT"), "got {:?}", errs);
+
+        // 2. Odd-offset sub-slice MUST clear Aligned64, while 64B-aligned offset (16 * 4 = 64) preserves it!
+        let align_src = r#"
+module sub_align;
+fn check_align(a: inout Arena) -> f32 effect(pure) {
+    let s: MutSlice<f32> = a.alloc_slice::<f32>(64u64);
+    let odd: MutSlice<f32> = s[1..17];
+    let aligned: MutSlice<f32> = s[16..32];
+    let v1: v16f32 = simd::load(odd, 0u64);
+    let v2: v16f32 = simd::load(aligned, 0u64);
+    return simd::hsum(v1 + v2);
+}
+"#;
+        let mut mir = compile_to_mir(align_src).unwrap();
+        prove_module(&mut mir).expect("align_src proves");
+        let simd_loads: Vec<AlignProof> = mir.funcs[0].blocks.iter().flat_map(|b| &b.insts)
+            .filter_map(|i| if let MirInst::SimdLoad { align, .. } = i { Some(*align) } else { None })
+            .collect();
+        assert_eq!(simd_loads, vec![AlignProof::Unaligned, AlignProof::Aligned64]);
+
+        // 3. Sub-slice UAF after arena.reset() MUST fail with E_ARENA_USE_AFTER_RESET!
+        let uaf_src = r#"
+module sub_uaf;
+fn bad(a: inout Arena) -> u32 effect(pure) {
+    let s: MutSlice<u32> = a.alloc_slice::<u32>(16u64);
+    let sub: Slice<u32> = s[0..8];
+    a.reset();
+    return sub[0];
+}
+"#;
+        let mut mir = compile_to_mir(uaf_src).unwrap();
+        let errs = prove_module(&mut mir).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "E_ARENA_USE_AFTER_RESET"), "got {:?}", errs);
+
+        // 4. os::* inside effect(pure) MUST fail with E_EFFECT_VIOLATION!
+        let os_err_src = r#"
+module os_eff;
+fn bad() -> i64 effect(pure) {
+    return os::stdout_write("hi");
+}
+"#;
+        let mut mir = compile_to_mir(os_err_src).unwrap();
+        let errs = prove_module(&mut mir).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "E_EFFECT_VIOLATION"), "got {:?}", errs);
+    }
 }

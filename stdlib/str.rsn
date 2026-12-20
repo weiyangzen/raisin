@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::str;
+
+const ASCII_ZERO: u8 = b'0';
+const ASCII_NINE: u8 = b'9';
+const ASCII_SPACE: u8 = b' ';
+const ASCII_TAB: u8 = b'\t';
+const ASCII_LF: u8 = b'\n';
+const ASCII_CR: u8 = b'\r';
+
+theorem str_zero_xor(x: u64) : (x ^ 0u64) == x := by bv_norm;
+theorem str_subslice_order : dbm([(0, 1, 0), (1, 2, 0)] |- (0, 2, 0)) := by dbm_decide;
+
+fn is_ascii_ws(c: u8) -> bool effect(pure) {
+    return c == ASCII_SPACE || c == ASCII_TAB || c == ASCII_LF || c == ASCII_CR;
+}
+
+fn is_ascii_digit(c: u8) -> bool effect(pure) {
+    return c >= ASCII_ZERO && c <= ASCII_NINE;
+}
+
+fn str_eq(a: Slice<u8>, b: Slice<u8>) -> bool effect(pure) {
+    if a.len != b.len {
+        return false;
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn str_starts_with(s: Slice<u8>, prefix: Slice<u8>) -> bool effect(pure) {
+    if s.len < prefix.len {
+        return false;
+    }
+    for i in 0..prefix.len {
+        if s[i] != prefix[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn str_find_byte(s: Slice<u8>, needle: u8) -> i64 effect(pure) {
+    for i in 0..s.len {
+        if s[i] == needle {
+            return i as i64;
+        }
+    }
+    return -1i64;
+}
+
+@verify(checked)
+fn str_trim_ws(s: Slice<u8>) -> Slice<u8> effect(pure) {
+    let mut lo: u64 = 0u64;
+    let mut hi: u64 = s.len;
+    while lo < hi {
+        if !is_ascii_ws(s[lo]) {
+            break;
+        }
+        lo = lo +% 1u64;
+    }
+    while hi > lo {
+        let prev: u64 = hi -% 1u64;
+        if !is_ascii_ws(s[prev]) {
+            break;
+        }
+        hi = prev;
+    }
+    return s[lo..hi];
+}
+
+fn str_parse_u64(s: Slice<u8>) -> i64 effect(pure) {
+    if s.len == 0u64 {
+        return -1i64;
+    }
+    let mut acc: u64 = 0u64;
+    for i in 0..s.len {
+        let c: u8 = s[i];
+        if !is_ascii_digit(c) {
+            return -1i64;
+        }
+        let d: u64 = (c -% ASCII_ZERO) as u64;
+        acc = acc *% 10u64 +% d;
+    }
+    return acc as i64;
+}
+
+@verify(checked)
+fn str_fmt_u64(val: u64, dst: inout MutSlice<u8>) -> u64
+    effect(pure)
+    requires(dst.len >= 24)
+{
+    if val == 0u64 {
+        dst[0] = ASCII_ZERO;
+        return 1u64;
+    }
+    let mut v: u64 = val;
+    let mut n: u64 = 0u64;
+    while v > 0u64 {
+        let q: u64 = v / 10u64;
+        let rem: u64 = v -% q *% 10u64;
+        dst[n] = (ASCII_ZERO as u64 +% rem) as u8;
+        n = n +% 1u64;
+        v = q;
+    }
+    let mut l: u64 = 0u64;
+    let mut r: u64 = n -% 1u64;
+    while l < r {
+        let tmp: u8 = dst[l];
+        dst[l] = dst[r];
+        dst[r] = tmp;
+        l = l +% 1u64;
+        r = r -% 1u64;
+    }
+    return n;
+}
+
+fn str_copy(src: Slice<u8>, dst: inout MutSlice<u8>) -> u64
+    effect(pure)
+    requires(dst.len >= src.len)
+{
+    for i in 0..src.len {
+        dst[i] = src[i];
+    }
+    return src.len;
+}
+
+@test
+fn test_str_operations() -> u64 effect(pure) {
+    let raw: Slice<u8> = "  \t12345\r\n";
+    let trimmed: Slice<u8> = str_trim_ws(raw);
+    if !str_eq(trimmed, "12345") { return 1u64; }
+    if !str_starts_with(trimmed, "123") { return 2u64; }
+    if str_find_byte(trimmed, b'4') != 3i64 { return 3u64; }
+    if str_parse_u64(trimmed) != 12345i64 { return 4u64; }
+    arena a(1024u64) {
+        let mut out: MutSlice<u8> = a.alloc_slice::<u8>(32u64);
+        let n: u64 = str_fmt_u64(90817u64, out);
+        if n != 5u64 { return 5u64; }
+        let view: Slice<u8> = out[0..5];
+        if !str_eq(view, "90817") { return 6u64; }
+    }
+    return 0u64;
+}

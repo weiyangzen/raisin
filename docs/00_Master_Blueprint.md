@@ -22,6 +22,9 @@ DECIDE safety_floor=always_on_interproc_dbm_arena_alias_prover because every bui
 DECIDE native_codegen=direct_x86_64_vex_evex_elf64 because direct in-memory REX/VEX/EVEX encoding + ET_EXEC/ET_REL ELF64 emission achieves <3ms edit-to-binary; else ~85ms external cc/ld spawn
 DECIDE assurance_standard=5way_native_diff_plus_pass_mutation_plus_lean4_conformance because RefEval(O0/O2/O3)==Native(Scalar/AVX2/AVX-512) differential testing, 1-mutation twins, live pass fault-injection, and Rust-Lean 142-cell conformance catch real miscompilations; else compile-only byte-pattern theater
 DECIDE primary_bench_cpu=sansha_165_zen4_avx512_plus_sansha_55_epyc64_avx2 because dual-host silicon execution validates both EVEX AVX-512 and VEX AVX2 with perf stat X-Ray and one unified per-column medal Grand Table; else single-host or non-executing checks
+DECIDE v03_general_purpose_surface=rodata_subslice_import_sroa_payload_generics_os_syscalls because general-purpose systems/CLI/compiler development requires byte-strings, sub-slices, multi-file imports, payload enums, monomorphized generics, and freestanding OS I/O without sacrificing <3ms safety proofs; else micro-kernel-only toy language
+DECIDE self_hosting_bootstrap=3stage_bitexact_fixedpoint_rsn_compiler because compiling bootstrap/raisin_self in .rsn across Stage-0(Rust)->Stage-1(.rsn)->Stage-2(.rsn)==Stage-3(.rsn) proves real language completeness and eliminates hidden host-compiler crutches; else unverifiable self-hosting claims
+DECIDE sota_perf_envelope=linear_scan_regalloc_plus_dense_compile_plus_b1_to_b10 because eliminating 22%-32% loop-body stack spills, hoisting 64-bit consts/broadcasts, 4-way CRC folding, and zero-HashMap parallel compile close every gap against rustc/gcc -O3 (B1-B10) and AnTT/Lean; else leaving B6/B5 behind gcc/rustc
 ```
 
 ## Checklist
@@ -39,7 +42,7 @@ DECIDE primary_bench_cpu=sansha_165_zen4_avx512_plus_sansha_55_epyc64_avx2 becau
 
 - [x] [M-002] Wave-1 Dual-Host Differential, Conformance & Zero-P0/P1 Closure (`50.165` AVX-512 + `50.55` AVX2): Execute Full `.rsn` Standard & Twin Corpus via `raisin test --diff` Across `O0`/`O2`/`O3` & `Scalar`/`AVX2`/`AVX-512` (Closing `P0-01`..`P0-04` and `P1-01`..`P1-08`), Verify `raisin-verify coverage --self-test` & `raisin-verify conformance` (142 Cells + DBM/BitVec/TT Parity), and Record Signed Dual-Host Differential Receipts
   - layer: L5
-  - depends_on: [M-001, plt#PLT-004, x86#X86-003, ver#VER-003]
+  - depends_on: [x86#X86-003, ver#VER-003]
   - owned_paths: verify/waves/wave1_diff_50165.json, verify/waves/wave1_diff_5055.json, verify/waves/wave1_conformance.json, verify/gates/M-002.sh
   - oracle: verify/gates/M-002.sh
   - tier: T3
@@ -50,11 +53,22 @@ DECIDE primary_bench_cpu=sansha_165_zen4_avx512_plus_sansha_55_epyc64_avx2 becau
 
 - [x] [M-003] Wave-2 Zero-Python Silicon Roofline, Live Pass-Mutation Kill & Public Release Closure: Execute Fresh Dual-Host `.rsn` Workloads `B1`–`B7` + Live Anthropic `AnTT` via Native `raisin bench`, Verify 0 Surviving Mutants in `raisin-verify mutate`, Render Verified Single Unified Per-Column Medal (`🏅 🥈 🥉`) Grand Table via Native `raisin table --verify`, Enforce `0` `.py` Files & `0` External Crates Across Entire Repo, and Update `README.md`
   - layer: L7
-  - depends_on: [M-002, x86#X86-004, ver#VER-004]
+  - depends_on: [x86#X86-004, ver#VER-004]
   - owned_paths: verify/bench_r4_50_165.json, verify/bench_r4_50_55.json, verify/rattle_antt_50_165.json, verify/GRAND_TABLE.md, verify/waves/wave2_xray.md, README.md, verify/gates/M-003.sh
   - oracle: verify/gates/M-003.sh
   - tier: T3
   - budget: loc<2600
   - est_loc: 1480
   - estimate_basis: fresh dual-host + AnTT native benchmark JSONs (~680 LOC) + verified unified 14-col medal GRAND_TABLE.md (~180 LOC) + perf stat/objdump X-Ray (~260 LOC) + README.md (~280 LOC) + zero-.py/zero-crate gate M-003.sh (~80 LOC)
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [M-004] Wave-3 Dual-Host SOTA Roofline (`B1`–`B10`), 3-Stage Self-Hosting Fixed-Point (`sha256(stage2) == sha256(stage3)` + ≥3 Unseen External `.rsn` Parity), Extended Lean 4.29 Certification & `MITNC-1.0` Public Release (`50.165` AVX-512 + `50.55` AVX2): Verify Full v0.3 `.rsn` Corpus Across `RefEval(O0/O2/O3)` == `Native(Scalar/AVX2/AVX-512)`, Record Dual-Host 3-Stage Bootstrap Receipts, Execute Fresh Dual-Host `raisin bench` (`B1`–`B10` + Live `AnTT` + `rustc -O3` + `gcc -O3` + `libdeflate` + `Lean 4.29`), Render & Lint `verify/GRAND_TABLE_V03.md` (Preserving Frozen `verify/GRAND_TABLE.md` for `M-003.sh`), Capture Extended Lean Coverage + Conformance + ≥48/48 Live Pass-Mutation Receipts, Update `README.md` & `docs/GUIDE.md`, Enforce `0` `.py` / `0` Crates / `0` `sorry`, and Certify `20/20` `b3ehive` + `b3elean` Stack
+  - layer: L11
+  - depends_on: [M-003, x86#X86-006, ver#VER-005]
+  - owned_paths: verify/waves/wave3_diff_50165.json, verify/waves/wave3_diff_5055.json, verify/waves/wave3_bootstrap_50165.json, verify/waves/wave3_bootstrap_5055.json, verify/waves/wave3_conformance.json, verify/bench_v03_50_165.json, verify/bench_v03_50_55.json, verify/GRAND_TABLE_V03.md, verify/waves/wave3_xray.md, verify/waves/wave3_formal_score.json, README.md, docs/GUIDE.md, verify/gates/M-004.sh
+  - oracle: verify/gates/M-004.sh
+  - tier: T3
+  - budget: loc<3800
+  - est_loc: 2850
+  - estimate_basis: dual-host v0.3 diff/bootstrap/bench JSON receipts (~1,620 LOC) + verified unified GRAND_TABLE_V03.md & wave3 X-Ray/formal score (~580 LOC) + updated README.md & docs/GUIDE.md (~550 LOC) + zero-.py/zero-crate/20-gate M-004.sh (~100 LOC)
   - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]

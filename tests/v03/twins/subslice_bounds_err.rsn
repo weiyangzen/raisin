@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_SUBSLICE_BOUNDS_UNPROVEN")
+module v03_subslice_bounds_err;
+fn bad(s: Slice<u8>, n: u64) -> u8 effect(pure) requires(n >= 4) {
+    let v: Slice<u8> = s[0..n];
+    return v[3];
+}

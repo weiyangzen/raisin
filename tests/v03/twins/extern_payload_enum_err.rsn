@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_EXTERN_ABI_UNSUPPORTED")
+module v03_extern_payload_enum_err;
+enum PayE { A(u64), B }
+extern "C" fn c_fn(e: PayE) -> u64 effect(io);
+fn bad() -> u64 effect(io) { return c_fn(PayE::A(1u64)); }

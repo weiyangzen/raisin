@@ -39,7 +39,7 @@ budget_enforcement: empirical
 
 - [x] [PLT-003] Deterministic Parallel `.rsn` Proof Kernel & Full-Fidelity Lean 4.29 Exporter (`RaisinTT` in `platform/raisin_tt/`): Elaborate Native `.rsn` `theorem`/`by` & Contract Obligations Directly (Zero Separate `.rtt` Vaporware); Close `P1-05` (Global Pre-Batch Symbol Uniqueness & Topological Dependency Check Ensuring Identical Verdicts Across `--threads 1..N+1`), `P1-06` (Exact DBM Verdict Parity with `prover.rs` & Lean 4.29), and `P2` (Fine-Grained Universe `imax`, Nested-Binder De Bruijn Capture Avoidance, `Symm`/`Trans`, `env_gen` WHNF Invalidation, and Symbolic-Shift/Sparse-Var `export_to_lean4` Verified Live by `lean`)
   - layer: L2
-  - depends_on: [PLT-001, PLT-002]
+  - depends_on: [PLT-002]
   - owned_paths: platform/raisin_tt/, verify/gates/PLT-003.sh
   - oracle: verify/gates/PLT-003.sh
   - tier: T2
@@ -51,7 +51,7 @@ budget_enforcement: empirical
 
 - [x] [PLT-004] Dogfooded `.rsn` Standard Verification Library & Fine-Grained 1-Mutation Twin `.rsn` Corpus (`stdlib/`, `tests/`): Author ≥3,000 LOC of Real `.rsn` Modules Covering Auto-SoA `Table<T>`, `@r` `Arena` Lifecycle & Returned Aliases, Portable `simd<T,N>`, `RaisinTT` `theorem` Suites, Optimizer Pass Fixtures, Overlapping-Slice Views (`{-VL,-1,0,+1,+VL}`), Tail Boundary Lengths (`0..193`), Runtime `@expect_trap` Cases, and Paired Positive/Negative 1-Mutation `@expect_err("E_CODE", line, col)` Twins (`P1-07`)
   - layer: L3
-  - depends_on: [PLT-001, PLT-002, PLT-003]
+  - depends_on: [PLT-003]
   - owned_paths: stdlib/, tests/, verify/gates/PLT-004.sh
   - oracle: verify/gates/PLT-004.sh
   - tier: T2
@@ -60,3 +60,15 @@ budget_enforcement: empirical
   - estimate_basis: dogfooded stdlib/*.rsn (~750 LOC: slice/arena/simd/crc/math contracts & theorems) + tests/{frontend,prover,opt,backend,tt,traps}/*.rsn (~2,780 LOC across >=180 fine-grained @test & 1-mutation twin .rsn fixtures) + verify/gates/PLT-004.sh (~70 LOC)
   - capability: raisin_stdlib_and_twin_rsn_corpus
   - canon: [C-VURO-CORE, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [PLT-005] General-Purpose `.rsn` v0.3 Frontend, SOTA Single-Thread Dense Prover/Opt, Multi-File `RaisinTT`, General-Purpose Stdlib (`buf`/`str`/`hashmap`/`os`/`json`), Real-World Apps, v0.3 Twin Corpus & Developer Guide (`platform/raisin_core/`, `platform/raisin_prove_opt/`, `platform/raisin_tt/`, `stdlib/`, `examples/`, `tests/`, `docs/GUIDE.md`): Add Decoded `"..."`/`b"..."`/`b'x'` (`MirModule.rodata`), `break`/`continue`/`const`, `MirInst::SubSlice` Tracking `(root, lo, hi-lo, gen, mut)` (Exact Root Provenance, `is_handle_reset`, Odd-Offset `Aligned64` Clearing, ALL `(inout, Any Aliasing)` Pair Checks), Canonical-Path DAG `import` Loader (`module_loader.rs`, Diamond Dedup, `E_IMPORT_CYCLE`) + Backward-Compatible `Span.file_id` & Caret `SourceMap`; Support Internal SROA `struct` ABI, Tagged-Union Payload `enum` + Exhaustive Destructuring `match`, `PrimType`-Monomorphized Generics (Gating `extern "C"` via `E_EXTERN_ABI_UNSUPPORTED`), and `MirInst::OsCall` (`effect(io)`, `i64` Bytes/`-errno`, Embedded-NUL Rejection) in MIR & `RefEval`; Replace `mir.rs`/`parser.rs`/`prover.rs:463-594` Hot `HashMap<String, _>` with Dense `FnId`/`StructId` `Vec` Tables (Single-Threaded on `B1` 2KL; Parallel Strictly `>= 512` Funcs) + Imported `RaisinTT` Theorem Dedup; Author `stdlib/{buf,str,hashmap,os,json}.rsn`, `examples/04_cli_json_tool.rsn`, `examples/05_generics_and_payload_enums.rsn`, ≥18 v0.3 Positive/Negative Twin Pairs (`(Slice, inout MutSlice)` Overlap, Odd-Offset `Aligned64`, Sub-Slice UAF, Import Cycle, Payload-Enum Non-Exhaustive, `extern "C"` Aggregate Rejection, `os::*` Effect Violation) & Refresh `docs/GUIDE.md`
+  - layer: L8
+  - depends_on: [PLT-004]
+  - owned_paths: platform/raisin_core/, platform/raisin_prove_opt/, platform/raisin_tt/, stdlib/, examples/, tests/, docs/GUIDE.md, verify/gates/PLT-005.sh
+  - oracle: verify/gates/PLT-005.sh
+  - tier: T3
+  - budget: loc<4950
+  - est_loc: 4650
+  - estimate_basis: incremental delta over PLT-001..004: v0.3 frontend/MIR/RefEval constructs (~2,050 LOC) + prover.rs FnId dense Vec & SubSlice/OsCall/(inout,any) alias proving (~750 LOC) + opt.rs & RaisinTT dedup (~320 LOC) + 5 stdlib modules (~720 LOC) + 2 examples & >=18 v0.3 twins (~560 LOC) + refreshed GUIDE.md & gate PLT-005.sh (~250 LOC)
+  - capability: raisin_v03_general_frontend_prover_stdlib
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-LEARN-ELF, C-NGP-EXP, C-RATTLE-GAP]

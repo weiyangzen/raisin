@@ -1566,5 +1566,140 @@
       "reachable": false,
       "proof_ref": "RaisinFormal.TypedCoverage.cell_P13"
     }
+  ],
+  "v03_oracle_theorem": "RaisinFormal.TypedCoverage.master_v03_cross_machine_soundness",
+  "v03_obligations": [
+    {
+      "id": "V01",
+      "machine": "V03Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v03Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V03Cell.subSliceAlignedOk",
+      "state_class": "live_aligned_parent",
+      "event_class": "mkSubSlice_aligned",
+      "guard_outcome": "ok_aligned64_kept",
+      "reachable": true,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_V01"
+    },
+    {
+      "id": "V02",
+      "machine": "V03Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v03Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V03Cell.subSliceUnalignedOk",
+      "state_class": "live_aligned_parent",
+      "event_class": "mkSubSlice_odd",
+      "guard_outcome": "ok_aligned64_cleared",
+      "reachable": true,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_V02"
+    },
+    {
+      "id": "V03",
+      "machine": "V03Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v03Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V03Cell.subSliceRejectErr",
+      "state_class": "oob_or_stale_or_immut",
+      "event_class": "mkSubSlice",
+      "guard_outcome": "err_rejected",
+      "reachable": true,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_V03"
+    },
+    {
+      "id": "V04",
+      "machine": "V03Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v03Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V03Cell.resetInvalidatesOk",
+      "state_class": "live_arena_gen",
+      "event_class": "resetArena",
+      "guard_outcome": "ok_gen_incremented",
+      "reachable": true,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_V04"
+    },
+    {
+      "id": "V05",
+      "machine": "V03Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v03Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V03Cell.sliceAliasRejectErr",
+      "state_class": "same_root_overlap_inout",
+      "event_class": "checkAlias",
+      "guard_outcome": "err_alias_rejected",
+      "reachable": true,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_V05"
+    },
+    {
+      "id": "V06",
+      "machine": "V03Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v03Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V03Cell.enumExhaustiveOk",
+      "state_class": "exhaustive_valid_tag",
+      "event_class": "matchEnum",
+      "guard_outcome": "ok_total_result",
+      "reachable": true,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_V06"
+    },
+    {
+      "id": "V07",
+      "machine": "V03Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v03Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V03Cell.regAllocValidOk",
+      "state_class": "disjoint_clobber_safe",
+      "event_class": "checkRegAlloc",
+      "guard_outcome": "ok_linear_scan",
+      "reachable": true,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_V07"
+    },
+    {
+      "id": "V08",
+      "machine": "V03Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v03Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V03Cell.bootCanonEmitOk",
+      "state_class": "any_sym_perm",
+      "event_class": "emitBootElf",
+      "guard_outcome": "ok_canonical_elf",
+      "reachable": true,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_V08"
+    },
+    {
+      "id": "V09",
+      "machine": "V03Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v03Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V03Cell.oddOffsetAlignedUnreach",
+      "state_class": "odd_byte_offset",
+      "event_class": "mkSubSlice",
+      "guard_outcome": "unreachable_aligned64",
+      "reachable": false,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_V09"
+    },
+    {
+      "id": "V10",
+      "machine": "V03Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v03Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V03Cell.overlapAliasPassUnreach",
+      "state_class": "same_root_overlap_inout",
+      "event_class": "checkAlias",
+      "guard_outcome": "unreachable_ok",
+      "reachable": false,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_V10"
+    },
+    {
+      "id": "V11",
+      "machine": "V03Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v03Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V03Cell.exhaustiveMatchNoneUnreach",
+      "state_class": "exhaustive_valid_tag",
+      "event_class": "matchEnum",
+      "guard_outcome": "unreachable_none",
+      "reachable": false,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_V11"
+    },
+    {
+      "id": "V12",
+      "machine": "V03Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v03Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V03Cell.syscallRcxValidUnreach",
+      "state_class": "live_rcx_across_syscall",
+      "event_class": "checkRegAlloc",
+      "guard_outcome": "unreachable_ok",
+      "reachable": false,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_V12"
+    }
   ]
 }

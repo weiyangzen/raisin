@@ -348,6 +348,11 @@ fn formal_for_label(
     formal_r3: Option<&FormalMetrics>,
 ) -> FormalMetrics {
     let low = label.to_ascii_lowercase();
+    if low.contains("v0.3") || low.contains("wave-3") || low.contains("wave3") {
+        if let Some(f) = formal_latest {
+            return f.clone();
+        }
+    }
     if low.contains("v3.3") || low.contains("r4") || low.contains("wave-2") || low.contains("wave2") {
         if let Some(f) = formal_latest {
             return f.clone();
@@ -753,6 +758,7 @@ pub struct TableOpts {
     pub formal_json: Option<String>,
     pub formal_r3: Option<String>,
     pub lint_file: Option<String>,
+    pub schema: String,
     pub verify: bool,
     pub out: Option<String>,
 }
@@ -781,6 +787,7 @@ pub fn parse_table_args(args: &[String]) -> Result<TableOpts, String> {
     let mut formal_json = None;
     let mut formal_r3 = None;
     let mut lint_file = None;
+    let mut schema = String::from("v02");
     let mut verify = false;
     let mut out = None;
 
@@ -870,6 +877,18 @@ pub fn parse_table_args(args: &[String]) -> Result<TableOpts, String> {
                 };
                 lint_file = Some(v);
             }
+            "--schema" => {
+                let v = if let Some(val) = inline {
+                    val.to_string()
+                } else {
+                    i += 1;
+                    args.get(i).cloned().ok_or("missing value for --schema")?
+                };
+                if !matches!(v.as_str(), "v02" | "v03") {
+                    return Err(format!("invalid --schema `{}` (expected v02|v03)", v));
+                }
+                schema = v;
+            }
             "--out" => {
                 let v = if let Some(val) = inline {
                     val.to_string()
@@ -900,9 +919,225 @@ pub fn parse_table_args(args: &[String]) -> Result<TableOpts, String> {
         formal_json,
         formal_r3,
         lint_file,
+        schema,
         verify,
         out,
     })
+}
+
+// ============================================================================
+// Wave-3 (`--schema v03`): Unified 18-Column Single Grand Table (B1..B10 + Formal)
+// ============================================================================
+
+const COLUMNS_V03: [ColSpec; 18] = [
+    ColSpec { key: "b1_300l", header: "B1 300L O3 (ms) ↓", dir: Dir::Min, decimals: 2 },
+    ColSpec { key: "b1_2kl", header: "B1 2KL O3 (ms) ↓", dir: Dir::Min, decimals: 2 },
+    ColSpec { key: "b1_inc", header: "B1 Incr (ms) ↓", dir: Dir::Min, decimals: 2 },
+    ColSpec { key: "b2_phys", header: "B2 Physics (µs) ↓", dir: Dir::Min, decimals: 2 },
+    ColSpec { key: "b3_4k", header: "B3 CRC 4K (µs) ↓", dir: Dir::Min, decimals: 3 },
+    ColSpec { key: "b3_4m", header: "B3 CRC 4M (µs) ↓", dir: Dir::Min, decimals: 2 },
+    ColSpec { key: "b4_arena", header: "B4 Arena (µs) ↓", dir: Dir::Min, decimals: 3 },
+    ColSpec { key: "b5_ray", header: "B5 RayTrace (µs) ↓", dir: Dir::Min, decimals: 2 },
+    ColSpec { key: "b6_expr", header: "B6 ExprC (µs) ↓", dir: Dir::Min, decimals: 2 },
+    ColSpec { key: "b6_rand", header: "B6-Rand (µs) ↓", dir: Dir::Min, decimals: 2 },
+    ColSpec { key: "b8_json", header: "B8 JSON 4M (µs) ↓", dir: Dir::Min, decimals: 2 },
+    ColSpec { key: "b9_hmap", header: "B9 HashMap 262K (µs) ↓", dir: Dir::Min, decimals: 2 },
+    ColSpec { key: "b10_self", header: "B10 SelfHost (ms) ↓", dir: Dir::Min, decimals: 2 },
+    ColSpec { key: "b7_thm", header: "B7 1K Thms (ms) ↓", dir: Dir::Min, decimals: 2 },
+    ColSpec { key: "lean_thms", header: "Lean Thms ↑", dir: Dir::Max, decimals: 0 },
+    ColSpec { key: "typed_cells", header: "Typed Cells ↑", dir: Dir::Max, decimals: 0 },
+    ColSpec { key: "machines", header: "Machines ↑", dir: Dir::Max, decimals: 0 },
+    ColSpec { key: "mut_kills", header: "Mut Kills ↑", dir: Dir::Max, decimals: 0 },
+];
+
+struct TableRowV03 {
+    name: String,
+    metrics: [Option<f64>; 18],
+}
+
+fn add_peer_rows_v03(
+    rows: &mut Vec<TableRowV03>,
+    ref_doc: &JsonVal,
+    host_tag: &str,
+    include_lean_and_rattle: bool,
+    rattle_antt: Option<&JsonVal>,
+) {
+    if include_lean_and_rattle {
+        if let Some(ra) = rattle_antt {
+            if let Some(best_core) = jnum(ra, &["antt_b7_1000_theorems_live_50_165", "best_core_ms"]) {
+                let mut m = [None; 18];
+                m[13] = Some(best_core);
+                rows.push(TableRowV03 {
+                    name: "`Anthropic AnTT` Core Live (`-j 8 --no-cache`, 50.165)".into(),
+                    metrics: m,
+                });
+            }
+            if let Some(best_surf) = jnum(ra, &["antt_b7_1000_theorems_live_50_165", "best_surface_ms"]) {
+                let mut m = [None; 18];
+                m[13] = Some(best_surf);
+                rows.push(TableRowV03 {
+                    name: "`Anthropic AnTT` Surface Live (`-j 16 --no-cache`, 50.165)".into(),
+                    metrics: m,
+                });
+            }
+        }
+        let mut rm = [None; 18];
+        rm[0] = jnum(ref_doc, &["b1_compile", "small_300loc", "rustc_o0_ms"]).map(|v| round_dp(v / 10.0, 2));
+        rm[1] = jnum(ref_doc, &["b1_compile", "med_2000loc", "rustc_o0_ms"]).map(|v| round_dp(v / 10.0, 2));
+        rm[2] = Some(100.0);
+        rows.push(TableRowV03 {
+            name: format!("`Anthropic Rattle` Cited Targets (Upstream, {} ref)", host_tag),
+            metrics: rm,
+        });
+    }
+
+    // rustc -O3
+    let mut r_o3 = [None; 18];
+    r_o3[0] = jnum(ref_doc, &["b1_compile", "small_300loc", "rustc_o3_ms"]);
+    r_o3[1] = jnum(ref_doc, &["b1_compile", "med_2000loc", "rustc_o3_ms"]);
+    r_o3[3] = jnum(ref_doc, &["exec", "b2_physics", "rust_aos_us"]);
+    r_o3[4] = jnum(ref_doc, &["exec", "b3_checksum", "rust_sw_4k_us"]);
+    r_o3[5] = jnum(ref_doc, &["exec", "b3_checksum", "rust_sw_4m_us"]);
+    r_o3[6] = jnum(ref_doc, &["exec", "b4_arena_4k", "rust_alloc_us"]);
+    r_o3[7] = jnum(ref_doc, &["exec", "b5_raytrace", "rust_aos_us"]);
+    r_o3[8] = jnum(ref_doc, &["exec", "b6_exprc", "rust_us"]);
+    r_o3[9] = jnum(ref_doc, &["exec", "b6_exprc_rand", "rust_us"]);
+    r_o3[10] = jnum(ref_doc, &["exec", "b8_json_scan", "rust_us"]);
+    r_o3[11] = jnum(ref_doc, &["exec", "b9_hashmap", "rust_us"]);
+    rows.push(TableRowV03 {
+        name: format!("`rustc -O3` AoS / Vec ({})", host_tag),
+        metrics: r_o3,
+    });
+
+    // gcc -O3 AoS/HW
+    let mut g_o3 = [None; 18];
+    g_o3[0] = jnum(ref_doc, &["b1_compile", "small_300loc", "gcc_o3_ms"]);
+    g_o3[1] = jnum(ref_doc, &["b1_compile", "med_2000loc", "gcc_o3_ms"]);
+    g_o3[3] = jnum(ref_doc, &["exec", "b2_physics", "c_aos_us"]);
+    g_o3[4] = jnum(ref_doc, &["exec", "b3_checksum", "c_hw_4k_us"]);
+    g_o3[5] = jnum(ref_doc, &["exec", "b3_checksum", "c_hw_4m_us"]);
+    g_o3[6] = jnum(ref_doc, &["exec", "b4_arena_4k", "c_malloc_us"]);
+    g_o3[7] = jnum(ref_doc, &["exec", "b5_raytrace", "c_aos_us"]);
+    g_o3[8] = jnum(ref_doc, &["exec", "b6_exprc", "c_us"]);
+    g_o3[9] = jnum(ref_doc, &["exec", "b6_exprc_rand", "c_us"]);
+    g_o3[10] = jnum(ref_doc, &["exec", "b8_json_scan", "c_us"]);
+    g_o3[11] = jnum(ref_doc, &["exec", "b9_hashmap", "c_us"]);
+    rows.push(TableRowV03 {
+        name: format!("`gcc -O3 -march=native` AoS/HW ({})", host_tag),
+        metrics: g_o3,
+    });
+
+    // gcc -O3 Hand-SoA / libdeflate / Arena
+    let mut g_soa = [None; 18];
+    g_soa[3] = jnum(ref_doc, &["exec", "b2_physics", "c_soa_us"]);
+    g_soa[4] = jnum(ref_doc, &["exec", "b3_checksum", "libdeflate_4k_us"]).filter(|v| *v > 0.0);
+    g_soa[5] = jnum(ref_doc, &["exec", "b3_checksum", "libdeflate_4m_us"]).filter(|v| *v > 0.0);
+    g_soa[6] = jnum(ref_doc, &["exec", "b4_arena_4k", "c_arena_us"]);
+    g_soa[7] = jnum(ref_doc, &["exec", "b5_raytrace", "c_soa_us"]);
+    rows.push(TableRowV03 {
+        name: format!("`gcc -O3` Hand-SoA / `libdeflate` / Arena ({})", host_tag),
+        metrics: g_soa,
+    });
+
+    if include_lean_and_rattle {
+        let mut lm = [None; 18];
+        lm[13] = jnum(ref_doc, &["b7_proof", "lean4_wall_ms"]);
+        rows.push(TableRowV03 {
+            name: format!("`Lean 4.29` 1:1 Exported 1K Theorems ({})", host_tag),
+            metrics: lm,
+        });
+    }
+}
+
+fn render_table_v03(
+    receipts: &[(String, JsonVal)],
+    peer_refs: &[(String, JsonVal)],
+    rattle_antt: Option<&JsonVal>,
+    formal_latest: Option<&FormalMetrics>,
+    formal_r3: Option<&FormalMetrics>,
+) -> String {
+    let mut rows = Vec::new();
+    for (label, d) in receipts {
+        let low = label.to_ascii_lowercase();
+        let fm = if (low.contains("r4") || low.contains("wave-2") || low.contains("wave2")) && formal_r3.is_some() {
+            formal_r3.cloned().unwrap()
+        } else {
+            formal_for_label(label, formal_latest, formal_r3)
+        };
+        let metrics = [
+            jnum(d, &["b1_compile", "small_300loc", "raisin_o3_ms"]),
+            jnum(d, &["b1_compile", "med_2000loc", "raisin_o3_ms"]),
+            jnum(d, &["b1_compile", "med_2000loc", "raisin_inc_ms"]),
+            jnum(d, &["exec", "b2_physics", "raisin_us"]),
+            jnum(d, &["exec", "b3_checksum", "raisin_4k_us"]),
+            jnum(d, &["exec", "b3_checksum", "raisin_4m_us"]),
+            jnum(d, &["exec", "b4_arena_4k", "raisin_arena_us"]),
+            jnum(d, &["exec", "b5_raytrace", "raisin_us"]),
+            jnum(d, &["exec", "b6_exprc", "raisin_us"]),
+            jnum(d, &["exec", "b6_exprc_rand", "raisin_us"]),
+            jnum(d, &["exec", "b8_json_scan", "raisin_us"]),
+            jnum(d, &["exec", "b9_hashmap", "raisin_us"]),
+            jnum(d, &["b10_selfhost", "stage1_to_stage2_ms"]),
+            jnum(d, &["b7_proof", "raisintt_wall_ms"]),
+            fm.lean_theorems,
+            fm.typed_cells,
+            fm.multihop_machines,
+            fm.mutation_kill,
+        ];
+        rows.push(TableRowV03 {
+            name: format!("**{}**", label),
+            metrics,
+        });
+    }
+    if !peer_refs.is_empty() {
+        for (idx, (tag, ref_doc)) in peer_refs.iter().enumerate() {
+            add_peer_rows_v03(&mut rows, ref_doc, tag, idx == 0, rattle_antt);
+        }
+    }
+
+    let mut col_ranks: Vec<BTreeMap<usize, usize>> = Vec::with_capacity(COLUMNS_V03.len());
+    for (ci, spec) in COLUMNS_V03.iter().enumerate() {
+        let vals: Vec<Option<f64>> = rows
+            .iter()
+            .map(|r| r.metrics[ci].map(|v| round_dp(v, spec.decimals)))
+            .collect();
+        col_ranks.push(rank_column(&vals, spec.dir));
+    }
+
+    let mut lines = Vec::with_capacity(rows.len() + 2);
+    let mut header = String::from("| System / Compiler Version |");
+    let mut sep = String::from("| :--- |");
+    for spec in &COLUMNS_V03 {
+        header.push(' ');
+        header.push_str(spec.header);
+        header.push_str(" |");
+        sep.push_str(" ---: |");
+    }
+    lines.push(header);
+    lines.push(sep);
+    for (ri, r) in rows.iter().enumerate() {
+        let mut line = format!("| {} |", r.name);
+        for (ci, spec) in COLUMNS_V03.iter().enumerate() {
+            line.push(' ');
+            if let Some(v) = r.metrics[ci] {
+                let medal = match col_ranks[ci].get(&ri).copied().unwrap_or(99) {
+                    1 => "🏅 ",
+                    2 => "🥈 ",
+                    3 => "🥉 ",
+                    _ => "",
+                };
+                line.push_str(medal);
+                line.push('`');
+                line.push_str(&format_num(v, spec.decimals));
+                line.push('`');
+            } else {
+                line.push('—');
+            }
+            line.push_str(" |");
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
 }
 
 fn load_json_file(path: &str) -> Result<JsonVal, String> {
@@ -970,14 +1205,24 @@ pub fn cmd_table(args: &[String]) {
         parse_formal_json(&j)
     });
 
-    let rows = build_rows_from_receipts(
-        &receipts,
-        &peer_refs,
-        rattle_antt.as_ref(),
-        formal_latest.as_ref(),
-        formal_r3.as_ref(),
-    );
-    let md = render_table(&rows);
+    let md = if opts.schema == "v03" {
+        render_table_v03(
+            &receipts,
+            &peer_refs,
+            rattle_antt.as_ref(),
+            formal_latest.as_ref(),
+            formal_r3.as_ref(),
+        )
+    } else {
+        let rows = build_rows_from_receipts(
+            &receipts,
+            &peer_refs,
+            rattle_antt.as_ref(),
+            formal_latest.as_ref(),
+            formal_r3.as_ref(),
+        );
+        render_table(&rows)
+    };
     if opts.verify {
         if let Err(e) = verify_grand_table(&md) {
             eprintln!("GRAND TABLE VERIFY FAIL: {}", e);

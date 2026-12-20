@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin v0.3 Self-Hosted Compiler — Module 5/6: Deterministic 3-Segment ELF64 ET_EXEC Builder (`bootstrap/raisin_self/elf64.rsn`)
+module elf64;
+
+import ./lexer;
+
+@verify(checked)
+fn elf_w8(mem8: inout MutSlice<u8>, off: u64, v: u8) -> void effect(pure) {
+    mem8[ELF_BASE +% off] = v;
+}
+
+@verify(checked)
+fn elf_w16(mem8: inout MutSlice<u8>, off: u64, v: u64) -> void effect(pure) {
+    mem8[ELF_BASE +% off] = (v & 255u64) as u8;
+    mem8[ELF_BASE +% off +% 1u64] = ((v >> 8u64) & 255u64) as u8;
+}
+
+@verify(checked)
+fn elf_w32(mem8: inout MutSlice<u8>, off: u64, v: u64) -> void effect(pure) {
+    mem8[ELF_BASE +% off] = (v & 255u64) as u8;
+    mem8[ELF_BASE +% off +% 1u64] = ((v >> 8u64) & 255u64) as u8;
+    mem8[ELF_BASE +% off +% 2u64] = ((v >> 16u64) & 255u64) as u8;
+    mem8[ELF_BASE +% off +% 3u64] = ((v >> 24u64) & 255u64) as u8;
+}
+
+@verify(checked)
+fn elf_w64(mem8: inout MutSlice<u8>, off: u64, v: u64) -> void effect(pure) {
+    elf_w32(mem8, off, v & 4294967295u64);
+    elf_w32(mem8, off +% 4u64, v >> 32u64);
+}
+
+@verify(checked)
+fn elf_write_phdr_a(mem8: inout MutSlice<u8>, off: u64, flags: u64, p_off: u64) -> void effect(pure) {
+    elf_w32(mem8, off, 1u64);             // PT_LOAD
+    elf_w32(mem8, off +% 4u64, flags);
+    elf_w64(mem8, off +% 8u64, p_off);
+}
+
+@verify(checked)
+fn elf_write_phdr_b(mem8: inout MutSlice<u8>, off: u64, vaddr: u64, fsz: u64, msz: u64) -> void effect(pure) {
+    elf_w64(mem8, off +% 16u64, vaddr);
+    elf_w64(mem8, off +% 24u64, vaddr);
+    elf_w64(mem8, off +% 32u64, fsz);
+    elf_w64(mem8, off +% 40u64, msz);
+    elf_w64(mem8, off +% 48u64, 4096u64); // p_align = 0x1000
+}
+
+@verify(checked)
+fn emit_elf64(mem8: inout MutSlice<u8>, mem64: inout MutSlice<u64>) -> u64 effect(pure) {
+    let code_len: u64 = mem64[HDR_CODE_LEN];
+    let ro_len: u64 = mem64[HDR_RO_LEN];
+    let main_fn: u64 = mem64[HDR_MAIN_FN];
+    let main_off: u64 = mem64[FN_BASE +% main_fn *% 8u64 +% 6u64];
+
+    // 3-Segment deterministic Linux x86-64 ET_EXEC layout:
+    //   Seg 0 (.text RX):   file [0x0000 .. text_end), vaddr 0x400000, _start at 0x401000 (48-byte stub), code at 0x401030
+    //   Seg 1 (.rodata R):  file [ro_file_off .. ro_file_off + ro_sz), vaddr 0x400000 + ro_file_off
+    //   Seg 2 (.bss RW):    fileSz = 0, memSz = 4096, vaddr 0x400000 + bss_off (stores argc@+0, argv@+8)
+    let stub_sz: u64 = 48u64;
+    let code_vaddr_base: u64 = 4198400u64 +% stub_sz; // 0x401030
+    let text_end: u64 = 4096u64 +% stub_sz +% code_len;
+    let ro_file_off: u64 = (text_end +% 4095u64) & 18446744073709547520u64; // align 4096
+    let ro_vaddr: u64 = 4194304u64 +% ro_file_off;
+    let mut ro_sz: u64 = ro_len;
+    if ro_sz == 0u64 { ro_sz = 16u64; }
+    let bss_file_off: u64 = (ro_file_off +% ro_sz +% 4095u64) & 18446744073709547520u64;
+    let bss_vaddr: u64 = 4194304u64 +% bss_file_off;
+    let total_file: u64 = ro_file_off +% ro_sz;
+
+    // Zero entire ELF output region for 100% determinism
+    let mut z: u64 = 0u64;
+    while z < total_file {
+        mem8[ELF_BASE +% z] = 0u8;
+        z = z +% 1u64;
+    }
+
+    // ELF64 Header (64 bytes at offset 0)
+    elf_w8(mem8, 0u64, 127u8);
+    elf_w8(mem8, 1u64, b'E');
+    elf_w8(mem8, 2u64, b'L');
+    elf_w8(mem8, 3u64, b'F');
+    elf_w8(mem8, 4u64, 2u8);   // ELFCLASS64
+    elf_w8(mem8, 5u64, 1u8);   // ELFDATA2LSB
+    elf_w8(mem8, 6u64, 1u8);   // EV_CURRENT
+    elf_w16(mem8, 16u64, 2u64);        // ET_EXEC
+    elf_w16(mem8, 18u64, 62u64);       // EM_X86_64
+    elf_w32(mem8, 20u64, 1u64);        // EV_CURRENT
+    elf_w64(mem8, 24u64, 4198400u64);  // e_entry = 0x401000
+    elf_w64(mem8, 32u64, 64u64);       // e_phoff = 64
+    elf_w64(mem8, 40u64, 0u64);        // e_shoff = 0
+    elf_w32(mem8, 48u64, 0u64);        // e_flags = 0
+    elf_w16(mem8, 52u64, 64u64);       // e_ehsize = 64
+    elf_w16(mem8, 54u64, 56u64);       // e_phentsize = 56
+    elf_w16(mem8, 56u64, 3u64);        // e_phnum = 3 (RX .text, R .rodata, RW .bss)
+
+    // 3 Program Headers (offsets 64, 120, 176)
+    elf_write_phdr_a(mem8, 64u64, 5u64, 0u64);
+    elf_write_phdr_b(mem8, 64u64, 4194304u64, text_end, text_end);
+    elf_write_phdr_a(mem8, 120u64, 4u64, ro_file_off);
+    elf_write_phdr_b(mem8, 120u64, ro_vaddr, ro_sz, ro_sz);
+    elf_write_phdr_a(mem8, 176u64, 6u64, bss_file_off);
+    elf_write_phdr_b(mem8, 176u64, bss_vaddr, 0u64, 4096u64);
+
+    // Emit `_start` stub at 0x401000 (file offset 4096, 48 bytes):
+    //   48 8b 04 24             mov rax, [rsp]              ; argc
+    //   48 89 05 <disp32>       mov [rip + bss_0], rax      ; save argc (pos+11 = 0x40100b)
+    //   48 8d 44 24 08          lea rax, [rsp + 8]          ; argv
+    //   48 89 05 <disp32>       mov [rip + bss_8], rax      ; save argv (pos+23 = 0x401017)
+    //   e8 <rel32>              call main                   ; (pos+28 = 0x40101c)
+    //   48 89 c7                mov rdi, rax                ; exit code
+    //   b8 e7 00 00 00          mov eax, 231                ; SYS_exit_group
+    //   0f 05                   syscall
+    let s: u64 = 4096u64;
+    // mov rax, [rsp]
+    elf_w8(mem8, s +% 0u64, 72u8);
+    elf_w8(mem8, s +% 1u64, 139u8);
+    elf_w8(mem8, s +% 2u64, 4u8);
+    elf_w8(mem8, s +% 3u64, 36u8);
+    // mov [rip + disp32], rax -> bss_vaddr + 0
+    elf_w8(mem8, s +% 4u64, 72u8);
+    elf_w8(mem8, s +% 5u64, 137u8);
+    elf_w8(mem8, s +% 6u64, 5u8);
+    let d_argc: u64 = bss_vaddr -% 4198411u64;
+    elf_w32(mem8, s +% 7u64, d_argc);
+    // lea rax, [rsp + 8]
+    elf_w8(mem8, s +% 11u64, 72u8);
+    elf_w8(mem8, s +% 12u64, 141u8);
+    elf_w8(mem8, s +% 13u64, 68u8);
+    elf_w8(mem8, s +% 14u64, 36u8);
+    elf_w8(mem8, s +% 15u64, 8u8);
+    // mov [rip + disp32], rax -> bss_vaddr + 8
+    elf_w8(mem8, s +% 16u64, 72u8);
+    elf_w8(mem8, s +% 17u64, 137u8);
+    elf_w8(mem8, s +% 18u64, 5u8);
+    let d_argv: u64 = (bss_vaddr +% 8u64) -% 4198423u64;
+    elf_w32(mem8, s +% 19u64, d_argv);
+    // call main (main_vaddr = code_vaddr_base + main_off, next_rip = 0x40101c = 4198428)
+    elf_w8(mem8, s +% 23u64, 232u8);
+    let d_main: u64 = (code_vaddr_base +% main_off) -% 4198428u64;
+    elf_w32(mem8, s +% 24u64, d_main);
+    // mov rdi, rax
+    elf_w8(mem8, s +% 28u64, 72u8);
+    elf_w8(mem8, s +% 29u64, 137u8);
+    elf_w8(mem8, s +% 30u64, 199u8);
+    // mov eax, 231 (SYS_exit_group)
+    elf_w8(mem8, s +% 31u64, 184u8);
+    elf_w32(mem8, s +% 32u64, 231u64);
+    // syscall
+    elf_w8(mem8, s +% 36u64, 15u8);
+    elf_w8(mem8, s +% 37u64, 5u8);
+    // nop padding up to 48 bytes
+    let mut p: u64 = 38u64;
+    while p < 48u64 {
+        elf_w8(mem8, s +% p, 144u8);
+        p = p +% 1u64;
+    }
+
+    // Copy .text machine code
+    let mut i: u64 = 0u64;
+    while i < code_len {
+        mem8[ELF_BASE +% 4096u64 +% stub_sz +% i] = mem8[CODE_BASE +% i];
+        i = i +% 1u64;
+    }
+
+    // Copy .rodata bytes
+    let mut r: u64 = 0u64;
+    while r < ro_len {
+        mem8[ELF_BASE +% ro_file_off +% r] = mem8[RO_BASE +% r];
+        r = r +% 1u64;
+    }
+
+    // Patch all FIX_RODATA & FIX_BSS RIP-relative disp32s directly in ELF image!
+    let fix_cnt: u64 = mem64[HDR_FIXUP_CNT];
+    let mut fi: u64 = 0u64;
+    while fi < fix_cnt {
+        let fb: u64 = FIX_BASE +% fi *% 4u64;
+        let kind: u64 = mem64[fb];
+        let coff: u64 = mem64[fb +% 1u64];
+        let tgt: u64 = mem64[fb +% 2u64];
+        if kind == FIX_RODATA {
+            let next_rip: u64 = code_vaddr_base +% coff +% 4u64;
+            let disp: u64 = (ro_vaddr +% tgt) -% next_rip;
+            elf_w32(mem8, 4096u64 +% stub_sz +% coff, disp);
+        } else if kind == FIX_BSS {
+            let next_rip: u64 = code_vaddr_base +% coff +% 4u64;
+            let disp: u64 = (bss_vaddr +% tgt) -% next_rip;
+            elf_w32(mem8, 4096u64 +% stub_sz +% coff, disp);
+        }
+        fi = fi +% 1u64;
+    }
+
+    mem64[HDR_ELF_LEN] = total_file;
+    return 0u64;
+}

@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::os;
+
+const EXIT_OK: i32 = 0i32;
+const EXIT_ERR: i32 = 1i32;
+const ERR_EINVAL: i64 = -22i64;
+
+theorem os_exit_code_refl : (0 + 1) == 1 := by refl;
+
+fn os_print(msg: Slice<u8>) -> i64 effect(io) {
+    return os::stdout_write(msg);
+}
+
+fn os_eprint(msg: Slice<u8>) -> i64 effect(io) {
+    return os::stderr_write(msg);
+}
+
+fn os_has_arg(idx: u64) -> bool effect(io) {
+    return idx < os::arg_count();
+}
+
+fn os_read_arg(idx: u64, dst: inout MutSlice<u8>) -> i64 effect(io) {
+    if idx >= os::arg_count() {
+        return ERR_EINVAL;
+    }
+    return os::arg_copy(idx, dst);
+}
+
+@test
+fn test_os_virtual_roundtrip() -> u64 effect(io) {
+    arena a(4096u64) {
+        let mut buf: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+        let w: i64 = os::write_file("virtual_test.txt", "hello_raisin");
+        if w != 12i64 { return 1u64; }
+        let r: i64 = os::read_file("virtual_test.txt", buf);
+        if r != 12i64 { return 2u64; }
+        if buf[0] != b'h' || buf[11] != b'n' { return 3u64; }
+        let bad: i64 = os::read_file(b"no\0nul", buf);
+        if bad != ERR_EINVAL { return 4u64; }
+        let sw: i64 = os_print(buf[0..12]);
+        if sw != 12i64 { return 5u64; }
+    }
+    return 0u64;
+}

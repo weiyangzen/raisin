@@ -6,24 +6,39 @@ pub mod ast;
 pub mod diag;
 pub mod lexer;
 pub mod mir;
+pub mod module_loader;
+pub mod mono;
 pub mod parser;
 pub mod ref_eval;
 
-pub use ast::{AstArena, Attr, BinOp, EffectKind, MatchArm, MatchPat, TheoremDef, TheoremGoal, TheoremTactic, UnaryOp, VerifyMode};
-pub use diag::{Diagnostic, Span};
-pub use lexer::{lex, Token, TokenKind};
+pub use ast::{
+    AstArena, Attr, BinOp, ConstDef, EffectKind, ImportDecl, MatchArm, MatchPat, TheoremDef,
+    TheoremGoal, TheoremTactic, UnaryOp, VerifyMode,
+};
+pub use diag::{default_fix_hint, Diagnostic, SourceFile, SourceMap, Span};
+pub use lexer::{decode_byte_char, decode_str_bytes, lex, lex_with_file, Token, TokenKind};
 pub use mir::{
     lower_module, AlignProof, AliasClass, BlockId, BoundsProof, ContractExpr, MirBlock, MirBvExpr,
-    MirFn, MirInst, MirModule, MirParam, MirTerm, MirTheorem, MirTheoremKind, MirType, PrimType,
-    Provenance, RegionId, SimdOp, SimdType, SoaLayout, VReg, MAX_CANONICAL_LEN,
+    MirEnumLayout, MirFn, MirInst, MirModule, MirParam, MirStructLayout, MirTerm, MirTheorem,
+    MirTheoremKind, MirType, MirVariantLayout, OsOp, PrimType, Provenance, RegionId, SimdOp,
+    SimdType, SoaLayout, VReg, MAX_CANONICAL_LEN,
 };
-pub use parser::parse;
-pub use ref_eval::{crc32c_sw_u64, crc32c_sw_u8, eval_fn, EvalHeap, Val};
+pub use module_loader::{find_stdlib_dir, load_program_from_file, load_program_virtual, LoadedProgram};
+pub use parser::{parse, parse_with_file};
+pub use ref_eval::{crc32c_sw_u64, crc32c_sw_u8, eval_fn, EvalHeap, OsHostState, Val};
 
 pub fn compile_to_mir(src: &str) -> Result<MirModule, Vec<Diagnostic>> {
     let tokens = lex(src)?;
     let ast = parse(src, &tokens)?;
     lower_module(&ast)
+}
+
+pub fn compile_file_to_mir(path: &std::path::Path) -> Result<(MirModule, SourceMap), (Vec<Diagnostic>, SourceMap)> {
+    let loaded = load_program_from_file(path, None)?;
+    match lower_module(&loaded.ast) {
+        Ok(mir) => Ok((mir, loaded.source_map)),
+        Err(errs) => Err((errs, loaded.source_map)),
+    }
 }
 
 #[cfg(test)]
@@ -277,5 +292,148 @@ fn cp(s: MutSlice<f32>, d: MutSlice<f32>) effect(pure) requires(d.len >= s.len) 
         eval_fn(&mir, "cp", &[s_view, d_view], &mut heap).unwrap();
         let v16 = f32::from_le_bytes(heap.bufs[backing_id][0][16 * 4..17 * 4].try_into().unwrap());
         assert_eq!(v16, 1.0f32, "sequential overlap carry must propagate 1.0 to v[16]");
+    }
+
+    #[test]
+    fn v03_rodata_byte_char_const_break_continue_and_subslice() {
+        let src = r#"
+module v03_core;
+const MAGIC: u8 = b'R';
+const HEADER: Slice<u8> = b"\x7fELF\n";
+
+fn scan_demo() -> u64 effect(pure) {
+    let s: Slice<u8> = "hello\nworld";
+    let sub: Slice<u8> = s[6..11];
+    let mut sum: u64 = HEADER[0] as u64 +% MAGIC as u64;
+    for i in 0..sub.len {
+        if sub[i] == b'r' {
+            continue;
+        }
+        if sub[i] == b'd' {
+            break;
+        }
+        sum = sum +% sub[i] as u64;
+    }
+    return sum;
+}
+"#;
+        let mir = compile_to_mir(src).expect("compile v03 core");
+        assert!(mir.rodata.len() >= 2);
+        let mut heap = EvalHeap::default();
+        let r = eval_fn(&mir, "scan_demo", &[], &mut heap).unwrap();
+        // 0x7f (127) + b'R' (82) + b'w' (119) + b'o' (111) + b'l' (108) = 547
+        assert_eq!(r, Val::Int(127 + 82 + 119 + 111 + 108));
+    }
+
+    #[test]
+    fn v03_sroa_struct_inout_payload_enum_and_monomorphized_generics() {
+        let src = r#"
+module v03_types;
+
+struct Pair<T> { a: T, b: T }
+
+enum Tok {
+    Ident(u32, u32),
+    Int(u64),
+    Eof,
+}
+
+fn swap_pair<T>(p: inout Pair<T>) -> void effect(pure) {
+    let tmp: T = p.a;
+    p.a = p.b;
+    p.b = tmp;
+}
+
+fn make_pair<T>(x: T, y: T) -> Pair<T> effect(pure) {
+    return Pair::<T> { a: x, b: y };
+}
+
+fn score_tok(t: Tok) -> u64 effect(pure) {
+    let mut out: u64 = 0u64;
+    match t {
+        Tok::Ident(start, len) => { out = (start as u64) *% 100u64 +% (len as u64); }
+        Tok::Int(v) => { out = v; }
+        Tok::Eof => { out = 999u64; }
+    }
+    return out;
+}
+
+fn run_all() -> u64 effect(pure) {
+    let mut p: Pair<u64> = make_pair::<u64>(10u64, 42u64);
+    swap_pair::<u64>(p);
+    let t1: Tok = Tok::Ident(3u32, 7u32);
+    let t2: Tok = Tok::Int(p.a);
+    let t3: Tok = Tok::Eof;
+    return score_tok(t1) +% score_tok(t2) +% score_tok(t3) +% p.b;
+}
+"#;
+        let mir = compile_to_mir(src).expect("compile v03 generics + payload enum + inout struct");
+        let mut heap = EvalHeap::default();
+        let r = eval_fn(&mir, "run_all", &[], &mut heap).unwrap();
+        // 307 + 42 + 999 + 10 = 1358
+        assert_eq!(r, Val::Int(1358));
+
+        // Reject extern "C" with struct, payload enum, table, and generic
+        let bad_ext = r#"
+module bad_ext;
+struct P { x: u64 }
+enum E { A(u64), B }
+extern "C" fn f1(p: P) -> u64 effect(io);
+extern "C" fn f2(e: E) -> u64 effect(io);
+extern "C" fn f3(t: Table<P>) -> u64 effect(io);
+extern "C" fn f4<T>(x: T) -> T effect(io);
+"#;
+        let errs = compile_to_mir(bad_ext).unwrap_err();
+        let count = errs.iter().filter(|d| d.code == "E_EXTERN_ABI_UNSUPPORTED").count();
+        assert!(count >= 4, "expected >=4 E_EXTERN_ABI_UNSUPPORTED, got {:?}", errs);
+    }
+
+    #[test]
+    fn v03_multifile_diamond_import_cycle_and_source_map_carets() {
+        use std::collections::BTreeMap;
+        let mut files = BTreeMap::new();
+        files.insert("base.rsn".into(), "module base;\nconst K: u64 = 7u64;\nfn base_add(x: u64) -> u64 effect(pure) { return x +% K; }\ntheorem base_thm : (1 + 2) == 3 := by refl;\n".into());
+        files.insert("left.rsn".into(), "module left;\nimport ./base;\nfn left_fn(x: u64) -> u64 effect(pure) { return base::base_add(x) +% 1u64; }\n".into());
+        files.insert("right.rsn".into(), "module right;\nimport ./base;\nfn right_fn(x: u64) -> u64 effect(pure) { return base::base_add(x) +% 2u64; }\n".into());
+        files.insert("main.rsn".into(), "module main;\nimport ./left;\nimport ./right;\nfn main() -> u64 effect(pure) { return left::left_fn(10u64) +% right::right_fn(10u64); }\n".into());
+
+        let loaded = load_program_virtual("main.rsn", &files).expect("diamond import");
+        let mir = lower_module(&loaded.ast).expect("lower diamond");
+        assert_eq!(mir.theorems.len(), 1, "diamond theorem must be deduplicated");
+        let mut heap = EvalHeap::default();
+        assert_eq!(eval_fn(&mir, "main", &[], &mut heap).unwrap(), Val::Int(18 + 19));
+
+        // Cycle test -> E_IMPORT_CYCLE + caret formatting with file_id!
+        let mut cyc = BTreeMap::new();
+        cyc.insert("a.rsn".into(), "module a;\nimport ./b;\nfn fa() -> u64 effect(pure) { return 0u64; }\n".into());
+        cyc.insert("b.rsn".into(), "module b;\nimport ./a;\nfn fb() -> u64 effect(pure) { return 0u64; }\n".into());
+        let (errs, sm) = load_program_virtual("a.rsn", &cyc).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "E_IMPORT_CYCLE"), "got {:?}", errs);
+        let rendered = errs[0].format_with_source(&sm);
+        assert!(rendered.contains("b.rsn:2:1") && rendered.contains("^"), "caret format:\n{}", rendered);
+    }
+
+    #[test]
+    fn v03_os_syscalls_and_embedded_nul_rejection_in_ref_eval() {
+        let src = r#"
+module os_test;
+fn run_io(out: inout MutSlice<u8>) -> i64 effect(io) requires(out.len >= 32) {
+    let n_args: u64 = os::arg_count();
+    let w: i64 = os::write_file("hello.txt", "raisin-v03");
+    let bad: i64 = os::read_file(b"bad\0path", out);
+    let r: i64 = os::read_file("hello.txt", out);
+    let _sw: i64 = os::stdout_write(out[0..10]);
+    return (n_args as i64) +% w +% r +% bad;
+}
+"#;
+        let mir = compile_to_mir(src).expect("compile os_test");
+        let mut heap = EvalHeap::default();
+        heap.os.args.push(b"prog".to_vec());
+        heap.os.args.push(b"input.rsn".to_vec());
+        let buf = heap.alloc_slice(PrimType::U8, 32);
+        let res = eval_fn(&mir, "run_io", &[buf], &mut heap).unwrap();
+        // 2 + 10 + 10 + (-22) = 0
+        assert_eq!(res, Val::Int(0));
+        assert_eq!(heap.os.stdout, b"raisin-v03");
     }
 }

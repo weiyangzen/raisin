@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_ALIAS_DUPLICATE_INOUT")
+module v03_subslice_overlap_err;
+fn cp(src: Slice<u32>, dst: inout MutSlice<u32>) -> void effect(pure)
+    requires(src.len >= 16) requires(dst.len >= 16)
+{ for i in 0..16u64 { dst[i] = src[i]; } }
+fn bad(s: inout MutSlice<u32>) -> void effect(pure) requires(s.len >= 32) {
+    let a: Slice<u32> = s[0..16];
+    let b: MutSlice<u32> = s[4..20];
+    cp(a, b);
+}

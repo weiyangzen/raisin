@@ -21,14 +21,14 @@ use std::process::Command;
 use std::time::Instant;
 
 use crate::asm_x86::{CpuTarget, Reg, X86Asm};
-use crate::elf64::{emit_elf64_exec, emit_elf64_obj};
+use crate::elf64::{emit_elf64_exec, emit_elf64_exec_with_stub, emit_elf64_obj};
 use crate::lower_x86::{compile_module_x86, CompiledModule};
 use raisin_core::{
-    eval_fn, lex, lower_module, parse, EvalHeap, MirFn, MirModule, MirType,
+    compile_file_to_mir, eval_fn, lex, lower_module, parse, EvalHeap, MirFn, MirModule, MirType,
     PrimType, Val,
 };
 use raisin_prove_opt::{optimize_module, prove_module, sha256_hex, IncrementalCache, OptLevel};
-use raisin_tt::{check_batch_parallel, obligations_from_mir};
+use raisin_tt::{batch::dedup_obligations, check_batch_parallel, obligations_from_mir};
 
 #[derive(Debug, Clone)]
 pub struct TestOpts {
@@ -135,7 +135,7 @@ fn detect_host_cpus(mode: &str) -> Vec<CpuTarget> {
     }
     let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let has_avx2 = cpuinfo.contains(" avx2");
-    let has_avx512 = cpuinfo.contains(" avx512f");
+    let has_avx512 = cpuinfo.contains(" avx512f") && cpuinfo.contains(" vpclmulqdq");
     match mode {
         "scalar" => vec![CpuTarget::Scalar],
         "avx2" => if has_avx2 { vec![CpuTarget::Avx2] } else { vec![CpuTarget::Scalar] },
@@ -187,15 +187,13 @@ fn collect_rsn(p: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 /// `compiled.code`), writes its exact 8-byte return bits (`rax`, or `xmm0` for float) to stdout,
 /// and exits cleanly with status 0. Any trap (`ud2` / `idiv`) raises `SIGILL`/`SIGFPE` directly!
 fn emit_test_probe_elf64(compiled: &CompiledModule, fn_offset: usize, is_float_ret: bool) -> Result<Vec<u8>, String> {
-    if !compiled.reloc_calls.is_empty() {
-        return Err("cannot emit standalone probe ELF with unresolved extern calls".into());
-    }
-    const BASE_VADDR: u64 = 0x40_0000;
-    const TEXT_FILE_OFF: u64 = 0x1000;
-
     let mut stub = X86Asm::new();
-    // Disable core-dump / Ubuntu apport interception so intentional @expect_trap SIGILL/SIGFPE
-    // exits in <1ms instead of spawning a system crash reporter: sys_prctl(PR_SET_DUMPABLE=4, 0).
+    // Save Linux `[rsp]` (argc) and `rsp + 8` (argv) into `.bss` BEFORE prctl/call so `os::arg_*` works in `@test`!
+    stub.mov_load64(Reg::Rax, Reg::Rsp, 0);
+    stub.mov_store64_rip_bss(0, Reg::Rax);
+    stub.lea_disp(Reg::Rax, Reg::Rsp, 8);
+    stub.mov_store64_rip_bss(8, Reg::Rax);
+    // Disable core-dump / Ubuntu apport interception so intentional @expect_trap SIGILL/SIGFPE exits fast.
     stub.mov_ri64(Reg::Rdi, 4);
     stub.xor_rr32(Reg::Rsi, Reg::Rsi);
     stub.xor_rr32(Reg::Rdx, Reg::Rdx);
@@ -203,7 +201,6 @@ fn emit_test_probe_elf64(compiled: &CompiledModule, fn_offset: usize, is_float_r
     stub.xor_rr32(Reg::R8, Reg::R8);
     stub.mov_ri64(Reg::Rax, 157);   // SYS_prctl = 157
     stub.syscall();
-    // Ensure 16-byte stack alignment before `call`: Linux kernel starts `_start` with `rsp % 16 == 0`.
     let call_pos = stub.code.len();
     stub.code.push(0xE8);
     stub.code.extend_from_slice(&0i32.to_le_bytes());
@@ -225,34 +222,7 @@ fn emit_test_probe_elf64(compiled: &CompiledModule, fn_offset: usize, is_float_r
     let rel = (stub_len + fn_offset) as isize - (call_pos + 5) as isize;
     stub.code[call_pos + 1..call_pos + 5].copy_from_slice(&(rel as i32).to_le_bytes());
 
-    let mut text = stub.code;
-    text.extend_from_slice(&compiled.code);
-
-    let total_size = TEXT_FILE_OFF as usize + text.len();
-    let mut elf = vec![0u8; total_size];
-    elf[0..4].copy_from_slice(b"\x7fELF");
-    elf[4] = 2; elf[5] = 1; elf[6] = 1;
-    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
-    elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
-    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
-    elf[24..32].copy_from_slice(&(BASE_VADDR + TEXT_FILE_OFF).to_le_bytes());
-    elf[32..40].copy_from_slice(&64u64.to_le_bytes());
-    elf[52..54].copy_from_slice(&64u16.to_le_bytes());
-    elf[54..56].copy_from_slice(&56u16.to_le_bytes());
-    elf[56..58].copy_from_slice(&1u16.to_le_bytes());
-    elf[58..60].copy_from_slice(&64u16.to_le_bytes());
-
-    let ph = 64;
-    elf[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-    elf[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
-    elf[ph + 16..ph + 24].copy_from_slice(&BASE_VADDR.to_le_bytes());
-    elf[ph + 24..ph + 32].copy_from_slice(&BASE_VADDR.to_le_bytes());
-    elf[ph + 32..ph + 40].copy_from_slice(&(total_size as u64).to_le_bytes());
-    elf[ph + 40..ph + 48].copy_from_slice(&(total_size as u64).to_le_bytes());
-    elf[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes());
-
-    elf[TEXT_FILE_OFF as usize..].copy_from_slice(&text);
-    Ok(elf)
+    emit_elf64_exec_with_stub(compiled, &stub)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -290,11 +260,12 @@ fn run_native_probe(elf: &[u8], tmp_dir: &Path, tag: &str) -> NativeOutcome {
     if !out.status.success() {
         return NativeOutcome::OtherError(format!("exit status {:?}", out.status.code()));
     }
-    if out.stdout.len() != 8 {
-        return NativeOutcome::OtherError(format!("expected 8 return bytes, got {}", out.stdout.len()));
+    if out.stdout.len() < 8 {
+        return NativeOutcome::OtherError(format!("expected >= 8 return bytes, got {}", out.stdout.len()));
     }
     let mut buf = [0u8; 8];
-    buf.copy_from_slice(&out.stdout);
+    let n = out.stdout.len();
+    buf.copy_from_slice(&out.stdout[n - 8..n]);
     NativeOutcome::Returned(u64::from_le_bytes(buf))
 }
 
@@ -358,6 +329,12 @@ fn compile_and_prove_source(src: &str) -> Result<MirModule, Vec<raisin_core::Dia
     Ok(mir)
 }
 
+fn compile_and_prove_file(path: &Path) -> Result<MirModule, Vec<raisin_core::Diagnostic>> {
+    let (mut mir, _sm) = compile_file_to_mir(path).map_err(|(es, _)| es)?;
+    prove_module(&mut mir)?;
+    Ok(mir)
+}
+
 fn parse_header_expect_err(src: &str) -> Option<(String, Option<u32>, Option<u32>)> {
     for raw in src.lines() {
         let line = raw.trim();
@@ -393,10 +370,10 @@ fn verify_one_module(
     };
     let disp = path.display().to_string();
 
-    // Handle header `@expect_err("E_CODE" [, line, col])` BEFORE parse() so lex/parse-phase errors (like M67) match cleanly!
+    // Handle header `@expect_err("E_CODE" [, line, col])` BEFORE parse() so lex/parse/import-phase errors match cleanly!
     if let Some((exp_code, exp_line, exp_col)) = parse_header_expect_err(&src) {
         report.negative_modules += 1;
-        let res = compile_and_prove_source(&src);
+        let res = compile_and_prove_file(path);
         match res {
             Ok(_) => report.failures.push(format!("{}: expected error {}, but compiled cleanly!", disp, exp_code)),
             Err(diags) => {
@@ -414,51 +391,8 @@ fn verify_one_module(
         return;
     }
 
-    let toks = match lex(&src) {
-        Ok(t) => t,
-        Err(es) => {
-            report.failures.push(format!("{}: unexpected lex error {:?}", disp, es));
-            return;
-        }
-    };
-    let ast = match parse(&src, &toks) {
-        Ok(a) => a,
-        Err(es) => {
-            report.failures.push(format!("{}: unexpected parse error {:?}", disp, es));
-            return;
-        }
-    };
-
-    let expect_err = ast.module_attrs.iter().find_map(|a| match a {
-        raisin_core::Attr::ExpectErr { code, line, col, .. } => Some((code.clone(), *line, *col)),
-        _ => None,
-    });
-
-    if let Some((exp_code, exp_line, exp_col)) = expect_err {
-        report.negative_modules += 1;
-        let res = lower_module(&ast).and_then(|mut m| {
-            prove_module(&mut m)?;
-            Ok(m)
-        });
-        match res {
-            Ok(_) => report.failures.push(format!("{}: expected error {}, but compiled cleanly!", disp, exp_code)),
-            Err(diags) => {
-                let matched = diags.iter().any(|d| {
-                    d.code == exp_code
-                        && exp_line.map(|l| d.span.line == l).unwrap_or(true)
-                        && exp_col.map(|c| d.span.col == c).unwrap_or(true)
-                });
-                if !matched {
-                    let got: Vec<String> = diags.iter().map(|d| format!("{}@{}:{}", d.code, d.span.line, d.span.col)).collect();
-                    report.failures.push(format!("{}: expected {}, got {:?}", disp, exp_code, got));
-                }
-            }
-        }
-        return;
-    }
-
     report.positive_modules += 1;
-    let base_mir = match lower_module(&ast).and_then(|mut m| { prove_module(&mut m)?; Ok(m) }) {
+    let base_mir = match compile_and_prove_file(path) {
         Ok(m) => m,
         Err(es) => {
             report.failures.push(format!("{}: compile/prove failed: {:?}", disp, es));
@@ -468,7 +402,7 @@ fn verify_one_module(
 
     // Check embedded `.rsn` theorems (RaisinTT)
     if !base_mir.theorems.is_empty() {
-        let obs = obligations_from_mir(&base_mir);
+        let obs = dedup_obligations(obligations_from_mir(&base_mir));
         let is_err_tt = path.file_name().and_then(|s| s.to_str()).map(|n| n.contains("_err")).unwrap_or(false);
         let batch1 = check_batch_parallel(&obs, 1);
         let batch4 = check_batch_parallel(&obs, 4);

@@ -157,9 +157,18 @@ fn optimize_fn(f: &mut MirFn, cfg: PassConfig, stats: &mut OptStats) {
                     }
                     MirInst::ArenaInit { cap_bytes, .. } => prop(cap_bytes, &copy_map, stats),
                     MirInst::ArenaAllocSlice { len, .. } | MirInst::ArenaAllocTable { len, .. } => prop(len, &copy_map, stats),
-                    MirInst::Call { args, .. } => {
+                    MirInst::Call { args, .. } | MirInst::OsCall { args, .. } => {
                         for a in args.iter_mut() { prop(a, &copy_map, stats); }
                     }
+                    MirInst::SubSlice { lo, hi, .. } => {
+                        prop(lo, &copy_map, stats);
+                        prop(hi, &copy_map, stats);
+                    }
+                    MirInst::AggregateMake { fields, .. } => {
+                        for fld in fields.iter_mut() { prop(fld, &copy_map, stats); }
+                    }
+                    MirInst::AggregateGet { agg, .. } => prop(agg, &copy_map, stats),
+                    MirInst::InoutWriteBack { val, .. } => prop(val, &copy_map, stats),
                     _ => {}
                 }
             }
@@ -343,7 +352,10 @@ fn optimize_fn(f: &mut MirFn, cfg: PassConfig, stats: &mut OptStats) {
                     | MirInst::SimdUnary { dst, .. }
                     | MirInst::SimdReduce { dst, .. }
                     | MirInst::SimdSelect { dst, .. } => used[*dst as usize],
-                    MirInst::SliceLen { .. } => true, // R3-9/F42: SliceLen may trap on stale arena handle; never DCE!
+                    MirInst::SliceLen { .. } | MirInst::SubSlice { .. } | MirInst::OsCall { .. }
+                    | MirInst::InoutWriteBack { .. } => true, // Never DCE trapping SubSlice, SliceLen, OsCall, or InoutWriteBack!
+                    MirInst::RodataSlice { dst, len_dst, .. } => used[*dst as usize] || used[*len_dst as usize],
+                    MirInst::AggregateMake { dst, .. } | MirInst::AggregateGet { dst, .. } => used[*dst as usize],
                     MirInst::Binary { dst, op, no_overflow_proven, .. } => {
                         let may_trap = matches!(op, BinOp::Div | BinOp::Rem) && !*no_overflow_proven;
                         may_trap || used[*dst as usize]
@@ -371,8 +383,10 @@ fn opt_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::SimdBroadcast { dst, .. } | MirInst::SimdLoad { dst, .. } | MirInst::SimdBin { dst, .. }
         | MirInst::SimdFma { dst, .. } | MirInst::SimdUnary { dst, .. } | MirInst::SimdReduce { dst, .. }
         | MirInst::SimdSelect { dst, .. } | MirInst::Crc32c { dst, .. }
-        | MirInst::ArenaInit { dst, .. } | MirInst::ArenaAllocSlice { dst, .. } | MirInst::ArenaAllocTable { dst, .. } => Some(*dst),
-        MirInst::Call { dst, .. } => *dst,
+        | MirInst::ArenaInit { dst, .. } | MirInst::ArenaAllocSlice { dst, .. } | MirInst::ArenaAllocTable { dst, .. }
+        | MirInst::RodataSlice { dst, .. } | MirInst::SubSlice { dst, .. }
+        | MirInst::AggregateMake { dst, .. } | MirInst::AggregateGet { dst, .. } => Some(*dst),
+        MirInst::Call { dst, .. } | MirInst::OsCall { dst, .. } => *dst,
         _ => None,
     }
 }
@@ -423,9 +437,14 @@ fn collect_used_vregs_flat(f: &MirFn, nregs: usize) -> Vec<bool> {
                 MirInst::ArenaAllocSlice { arena, len, .. } | MirInst::ArenaAllocTable { arena, len, .. } => { mark(&mut u, *arena); mark(&mut u, *len); }
                 MirInst::ArenaReset { arena, .. } => mark(&mut u, *arena),
                 MirInst::LeaseEnter { targets, .. } | MirInst::LeaseExit { targets, .. } => for &t in targets { mark(&mut u, t); },
-                MirInst::Call { args, .. } => for &a in args { mark(&mut u, a); },
+                MirInst::Call { args, .. } | MirInst::OsCall { args, .. } => for &a in args { mark(&mut u, a); },
+                MirInst::SubSlice { base, lo, hi, .. } => { mark(&mut u, *base); mark(&mut u, *lo); mark(&mut u, *hi); }
+                MirInst::AggregateMake { fields, .. } => for &fld in fields { mark(&mut u, fld); },
+                MirInst::AggregateGet { agg, .. } => mark(&mut u, *agg),
+                MirInst::InoutWriteBack { param, val, .. } => { mark(&mut u, *param); mark(&mut u, *val); }
                 MirInst::LoopHint { iv, start, end, .. } => { mark(&mut u, *iv); mark(&mut u, *start); mark(&mut u, *end); }
-                MirInst::ConstInt { .. } | MirInst::ConstFloat { .. } | MirInst::ConstBool { .. } => {}
+                MirInst::ConstInt { .. } | MirInst::ConstFloat { .. } | MirInst::ConstBool { .. }
+                | MirInst::RodataSlice { .. } => {}
             }
         }
         match bb.term {
@@ -486,9 +505,26 @@ fn count_defs_and_uses_exhaustive(f: &MirFn, nregs: usize) -> (Vec<u32>, Vec<u32
                 MirInst::LeaseEnter { targets, .. } | MirInst::LeaseExit { targets, .. } => {
                     for &t in targets { inc(&mut uses, t); }
                 }
-                MirInst::Call { dst, args, .. } => {
+                MirInst::Call { dst, args, .. } | MirInst::OsCall { dst, args, .. } => {
                     if let Some(d) = dst { inc(&mut defs, *d); }
                     for &a in args { inc(&mut uses, a); }
+                }
+                MirInst::RodataSlice { dst, len_dst, .. } => {
+                    inc(&mut defs, *dst); inc(&mut defs, *len_dst);
+                }
+                MirInst::SubSlice { dst, len_dst, base, lo, hi, .. } => {
+                    inc(&mut defs, *dst); inc(&mut defs, *len_dst);
+                    inc(&mut uses, *base); inc(&mut uses, *lo); inc(&mut uses, *hi);
+                }
+                MirInst::AggregateMake { dst, fields, .. } => {
+                    inc(&mut defs, *dst);
+                    for &fld in fields { inc(&mut uses, fld); }
+                }
+                MirInst::AggregateGet { dst, agg, .. } => {
+                    inc(&mut defs, *dst); inc(&mut uses, *agg);
+                }
+                MirInst::InoutWriteBack { param, val, .. } => {
+                    inc(&mut uses, *param); inc(&mut uses, *val);
                 }
                 MirInst::LoopHint { iv, start, end, .. } => {
                     inc(&mut uses, *iv); inc(&mut uses, *start); inc(&mut uses, *end);

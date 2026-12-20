@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_ARENA_USE_AFTER_RESET")
+module v03_os_uaf_err;
+fn bad(a: inout Arena) -> i64 effect(io) {
+    let s: MutSlice<u8> = a.alloc_slice::<u8>(8u64);
+    a.reset();
+    return os::stdout_write(s);
+}

@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v03_subslice_immut_ok;
+fn ok(s: inout MutSlice<u32>) -> void effect(pure) requires(s.len >= 8) {
+    let sub: MutSlice<u32> = s[0..4];
+    sub[0] = 7u32;
+}

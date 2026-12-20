@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_MATCH_NON_EXHAUSTIVE")
+module v03_payload_enum_match_err;
+enum Tok { Id(u32, u32), Num(u64), Eof }
+fn bad(t: Tok) -> u64 effect(pure) {
+    let mut r: u64 = 0u64;
+    match t {
+        Tok::Id(a, b) => { r = (a as u64) +% (b as u64); }
+        Tok::Num(v) => { r = v; }
+    }
+    return r;
+}

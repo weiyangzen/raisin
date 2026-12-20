@@ -19,6 +19,8 @@ extern uint32_t raisin_b3_crc32c_u64(uint64_t n, const uint64_t *data, uint64_t 
 extern uint32_t raisin_b4_arena_transform(uint64_t n, const uint32_t *src, uint64_t slen, uint32_t *dst, uint64_t dlen, RaisinArena *arena);
 extern void raisin_b5_ray_sphere_batch(uint64_t n, float dx, float dy, float dz, float **cols, uint64_t slen, float *out, uint64_t olen);
 extern uint64_t raisin_b6_expr_eval(uint64_t n, const uint32_t *ops, uint64_t olen, const uint64_t *vals, uint64_t vlen);
+extern uint64_t raisin_b8_json_scan(uint64_t n, const uint8_t *data, uint64_t dlen);
+extern uint64_t raisin_b9_hashmap_bench(uint64_t n, const uint64_t *keys, uint64_t klen, uint64_t *table, uint64_t tlen, uint64_t cap_mask);
 
 // ---- Fair Rust Peers (`rustc -O3 -C target-cpu=native`) ----
 extern void rust_b2_physics_aos(size_t n, float dt, ParticleAoS *p);
@@ -26,6 +28,8 @@ extern uint32_t rust_b3_crc32c_sw(size_t n, const uint64_t *data);
 extern uint32_t rust_b4_vec_alloc_transform(size_t n, const uint32_t *src, uint32_t *dst);
 extern void rust_b5_ray_sphere_aos(size_t n, float dx, float dy, float dz, const SphereAoS *s, float *out);
 extern uint64_t rust_b6_expr_eval(size_t n, const uint32_t *ops, const uint64_t *vals);
+extern uint64_t rust_b8_json_scan(size_t n, const uint8_t *data);
+extern uint64_t rust_b9_hashmap_bench(size_t n, const uint64_t *keys, uint64_t *table, uint64_t cap_mask);
 
 static inline double now_us(void) {
     struct timespec ts;
@@ -164,6 +168,76 @@ static uint64_t c_b6_expr_eval(size_t n, const uint32_t *restrict ops, const uin
         else if (op == 1) acc ^= v * 1099511628211ULL;
         else if (op == 2) acc = (acc << 7) ^ (acc >> 3) ^ v;
         else acc -= v;
+    }
+    return acc;
+}
+
+__attribute__((noinline))
+static uint64_t c_b8_json_scan(size_t n, const uint8_t *restrict data) {
+    uint64_t objs = 0, arrs = 0, strs = 0, nums = 0;
+    uint64_t in_str = 0, esc = 0, in_num = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t c = data[i];
+        if (in_str) {
+            if (esc) { esc = 0; }
+            else if (c == '\\') { esc = 1; }
+            else if (c == '"') { in_str = 0; }
+        } else {
+            if (c == '"') { in_str = 1; in_num = 0; strs++; }
+            else if (c == '{') { in_num = 0; objs++; }
+            else if (c == '[') { in_num = 0; arrs++; }
+            else if (c >= '0' && c <= '9') { if (!in_num) { in_num = 1; nums++; } }
+            else { in_num = 0; }
+        }
+    }
+    return (objs << 42) ^ (arrs << 28) ^ (strs << 14) ^ nums;
+}
+
+__attribute__((noinline))
+static uint64_t c_b9_hashmap_bench(size_t n, const uint64_t *restrict keys, uint64_t *restrict table, uint64_t cap_mask) {
+    size_t tbl_words = (size_t)((cap_mask + 1ULL) << 1);
+    memset(table, 0, tbl_words * sizeof(uint64_t));
+    for (size_t i = 0; i < n; i++) {
+        uint64_t k = keys[i];
+        uint64_t v = k ^ 6148914691236517205ULL;
+        uint64_t h = (k ^ 14695981039346656037ULL) * 1099511628211ULL;
+        uint64_t slot = (h ^ (h >> 32)) & cap_mask;
+        for (;;) {
+            size_t idx = (size_t)(slot << 1);
+            uint64_t cur = table[idx];
+            if (cur == 0 || cur == k) {
+                table[idx] = k;
+                table[idx + 1] = v;
+                break;
+            }
+            slot = (slot + 1) & cap_mask;
+        }
+    }
+    uint64_t acc = 0;
+    for (size_t q = 0; q < n; q++) {
+        uint64_t k = keys[q];
+        uint64_t h = (k ^ 14695981039346656037ULL) * 1099511628211ULL;
+        uint64_t slot = (h ^ (h >> 32)) & cap_mask;
+        for (;;) {
+            size_t idx = (size_t)(slot << 1);
+            uint64_t cur = table[idx];
+            if (cur == k) { acc ^= table[idx + 1]; break; }
+            if (cur == 0) { break; }
+            slot = (slot + 1) & cap_mask;
+        }
+    }
+    size_t half = n >> 1;
+    for (size_t m = 0; m < half; m++) {
+        uint64_t k = keys[m] ^ 12297829382473034410ULL;
+        uint64_t h = (k ^ 14695981039346656037ULL) * 1099511628211ULL;
+        uint64_t slot = (h ^ (h >> 32)) & cap_mask;
+        for (;;) {
+            size_t idx = (size_t)(slot << 1);
+            uint64_t cur = table[idx];
+            if (cur == k) { acc ^= table[idx + 1]; break; }
+            if (cur == 0) { acc += 1; break; }
+            slot = (slot + 1) & cap_mask;
+        }
     }
     return acc;
 }
@@ -652,8 +726,138 @@ int main(int argc, char **argv) {
             }
         }
         (void)sink;
-        printf("  \"b6_exprc\": {\"acc_hex\": \"%016llx\", \"parity_sizes_checked\": [513, 131072, 131075], \"abba_interleaved\": true, \"raisin_us\": %.2f, \"rust_us\": %.2f, \"c_us\": %.2f}\n",
-               (unsigned long long)ar_main, median(t_r, TRIALS), median(t_ru, TRIALS), median(t_c, TRIALS));
+        printf("  \"b6_exprc\": {\"acc_hex\": \"%016llx\", \"parity_sizes_checked\": [513, 131072, 131075], \"abba_interleaved\": true, \"raisin_us\": %.2f, \"rust_us\": %.2f, \"c_us\": %.2f}%s\n",
+               (unsigned long long)ar_main, median(t_r, TRIALS), median(t_ru, TRIALS), median(t_c, TRIALS),
+               strcmp(only, "all") == 0 ? "," : "");
+    }
+
+    // ==================== B6-Rand: Unpredictable LFSR Opcodes (131,072 ops) ====================
+    if (strcmp(only, "all") == 0 || strcmp(only, "b6_rand") == 0) {
+        const size_t N = 131072;
+        uint32_t *ops = (uint32_t *)aligned64_alloc(N * sizeof(uint32_t));
+        uint64_t *vals = (uint64_t *)aligned64_alloc(N * sizeof(uint64_t));
+        uint32_t lfsr = 0xACE1u;
+        for (size_t i = 0; i < N; i++) {
+            lfsr = (lfsr >> 1) ^ (-(lfsr & 1u) & 0xD0000001u);
+            ops[i] = lfsr & 3u;
+            vals[i] = 0x9e3779b97f4a7c15ULL ^ (i * 2862933555777941757ULL);
+        }
+        uint64_t ar = raisin_b6_expr_eval(N, ops, N, vals, N);
+        uint64_t aru = rust_b6_expr_eval(N, ops, vals);
+        uint64_t ac = c_b6_expr_eval(N, ops, vals);
+        if (ar != aru || ar != ac) {
+            fprintf(stderr, "B6-RAND PARITY FAIL r=%llx ru=%llx c=%llx\n",
+                    (unsigned long long)ar, (unsigned long long)aru, (unsigned long long)ac);
+            return 1;
+        }
+        double t_r[TRIALS], t_ru[TRIALS], t_c[TRIALS];
+        volatile uint64_t sink = 0;
+        for (int t = 0; t < TRIALS; t++) {
+            if ((t & 1) == 0) {
+                double s0 = now_us(); sink ^= raisin_b6_expr_eval(N, ops, N, vals, N); t_r[t] = now_us() - s0;
+                s0 = now_us(); sink ^= rust_b6_expr_eval(N, ops, vals); t_ru[t] = now_us() - s0;
+                s0 = now_us(); sink ^= c_b6_expr_eval(N, ops, vals); t_c[t] = now_us() - s0;
+            } else {
+                double s0 = now_us(); sink ^= c_b6_expr_eval(N, ops, vals); t_c[t] = now_us() - s0;
+                s0 = now_us(); sink ^= rust_b6_expr_eval(N, ops, vals); t_ru[t] = now_us() - s0;
+                s0 = now_us(); sink ^= raisin_b6_expr_eval(N, ops, N, vals, N); t_r[t] = now_us() - s0;
+            }
+        }
+        (void)sink;
+        printf("  \"b6_exprc_rand\": {\"acc_hex\": \"%016llx\", \"abba_interleaved\": true, \"raisin_us\": %.2f, \"rust_us\": %.2f, \"c_us\": %.2f}%s\n",
+               (unsigned long long)ar, median(t_r, TRIALS), median(t_ru, TRIALS), median(t_c, TRIALS),
+               strcmp(only, "all") == 0 ? "," : "");
+    }
+
+    // ==================== B8: 4 MiB JSON Structural Scanner ====================
+    if (strcmp(only, "all") == 0 || strcmp(only, "b8") == 0) {
+        const size_t N = 4 * 1024 * 1024;
+        uint8_t *buf = (uint8_t *)aligned64_alloc(N + 64);
+        const char *tpl = "{\"id\":12345,\"tag\":\"raisin\\\\v03\",\"vals\":[1,20,300,4000],\"ok\":true},";
+        size_t tlen = strlen(tpl);
+        size_t pos = 0;
+        buf[pos++] = '[';
+        while (pos + tlen + 2 < N) {
+            memcpy(buf + pos, tpl, tlen);
+            pos += tlen;
+        }
+        while (pos + 1 < N) buf[pos++] = ' ';
+        buf[pos++] = ']';
+
+        const size_t b8_lens[] = { 513, 65537, N };
+        uint64_t ar_main = 0;
+        for (size_t ci = 0; ci < 3; ci++) {
+            size_t len = b8_lens[ci];
+            uint64_t ar = raisin_b8_json_scan(len, buf, len);
+            uint64_t aru = rust_b8_json_scan(len, buf);
+            uint64_t ac = c_b8_json_scan(len, buf);
+            if (ar != aru || ar != ac) {
+                fprintf(stderr, "B8 PARITY FAIL len=%zu r=%llx ru=%llx c=%llx\n",
+                        len, (unsigned long long)ar, (unsigned long long)aru, (unsigned long long)ac);
+                return 1;
+            }
+            if (len == N) ar_main = ar;
+        }
+        double t_r[TRIALS], t_ru[TRIALS], t_c[TRIALS];
+        volatile uint64_t sink = 0;
+        for (int t = 0; t < TRIALS; t++) {
+            if ((t & 1) == 0) {
+                double s0 = now_us(); sink ^= raisin_b8_json_scan(N, buf, N); t_r[t] = now_us() - s0;
+                s0 = now_us(); sink ^= rust_b8_json_scan(N, buf); t_ru[t] = now_us() - s0;
+                s0 = now_us(); sink ^= c_b8_json_scan(N, buf); t_c[t] = now_us() - s0;
+            } else {
+                double s0 = now_us(); sink ^= c_b8_json_scan(N, buf); t_c[t] = now_us() - s0;
+                s0 = now_us(); sink ^= rust_b8_json_scan(N, buf); t_ru[t] = now_us() - s0;
+                s0 = now_us(); sink ^= raisin_b8_json_scan(N, buf, N); t_r[t] = now_us() - s0;
+            }
+        }
+        (void)sink;
+        double mr = median(t_r, TRIALS);
+        double bw = ((double)N / (mr * 1e-6)) / 1e9;
+        printf("  \"b8_json_scan\": {\"digest_hex\": \"%016llx\", \"parity_sizes_checked\": [513, 65537, 4194304], \"abba_interleaved\": true, \"raisin_us\": %.2f, \"rust_us\": %.2f, \"c_us\": %.2f, \"raisin_bw_gbs\": %.2f}%s\n",
+               (unsigned long long)ar_main, mr, median(t_ru, TRIALS), median(t_c, TRIALS), bw,
+               strcmp(only, "all") == 0 ? "," : "");
+    }
+
+    // ==================== B9: 262,144-Entry Open-Addressing FNV-1a HashMap ====================
+    if (strcmp(only, "all") == 0 || strcmp(only, "b9") == 0) {
+        const size_t N = 262144;
+        const uint64_t CAP = 524288;
+        const uint64_t MASK = CAP - 1;
+        const size_t TBL_WORDS = (size_t)(CAP * 2);
+        uint64_t *keys = (uint64_t *)aligned64_alloc(N * sizeof(uint64_t));
+        uint64_t *tbl_r = (uint64_t *)aligned64_alloc(TBL_WORDS * sizeof(uint64_t));
+        uint64_t *tbl_ru = (uint64_t *)aligned64_alloc(TBL_WORDS * sizeof(uint64_t));
+        uint64_t *tbl_c = (uint64_t *)aligned64_alloc(TBL_WORDS * sizeof(uint64_t));
+        for (size_t i = 0; i < N; i++) {
+            uint64_t k = (uint64_t)(i + 1) * 0x9e3779b97f4a7c15ULL;
+            if (k == 0) k = 1;
+            keys[i] = k;
+        }
+        uint64_t ar = raisin_b9_hashmap_bench(N, keys, N, tbl_r, TBL_WORDS, MASK);
+        uint64_t aru = rust_b9_hashmap_bench(N, keys, tbl_ru, MASK);
+        uint64_t ac = c_b9_hashmap_bench(N, keys, tbl_c, MASK);
+        if (ar != aru || ar != ac || memcmp(tbl_r, tbl_c, TBL_WORDS * sizeof(uint64_t)) != 0) {
+            fprintf(stderr, "B9 PARITY FAIL r=%llx ru=%llx c=%llx\n",
+                    (unsigned long long)ar, (unsigned long long)aru, (unsigned long long)ac);
+            return 1;
+        }
+        double t_r[TRIALS], t_ru[TRIALS], t_c[TRIALS];
+        volatile uint64_t sink = 0;
+        for (int t = 0; t < TRIALS; t++) {
+            if ((t & 1) == 0) {
+                double s0 = now_us(); sink ^= raisin_b9_hashmap_bench(N, keys, N, tbl_r, TBL_WORDS, MASK); t_r[t] = now_us() - s0;
+                s0 = now_us(); sink ^= rust_b9_hashmap_bench(N, keys, tbl_ru, MASK); t_ru[t] = now_us() - s0;
+                s0 = now_us(); sink ^= c_b9_hashmap_bench(N, keys, tbl_c, MASK); t_c[t] = now_us() - s0;
+            } else {
+                double s0 = now_us(); sink ^= c_b9_hashmap_bench(N, keys, tbl_c, MASK); t_c[t] = now_us() - s0;
+                s0 = now_us(); sink ^= rust_b9_hashmap_bench(N, keys, tbl_ru, MASK); t_ru[t] = now_us() - s0;
+                s0 = now_us(); sink ^= raisin_b9_hashmap_bench(N, keys, N, tbl_r, TBL_WORDS, MASK); t_r[t] = now_us() - s0;
+            }
+        }
+        (void)sink;
+        printf("  \"b9_hashmap\": {\"acc_hex\": \"%016llx\", \"entries\": %zu, \"abba_interleaved\": true, \"raisin_us\": %.2f, \"rust_us\": %.2f, \"c_us\": %.2f}\n",
+               (unsigned long long)ar, N, median(t_r, TRIALS), median(t_ru, TRIALS), median(t_c, TRIALS));
     }
 
     printf("}\n");

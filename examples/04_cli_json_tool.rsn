@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Example 04: General-purpose CLI JSON structural analyzer using multi-file `import`,
+// `.rodata` byte-strings, sub-slices, `Arena`, and freestanding Linux OS I/O (`effect(io)`).
+module example_cli_json;
+
+import stdlib::str;
+import stdlib::json;
+import stdlib::os;
+
+const SAMPLE_JSON: Slice<u8> = "{\"project\":\"raisin\",\"stars\":3,\"items\":[1,2,3,4]}";
+
+@verify(checked)
+fn format_summary(st: JsonStats, out: inout MutSlice<u8>) -> u64
+    effect(pure)
+    requires(out.len >= 64)
+{
+    let mut pos: u64 = 0u64;
+    let pfx: Slice<u8> = "objs=";
+    for i in 0..pfx.len {
+        out[pos] = pfx[i];
+        pos = pos +% 1u64;
+    }
+    let mut num_buf: MutSlice<u8> = out[pos..64];
+    if num_buf.len >= 24u64 {
+        let n1: u64 = str::str_fmt_u64(st.objects, num_buf);
+        pos = pos +% n1;
+    }
+    out[pos] = b' ';
+    pos = pos +% 1u64;
+    let pfx2: Slice<u8> = "nums=";
+    for i in 0..pfx2.len {
+        out[pos] = pfx2[i];
+        pos = pos +% 1u64;
+    }
+    let mut num_buf2: MutSlice<u8> = out[pos..64];
+    if num_buf2.len >= 24u64 {
+        let n2: u64 = str::str_fmt_u64(st.numbers, num_buf2);
+        pos = pos +% n2;
+    }
+    out[pos] = b'\n';
+    return pos +% 1u64;
+}
+
+@test
+fn test_cli_json_pipeline() -> u64 effect(io) {
+    let st: JsonStats = json::json_scan(SAMPLE_JSON);
+    if !st.valid { return 1u64; }
+    if st.objects != 1u64 || st.numbers != 5u64 { return 2u64; }
+    arena a(4096u64) {
+        let mut out: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+        let n: u64 = format_summary(st, out);
+        if n == 0u64 { return 3u64; }
+        if n > out.len { return 3u64; }
+        let msg: Slice<u8> = out[0..n];
+        if !str::str_eq(msg, "objs=1 nums=5\n") { return 4u64; }
+        let _w: i64 = os::os_print(msg);
+    }
+    return 0u64;
+}

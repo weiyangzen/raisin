@@ -49,7 +49,8 @@ fn main() {
     let mut files = Vec::new();
     collect_rsn_files(&root.join("stdlib"), &mut files);
     collect_rsn_files(&root.join("tests"), &mut files);
-    assert!(!files.is_empty(), "no .rsn files found under stdlib/ and tests/");
+    collect_rsn_files(&root.join("examples"), &mut files);
+    assert!(!files.is_empty(), "no .rsn files found under stdlib/, tests/, and examples/");
 
     let mut total_rsn_loc = 0usize;
     let mut twin_pairs = 0usize;
@@ -80,7 +81,9 @@ fn main() {
                 failures.push(format!("{}: negative twin missing top-level @expect_err(\"E_...\")", rel));
                 continue;
             };
-            let res = compile_to_mir(&src).and_then(|mut m| { prove_module(&mut m)?; Ok(m) });
+            let res = compile_file_to_mir(path)
+                .map_err(|(diags, _)| diags)
+                .and_then(|(mut m, _)| { prove_module(&mut m)?; Ok(m) });
             match res {
                 Ok(_) => failures.push(format!("{}: expected error '{}' but compiled & proved cleanly!", rel, exp_code)),
                 Err(diags) => {
@@ -93,11 +96,11 @@ fn main() {
             continue;
         }
 
-        // Compile & prove positive .rsn module
-        let mut mir = match compile_to_mir(&src) {
-            Ok(m) => m,
-            Err(diags) => {
-                failures.push(format!("{}: compile_to_mir failed: {:?}", rel, diags));
+        // Compile & prove positive .rsn module (multi-file import aware!)
+        let mut mir = match compile_file_to_mir(path) {
+            Ok((m, _)) => m,
+            Err((diags, _)) => {
+                failures.push(format!("{}: compile_file_to_mir failed: {:?}", rel, diags));
                 continue;
             }
         };

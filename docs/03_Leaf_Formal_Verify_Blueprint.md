@@ -16,7 +16,7 @@ budget_enforcement: empirical
 - [x] [VER-001] Lean 4.29 Core Equivalence, Conservative Superset & Overlap/Arena-Sound Pipeline Refinement Kernel (`formal/Specs/`): `0 sorry`, Standard Axioms Only Across `AntiCartesian.lean`, `StateMachines.lean`, `LeanEquivSuperset.lean`, `MirTV.lean`, `X86Refinement.lean`, and `PipelineRefinement.lean`; Align Executable Lean Transitions Bit-for-Bit with Rust Returned-Arena `@r` Invalidation (`P0-02`), `inout Arena` Exclusivity (`P0-03`), Overlap-Guarded Vectorization (`P0-01`), Canonical DBM Negative-Cycle vs Overflow Precedence (`P1-06`), and Multi-Block Loop/Memory Pipeline Refinement (`P1-09`)
   - layer: L3
   - depends_on: [plt#PLT-001, plt#PLT-002, plt#PLT-003]
-  - owned_paths: formal/, verify/gates/VER-001.sh
+  - owned_paths: formal/Specs/AntiCartesian.lean, formal/Specs/StateMachines.lean, formal/Specs/LeanEquivSuperset.lean, formal/Specs/MirTV.lean, formal/Specs/X86Refinement.lean, formal/Specs/PipelineRefinement.lean, verify/gates/VER-001.sh
   - oracle: verify/gates/VER-001.sh
   - tier: T3
   - budget: loc<4900
@@ -26,8 +26,8 @@ budget_enforcement: empirical
 
 - [x] [VER-002] Anti-Cartesian Typed Linear Cell Partition (`TypedCoverage.lean` + `coverage_obligations.json` Schema v3 Across All 8 Multi-Hop Machines) & Zero-Python Native Coverage Oracle Verifier (`raisin-verify coverage --self-test`): Delete `verify/check_coverage.py`; Emit & Kernel-Check `CoverageOracle.lean` with Exact Manifest Bijection, 17-Conjunct Master Theorem Type Assertion, and Exact-Set `#print axioms` Audit; Close `P1-02` by Executing Real 4/4 Corrupted-Manifest Negative Self-Tests (`delete_row`, `mutate_guard`, `string_bool`, `spoof_master_theorem`) Inside `raisin-verify coverage --self-test`
   - layer: L4
-  - depends_on: [VER-001, plt#PLT-002, plt#PLT-003]
-  - owned_paths: formal/, targets/formal_verify/raisin_verify/, verify/check_coverage.py, verify/gates/VER-002.sh
+  - depends_on: [VER-001]
+  - owned_paths: formal/Specs/TypedCoverage.lean, formal/Specs/CoverageOracle.lean, formal/coverage_obligations.json, targets/formal_verify/raisin_verify/src/coverage.rs, targets/formal_verify/raisin_verify/src/main.rs, targets/formal_verify/raisin_verify/src/lib.rs, verify/check_coverage.py, verify/gates/VER-002.sh
   - oracle: verify/gates/VER-002.sh
   - tier: T3
   - budget: loc<4800
@@ -38,7 +38,7 @@ budget_enforcement: empirical
 - [x] [VER-003] Executable Rust ↔ Lean 4.29 Shared-Corpus Trace Conformance & Multi-Block `.rsn` Witness Verifier (`raisin-verify conformance` & `raisin-verify witness`): Close `P1-06` & `P1-09` by Feeding Identical Serialized Fixtures (All Applicable 142 Typed Cells, Permuted/Disconnected/Overflow DBM Graphs Including `[(0,0,-1),(1,0,2-2^100)]`, `BitVec32`/`BitVec64` Full Op Matrix, `RaisinTT` Nested-Binder Shift/Subst/WHNF Cases, and Multi-Block `.rsn` Corpus Programs) Through Both Production Rust and `lake env lean --run`, Asserting 100% Verdict & State Equality
   - layer: L4
   - depends_on: [VER-002, plt#PLT-004]
-  - owned_paths: formal/, targets/formal_verify/raisin_verify/, verify/gates/VER-003.sh
+  - owned_paths: formal/Specs/ConformanceRunner.lean, targets/formal_verify/raisin_verify/src/conformance.rs, verify/gates/VER-003.sh
   - oracle: verify/gates/VER-003.sh
   - tier: T3
   - budget: loc<4500
@@ -48,11 +48,22 @@ budget_enforcement: empirical
 
 - [x] [VER-004] Individually Selectable 1-Mutation-Twin Regression Suite & Genuine Compiler-Pass Fault-Injection Mutation-Kill Harness (`raisin-verify regression` & `raisin-verify mutate`): Delete `verify/ngp_boost/score_oracle.py`; Close `P1-07` & `P2` by Splitting Monolithic `mutation_kill_80_of_80` into Individually Addressable Exact-`(ErrorCode, Span)` + Compiling-Positive-Twin Checks (Fixing `M67` & All `.is_err()` False Positives), Injecting ≥32 Live Compiler-Pass Mutants Across Typeck/Prover/SSA-Opt/`RaisinTT`, and Enforcing `0` Surviving Mutants Against the `.rsn` Corpus
   - layer: L6
-  - depends_on: [top#M-002, VER-003, plt#PLT-004]
-  - owned_paths: targets/formal_verify/raisin_verify/, verify/ngp_boost/, verify/gates/VER-004.sh
+  - depends_on: [top#M-002, VER-003]
+  - owned_paths: targets/formal_verify/raisin_verify/src/regression.rs, targets/formal_verify/raisin_verify/src/mutate.rs, verify/ngp_boost/, verify/gates/VER-004.sh
   - oracle: verify/gates/VER-004.sh
   - tier: T3
   - budget: loc<4600
   - est_loc: 2750
   - estimate_basis: refactored per-ID exact-diagnostic + positive-twin regression runner (~1,450 LOC) + >=32 live compiler-pass fault-injection mutant trials & native Ring-0 oracle scorer (~1,220 LOC, replacing deleted 166-LOC score_oracle.py) + verify/gates/VER-004.sh (~80 LOC)
   - canon: [C-NGP-EXP, C-VURO-CORE, C-RATTLE-GAP]
+
+- [x] [VER-005] Lean 4.29 v0.3 Non-Vacuous Formal Extension, Extended Rust↔Lean Conformance & ≥48-Mutant Live Pass-Mutation Suite (`formal/`, `targets/formal_verify/raisin_verify/`): Mechanize with Negative Sensitivity Counterexamples (`0 sorry`, `{propext, Classical.choice, Quot.sound}` Only): Sub-Slice `(root, lo, hi-lo, gen, mut)` Provenance + `(Slice, inout MutSlice)` Overlap Rejection + Odd-Offset `Aligned64` Clearing, Tagged-Union Payload `enum` Exhaustive `match` Totality, Linear-Scan RegAlloc Spill-Slot Disjointness + `Call`/`syscall`(`rcx,r11`) Clobber Preservation (`linear_scan_interference_refines_mir`), and `List.Perm` Permutation-Confluent 3-Stage Bootstrap Determinism; Extend Authoritative `coverage_obligations.json` + `ConformanceRunner.lean` (`0` Mismatches), `raisin-verify regression` (`>= 96` Exact-Code Twin Checks), and `raisin-verify mutate` (`>= 48` Live Pass Mutants Including ≥8 Targeted v0.3 Faults, `0` Survivors)
+  - layer: L9
+  - depends_on: [VER-004, plt#PLT-005]
+  - owned_paths: formal/Specs/V03Soundness.lean, formal/Specs/TypedCoverage.lean, formal/Specs/ConformanceRunner.lean, formal/coverage_obligations.json, targets/formal_verify/raisin_verify/src/conformance.rs, targets/formal_verify/raisin_verify/src/regression.rs, targets/formal_verify/raisin_verify/src/mutate.rs, verify/gates/VER-005.sh
+  - oracle: verify/gates/VER-005.sh
+  - tier: T3
+  - budget: loc<4600
+  - est_loc: 2550
+  - estimate_basis: incremental delta over VER-001..004: Lean 4.29 v0.3 specs, proofs & negative counterexamples across formal/Specs/ (~1,080 LOC) + extended coverage_obligations.json & ConformanceRunner.lean fixtures (~420 LOC) + regression.rs (>=96 cases) & mutate.rs (>=48 live pass mutants) + score oracle update (~970 LOC) + gate VER-005.sh (~80 LOC)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]

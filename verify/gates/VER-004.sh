@@ -39,16 +39,24 @@ fi
 TMP_DIR="$(mktemp -d /tmp/raisin_ver_004.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "[VER-004] 4. Running full raisin-verify regression (84 cases + 34 disk .rsn twin pairs)..."
+echo "[VER-004] 4. Running full raisin-verify regression (>=84 cases + >=34 disk .rsn twin pairs)..."
 "$VBIN" regression --tests-dir "$ROOT/tests" --json-out "$TMP_DIR/regression.json" >/dev/null
 grep -q '"status": "PASS"' "$TMP_DIR/regression.json"
-grep -q '"regression_passed": 84' "$TMP_DIR/regression.json"
-grep -q '"disk_twins_passed": 34' "$TMP_DIR/regression.json"
+REG_PASS="$(awk -F: '/"regression_passed"/{gsub(/[^0-9]/,"",$2); print $2}' "$TMP_DIR/regression.json")"
+TWIN_PASS="$(awk -F: '/"disk_twins_passed"/{gsub(/[^0-9]/,"",$2); print $2}' "$TMP_DIR/regression.json")"
+if [[ "${REG_PASS:-0}" -lt 84 || "${TWIN_PASS:-0}" -lt 34 ]]; then
+  echo "FAIL: expected regression_passed>=84 & disk_twins_passed>=34 (got reg=$REG_PASS twins=$TWIN_PASS)" >&2
+  exit 1
+fi
 
-echo "[VER-004] 5. Running live compiler-pass fault-injection (raisin-verify mutate, >=32 mutants, 0 survivors)..."
+echo "[VER-004] 5. Running live compiler-pass fault-injection (raisin-verify mutate, >=36 mutants, 0 survivors)..."
 "$VBIN" mutate --repo-root "$ROOT" --json-out "$TMP_DIR/mutate.json" >/dev/null
 grep -q '"status": "PASS"' "$TMP_DIR/mutate.json"
-grep -q '"killed": 36' "$TMP_DIR/mutate.json"
+MUT_KILLED="$(awk -F: '/^  "killed":/{gsub(/[^0-9]/,"",$2); print $2}' "$TMP_DIR/mutate.json")"
+if [[ "${MUT_KILLED:-0}" -lt 36 ]]; then
+  echo "FAIL: expected killed>=36, got $MUT_KILLED" >&2
+  exit 1
+fi
 grep -q '"survivors": 0' "$TMP_DIR/mutate.json"
 
 echo "[VER-004] 6. Running native Ring-0 formal oracle scorer (raisin-verify score)..."

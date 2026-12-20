@@ -95,3 +95,38 @@
   - `raisin-verify conformance` — Automated Rust ↔ Lean 4.29 142-cell / DBM / BitVec / `RaisinTT` shared-corpus executable trace equivalence (`P1-06`, `P1-09`)
   - `raisin-verify witness <file.rsn>` — Multi-block `.rsn` → Lean 4.29 witness verification
   - `raisin-verify regression [--id K]` & `raisin-verify mutate` — Individually selectable 1-mutation-twin regressions + `≥32` live compiler-pass fault-injection mutants (`0` survivors)
+
+---
+
+## 5. Raisin v0.3 Extension — General-Purpose Completeness, SOTA Codegen & 3-Stage Self-Hosting (Dual-Grill Hardened)
+
+### 5.1 General-Purpose `.rsn` Language Features (`PLT-005`)
+1. **Byte-String / UTF-8 Literals, `b'x'` Byte Chars, `const`, `break`/`continue` & `.rodata`**: `"hello\n"` / `b"\x7fELF"` evaluate to `Slice<u8>` backed by deduplicated read-only `MirModule.rodata` blobs (`PT_LOAD` `PF_R` + RIP-relative `lea_rip_disp32` in `ET_EXEC`; `.rodata` + local-first `STT_SECTION` + `R_X86_64_PC32` in `ET_REL`).
+2. **Sub-Slice Views (`s[lo..hi]`)**: Creates a `Slice<T>` / `MutSlice<T>` view `(ptr + lo * elem_bytes, hi - lo)` with exact view metadata `(root_prov, lo, hi - lo, region_origins, mutability)`:
+   - Inherits the **exact root `Provenance` ID** (NEVER minting a fresh `Owned` ID) and dynamic `region_origins`, checks `is_handle_reset(s)` at creation, preserves immutability, clears `base_aligned64` unless `(lo * elem_bytes) % 64 == 0`, and records exact view length `hi - lo`.
+   - In `@verify(strict)`, DBM statically proves `0 <= lo <= hi <= parent.len` and `lo * elem_bytes` no-wrap; in `@verify(checked)`, emits exact `ud2` bounds guards (never DCE'd).
+   - Call-site exclusivity checks ALL `(inout, any aliasing Slice/MutSlice/Table)` pairs, and `lower_x86` NEVER treats `(NoAlias, MayAlias)` as statically disjoint without a proven non-aliasing witness or runtime overlap guard.
+3. **Multi-File `import` Resolution & `SourceMap`**: `import stdlib::str;` or `import ./lexer;` deduplicates diamond imports via canonicalized absolute paths into a topological DAG, rejecting cycles (`E_IMPORT_CYCLE`) while carrying `Span.file_id` + `SourceMap` for accurate cross-file caret diagnostics (`^~~~`) + 1-line fix hints.
+4. **Internal SROA Struct ABI, Tagged-Union Payload `enum` & `PrimType`-Monomorphized Generics**:
+   - Flat `struct` values and `inout Struct` parameters/returns lower via scalarized SROA across **internal** function boundaries; `extern "C"` rejects raw structs, payload enums, `Table<T>`, `Simd`, and generics (`E_EXTERN_ABI_UNSUPPORTED`).
+   - Tagged-union payload `enum` (`enum Tok { Ident(u32, u32), Int(u64), Eof }`) supports construction and exhaustive destructuring `match`.
+   - Zero-cost monomorphized generics (`fn swap<T>(...)`, `struct ArenaBuf<T>`) constrain `Slice<T>`/`ArenaBuf<T>` `T` to `PrimType` (while `Table<Struct>` handles structured records cleanly).
+5. **Freestanding Linux OS I/O (`effect(io)`) & 3-Segment ELF64**:
+   - `ET_EXEC` emits 3 page-aligned `PT_LOAD` segments: `.text` (`PF_R|PF_X`), `.rodata` (`PF_R`), and `.bss` (`PF_R|PF_W`, 16 B storing `argc`/`argv` saved in `_start` while preserving `rsp % 16 == 0` before `call main`), exiting via `SYS_exit_group = 231`.
+   - `os::arg_count()`, `os::arg_len(i)`, `os::arg_copy(i, dst)`, `os::read_file(path, dst) -> i64`, `os::write_file(path, data) -> i64`, `os::stdout_write(data) -> i64`, `os::exit(code)` reject paths `>= 4096` or containing embedded `\0` (`-22` `EINVAL`), stack-copy NUL-terminated paths for `openat=257` (`O_CREAT|O_TRUNC|O_WRONLY=0x241`, `0o644`), loop on short `read(0)`/`write(1)` and `EINTR(-4)`, and run deterministically in `RefEval`.
+
+### 5.2 SOTA Compile & Execution Performance Envelope (`PLT-005`, `X86-005`, `X86-006`)
+- **Compile Speed**: Dense `FnId`/`StructId` `Vec` tables in `mir.rs`, `parser.rs`, and `prover.rs:463-594` (staying single-threaded on `B1` 300L/2KL; gating optional parallel compilation strictly at `>= 512` funcs to avoid `1.6 ms` OS thread-spawn overhead), targeting **`<2.5 ms` Cold 2KL**, **`<0.8 ms` Cold 300L**, **`<0.5 ms` Incr**, and **`<1.8 ms` B7 1K Proofs**.
+- **Execution Speed**: Unified **Linear-Scan Live-Interval Register Allocator (`regalloc.rs`, GPR + XMM/YMM/ZMM)** with explicit clobber masks (`Call`, `syscall` `rcx`/`r11`, `div`/`shift`, `crc_fold`, `vec_loop`) & parallel-move cycle breaking, targeting **0 loop-body stack spills** (measured by loop-scoped X-Ray), plus:
+  - `B6 ExprC`: zero-spill 64-bit constant LICM + empirically fastest dispatch on both period-4 (`<45 µs`, beating `rustc -O3` & `gcc -O3`) and added LFSR pseudo-random `B6-Rand`.
+  - `B5 RayTrace`: `@fast_math`-gated general DAG `(Mul, Add/Sub)` → `vfmadd`/`vfmsub` + zero-copy `132`/`213` + unroll (`<265 µs` `50.165` / `<640 µs` `50.55`, beating `gcc -O3` Hand-SoA while preserving strict-FP parity without `@fast_math`).
+  - `B3 CRC32C 4 MiB`: 4-way full-buffer accumulate + single end-combine (`<95 µs`, `44+ GB/s`, bit-exact across `0..524,288` words).
+  - General-purpose additions `B8` (4 MiB JSON structural scanner), `B9` (262K identical FNV-1a linear-probing HashMap across `.rsn`/`rustc`/`gcc`), and `B10` (Stage-1→Stage-2 self-host bootstrap time), written to `verify/GRAND_TABLE_V03.md` via `--schema v03` (keeping `verify/GRAND_TABLE.md` frozen for `M-003.sh`).
+
+### 5.3 Non-Trivial 3-Stage Fixed-Point Self-Hosting Bootstrap (`X86-006`, `M-004`)
+- `bootstrap/raisin_self/` implements a modular Raisin compiler entirely in `.rsn` (`lexer.rsn`, `parser.rsn`, `prover.rsn`, `codegen_x86.rsn`, `elf64.rsn`, `main.rsn`) in a frozen deterministic SoA slab-arena subset (pinned `--cpu`, sorted symbol tables, zero timestamps/cwd paths).
+- **Fixed-Point + Semantic Gate**:
+  1. `Stage-0` (Rust `raisin`) → `raisin-stage1`; `Stage-1` → `raisin-stage2`; `Stage-2` → `raisin-stage3`.
+  2. Assert **`sha256(raisin-stage2) == sha256(raisin-stage3)`** bit-for-bit on `50.165` & `50.55`.
+  3. Assert `raisin-stage2` compiles **≥3 unseen external `.rsn` programs** with bit-exact stdout/exit-code parity vs `Stage-0`.
+

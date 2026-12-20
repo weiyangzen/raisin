@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v03_subslice_bounds_ok;
+fn ok(s: Slice<u8>, n: u64) -> u8 effect(pure) requires(s.len >= n) requires(n >= 4) {
+    let v: Slice<u8> = s[0..n];
+    return v[3];
+}

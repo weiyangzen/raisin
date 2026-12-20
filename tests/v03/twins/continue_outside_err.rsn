@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_CONTINUE_OUTSIDE_LOOP")
+module v03_continue_outside_err;
+fn bad() -> u64 effect(pure) {
+    continue;
+    return 0u64;
+}

@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Example 05: PrimType-monomorphized generics, tagged-union payload enums,
+// exhaustive destructuring `match`, `inout Struct`, `stdlib::buf` & `stdlib::hashmap`.
+module example_generics_enums;
+
+import stdlib::buf;
+import stdlib::hashmap;
+
+enum ExprTok {
+    Lit(u64),
+    Add(u64, u64),
+    Mul(u64, u64),
+    End,
+}
+
+fn eval_tok(t: ExprTok) -> u64 effect(pure) {
+    let mut res: u64 = 0u64;
+    match t {
+        ExprTok::Lit(v) => { res = v; }
+        ExprTok::Add(a, b) => { res = a +% b; }
+        ExprTok::Mul(a, b) => { res = a *% b; }
+        ExprTok::End => { res = 0u64; }
+    }
+    return res;
+}
+
+fn max_prim<T>(a: T, b: T) -> T effect(pure) {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+theorem example05_bv_comm(x: u64, y: u64) : (x +% y) == (y +% x) := by bv_norm;
+
+@test
+fn test_generics_payload_enums_and_stdlib() -> u64 effect(pure) {
+    let m1: u64 = max_prim::<u64>(12u64, 42u64);
+    let m2: u32 = max_prim::<u32>(9u32, 3u32);
+    if m1 != 42u64 || m2 != 9u32 { return 1u64; }
+
+    let v1: u64 = eval_tok(ExprTok::Lit(7u64));
+    let v2: u64 = eval_tok(ExprTok::Add(10u64, 20u64));
+    let v3: u64 = eval_tok(ExprTok::Mul(6u64, 7u64));
+    let v4: u64 = eval_tok(ExprTok::End);
+    if (v1 +% v2 +% v3 +% v4) != 79u64 { return 2u64; }
+
+    arena a(65536u64) {
+        let mut vec_u64: ArenaBuf<u64> = buf::buf_new::<u64>(a, 4u64);
+        let mut hm: HashMap64 = hashmap::hm_new(a, 32u64);
+        for i in 0..8u64 {
+            let val: u64 = i *% i +% 1u64;
+            buf::buf_push::<u64>(a, vec_u64, val);
+            let _ok: bool = hashmap::hm_insert(hm, i, val);
+        }
+        if vec_u64.len != 8u64 { return 3u64; }
+        if hashmap::hm_get_or(hm, 7u64, 0u64) != 50u64 { return 4u64; }
+        if buf::buf_get::<u64>(vec_u64, 7u64) != 50u64 { return 5u64; }
+    }
+    return 0u64;
+}

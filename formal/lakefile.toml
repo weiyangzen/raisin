@@ -3,4 +3,4 @@ defaultTargets = ["RaisinFormal"]
 
 [[lean_lib]]
 name = "RaisinFormal"
-roots = ["Specs.AntiCartesian", "Specs.StateMachines", "Specs.LeanEquivSuperset", "Specs.MirTV", "Specs.X86Refinement", "Specs.PipelineRefinement", "Specs.TypedCoverage"]
+roots = ["Specs.AntiCartesian", "Specs.StateMachines", "Specs.LeanEquivSuperset", "Specs.MirTV", "Specs.X86Refinement", "Specs.PipelineRefinement", "Specs.V03Soundness", "Specs.TypedCoverage"]

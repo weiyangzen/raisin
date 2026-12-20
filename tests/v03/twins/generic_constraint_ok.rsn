@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v03_generic_constraint_ok;
+struct Box1<T> { v: T }
+fn ok() -> u64 effect(pure) { let b: Box1<u64> = Box1::<u64> { v: 9u64 }; return b.v; }

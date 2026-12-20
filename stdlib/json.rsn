@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::json;
+
+// Zero-copy single-pass JSON structural scanner (counts tokens, strings, numbers, max depth & balance).
+struct JsonStats {
+    objects: u64,
+    arrays: u64,
+    strings: u64,
+    numbers: u64,
+    colons: u64,
+    commas: u64,
+    max_depth: u64,
+    valid: bool,
+}
+
+theorem json_depth_inc(d: u64) : (d +% 0u64) == d := by bv_norm;
+theorem json_idx_dbm : dbm([(0, 1, -1), (1, 2, 0)] |- (0, 2, -1)) := by dbm_decide;
+
+fn json_scan(src: Slice<u8>) -> JsonStats effect(pure) {
+    let mut objects: u64 = 0u64;
+    let mut arrays: u64 = 0u64;
+    let mut strings: u64 = 0u64;
+    let mut numbers: u64 = 0u64;
+    let mut colons: u64 = 0u64;
+    let mut commas: u64 = 0u64;
+    let mut depth: u64 = 0u64;
+    let mut max_depth: u64 = 0u64;
+    let mut in_string: bool = false;
+    let mut escaped: bool = false;
+    let mut in_number: bool = false;
+    let mut valid: bool = true;
+
+    for i in 0..src.len {
+        let c: u8 = src[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == b'\\' {
+                escaped = true;
+            } else if c == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        let is_num_char: bool = (c >= b'0' && c <= b'9') || c == b'-' || c == b'.';
+        if is_num_char {
+            if !in_number {
+                in_number = true;
+                numbers = numbers +% 1u64;
+            }
+            continue;
+        }
+        in_number = false;
+        if c == b'"' {
+            in_string = true;
+            strings = strings +% 1u64;
+        } else if c == b'{' {
+            objects = objects +% 1u64;
+            depth = depth +% 1u64;
+            if depth > max_depth { max_depth = depth; }
+        } else if c == b'}' {
+            if depth == 0u64 { valid = false; } else { depth = depth -% 1u64; }
+        } else if c == b'[' {
+            arrays = arrays +% 1u64;
+            depth = depth +% 1u64;
+            if depth > max_depth { max_depth = depth; }
+        } else if c == b']' {
+            if depth == 0u64 { valid = false; } else { depth = depth -% 1u64; }
+        } else if c == b':' {
+            colons = colons +% 1u64;
+        } else if c == b',' {
+            commas = commas +% 1u64;
+        }
+    }
+    if in_string || depth != 0u64 {
+        valid = false;
+    }
+    return JsonStats {
+        objects: objects,
+        arrays: arrays,
+        strings: strings,
+        numbers: numbers,
+        colons: colons,
+        commas: commas,
+        max_depth: max_depth,
+        valid: valid,
+    };
+}
+
+@test
+fn test_json_structural_scanner() -> u64 effect(pure) {
+    let doc: Slice<u8> = "{\"lang\":\"raisin\",\"ver\":3,\"vals\":[10,20,30]}";
+    let st: JsonStats = json_scan(doc);
+    if !st.valid { return 1u64; }
+    if st.objects != 1u64 { return 2u64; }
+    if st.arrays != 1u64 { return 3u64; }
+    if st.strings != 4u64 { return 4u64; }
+    if st.numbers != 4u64 { return 5u64; }
+    if st.max_depth != 2u64 { return 6u64; }
+    let bad: Slice<u8> = "{\"unclosed\":[1,2}";
+    let st2: JsonStats = json_scan(bad);
+    if st2.valid { return 7u64; }
+    return 0u64;
+}

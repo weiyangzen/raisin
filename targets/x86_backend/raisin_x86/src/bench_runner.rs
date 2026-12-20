@@ -374,6 +374,7 @@ fn bench_proof_b7(raisin_bin: &str, tmpdir: &Path, threads: usize) -> Result<Str
 struct DisasmStats {
     insts: usize,
     stack_spills: usize,
+    loop_spills: usize,
     spill_pct: f64,
     simd_ops: usize,
     branches: usize,
@@ -389,19 +390,24 @@ fn collect_disasm_xray(obj_path: &Path) -> DisasmStats {
         _ => return DisasmStats::default(),
     };
     let mut s = DisasmStats::default();
+    let mut insns: Vec<(u64, String)> = Vec::new();
+    let mut loop_lo = u64::MAX;
+    let mut loop_hi = 0u64;
     for line in out.lines() {
         let Some((addr, rhs)) = line.split_once('\t') else {
             continue;
         };
-        if !addr.trim().ends_with(':') {
+        let addr_t = addr.trim();
+        let Some(hex_addr) = addr_t.strip_suffix(':') else {
             continue;
-        }
+        };
+        let pc = u64::from_str_radix(hex_addr, 16).unwrap_or(0);
         let asm = rhs.trim().to_ascii_lowercase();
         if asm.is_empty() || asm.starts_with("nop") || asm.starts_with("data16 nop") {
             continue;
         }
         s.insts += 1;
-        if asm.contains("[rbp-") || asm.contains("[rbp+") {
+        if asm.contains("[rbp-") || asm.contains("[rbp -") || asm.contains("[rbp+") || asm.contains("[rbp +") {
             s.stack_spills += 1;
         }
         if asm.contains("zmm")
@@ -409,6 +415,7 @@ fn collect_disasm_xray(obj_path: &Path) -> DisasmStats {
             || asm.contains("{k")
             || asm.contains("pclmul")
             || asm.starts_with("vfmadd")
+            || asm.starts_with("vfmsub")
             || asm.starts_with("vaddps")
             || asm.starts_with("vmulps")
         {
@@ -417,9 +424,82 @@ fn collect_disasm_xray(obj_path: &Path) -> DisasmStats {
         if asm.starts_with('j') || asm.starts_with("cmov") {
             s.branches += 1;
         }
+        if asm.starts_with('j') {
+            let mut toks = asm.split_whitespace();
+            let _mnem = toks.next();
+            if let Some(tgt_s) = toks.next() {
+                let clean = tgt_s.trim_start_matches("0x");
+                if let Ok(tgt) = u64::from_str_radix(clean, 16) {
+                    if tgt < pc {
+                        loop_lo = loop_lo.min(tgt);
+                        loop_hi = loop_hi.max(pc);
+                    }
+                }
+            }
+        }
+        insns.push((pc, asm));
+    }
+    if loop_lo < loop_hi {
+        s.loop_spills = insns
+            .iter()
+            .filter(|(pc, asm)| {
+                *pc >= loop_lo
+                    && *pc <= loop_hi
+                    && (asm.contains("[rbp-") || asm.contains("[rbp -"))
+            })
+            .count();
     }
     s.spill_pct = (1000.0 * s.stack_spills as f64 / s.insts.max(1) as f64).round() / 10.0;
     s
+}
+
+fn bench_selfhost_b10(raisin_bin: &str, root: &Path, tmpdir: &Path) -> Result<String, String> {
+    let entry = root.join("bootstrap/raisin_self/main.rsn");
+    if !entry.exists() || !(cfg!(target_os = "linux") && cfg!(target_arch = "x86_64")) {
+        return Ok("{}".into());
+    }
+    let s1 = tmpdir.join("raisin-stage1");
+    let s2 = tmpdir.join("raisin-stage2");
+    let s3 = tmpdir.join("raisin-stage3");
+    let entry_s = entry.to_string_lossy().into_owned();
+    let s1_s = s1.to_string_lossy().into_owned();
+    let s2_s = s2.to_string_lossy().into_owned();
+    let s3_s = s3.to_string_lossy().into_owned();
+
+    // Stage-0 -> Stage-1
+    let t0_s0 = Instant::now();
+    run_checked(raisin_bin, &["build", &entry_s, "-o", &s1_s, "--emit", "elf", "--opt", "O3", "--cpu", "avx2"])?;
+    let s0_to_s1_ms = round3(t0_s0.elapsed().as_secs_f64() * 1000.0);
+    run_checked("chmod", &["+x", &s1_s])?;
+
+    // Stage-1 -> Stage-2 (5 repeats median)
+    let mut times = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        run_checked(&s1_s, &["build", &entry_s, "-o", &s2_s])?;
+        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let s1_to_s2_ms = round3(median_f64(times));
+    run_checked("chmod", &["+x", &s2_s])?;
+
+    // Stage-2 -> Stage-3
+    let t0_s2 = Instant::now();
+    run_checked(&s2_s, &["build", &entry_s, "-o", &s3_s])?;
+    let s2_to_s3_ms = round3(t0_s2.elapsed().as_secs_f64() * 1000.0);
+
+    let b2 = fs::read(&s2).map_err(|e| format!("read stage2: {}", e))?;
+    let b3 = fs::read(&s3).map_err(|e| format!("read stage3: {}", e))?;
+    if b2 != b3 {
+        return Err("B10 self-host bootstrap fixed-point FAILED: Stage-2 != Stage-3".into());
+    }
+    let sha_out = run_checked("sha256sum", &[&s2_s, &s3_s])?;
+    let mut hashes = sha_out.lines().filter_map(|l| l.split_whitespace().next());
+    let h2 = hashes.next().unwrap_or("unknown");
+    let h3 = hashes.next().unwrap_or("unknown");
+    Ok(format!(
+        "{{\"stage0_to_stage1_ms\": {:.3}, \"stage1_to_stage2_ms\": {:.3}, \"stage2_to_stage3_ms\": {:.3}, \"stage2_bytes\": {}, \"stage2_sha256\": \"{}\", \"stage3_sha256\": \"{}\", \"fixedpoint_equal\": {}}}",
+        s0_to_s1_ms, s1_to_s2_ms, s2_to_s3_ms, b2.len(), h2, h3, h2 == h3
+    ))
 }
 
 fn collect_perf_stat(driver_bin: &Path, which: &str) -> String {
@@ -516,14 +596,14 @@ fn write_xray_markdown(
     exec_json: Option<&JsonVal>,
 ) -> Result<(), String> {
     let mut md = format!(
-        "# Wave-2 Zero-Python Silicon X-Ray (`{}` / `{}`)\n\n- **Host**: `{}` (`{}`)\n- **Target ISA**: `{}`\n- **Driver Verification**: P1-03 NaN-safe (`!isfinite`), full-column untouched-region checks, canary tails, odd remainder sizes (`513`, `65537`, `131075`, `524288`), ABBA/BAAB interleaved ordering.\n\n## Workload Compile & Disassembly X-Ray (`O3`, `ET_REL`)\n\n| Workload | Compile (µs) | Code (B) | Static Proven Mem Ops | Vec Loops | Disasm Insts | Stack Spills (%) | SIMD Ops | Branches |\n| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
+        "# Wave-3 Zero-Python Silicon X-Ray (`{}` / `{}`)\n\n- **Host**: `{}` (`{}`)\n- **Target ISA**: `{}`\n- **Driver Verification**: P1-03 NaN-safe (`!isfinite`), full-column untouched-region checks, canary tails, odd remainder sizes (`513`, `65537`, `131075`, `524288`), ABBA/BAAB interleaved ordering, plus `B6-Rand`, `B8` (4 MiB JSON), `B9` (262K HashMap), and `B10` (3-Stage Self-Host).\n\n## Workload Compile & Disassembly X-Ray (`O3`, `ET_REL`)\n\n| Workload | Compile (µs) | Code (B) | Static Proven Mem Ops | Vec Loops | Disasm Insts | Loop Spills | Total Stack Ops (%) | SIMD Ops | Branches |\n| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
         tag, cpu_flag, hostname, cpu_model, cpu_flag
     );
     for ((name, cx_raw), (_, dx)) in workload_xrays.iter().zip(disasm_xrays.iter()) {
         let cx = parse_json(cx_raw).ok();
         let get_u = |k: &str| cx.as_ref().and_then(|j| j.get(k)).and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
         md.push_str(&format!(
-            "| `{}` | `{}` | `{}` | `{}/{}` | `{}` | `{}` | `{} ({:.1}%)` | `{}` | `{}` |\n",
+            "| `{}` | `{}` | `{}` | `{}/{}` | `{}` | `{}` | `{}` | `{} ({:.1}%)` | `{}` | `{}` |\n",
             name,
             get_u("total_us"),
             get_u("code_bytes"),
@@ -531,6 +611,7 @@ fn write_xray_markdown(
             get_u("total_mem_ops"),
             get_u("vectorized_loops"),
             dx.insts,
+            dx.loop_spills,
             dx.stack_spills,
             dx.spill_pct,
             dx.simd_ops,
@@ -617,7 +698,7 @@ pub fn cmd_bench(args: &[String]) {
 fn run_bench_inner(
     opts: &BenchOpts,
     raisin_bin: &str,
-    _root: &Path,
+    root: &Path,
     bench_dir: &Path,
     wl_dir: &Path,
     tmpdir: &Path,
@@ -641,7 +722,15 @@ fn run_bench_inner(
         ));
     }
 
-    let workloads = ["b2_physics", "b3_checksum", "b4_arena_lz", "b5_raytrace", "b6_exprc"];
+    let workloads = [
+        "b2_physics",
+        "b3_checksum",
+        "b4_arena_lz",
+        "b5_raytrace",
+        "b6_exprc",
+        "b8_json_scan",
+        "b9_hashmap",
+    ];
     let mut objs = Vec::new();
     let mut workload_xrays: Vec<(String, String)> = Vec::new();
     let mut disasm_xrays: Vec<(String, DisasmStats)> = Vec::new();
@@ -707,7 +796,7 @@ fn run_bench_inner(
         exec_raw = run_checked("taskset", &["-c", "0", &driver_bin_s, "all"])?.trim().to_string();
         let _ = parse_json(&exec_raw)?;
 
-        for k in ["b2", "b3", "b4", "b5", "b6"] {
+        for k in ["b2", "b3", "b4", "b5", "b6", "b8", "b9"] {
             perf_entries.push(format!("    \"{}\": {}", k, collect_perf_stat(&driver_bin, k)));
         }
     }
@@ -717,6 +806,12 @@ fn run_bench_inner(
             return Err("`raisin bench --suite all|b1` requires Linux x86-64 hardware".into());
         }
         bench_compile_b1(raisin_bin, &opts.cpu, tmpdir)?
+    } else {
+        "{}".into()
+    };
+
+    let b10_json = if opts.suite == "all" || opts.suite == "b1" {
+        bench_selfhost_b10(raisin_bin, root, tmpdir)?
     } else {
         "{}".into()
     };
@@ -746,8 +841,8 @@ fn run_bench_inner(
         .iter()
         .map(|(k, d)| {
             format!(
-                "    \"{}\": {{\"insts\": {}, \"stack_spills\": {}, \"spill_pct\": {:.1}, \"simd_ops\": {}, \"branches\": {}}}",
-                k, d.insts, d.stack_spills, d.spill_pct, d.simd_ops, d.branches
+                "    \"{}\": {{\"insts\": {}, \"stack_spills\": {}, \"loop_spills\": {}, \"spill_pct\": {:.1}, \"simd_ops\": {}, \"branches\": {}}}",
+                k, d.insts, d.stack_spills, d.loop_spills, d.spill_pct, d.simd_ops, d.branches
             )
         })
         .collect::<Vec<_>>()
@@ -759,8 +854,8 @@ fn run_bench_inner(
     };
 
     Ok(format!(
-        "{{\n  \"host\": {},\n  \"b1_compile\": {},\n  \"exec\": {},\n  \"b7_proof\": {},\n  \"workload_compile_xray\": {{\n{}\n  }},\n  \"disasm_xray\": {{\n{}\n  }},\n  \"perf_xray\": {}\n}}\n",
-        host_json, b1_json, exec_raw, b7_json, wl_xray_json, dx_xray_json, perf_json
+        "{{\n  \"host\": {},\n  \"b1_compile\": {},\n  \"exec\": {},\n  \"b7_proof\": {},\n  \"b10_selfhost\": {},\n  \"workload_compile_xray\": {{\n{}\n  }},\n  \"disasm_xray\": {{\n{}\n  }},\n  \"perf_xray\": {}\n}}\n",
+        host_json, b1_json, exec_raw, b7_json, b10_json, wl_xray_json, dx_xray_json, perf_json
     ))
 }
 

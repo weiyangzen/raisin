@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v03_inout_struct_immut_ok;
+struct Cnt { v: u64 }
+fn inc(c: inout Cnt) -> void effect(pure) { c.v = c.v +% 1u64; }
+fn ok() -> u64 effect(pure) { let mut c: Cnt = Cnt { v: 1u64 }; inc(c); return c.v; }

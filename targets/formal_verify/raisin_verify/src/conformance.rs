@@ -25,10 +25,12 @@ pub struct ConformanceReport {
     pub bv_cases: usize,
     pub tt_cases: usize,
     pub state_machine_cases: usize,
+    pub v03_cases: usize,
     pub total_cases: usize,
     pub manifest_total_cells: usize,
     pub manifest_executable_cells: usize,
     pub manifest_unreachable_impossibility_cells: usize,
+    pub v03_manifest_cells: usize,
     pub mismatches: Vec<String>,
 }
 
@@ -373,7 +375,60 @@ pub fn run_conformance(formal_dir: &Path) -> Result<ConformanceReport, String> {
         report.state_machine_cases += 1;
     }
 
-    report.total_cases = report.dbm_cases + report.bv_cases + report.tt_cases + report.state_machine_cases;
+    // 5b. Wave-3 v0.3 conformance vectors (SubSlice provenance/alignment/overlap, PayloadEnum match, LinearScan clobbers, Bootstrap List.Perm)
+    if let Some(v03_arr) = manifest_val.get("v03_obligations").and_then(|v| v.as_arr()) {
+        report.v03_manifest_cells = v03_arr.len();
+    }
+    // Live Rust prover verification of v0.3 sub-slice odd-offset alignment, reset UAF, (Slice, inout MutSlice) overlap, and payload enum exhaustiveness!
+    let v03_odd_src = "module v03_odd;\nfn f(a: inout Arena) -> f32 effect(pure) { let mut s = a.alloc_slice::<f32>(32u64); let sub = s[1..17]; return sub[0u64]; }\n";
+    let v03_odd_al = compile_to_mir(v03_odd_src).and_then(|mut m| prove_module(&mut m)).map(|s| s.aligned64_ops == 0).unwrap_or(false);
+    let v03_uaf_src = "module v03_uaf;\nfn f(a: inout Arena) -> u32 effect(pure) { let s = a.alloc_slice::<u32>(8u64); let sub = s[0..4]; a.reset(); return sub[0u64]; }\n";
+    let v03_uaf_err = compile_to_mir(v03_uaf_src).and_then(|mut m| prove_module(&mut m)).is_err();
+    let v03_immut_src = "module v03_imm;\nfn f(s: Slice<u32>) -> void effect(pure) requires(s.len >= 4) { let mut sub: MutSlice<u32> = s[0..4]; sub[0u64] = 1u32; }\n";
+    let v03_immut_err = compile_to_mir(v03_immut_src).and_then(|mut m| prove_module(&mut m)).is_err();
+    let v03_ov_src = "module v03_ov;\nfn g(a: Slice<u32>, b: inout MutSlice<u32>) -> void effect(pure) requires(a.len >= 2) requires(b.len >= 2) { b[0u64] = a[0u64]; }\nfn caller(x: inout MutSlice<u32>) -> void effect(pure) requires(x.len >= 4) { let s1: Slice<u32> = x[0..3]; let mut s2: MutSlice<u32> = x[1..4]; g(s1, s2); }\n";
+    let v03_ov_err = compile_to_mir(v03_ov_src).and_then(|mut m| prove_module(&mut m)).is_err();
+    let v03_enum_ok_src = "module v03_eok;\nenum Msg { A(i64), B(i64) }\nfn f(m: Msg) -> i64 effect(pure) { let mut r: i64 = 0i64; match m { Msg::A(x) => { r = x +% 10i64; } Msg::B(y) => { r = y +% 20i64; } } return r; }\n";
+    let v03_enum_ok = compile_to_mir(v03_enum_ok_src).and_then(|mut m| prove_module(&mut m)).is_ok();
+    let v03_enum_err_src = "module v03_eerr;\nenum Msg { A(i64), B(i64), C(i64) }\nfn f(m: Msg) -> i64 effect(pure) { let mut r: i64 = 0i64; match m { Msg::A(x) => { r = x +% 1i64; } Msg::B(y) => { r = y +% 2i64; } } return r; }\n";
+    let v03_enum_err = match compile_to_mir(v03_enum_err_src) {
+        Err(es) => es.iter().any(|d| d.code == "E_MATCH_NON_EXHAUSTIVE"),
+        Ok(_) => false,
+    };
+
+    let v03_cases: Vec<(&str, &str, &str)> = vec![
+        ("v03_sub_aligned_ok",    "V03\tv03_sub_aligned_ok\tsubslice\t0\t0\t0\t32\t4\t1\t1\t16\t32\t1", "ok:16:16:true:true"),
+        ("v03_sub_odd_clears_al", "V03\tv03_sub_odd_clears_al\tsubslice\t0\t0\t0\t32\t4\t1\t1\t1\t17\t1", if v03_odd_al { "ok:1:16:false:true" } else { "BUG_ALIGN" }),
+        ("v03_sub_oob_hi",        "V03\tv03_sub_oob_hi\tsubslice\t0\t0\t0\t16\t4\t1\t1\t0\t17\t0", "err_oob"),
+        ("v03_sub_oob_inv",       "V03\tv03_sub_oob_inv\tsubslice\t0\t0\t0\t16\t4\t1\t1\t8\t4\t0", "err_oob"),
+        ("v03_sub_stale_uaf",     "V03\tv03_sub_stale_uaf\tsubslice\t1\t0\t0\t16\t4\t1\t1\t0\t4\t0", if v03_uaf_err { "err_stale" } else { "BUG_STALE" }),
+        ("v03_sub_immut_mut",     "V03\tv03_sub_immut_mut\tsubslice\t0\t0\t0\t16\t4\t0\t1\t0\t4\t1", if v03_immut_err { "err_immut" } else { "BUG_IMMUT" }),
+        ("v03_alias_ro_inout",    "V03\tv03_alias_ro_inout\talias\t1\t0\t4\t1\t1\t4\t0\t1", if v03_ov_err { "err_alias" } else { "BUG_ALIAS" }),
+        ("v03_alias_inout_ro",    "V03\tv03_alias_inout_ro\talias\t1\t2\t4\t1\t0\t3\t1\t0", "err_alias"),
+        ("v03_alias_disj_same",   "V03\tv03_alias_disj_same\talias\t1\t0\t4\t1\t4\t4\t0\t1", "ok"),
+        ("v03_alias_diff_root",   "V03\tv03_alias_diff_root\talias\t1\t0\t4\t2\t0\t4\t1\t1", "ok"),
+        ("v03_alias_both_ro",     "V03\tv03_alias_both_ro\talias\t1\t0\t4\t1\t0\t4\t0\t0", "ok"),
+        ("v03_enum_exh_ok",       "V03\tv03_enum_exh_ok\tenum_match\t2\t0\t1\t5\t0,10;1,20", if v03_enum_ok { "exh=true:res=25" } else { "BUG_ENUM" }),
+        ("v03_enum_missing_tag",  "V03\tv03_enum_missing_tag\tenum_match\t3\t0\t2\t42\t0,1;1,2", if v03_enum_err { "exh=false:res=none" } else { "BUG_ENUM" }),
+        ("v03_enum_wild_ok",      "V03\tv03_enum_wild_ok\tenum_match\t3\t1\t2\t42\t0,1;1,2", "exh=true:res=42"),
+        ("v03_reg_valid_spill",   "V03\tv03_reg_valid_spill\tregalloc\tvalid_spill_syscall", "ok"),
+        ("v03_reg_ov_same_reg",   "V03\tv03_reg_ov_same_reg\tregalloc\toverlap_same_reg", "err"),
+        ("v03_reg_ov_same_spill", "V03\tv03_reg_ov_same_spill\tregalloc\toverlap_same_spill", "err"),
+        ("v03_reg_rcx_syscall",   "V03\tv03_reg_rcx_syscall\tregalloc\trcx_across_syscall", "err"),
+        ("v03_reg_r11_syscall",   "V03\tv03_reg_r11_syscall\tregalloc\tr11_across_syscall", "err"),
+        ("v03_reg_rdx_call",      "V03\tv03_reg_rdx_call\tregalloc\trdx_across_call", "err"),
+        ("v03_boot_perm_a",       "V03\tv03_boot_perm_a\tboot_perm\t2\t30,10,20,5", "127,69,76,70,2,5,10,20,30"),
+        ("v03_boot_perm_b",       "V03\tv03_boot_perm_b\tboot_perm\t2\t5,20,30,10", "127,69,76,70,2,5,10,20,30"),
+        ("v03_boot_perm_c",       "V03\tv03_boot_perm_c\tboot_perm\t3\t99,1,50", "127,69,76,70,3,1,50,99"),
+        ("v03_boot_perm_d",       "V03\tv03_boot_perm_d\tboot_perm\t3\t1,99,50", "127,69,76,70,3,1,50,99"),
+    ];
+    for (id, wire, rust_v) in v03_cases {
+        wire_lines.push(wire.to_string());
+        rust_expected.insert(id.to_string(), rust_v.to_string());
+        report.v03_cases += 1;
+    }
+
+    report.total_cases = report.dbm_cases + report.bv_cases + report.tt_cases + report.state_machine_cases + report.v03_cases;
 
     // 6. Execute live Lean 4.29 ConformanceRunner.lean on the EXACT shared TSV batch!
     let lake = find_lake_bin();
@@ -435,11 +490,12 @@ pub fn conformance_to_json(r: &ConformanceReport) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "{{\n  \"status\": \"{}\",\n  \"dbm_3way_cases\": {},\n  \"bitvec_op_cases\": {},\n  \"raisin_tt_cases\": {},\n  \"state_machine_cases\": {},\n  \"total_conformance_cases\": {},\n  \"manifest_total_cells\": {},\n  \"manifest_executable_cells\": {},\n  \"manifest_unreachable_impossibility_cells\": {},\n  \"mismatches\": [{}]\n}}\n",
+        "{{\n  \"status\": \"{}\",\n  \"dbm_3way_cases\": {},\n  \"bitvec_op_cases\": {},\n  \"raisin_tt_cases\": {},\n  \"state_machine_cases\": {},\n  \"v03_conformance_cases\": {},\n  \"total_conformance_cases\": {},\n  \"manifest_total_cells\": {},\n  \"v03_manifest_cells\": {},\n  \"total_manifest_cells\": {},\n  \"manifest_executable_cells\": {},\n  \"manifest_unreachable_impossibility_cells\": {},\n  \"mismatches\": [{}]\n}}\n",
         if r.mismatches.is_empty() { "PASS" } else { "FAIL" },
-        r.dbm_cases, r.bv_cases, r.tt_cases, r.state_machine_cases,
-        r.total_cases, r.manifest_total_cells, r.manifest_executable_cells,
-        r.manifest_unreachable_impossibility_cells, mis_json
+        r.dbm_cases, r.bv_cases, r.tt_cases, r.state_machine_cases, r.v03_cases,
+        r.total_cases, r.manifest_total_cells, r.v03_manifest_cells,
+        r.manifest_total_cells + r.v03_manifest_cells,
+        r.manifest_executable_cells, r.manifest_unreachable_impossibility_cells, mis_json
     )
 }
 

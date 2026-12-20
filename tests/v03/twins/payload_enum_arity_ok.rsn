@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v03_payload_enum_arity_ok;
+enum Tok { Id(u32, u32), Eof }
+fn ok(t: Tok) -> u64 effect(pure) {
+    match t {
+        Tok::Id(a, b) => { return (a as u64) +% (b as u64); }
+        Tok::Eof => { return 0u64; }
+    }
+    return 0u64;
+}

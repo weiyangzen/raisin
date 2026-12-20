@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v03_extern_payload_enum_ok;
+enum UnitE { A, B }
+extern "C" fn c_fn(e: UnitE) -> u64 effect(io);
+fn ok() -> u64 effect(io) { return c_fn(UnitE::A); }

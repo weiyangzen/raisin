@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-//! Zero-copy byte-slice arena lexer for Raisin (unified .rsn systems + theorem + @test grammar).
+//! Zero-copy byte-slice arena lexer for Raisin v0.3 (unified .rsn systems + theorem + @test grammar).
 
 use crate::diag::{Diagnostic, Span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenKind {
-    // 25 Keywords (22 systems + 3 theorem/proof keywords)
-    KwModule, KwFn, KwStruct, KwEnum, KwLet, KwMut, KwInout,
-    KwIf, KwElse, KwFor, KwIn, KwWhile, KwMatch, KwReturn,
+    // Keywords (26 systems + 3 theorem/proof keywords)
+    KwModule, KwImport, KwConst, KwFn, KwStruct, KwEnum, KwLet, KwMut, KwInout,
+    KwIf, KwElse, KwFor, KwIn, KwWhile, KwBreak, KwContinue, KwMatch, KwReturn,
     KwRequires, KwEnsures, KwInvariant, KwLease, KwEffect,
     KwArena, KwSimd, KwExtern,
     KwTheorem, KwBy, KwForall,
     // Extra contextual literals/ops
     KwTrue, KwFalse, KwAs,
     // Literals & Identifiers
-    Ident, IntLit, FloatLit, StrLit,
+    Ident, IntLit, FloatLit, StrLit, ByteStrLit, ByteCharLit,
     // Punctuation & Delimiters
     LParen, RParen, LBrace, RBrace, LBracket, RBracket,
     Comma, Semi, Colon, ColonColon, ColonEq, Turnstile, Dot, DotDot, DotDotEq, Arrow, FatArrow, At, Hash,
@@ -47,9 +47,17 @@ impl Token {
     pub fn span(&self) -> Span {
         Span::new(self.start, self.start + self.len, self.line, self.col)
     }
+    #[inline]
+    pub fn span_in(&self, file_id: u32) -> Span {
+        Span::with_file(file_id, self.start, self.start + self.len, self.line, self.col)
+    }
 }
 
 pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
+    lex_with_file(src, 0)
+}
+
+pub fn lex_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, Vec<Diagnostic>> {
     let b = src.as_bytes();
     let n = b.len();
     let mut i = 0usize;
@@ -100,13 +108,65 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 i += 1;
             }
             if !closed {
-                errs.push(Diagnostic::err("E_LEX_UNTERM_COMMENT", "unterminated block comment", Span::new(st, i as u32, sl, sc)));
+                errs.push(Diagnostic::err("E_LEX_UNTERM_COMMENT", "unterminated block comment", Span::with_file(file_id, st, i as u32, sl, sc)));
             }
             continue;
         }
 
         let start = i as u32;
         let sc = col;
+
+        // Byte string literal `b"..."`
+        if c == b'b' && i + 1 < n && b[i + 1] == b'"' {
+            let sl = line;
+            i += 2; col += 2;
+            let mut closed = false;
+            while i < n {
+                if b[i] == b'\\' && i + 1 < n {
+                    i += 2; col += 2;
+                    continue;
+                }
+                if b[i] == b'"' {
+                    i += 1; col += 1;
+                    closed = true;
+                    break;
+                }
+                if b[i] == b'\n' { line += 1; col = 1; } else { col += 1; }
+                i += 1;
+            }
+            if !closed {
+                errs.push(Diagnostic::err("E_LEX_UNTERM_STR", "unterminated byte string literal", Span::with_file(file_id, start, i as u32, sl, sc)));
+            } else {
+                out.push(Token { kind: TokenKind::ByteStrLit, start, len: i as u32 - start, line: sl, col: sc });
+            }
+            continue;
+        }
+
+        // Byte char literal `b'x'`, `b'\n'`, `b'\x7f'`
+        if c == b'b' && i + 1 < n && b[i + 1] == b'\'' {
+            let sl = line;
+            i += 2; col += 2;
+            let mut closed = false;
+            while i < n {
+                if b[i] == b'\\' && i + 1 < n {
+                    i += 2; col += 2;
+                    continue;
+                }
+                if b[i] == b'\'' {
+                    i += 1; col += 1;
+                    closed = true;
+                    break;
+                }
+                if b[i] == b'\n' { break; }
+                i += 1; col += 1;
+            }
+            if !closed {
+                errs.push(Diagnostic::err("E_LEX_INVALID_BYTE_CHAR", "unterminated byte char literal", Span::with_file(file_id, start, i as u32, sl, sc)));
+            } else {
+                out.push(Token { kind: TokenKind::ByteCharLit, start, len: i as u32 - start, line: sl, col: sc });
+            }
+            continue;
+        }
 
         // Identifiers & Keywords
         if c.is_ascii_alphabetic() || c == b'_' {
@@ -119,6 +179,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
             let word = &b[start as usize..i];
             let kind = match word {
                 b"module" => TokenKind::KwModule,
+                b"import" => TokenKind::KwImport,
+                b"const" => TokenKind::KwConst,
                 b"fn" => TokenKind::KwFn,
                 b"struct" => TokenKind::KwStruct,
                 b"enum" => TokenKind::KwEnum,
@@ -130,6 +192,8 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 b"for" => TokenKind::KwFor,
                 b"in" => TokenKind::KwIn,
                 b"while" => TokenKind::KwWhile,
+                b"break" => TokenKind::KwBreak,
+                b"continue" => TokenKind::KwContinue,
                 b"match" => TokenKind::KwMatch,
                 b"return" => TokenKind::KwReturn,
                 b"requires" => TokenKind::KwRequires,
@@ -175,7 +239,6 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                     while i < n && (b[i].is_ascii_digit() || b[i] == b'_') { i += 1; col += 1; }
                 }
             }
-            // Optional type suffix like f32, u64, i32 (also consume trailing ident chars so malformed suffixes are rejected)
             if i < n && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
                 if b[i] == b'f' { is_float = true; }
                 while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; col += 1; }
@@ -190,8 +253,9 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
             continue;
         }
 
-        // String literal
+        // String literal `"..."`
         if c == b'"' {
+            let sl = line;
             i += 1; col += 1;
             let mut closed = false;
             while i < n {
@@ -208,9 +272,9 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 i += 1;
             }
             if !closed {
-                errs.push(Diagnostic::err("E_LEX_UNTERM_STR", "unterminated string literal", Span::new(start, i as u32, line, sc)));
+                errs.push(Diagnostic::err("E_LEX_UNTERM_STR", "unterminated string literal", Span::with_file(file_id, start, i as u32, sl, sc)));
             } else {
-                out.push(Token { kind: TokenKind::StrLit, start, len: i as u32 - start, line, col: sc });
+                out.push(Token { kind: TokenKind::StrLit, start, len: i as u32 - start, line: sl, col: sc });
             }
             continue;
         }
@@ -276,7 +340,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
                 errs.push(Diagnostic::err(
                     "E_LEX_UNEXPECTED",
                     format!("unexpected character '{}'", c as char),
-                    Span::new(start, start + 1, line, sc),
+                    Span::with_file(file_id, start, start + 1, line, sc),
                 ));
                 i += 1;
                 col += 1;
@@ -290,4 +354,76 @@ pub fn lex(src: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
 
     out.push(Token { kind: TokenKind::Eof, start: n as u32, len: 0, line, col });
     if errs.is_empty() { Ok(out) } else { Err(errs) }
+}
+
+/// Decode a `"..."` or `b"..."` token literal into exact bytes supporting `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, `\xHH`.
+pub fn decode_str_bytes(raw: &str, is_byte_str: bool, span: Span) -> Result<Vec<u8>, Diagnostic> {
+    let inner = if is_byte_str {
+        raw.strip_prefix("b\"").and_then(|s| s.strip_suffix('"'))
+    } else {
+        raw.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+    }.ok_or_else(|| Diagnostic::err("E_LEX_UNTERM_STR", "malformed string literal", span))?;
+    let b = inner.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            if i + 1 >= b.len() {
+                return Err(Diagnostic::err("E_LEX_BAD_ESCAPE", "trailing backslash in string literal", span));
+            }
+            match b[i + 1] {
+                b'n' => { out.push(b'\n'); i += 2; }
+                b'r' => { out.push(b'\r'); i += 2; }
+                b't' => { out.push(b'\t'); i += 2; }
+                b'0' => { out.push(0); i += 2; }
+                b'\\' => { out.push(b'\\'); i += 2; }
+                b'"' => { out.push(b'"'); i += 2; }
+                b'\'' => { out.push(b'\''); i += 2; }
+                b'x' => {
+                    if i + 3 >= b.len() {
+                        return Err(Diagnostic::err("E_LEX_BAD_ESCAPE", "incomplete \\xHH hex escape", span));
+                    }
+                    let hi = hex_nibble(b[i + 2]);
+                    let lo = hex_nibble(b[i + 3]);
+                    match (hi, lo) {
+                        (Some(h), Some(l)) => { out.push((h << 4) | l); i += 4; }
+                        _ => return Err(Diagnostic::err("E_LEX_BAD_ESCAPE", "invalid hex digits in \\xHH escape", span)),
+                    }
+                }
+                other => {
+                    return Err(Diagnostic::err("E_LEX_BAD_ESCAPE", format!("unknown escape sequence '\\{}'", other as char), span));
+                }
+            }
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Decode a `b'x'` byte character literal into a single `u8`.
+pub fn decode_byte_char(raw: &str, span: Span) -> Result<u8, Diagnostic> {
+    let inner = raw.strip_prefix("b'").and_then(|s| s.strip_suffix('\''))
+        .ok_or_else(|| Diagnostic::err("E_LEX_INVALID_BYTE_CHAR", "malformed byte char literal", span))?;
+    let bytes = decode_str_bytes(&format!("b\"{}\"", inner), true, span)
+        .map_err(|e| Diagnostic::err("E_LEX_INVALID_BYTE_CHAR", e.message, span))?;
+    if bytes.len() != 1 {
+        return Err(Diagnostic::err(
+            "E_LEX_INVALID_BYTE_CHAR",
+            format!("byte char literal must decode to exactly 1 byte, got {}", bytes.len()),
+            span,
+        ));
+    }
+    Ok(bytes[0])
+}
+
+#[inline]
+fn hex_nibble(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
 }

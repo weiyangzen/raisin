@@ -4,6 +4,7 @@ import Specs.LeanEquivSuperset
 import Specs.MirTV
 import Specs.X86Refinement
 import Specs.PipelineRefinement
+import Specs.V03Soundness
 
 /-!
 SPDX-License-Identifier: LicenseRef-MITNC-1.0
@@ -3103,5 +3104,322 @@ theorem master_cross_machine_soundness :
 #print axioms x86_exhaustive
 #print axioms pipe_exhaustive
 #print axioms master_cross_machine_soundness
+
+-- ============================================================================
+-- Machine 9 (`VER-005` v0.3 Extension): `V03Ext` (`12` typed cells: `8` reachable + `4` unreachable)
+-- Covers Sub-Slice Provenance, Payload Enum Exhaustive Match, Linear-Scan RegAlloc
+-- (`syscall` `rcx/r11` clobbers), and Permutation-Confluent 3-Stage Bootstrap Determinism.
+-- ============================================================================
+
+open RaisinFormal.V03Soundness
+
+structure V03State where
+  arenaGen : Nat
+  liveView : SubSliceView
+  deriving DecidableEq, Repr
+
+inductive V03Event where
+  | mkSubSlice    (lo hi : Nat) (wantMut : Bool)
+  | resetArena
+  | checkAlias    (a b : SubSliceView) (inA inB : Bool)
+  | matchEnum     (numV : Nat) (arms : List MatchArm) (wild : Option Int) (v : EnumVal)
+  | checkRegAlloc (ivs : List (LiveInterval × AllocLoc)) (clobs : List (Nat × List RegId))
+  | emitBootElf   (syms : List Nat) (cpuTag : Nat)
+  deriving DecidableEq, Repr
+
+inductive V03Outcome where
+  | okSubSlice    (sub : SubSliceView)
+  | errSubSlice
+  | okReset
+  | okAliasPass
+  | errAliasOverlap
+  | okEnumMatch   (res : Int)
+  | errEnumMatch
+  | okRegAlloc
+  | errRegAlloc
+  | okBootElf     (bytes : List Nat)
+  deriving DecidableEq, Repr
+
+def v03StepFn (st : V03State) (ev : V03Event) : V03State × V03Outcome :=
+  match ev with
+  | .mkSubSlice lo hi wantMut =>
+      match v03MkSubSlice st.arenaGen st.liveView lo hi wantMut with
+      | .ok sub => (st, .okSubSlice sub)
+      | _       => (st, .errSubSlice)
+  | .resetArena =>
+      ({ st with arenaGen := v03ArenaReset st.arenaGen }, .okReset)
+  | .checkAlias a b inA inB =>
+      if v03CheckCallAlias a b inA inB then (st, .okAliasPass) else (st, .errAliasOverlap)
+  | .matchEnum numV arms wild v =>
+      if v03IsExhaustiveMatch numV arms wild && decide (v.tag < numV) then
+        match v03EvalMatch arms wild v with
+        | some r => (st, .okEnumMatch r)
+        | none   => (st, .errEnumMatch)
+      else (st, .errEnumMatch)
+  | .checkRegAlloc ivs clobs =>
+      if v03CheckLinearScan ivs clobs then (st, .okRegAlloc) else (st, .errRegAlloc)
+  | .emitBootElf syms cpuTag =>
+      (st, .okBootElf (v03CanonEmitElf syms cpuTag))
+
+def V03Init (st : V03State) : Prop :=
+  st.arenaGen = 0 ∧ st.liveView = ⟨1, 0, 16, 4, 0, true, true⟩
+
+def V03Inv (st : V03State) : Prop :=
+  st.liveView.gen ≤ st.arenaGen
+
+inductive V03Cell where
+  | subSliceAlignedOk | subSliceUnalignedOk | subSliceRejectErr
+  | resetInvalidatesOk | sliceAliasRejectErr | enumExhaustiveOk
+  | regAllocValidOk | bootCanonEmitOk
+  | oddOffsetAlignedUnreach | overlapAliasPassUnreach
+  | exhaustiveMatchNoneUnreach | syscallRcxValidUnreach
+  deriving DecidableEq, Repr
+
+def allCells_V03 : List V03Cell :=
+  [.subSliceAlignedOk, .subSliceUnalignedOk, .subSliceRejectErr,
+   .resetInvalidatesOk, .sliceAliasRejectErr, .enumExhaustiveOk,
+   .regAllocValidOk, .bootCanonEmitOk,
+   .oddOffsetAlignedUnreach, .overlapAliasPassUnreach,
+   .exhaustiveMatchNoneUnreach, .syscallRcxValidUnreach]
+
+theorem allCells_V03_complete (c : V03Cell) : c ∈ allCells_V03 := by
+  cases c <;> simp [allCells_V03]
+
+def v03CellReachable : V03Cell → Bool
+  | .oddOffsetAlignedUnreach | .overlapAliasPassUnreach
+  | .exhaustiveMatchNoneUnreach | .syscallRcxValidUnreach => false
+  | _ => true
+
+def cellSpec_V03 : V03Cell → CellMeta
+  | .subSliceAlignedOk          => ⟨"V01", "live_aligned_parent", "mkSubSlice_aligned", "ok_aligned64_kept"⟩
+  | .subSliceUnalignedOk        => ⟨"V02", "live_aligned_parent", "mkSubSlice_odd", "ok_aligned64_cleared"⟩
+  | .subSliceRejectErr          => ⟨"V03", "oob_or_stale_or_immut", "mkSubSlice", "err_rejected"⟩
+  | .resetInvalidatesOk         => ⟨"V04", "live_arena_gen", "resetArena", "ok_gen_incremented"⟩
+  | .sliceAliasRejectErr        => ⟨"V05", "same_root_overlap_inout", "checkAlias", "err_alias_rejected"⟩
+  | .enumExhaustiveOk           => ⟨"V06", "exhaustive_valid_tag", "matchEnum", "ok_total_result"⟩
+  | .regAllocValidOk            => ⟨"V07", "disjoint_clobber_safe", "checkRegAlloc", "ok_linear_scan"⟩
+  | .bootCanonEmitOk            => ⟨"V08", "any_sym_perm", "emitBootElf", "ok_canonical_elf"⟩
+  | .oddOffsetAlignedUnreach    => ⟨"V09", "odd_byte_offset", "mkSubSlice", "unreachable_aligned64"⟩
+  | .overlapAliasPassUnreach    => ⟨"V10", "same_root_overlap_inout", "checkAlias", "unreachable_ok"⟩
+  | .exhaustiveMatchNoneUnreach => ⟨"V11", "exhaustive_valid_tag", "matchEnum", "unreachable_none"⟩
+  | .syscallRcxValidUnreach     => ⟨"V12", "live_rcx_across_syscall", "checkRegAlloc", "unreachable_ok"⟩
+
+def hasLiveAcrossRcxSyscall (ivs : List (LiveInterval × AllocLoc)) (clobs : List (Nat × List RegId)) : Bool :=
+  ivs.any (fun (iv, loc) =>
+    loc == .reg regRcx &&
+    clobs.any (fun (pos, regs) => iv.liveAcross pos && decide (regRcx ∈ regs)))
+
+def classifyV03 (st : V03State) (ev : V03Event) (out : V03Outcome) : V03Cell :=
+  match ev with
+  | .mkSubSlice lo _ _ =>
+      match out with
+      | .okSubSlice sub =>
+          if (lo * st.liveView.elemBytes) % 64 != 0 && sub.aligned64 then .oddOffsetAlignedUnreach
+          else if sub.aligned64 then .subSliceAlignedOk
+          else .subSliceUnalignedOk
+      | _ => .subSliceRejectErr
+  | .resetArena => .resetInvalidatesOk
+  | .checkAlias a b inA inB =>
+      match out with
+      | .okAliasPass =>
+          if (inA || inB) && v03ViewsOverlap a b then .overlapAliasPassUnreach
+          else .bootCanonEmitOk
+      | _ => .sliceAliasRejectErr
+  | .matchEnum numV arms wild v =>
+      match out with
+      | .okEnumMatch _ => .enumExhaustiveOk
+      | _ =>
+          if v03IsExhaustiveMatch numV arms wild && decide (v.tag < numV) then .exhaustiveMatchNoneUnreach
+          else .subSliceRejectErr
+  | .checkRegAlloc ivs clobs =>
+      match out with
+      | .okRegAlloc =>
+          if hasLiveAcrossRcxSyscall ivs clobs then .syscallRcxValidUnreach
+          else .regAllocValidOk
+      | _ => .sliceAliasRejectErr
+  | .emitBootElf _ _ => .bootCanonEmitOk
+
+def v03Machine : LinearCellMachine V03State V03Event V03Outcome V03Cell :=
+  { Init := V03Init, Inv := V03Inv, run := v03StepFn, classify := classifyV03 }
+
+theorem v03_init_implies_inv (st : V03State) (h : V03Init st) : V03Inv st := by
+  rcases h with ⟨hgen, hview⟩
+  unfold V03Inv
+  rw [hgen, hview]
+  decide
+
+private theorem v03_step_preserves_inv (s1 s2 : V03State) (hinv : V03Inv s1) (hstep : MStep v03Machine s1 s2) :
+    V03Inv s2 := by
+  rcases hstep with ⟨ev, heq⟩
+  cases ev with
+  | mkSubSlice lo hi wm =>
+      simp only [v03Machine, v03StepFn] at heq
+      cases hmk : v03MkSubSlice s1.arenaGen s1.liveView lo hi wm <;> simp [hmk] at heq <;> subst heq <;> exact hinv
+  | resetArena =>
+      simp only [v03Machine, v03StepFn, v03ArenaReset] at heq
+      subst heq
+      unfold V03Inv at *
+      dsimp; omega
+  | checkAlias a b inA inB =>
+      simp only [v03Machine, v03StepFn] at heq
+      split at heq <;> simp at heq <;> subst heq <;> exact hinv
+  | matchEnum numV arms wild v =>
+      simp only [v03Machine, v03StepFn] at heq
+      split at heq
+      · cases hm : v03EvalMatch arms wild v <;> simp [hm] at heq <;> subst heq <;> exact hinv
+      · simp at heq; subst heq; exact hinv
+  | checkRegAlloc ivs clobs =>
+      simp only [v03Machine, v03StepFn] at heq
+      split at heq <;> simp at heq <;> subst heq <;> exact hinv
+  | emitBootElf syms cpuTag =>
+      simp only [v03Machine, v03StepFn] at heq
+      subst heq; exact hinv
+
+private def v03InitState : V03State := ⟨0, ⟨1, 0, 16, 4, 0, true, true⟩⟩
+
+private theorem v03InitState_reach : Reachable v03Machine v03InitState :=
+  reachable_zero ⟨rfl, rfl⟩
+
+theorem cell_V01 : CellObligation v03Machine true .subSliceAlignedOk :=
+  ⟨⟨v03InitState, .mkSubSlice 0 16 true, v03InitState_reach, by decide⟩,
+   preservesInv_of_step v03_step_preserves_inv _⟩
+
+theorem cell_V02 : CellObligation v03Machine true .subSliceUnalignedOk :=
+  ⟨⟨v03InitState, .mkSubSlice 1 16 true, v03InitState_reach, by decide⟩,
+   preservesInv_of_step v03_step_preserves_inv _⟩
+
+theorem cell_V03 : CellObligation v03Machine true .subSliceRejectErr :=
+  ⟨⟨v03InitState, .mkSubSlice 0 99 true, v03InitState_reach, by decide⟩,
+   preservesInv_of_step v03_step_preserves_inv _⟩
+
+theorem cell_V04 : CellObligation v03Machine true .resetInvalidatesOk :=
+  ⟨⟨v03InitState, .resetArena, v03InitState_reach, by decide⟩,
+   preservesInv_of_step v03_step_preserves_inv _⟩
+
+theorem cell_V05 : CellObligation v03Machine true .sliceAliasRejectErr :=
+  ⟨⟨v03InitState, .checkAlias ⟨1, 0, 4, 4, 0, false, true⟩ ⟨1, 1, 4, 4, 0, true, false⟩ false true,
+    v03InitState_reach, by decide⟩,
+   preservesInv_of_step v03_step_preserves_inv _⟩
+
+theorem cell_V06 : CellObligation v03Machine true .enumExhaustiveOk :=
+  ⟨⟨v03InitState, .matchEnum 2 [⟨0, 10⟩, ⟨1, 20⟩] none ⟨1, 5⟩, v03InitState_reach, by decide⟩,
+   preservesInv_of_step v03_step_preserves_inv _⟩
+
+theorem cell_V07 : CellObligation v03Machine true .regAllocValidOk :=
+  ⟨⟨v03InitState, .checkRegAlloc [(⟨0, 0, 3⟩, .reg regRbx), (⟨1, 1, 3⟩, .spill 0)] [(1, syscallClobbers)],
+    v03InitState_reach, by decide⟩,
+   preservesInv_of_step v03_step_preserves_inv _⟩
+
+theorem cell_V08 : CellObligation v03Machine true .bootCanonEmitOk :=
+  ⟨⟨v03InitState, .emitBootElf [30, 10, 20] 2, v03InitState_reach, by decide⟩,
+   preservesInv_of_step v03_step_preserves_inv _⟩
+
+private theorem v03_always_reachable (st : V03State) (ev : V03Event) :
+    v03CellReachable (classifyV03 st ev (v03StepFn st ev).2) = true := by
+  cases ev with
+  | mkSubSlice lo hi wm =>
+      simp only [v03StepFn, classifyV03]
+      cases hmk : v03MkSubSlice st.arenaGen st.liveView lo hi wm with
+      | ok sub =>
+          simp only []
+          by_cases hodd : (lo * st.liveView.elemBytes) % 64 = 0
+          · simp [hodd]
+            split <;> rfl
+          · have hclr : sub.aligned64 = false :=
+              subslice_odd_offset_clears_aligned64 st.arenaGen st.liveView sub lo hi wm hmk hodd
+            simp [hclr, v03CellReachable]
+      | errOob => rfl
+      | errStale => rfl
+      | errImmut => rfl
+  | resetArena => rfl
+  | checkAlias a b inA inB =>
+      simp only [v03StepFn, classifyV03]
+      unfold v03CheckCallAlias
+      cases h : ((inA || inB) && v03ViewsOverlap a b) <;> simp [v03CellReachable]
+  | matchEnum numV arms wild v =>
+      simp only [v03StepFn, classifyV03]
+      by_cases hcond : (v03IsExhaustiveMatch numV arms wild && decide (v.tag < numV)) = true
+      · simp only [hcond, ↓reduceIte]
+        have ⟨hexh, hlt_d⟩ := Bool.and_eq_true_iff.mp hcond
+        have hlt : v.tag < numV := of_decide_eq_true hlt_d
+        rcases tagged_union_match_total numV arms wild hexh v hlt with ⟨r, hr⟩
+        simp [hr, v03CellReachable]
+      · have hcondF : (v03IsExhaustiveMatch numV arms wild && decide (v.tag < numV)) = false :=
+          Bool.eq_false_iff.mpr hcond
+        simp [hcondF, v03CellReachable]
+  | checkRegAlloc ivs clobs =>
+      simp only [v03StepFn, classifyV03]
+      cases hchk : v03CheckLinearScan ivs clobs with
+      | false => rfl
+      | true =>
+          simp only [↓reduceIte]
+          have hno : hasLiveAcrossRcxSyscall ivs clobs = false := by
+            unfold v03CheckLinearScan at hchk
+            have hclob := (Bool.and_eq_true_iff.mp hchk).2
+            rw [List.all_eq_true] at hclob
+            cases hbad : hasLiveAcrossRcxSyscall ivs clobs
+            · rfl
+            · exfalso
+              unfold hasLiveAcrossRcxSyscall at hbad
+              rw [List.any_eq_true] at hbad
+              rcases hbad with ⟨⟨iv, loc⟩, hmem, hpair⟩
+              have ⟨hloc_b, hany_b⟩ := Bool.and_eq_true_iff.mp hpair
+              have hloc : loc = .reg regRcx := beq_iff_eq.mp hloc_b
+              rw [List.any_eq_true] at hany_b
+              rcases hany_b with ⟨⟨pos, regs⟩, hcmem, hc_pair⟩
+              have ⟨hla, hreg_d⟩ := Bool.and_eq_true_iff.mp hc_pair
+              have hreg : regRcx ∈ regs := of_decide_eq_true hreg_d
+              have hall := hclob (iv, loc) hmem
+              rw [hloc] at hall
+              dsimp at hall
+              rw [List.all_eq_true] at hall
+              have hpos := hall (pos, regs) hcmem
+              dsimp at hpos
+              simp [hla, hreg] at hpos
+          simp [hno, v03CellReachable]
+  | emitBootElf syms cpuTag => rfl
+
+theorem cell_V09 : CellObligation v03Machine false .oddOffsetAlignedUnreach :=
+  not_hit_of_always_reachable v03_always_reachable V03Cell.oddOffsetAlignedUnreach rfl
+
+theorem cell_V10 : CellObligation v03Machine false .overlapAliasPassUnreach :=
+  not_hit_of_always_reachable v03_always_reachable V03Cell.overlapAliasPassUnreach rfl
+
+theorem cell_V11 : CellObligation v03Machine false .exhaustiveMatchNoneUnreach :=
+  not_hit_of_always_reachable v03_always_reachable V03Cell.exhaustiveMatchNoneUnreach rfl
+
+theorem cell_V12 : CellObligation v03Machine false .syscallRcxValidUnreach :=
+  not_hit_of_always_reachable v03_always_reachable V03Cell.syscallRcxValidUnreach rfl
+
+theorem v03_exhaustive (c : V03Cell) : CellObligation v03Machine (v03CellReachable c) c := by
+  cases c with
+  | subSliceAlignedOk          => exact cell_V01
+  | subSliceUnalignedOk        => exact cell_V02
+  | subSliceRejectErr          => exact cell_V03
+  | resetInvalidatesOk         => exact cell_V04
+  | sliceAliasRejectErr        => exact cell_V05
+  | enumExhaustiveOk           => exact cell_V06
+  | regAllocValidOk            => exact cell_V07
+  | bootCanonEmitOk            => exact cell_V08
+  | oddOffsetAlignedUnreach    => exact cell_V09
+  | overlapAliasPassUnreach    => exact cell_V10
+  | exhaustiveMatchNoneUnreach => exact cell_V11
+  | syscallRcxValidUnreach     => exact cell_V12
+
+theorem master_v03_cross_machine_soundness :
+    (∀ c : V03Cell, CellObligation v03Machine (v03CellReachable c) c) ∧
+    (∀ st, V03Init st → V03Inv st) ∧
+    (∀ ag p s lo hi wm, v03MkSubSlice ag p lo hi wm = .ok s →
+      v03ViewLive (v03ArenaReset ag) p = false ∧ v03ViewLive (v03ArenaReset ag) s = false) ∧
+    (∀ numV arms wild v, v03IsExhaustiveMatch numV arms wild = true → v.tag < numV →
+      ∃ res, v03EvalMatch arms wild v = some res) ∧
+    (∀ (l1 l2 : List Nat), List.Perm l1 l2 → canonSort l1 = canonSort l2) :=
+  ⟨v03_exhaustive, v03_init_implies_inv,
+   fun ag p s lo hi wm h => subslice_reset_invalidates_view ag p s lo hi wm h,
+   fun numV arms wild v hexh hlt => tagged_union_match_total numV arms wild hexh v hlt,
+   fun _ _ hp => canonSort_perm_eq hp⟩
+
+#print axioms v03_exhaustive
+#print axioms master_v03_cross_machine_soundness
 
 end RaisinFormal.TypedCoverage

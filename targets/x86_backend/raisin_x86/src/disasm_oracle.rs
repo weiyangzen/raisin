@@ -99,6 +99,8 @@ mod oracle_tests {
         let len = asm.code.len();
         let cm = CompiledModule {
             code: asm.code,
+            rodata: Vec::new(),
+            rodata_offsets: Vec::new(),
             funcs: vec![CompiledFnInfo {
                 name: fn_name.to_string(),
                 export_sym: fn_name.to_string(),
@@ -109,6 +111,8 @@ mod oracle_tests {
             }],
             main_offset: Some(0),
             reloc_calls: asm.reloc_calls,
+            reloc_rodata: asm.reloc_rodata,
+            reloc_bss: asm.reloc_bss,
         };
         emit_elf64_obj(&cm)
     }
@@ -276,6 +280,26 @@ mod oracle_tests {
         a.vmovaps_masked_zmm(29, 18, 5); expected.push(("vmovaps", "zmm18"));
         a.vpi32_bin_zmm(0xFE, 20, 26, 31); expected.push(("vpaddd", "zmm31"));
         a.vpmulld_zmm(22, 16, 28); expected.push(("vpmulld", "zmm28"));
+        // X86-005: FMA/FMSUB/FNMADD 132/213/231 (ZMM, YMM, SS), VPCLMULQDQ, VPXORQ, VBROADCASTI32X4, VMOVDQU64!
+        a.vfmadd132ps_zmm(20, 21, 22); expected.push(("vfmadd132ps", "zmm20"));
+        a.vfmadd213ps_zmm(23, 24, 25); expected.push(("vfmadd213ps", "zmm23"));
+        a.vfmsub132ps_zmm(26, 27, 28); expected.push(("vfmsub132ps", "zmm26"));
+        a.vfmsub213ps_zmm(29, 30, 31); expected.push(("vfmsub213ps", "zmm29"));
+        a.vfmsub231ps_zmm(16, 17, 18); expected.push(("vfmsub231ps", "zmm16"));
+        a.vfnmadd132ps_zmm(19, 20, 21); expected.push(("vfnmadd132ps", "zmm19"));
+        a.vfnmadd231ps_zmm(22, 23, 24); expected.push(("vfnmadd231ps", "zmm22"));
+        a.vfmsub132ps_ymm(10, 11, 12); expected.push(("vfmsub132ps", "ymm10"));
+        a.vfmsub213ps_ymm(13, 14, 15); expected.push(("vfmsub213ps", "ymm13"));
+        a.vfmsub231ps_ymm(8, 9, 10); expected.push(("vfmsub231ps", "ymm8"));
+        a.vfnmadd231ps_ymm(11, 12, 13); expected.push(("vfnmadd231ps", "ymm11"));
+        a.vfmsub231ss(14, 15, 13); expected.push(("vfmsub231ss", "xmm14"));
+        a.vfnmadd132ss(12, 11, 10); expected.push(("vfnmadd132ss", "xmm12"));
+        a.vpclmulqdq_zmm(4, 0, 12, 0x00); expected.push(("vpclmul", "zmm4"));
+        a.vpclmulqdq_zmm(24, 16, 28, 0x11); expected.push(("vpclmul", "zmm24"));
+        a.vpxorq_zmm(3, 3, 11); expected.push(("vpxorq", "zmm3"));
+        a.vbroadcasti32x4_zmm(12, Reg::Rsp, 64); expected.push(("vbroadcasti32x4", "zmm12"));
+        a.vmovdqu64_load_disp_zmm(8, Reg::Rdi, 192); expected.push(("vmovdqu64", "zmm8"));
+        a.vmovdqu64_store_disp_zmm(Reg::Rsp, 0, 3); expected.push(("vmovdqu64", "zmm3"));
         // Regression check for our EVEX.X fix on vextractf32x4 with dst_xmm >= 16!
         a.vextractf32x4(23, 29, 3); expected.push(("vextractf32x4", "xmm23"));
         a.vzeroupper(); expected.push(("vzeroupper", ""));
@@ -433,5 +457,47 @@ fn step_vec(n: u64, dt: f32, p: inout Table<Particle>) -> void
         assert!(parse_prove_args(&s(&["--bench=100", "--threads", "2"])).is_ok());
         assert!(parse_prove_args(&s(&["--threads=0"])).is_err());
         assert!(parse_prove_args(&s(&["--unknown-flag"])).is_err());
+    }
+
+    #[test]
+    fn oracle_verifies_v03_three_segment_elf_and_rodata_pc32_reloc() {
+        let src = r#"
+module m_ro;
+fn msg_len() -> u64 effect(pure) {
+    let s: Slice<u8> = b"hello_raisin_v03";
+    return s.len +% (s[0] as u64);
+}
+fn main() -> u64 effect(pure) {
+    return msg_len();
+}
+"#;
+        let mut mir = compile_to_mir(src).unwrap();
+        prove_module(&mut mir).unwrap();
+        optimize_module(&mut mir, OptLevel::O3);
+        let compiled = compile_module_x86(&mir, CpuTarget::Avx512, OptLevel::O3).unwrap();
+        assert!(!compiled.rodata.is_empty());
+        assert!(!compiled.reloc_rodata.is_empty());
+
+        // 1. Verify 3-segment ET_EXEC (`e_phnum == 3`)
+        let exec = emit_elf64_exec(&compiled).unwrap();
+        let e_phnum = u16::from_le_bytes([exec[56], exec[57]]);
+        assert_eq!(e_phnum, 3, "v0.3 ET_EXEC must emit 3 PT_LOAD segments (.text, .rodata, .bss)");
+
+        // 2. Verify ET_REL has `.rodata`, LOCAL STT_SECTION before STB_GLOBAL, and `R_X86_64_PC32`
+        let obj = emit_elf64_obj(&compiled);
+        let insns = disassemble_and_check_clean(&obj, "v03_rodata");
+        assert!(insns.iter().any(|l| l.contains("lea") && l.contains("rip")), "expected RIP-relative lea:\n{}", insns.join("\n"));
+        let objdump = find_objdump();
+        let p = temp_path("v03_ro_reloc", "o");
+        fs::write(&p, &obj).unwrap();
+        let rel_out = Command::new(&objdump).args(["-r"]).arg(&p).output().unwrap();
+        let _ = fs::remove_file(&p);
+        assert!(rel_out.status.success());
+        let rel_txt = String::from_utf8_lossy(&rel_out.stdout);
+        assert!(
+            rel_txt.contains("R_X86_64_PC32") && rel_txt.contains(".rodata"),
+            "missing expected R_X86_64_PC32 .rodata relocation:\n{}",
+            rel_txt
+        );
     }
 }
