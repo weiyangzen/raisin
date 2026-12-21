@@ -9,7 +9,10 @@ pub mod mir;
 pub mod module_loader;
 pub mod mono;
 pub mod parser;
+pub mod abi_layout;
+pub mod arena_drop;
 pub mod ref_eval;
+pub mod types_sys;
 
 pub use ast::{
     AstArena, Attr, BinOp, ConstDef, EffectKind, ImplBlock, ImportDecl, MatchArm, MatchPat,
