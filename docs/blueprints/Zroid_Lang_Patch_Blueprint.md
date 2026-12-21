@@ -133,3 +133,43 @@ budget_enforcement: empirical
   - budget: loc<3200
   - est_loc: 2100
   - estimate_basis: NGP-Boost live-range split cost tuner + remat/pair-pack + NEON/AVX2 unroll planner (~600 LOC) + ARM64 LDP/STP pair peephole coalescer with branch repatching (~600 LOC) + LPT critical-path work-stealing .rmeta shard scheduler (~500 LOC) + multi-arch objdump & regression gate (~400 LOC)
+
+- [ ] [RSN-Z-012] Linux Ring-0 Generic Syscall & Raw-Memory Intrinsics (`os::syscall0..6`, Polymorphic `os::slice_ptr<T>` / `os::mut_slice_ptr<T>`, `os::mmap_fd`, `os::munmap_slice`, `os::mem_load/store_{u8,u16,u32,u64}` Across x86-64/AArch64/RV64) (Triggered by `plt#PLT-027`)
+  - layer: L4
+  - depends_on: [RSN-Z-002, RSN-Z-005, RSN-Z-011]
+  - owned_paths: platform/raisin_core/src/os_sys/, targets/x86_backend/raisin_x86/src/sys_lower.rs, targets/aarch64_backend/raisin_aarch64/src/sys_lower.rs, targets/rv64_backend/raisin_rv64/src/sys_lower.rs, verify/gates/RSN-Z-012.sh
+  - oracle: verify/gates/RSN-Z-012.sh
+  - tier: T3
+  - budget: loc<3600
+  - est_loc: 2500
+  - estimate_basis: closes Zroid Rev3.3 grill smoking gun #1: generic Linux syscall0..6 ABI lowering (x86-64 rax/rdi/rsi/rdx/r10/r8/r9, AArch64 x8/x0..x5, RV64 a7/a0..a5), slice/mut_slice pointer extraction, mmap_fd/munmap_slice, and typed volatile/raw 1/2/4/8-byte loads/stores + live Linux ELF syscall reproducer gate
+
+- [ ] [RSN-Z-013] End-to-End Frontend-to-Codegen Wiring of `types_sys` (`i8/i16/u16`, `MmioPtr<T>`, `[T; N]`), `abi_layout` (`@repr(C)`/`@repr(packed)`), and `arena_drop` Deterministic `SYS_munmap` Epilogue Into `parser -> mir -> lower_x86/aarch64/rv64` (Zero Unwired Orphan Modules) (Triggered by `plt#PLT-004`)
+  - layer: L5
+  - depends_on: [RSN-Z-002, RSN-Z-003, RSN-Z-005, RSN-Z-012]
+  - owned_paths: platform/raisin_core/src/mir.rs, platform/raisin_core/src/parser.rs, targets/x86_backend/raisin_x86/src/lower_x86.rs, verify/gates/RSN-Z-013.sh
+  - oracle: verify/gates/RSN-Z-013.sh
+  - tier: T3
+  - budget: loc<3800
+  - est_loc: 2650
+  - estimate_basis: wires previously orphaned RSN-Z-002/003/005 modules into live MIR PrimType/StructLayout and x86-64/AArch64/RV64 lowering so @repr(C) ioctl structs pack to exact byte offsets and lexical ArenaScope emits real SYS_munmap without VMA leaks over 100K daemon loop iterations
+
+- [ ] [RSN-Z-014] Wire `raisin_elf64` (`.note.zroid.lang` `PT_NOTE` Provenance via `--lang-note <TAG>`, 16 KiB PIE/Dynamic `.bss`), `atomics_rt` (`LOCK XADD`/`CMPXCHG`/`MFENCE` + LSE/RV64-A), and `raisin_regalloc_simd` (Eliminating `regalloc.rs:255` Bailout) Into Live `raisin` CLI & Backends (Triggered by `plt#PLT-002`)
+  - layer: L5
+  - depends_on: [RSN-Z-004, RSN-Z-006, RSN-Z-008, RSN-Z-011]
+  - owned_paths: targets/x86_backend/raisin_x86/src/elf64.rs, targets/x86_backend/raisin_x86/src/regalloc.rs, targets/x86_backend/raisin_x86/src/atomics_lower.rs, targets/x86_backend/raisin_x86/src/main.rs, verify/gates/RSN-Z-014.sh
+  - oracle: verify/gates/RSN-Z-014.sh
+  - tier: T3
+  - budget: loc<3800
+  - est_loc: 2700
+  - estimate_basis: wires RSN-Z-004/006/008 into live raisin x86-64 CLI so every compiled ELF emits verifiable .note.zroid.lang PT_NOTE provenance (RAISIN_V04/VURO_V16_BRIDGE), supports >4KiB .bss/PIE, lowers hardware SeqCst/AcqRel atomics, and allocates >32 live values without regalloc bailout
+
+- [ ] [RSN-Z-015] Wire `raisin_mod_cache` Multi-Root `-I <dir>` Module Loader & Module-Qualified Symbol Mangling Into Live `raisin` Compiler Pipeline + Zero-Orphan Compiler Audit Gate (Triggered by `plt#PLT-006`)
+  - layer: L5
+  - depends_on: [RSN-Z-007, RSN-Z-011, RSN-Z-013, RSN-Z-014]
+  - owned_paths: platform/raisin_core/src/module_loader.rs, platform/raisin_mod_cache/src/driver_wire.rs, verify/gates/RSN-Z-015.sh
+  - oracle: verify/gates/RSN-Z-015.sh
+  - tier: T3
+  - budget: loc<3400
+  - est_loc: 2300
+  - estimate_basis: wires RSN-Z-007 module cache + multi-root -I <dir> resolution and module-qualified mangling into raisin build so multi-file Zroid Ring-0 daemons import platform/zroid_rsn_std/*.rsn cleanly with 0 orphaned RSN-Z-* modules
