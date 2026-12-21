@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin v0.4 Multi-Arch Self-Hosted Compiler Driver (`bootstrap/raisin_self_zroid/main.rsn`)
+// Supports dynamic 64 MiB slab arenas (2 MiB per-file scratch, eliminating fixed 128 KiB cap),
+// multi-arch codegen (`--target=x86_64|aarch64|riscv64`), and 16 KiB ET_DYN PIE (`--pie`).
+module raisin_self_zroid_main;
+
+import ./lexer;
+import ./parser;
+import ./prover;
+import ./codegen_x86;
+import ./codegen_arm64;
+import ./codegen_rv64;
+import ./elf64_pie;
+
+@verify(checked)
+fn is_already_loaded(mem8: Slice<u8>, mem64: Slice<u64>, poff: u64, plen: u64) -> bool effect(pure) {
+    let cnt: u64 = mem64[HDR_IMP_CNT];
+    let mut i: u64 = 0u64;
+    while i < cnt {
+        let ib: u64 = IMP_BASE +% i *% 4u64;
+        if str_eq_pool(mem8, mem64[ib], mem64[ib +% 1u64], poff, plen) {
+            return true;
+        }
+        i = i +% 1u64;
+    }
+    return false;
+}
+
+@verify(checked)
+fn mark_loaded(mem64: inout MutSlice<u64>, poff: u64, plen: u64) -> void effect(pure) {
+    let cnt: u64 = mem64[HDR_IMP_CNT];
+    let ib: u64 = IMP_BASE +% cnt *% 4u64;
+    mem64[ib] = poff;
+    mem64[ib +% 1u64] = plen;
+    mem64[HDR_IMP_CNT] = cnt +% 1u64;
+}
+
+@verify(checked)
+fn path_dir_len(mem8: Slice<u8>, poff: u64, plen: u64) -> u64 effect(pure) {
+    let mut i: u64 = plen;
+    while i > 0u64 {
+        i = i -% 1u64;
+        if mem8[STR_BASE +% poff +% i] == b'/' {
+            return i +% 1u64;
+        }
+    }
+    return 0u64;
+}
+
+// Dynamic 2 MiB file scratch window (eliminates the old 128 KiB read_buf ceiling!)
+@verify(checked)
+fn load_file_recursive(mem8: inout MutSlice<u8>, mem64: inout MutSlice<u64>, poff: u64, plen: u64) -> u64 effect(io) {
+    if is_already_loaded(mem8, mem64, poff, plen) {
+        return 0u64;
+    }
+    mark_loaded(mem64, poff, plen);
+
+    let mut pi: u64 = 0u64;
+    while pi < plen {
+        mem8[SCRATCH_BASE +% pi] = mem8[STR_BASE +% poff +% pi];
+        pi = pi +% 1u64;
+    }
+    let path_sl: Slice<u8> = mem8[SCRATCH_BASE..(SCRATCH_BASE +% plen)];
+    let mut read_buf: MutSlice<u8> = mem8[(SCRATCH_BASE +% 4096u64)..(SCRATCH_BASE +% 4096u64 +% SCRATCH_FILE_CAP)];
+    let nread: i64 = os::read_file(path_sl, read_buf);
+    if nread < 0i64 {
+        let _w: i64 = os::stderr_write("raisin-self-zroid: failed to read source file\n");
+        return 1u64;
+    }
+    let flen: u64 = nread as u64;
+    let src_start: u64 = mem64[HDR_SRC_LEN];
+    if src_start +% flen +% 1u64 >= SRC_CAP {
+        let _w: i64 = os::stderr_write("raisin-self-zroid: source slab overflow\n");
+        return 2u64;
+    }
+    let mut k: u64 = 0u64;
+    while k < flen {
+        mem8[SRC_BASE +% src_start +% k] = mem8[SCRATCH_BASE +% 4096u64 +% k];
+        k = k +% 1u64;
+    }
+    mem8[SRC_BASE +% src_start +% flen] = 10u8;
+    mem64[HDR_SRC_LEN] = src_start +% flen +% 1u64;
+
+    let dlen: u64 = path_dir_len(mem8, poff, plen);
+    let mut i: u64 = src_start;
+    let end_p: u64 = src_start +% flen;
+    while i < end_p {
+        while i < end_p && (mem8[SRC_BASE +% i] == b' ' || mem8[SRC_BASE +% i] == b'\t') {
+            i = i +% 1u64;
+        }
+        if i +% 9u64 < end_p
+            && mem8[SRC_BASE +% i] == b'i'
+            && mem8[SRC_BASE +% i +% 1u64] == b'm'
+            && mem8[SRC_BASE +% i +% 2u64] == b'p'
+            && mem8[SRC_BASE +% i +% 3u64] == b'o'
+            && mem8[SRC_BASE +% i +% 4u64] == b'r'
+            && mem8[SRC_BASE +% i +% 5u64] == b't'
+            && mem8[SRC_BASE +% i +% 6u64] == b' '
+            && mem8[SRC_BASE +% i +% 7u64] == b'.'
+            && mem8[SRC_BASE +% i +% 8u64] == b'/'
+        {
+            i = i +% 9u64;
+            let child_off: u64 = mem64[HDR_STR_LEN];
+            let mut di: u64 = 0u64;
+            while di < dlen {
+                pool_append_byte(mem8, mem64, mem8[STR_BASE +% poff +% di]);
+                di = di +% 1u64;
+            }
+            while i < end_p && mem8[SRC_BASE +% i] != b';' && mem8[SRC_BASE +% i] != b' ' && mem8[SRC_BASE +% i] != 10u8 && mem8[SRC_BASE +% i] != 13u8 {
+                pool_append_byte(mem8, mem64, mem8[SRC_BASE +% i]);
+                i = i +% 1u64;
+            }
+            pool_append_byte(mem8, mem64, b'.');
+            pool_append_byte(mem8, mem64, b'r');
+            pool_append_byte(mem8, mem64, b's');
+            pool_append_byte(mem8, mem64, b'n');
+            let child_len: u64 = mem64[HDR_STR_LEN] -% child_off;
+            let rc: u64 = load_file_recursive(mem8, mem64, child_off, child_len);
+            if rc != 0u64 { return rc; }
+        }
+        while i < end_p && mem8[SRC_BASE +% i] != 10u8 {
+            i = i +% 1u64;
+        }
+        if i < end_p { i = i +% 1u64; }
+    }
+    return 0u64;
+}
+
+@verify(checked)
+fn copy_arg_to_pool(mem8: inout MutSlice<u8>, mem64: inout MutSlice<u64>, arg_idx: u64) -> u64 effect(io) {
+    let mut tmp: MutSlice<u8> = mem8[SCRATCH_BASE..(SCRATCH_BASE +% 1024u64)];
+    let n: i64 = os::arg_copy(arg_idx, tmp);
+    if n <= 0i64 { return 0u64; }
+    let len: u64 = n as u64;
+    let mut i: u64 = 0u64;
+    while i < len {
+        pool_append_byte(mem8, mem64, mem8[SCRATCH_BASE +% i]);
+        i = i +% 1u64;
+    }
+    return len;
+}
+
+@verify(checked)
+fn main() -> u64 effect(io) {
+    let argc: u64 = os::arg_count();
+    if argc < 4u64 {
+        let _w: i64 = os::stderr_write("usage: raisin-self-zroid [build] <in.rsn> -o <out> [--target=x86_64|aarch64|riscv64] [--pie]\n");
+        return 2u64;
+    }
+    arena a(83886080u64) {
+        let mut mem8: MutSlice<u8> = a.alloc_slice::<u8>(33554432u64);
+        let mut mem64: MutSlice<u64> = a.alloc_slice::<u64>(4194304u64);
+        let mut h: u64 = 0u64;
+        while h < 32u64 {
+            mem64[h] = 0u64;
+            h = h +% 1u64;
+        }
+
+        let mut in_arg_idx: u64 = 1u64;
+        let a1_off: u64 = mem64[HDR_STR_LEN];
+        let a1_len: u64 = copy_arg_to_pool(mem8, mem64, 1u64);
+        if str_eq_lit(mem8, a1_off, a1_len, "build") {
+            in_arg_idx = 2u64;
+        }
+        let in_off: u64 = mem64[HDR_STR_LEN];
+        let in_len: u64 = copy_arg_to_pool(mem8, mem64, in_arg_idx);
+        let mut out_off: u64 = 0u64;
+        let mut out_len: u64 = 0u64;
+        let mut ai: u64 = in_arg_idx +% 1u64;
+        while ai < argc {
+            let fo: u64 = mem64[HDR_STR_LEN];
+            let fl: u64 = copy_arg_to_pool(mem8, mem64, ai);
+            if str_eq_lit(mem8, fo, fl, "-o") && ai +% 1u64 < argc {
+                out_off = mem64[HDR_STR_LEN];
+                out_len = copy_arg_to_pool(mem8, mem64, ai +% 1u64);
+                ai = ai +% 2u64;
+                continue;
+            }
+            if str_eq_lit(mem8, fo, fl, "--target=aarch64") {
+                mem64[HDR_TARGET_ARCH] = ARCH_AARCH64;
+                mem64[HDR_EMIT_PIE] = 1u64;
+            } else if str_eq_lit(mem8, fo, fl, "--target=riscv64") {
+                mem64[HDR_TARGET_ARCH] = ARCH_RISCV64;
+                mem64[HDR_EMIT_PIE] = 1u64;
+            } else if str_eq_lit(mem8, fo, fl, "--target=x86_64") {
+                mem64[HDR_TARGET_ARCH] = ARCH_X86_64;
+            } else if str_eq_lit(mem8, fo, fl, "--pie") {
+                mem64[HDR_EMIT_PIE] = 1u64;
+            }
+            ai = ai +% 1u64;
+        }
+        if in_len == 0u64 || out_len == 0u64 {
+            let _w: i64 = os::stderr_write("raisin-self-zroid: missing input or -o output\n");
+            return 2u64;
+        }
+
+        if load_file_recursive(mem8, mem64, in_off, in_len) != 0u64 { return 10u64; }
+        if lex_all(mem8, mem64) != 0u64 {
+            let _w: i64 = os::stderr_write("raisin-self-zroid: lex error\n");
+            return 11u64;
+        }
+        if parse_all(mem8, mem64) != 0u64 {
+            let _w: i64 = os::stderr_write("raisin-self-zroid: parse error\n");
+            return 12u64;
+        }
+        if prove_and_sort(mem8, mem64) != 0u64 {
+            let _w: i64 = os::stderr_write("raisin-self-zroid: prover error\n");
+            return 13u64;
+        }
+
+        let arch: u64 = mem64[HDR_TARGET_ARCH];
+        let mut cg_rc: u64 = 0u64;
+        if arch == ARCH_AARCH64 {
+            cg_rc = codegen_arm64_all(mem8, mem64);
+        } else if arch == ARCH_RISCV64 {
+            cg_rc = codegen_rv64_all(mem8, mem64);
+        } else {
+            cg_rc = codegen_all(mem8, mem64);
+        }
+        if cg_rc != 0u64 {
+            let _w: i64 = os::stderr_write("raisin-self-zroid: codegen error\n");
+            return 14u64;
+        }
+        if emit_elf64_dispatch(mem8, mem64) != 0u64 {
+            let _w: i64 = os::stderr_write("raisin-self-zroid: elf64 error\n");
+            return 15u64;
+        }
+
+        let elf_len: u64 = mem64[HDR_ELF_LEN];
+        let out_path: Slice<u8> = mem8[(STR_BASE +% out_off)..(STR_BASE +% out_off +% out_len)];
+        let elf_bytes: Slice<u8> = mem8[ELF_BASE..(ELF_BASE +% elf_len)];
+        let nw: i64 = os::write_file(out_path, elf_bytes);
+        if nw != (elf_len as i64) {
+            let _w: i64 = os::stderr_write("raisin-self-zroid: failed writing ELF64\n");
+            return 16u64;
+        }
+    }
+    return 0u64;
+}

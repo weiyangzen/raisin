@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin v0.3 Self-Hosted Compiler — Module 1/6: SoA Slab Layout & Lexer (`bootstrap/raisin_self/lexer.rsn`)
+module lexer;
+
+// ---- Dynamic 64 MiB Slab Regions (mem8 = 32 MiB, eliminates 128 KiB scratch / 512 KiB src caps!) ----
+const SRC_BASE: u64         = 0u64;
+const SRC_CAP: u64          = 4194304u64;   // 4 MiB combined multi-module source
+const STR_BASE: u64         = 4194304u64;   // 2 MiB string pool
+const RO_BASE: u64          = 6291456u64;   // 2 MiB .rodata slab
+const CODE_BASE: u64        = 8388608u64;   // 4 MiB native machine code slab
+const ELF_BASE: u64         = 12582912u64;  // 12 MiB ELF64 PIE/ET_EXEC image slab
+const SCRATCH_BASE: u64     = 24576000u64;  // 8 MiB dynamic scratch slab
+const SCRATCH_FILE_CAP: u64 = 2097152u64;   // 2 MiB per-file read window (16x old 128 KiB cap)
+
+// ---- Unified mem64 Word Slab Regions (2,097,152 u64 words) ----
+// Header slots [0..64)
+const HDR_SRC_LEN: u64    = 0u64;
+const HDR_TOK_CNT: u64    = 1u64;
+const HDR_NODE_CNT: u64   = 2u64;
+const HDR_FN_CNT: u64     = 3u64;
+const HDR_CONST_CNT: u64  = 4u64;
+const HDR_CODE_LEN: u64   = 5u64;
+const HDR_RO_LEN: u64     = 6u64;
+const HDR_ELF_LEN: u64    = 7u64;
+const HDR_STR_LEN: u64    = 8u64;
+const HDR_FIXUP_CNT: u64  = 9u64;
+const HDR_ERR_CODE: u64   = 10u64;
+const HDR_ERR_LINE: u64   = 11u64;
+const HDR_POS: u64        = 12u64;
+const HDR_LOCAL_CNT: u64  = 13u64;
+const HDR_SLOT_TOP: u64   = 14u64;
+const HDR_MAIN_FN: u64    = 15u64;
+const HDR_LOOP_SP: u64    = 16u64;
+const HDR_CUR_EFF: u64    = 17u64;
+const HDR_IMP_CNT: u64    = 18u64;
+const HDR_BRK_CNT: u64    = 19u64;
+const HDR_CONT_CNT: u64   = 20u64;
+const HDR_RET_CNT: u64    = 21u64;
+const HDR_TMP: u64        = 22u64;
+const HDR_TARGET_ARCH: u64 = 23u64;
+const HDR_EMIT_PIE: u64    = 24u64;
+const ARCH_X86_64: u64     = 0u64;
+const ARCH_AARCH64: u64    = 1u64;
+const ARCH_RISCV64: u64    = 2u64;
+
+// Loop patch stacks [64..1024)
+const LOOP_STACK_BASE: u64 = 64u64;   // stride 4: [brk_start, cont_start, cont_target_off, 0]
+const BRK_PATCH_BASE: u64  = 256u64;  // code offsets of jmp rel32 to patch on loop end
+const CONT_PATCH_BASE: u64 = 512u64;  // code offsets of jmp rel32 to patch to continue target
+const RET_PATCH_BASE: u64  = 768u64;  // code offsets of jmp rel32 to patch to fn epilogue
+
+// Core SoA tables (mem64 = 4,194,304 words = 32 MiB)
+const TOK_BASE: u64      = 1024u64;     // stride 4 (up to 196,608 tokens)
+const NODE_BASE: u64     = 787456u64;   // stride 8 (up to 262,144 AST nodes)
+const FN_BASE: u64       = 2884608u64;  // stride 8 (up to 16,384 functions)
+const FN_ORDER_BASE: u64 = 3015680u64;  // stride 1
+const CONST_BASE: u64    = 3048448u64;  // stride 4
+const LOC_BASE: u64      = 3113984u64;  // stride 4
+const FIX_BASE: u64      = 3179520u64;  // stride 4
+const IMP_BASE: u64      = 3441664u64;  // stride 4
+
+// ---- Token Kinds ----
+const TK_EOF: u64      = 0u64;
+const TK_IDENT: u64    = 1u64;
+const TK_INT: u64      = 2u64;
+const TK_STR: u64      = 3u64;
+const TK_LPAREN: u64   = 10u64;
+const TK_RPAREN: u64   = 11u64;
+const TK_LBRACE: u64   = 12u64;
+const TK_RBRACE: u64   = 13u64;
+const TK_LBRACK: u64   = 14u64;
+const TK_RBRACK: u64   = 15u64;
+const TK_SEMI: u64     = 16u64;
+const TK_COMMA: u64    = 17u64;
+const TK_COLON: u64    = 18u64;
+const TK_DCOLON: u64   = 19u64;
+const TK_DOT: u64      = 20u64;
+const TK_DOTDOT: u64   = 21u64;
+const TK_ARROW: u64    = 22u64;
+const TK_AT: u64       = 23u64;
+const TK_EQ: u64       = 24u64;
+const TK_EQEQ: u64     = 25u64;
+const TK_NE: u64       = 26u64;
+const TK_LT: u64       = 27u64;
+const TK_LE: u64       = 28u64;
+const TK_GT: u64       = 29u64;
+const TK_GE: u64       = 30u64;
+const TK_PLUS: u64     = 31u64;
+const TK_MINUS: u64    = 32u64;
+const TK_STAR: u64     = 33u64;
+const TK_SLASH: u64    = 34u64;
+const TK_PCT: u64      = 35u64;
+const TK_AMP: u64      = 36u64;
+const TK_PIPE: u64     = 37u64;
+const TK_CARET: u64    = 38u64;
+const TK_SHL: u64      = 39u64;
+const TK_SHR: u64      = 40u64;
+const TK_ANDAND: u64   = 41u64;
+const TK_OROR: u64     = 42u64;
+const TK_BANG: u64     = 43u64;
+const TK_TILDE: u64    = 44u64;
+
+// Keywords
+const TK_KW_MODULE: u64   = 60u64;
+const TK_KW_IMPORT: u64   = 61u64;
+const TK_KW_CONST: u64    = 62u64;
+const TK_KW_FN: u64       = 63u64;
+const TK_KW_LET: u64      = 64u64;
+const TK_KW_MUT: u64      = 65u64;
+const TK_KW_IF: u64       = 66u64;
+const TK_KW_ELSE: u64     = 67u64;
+const TK_KW_WHILE: u64    = 68u64;
+const TK_KW_FOR: u64      = 69u64;
+const TK_KW_IN: u64       = 70u64;
+const TK_KW_BREAK: u64    = 71u64;
+const TK_KW_CONTINUE: u64 = 72u64;
+const TK_KW_RETURN: u64   = 73u64;
+const TK_KW_ARENA: u64    = 74u64;
+const TK_KW_EFFECT: u64   = 75u64;
+const TK_KW_REQUIRES: u64 = 76u64;
+const TK_KW_INOUT: u64    = 77u64;
+const TK_KW_AS: u64       = 78u64;
+const TK_KW_TRUE: u64     = 79u64;
+const TK_KW_FALSE: u64    = 80u64;
+const TK_KW_THEOREM: u64  = 81u64;
+
+// ---- Type Tags (also local flags) ----
+const TY_VOID: u64      = 0u64;
+const TY_U64: u64       = 1u64;
+const TY_I64: u64       = 2u64;
+const TY_U8: u64        = 3u64;
+const TY_BOOL: u64      = 4u64;
+const TY_SLICE_U8: u64  = 5u64;
+const TY_MSLICE_U8: u64 = 6u64;
+const TY_SLICE_U64: u64 = 7u64;
+const TY_MSLICE_U64: u64 = 8u64;
+const TY_ARENA: u64     = 9u64;
+
+// Local flags bitmask
+const LF_MUT: u64    = 1u64;
+const LF_SLICE: u64  = 2u64;
+const LF_U8: u64     = 4u64;
+const LF_SIGNED: u64 = 8u64;
+const LF_ARENA: u64  = 16u64;
+
+// ---- AST Node Tags ----
+const ND_PARAM: u64       = 1u64;   // [name_off, name_len, ty, is_inout, 0, 0, next]
+const ND_STMT_LET: u64    = 10u64;  // [name_off, name_len, ty, is_mut, init_expr, 0, next]
+const ND_STMT_ASSIGN: u64 = 11u64;  // [name_off, name_len, val_expr, 0, 0, 0, next]
+const ND_STMT_STORE: u64  = 12u64;  // [name_off, name_len, idx_expr, val_expr, 0, 0, next]
+const ND_STMT_IF: u64     = 13u64;  // [cond_expr, then_head, else_head, 0, 0, 0, next]
+const ND_STMT_WHILE: u64  = 14u64;  // [cond_expr, body_head, 0, 0, 0, 0, next]
+const ND_STMT_FOR: u64    = 15u64;  // [var_off, var_len, lo_expr, hi_expr, body_head, 0, next]
+const ND_STMT_ARENA: u64  = 16u64;  // [name_off, name_len, cap_expr, body_head, 0, 0, next]
+const ND_STMT_BREAK: u64  = 17u64;
+const ND_STMT_CONT: u64   = 18u64;
+const ND_STMT_RET: u64    = 19u64;  // [val_expr_or_0, 0, ...]
+const ND_STMT_EXPR: u64   = 20u64;  // [expr, 0, ...]
+
+const ND_EXPR_INT: u64    = 30u64;  // [val, is_signed, 0, ...]
+const ND_EXPR_STR: u64    = 31u64;  // [str_off, str_len, 0, ...]
+const ND_EXPR_VAR: u64    = 32u64;  // [name_off, name_len, 0, ...]
+const ND_EXPR_BIN: u64    = 33u64;  // [op_tk, lhs, rhs, 0, ...]
+const ND_EXPR_UNARY: u64  = 34u64;  // [op_tk, sub, 0, ...]
+const ND_EXPR_CALL: u64   = 35u64;  // [mod_off, mod_len, fn_off, fn_len, args_head, arg_cnt, ...]
+const ND_EXPR_INDEX: u64  = 36u64;  // [base_expr, idx_expr, 0, ...]
+const ND_EXPR_SUBSL: u64  = 37u64;  // [base_expr, lo_expr, hi_expr, 0, ...]
+const ND_EXPR_LEN: u64    = 38u64;  // [base_expr, 0, ...]
+const ND_EXPR_ALLOC: u64  = 39u64;  // [arena_off, arena_len, elem_ty, count_expr, 0, ...]
+const ND_EXPR_CAST: u64   = 40u64;  // [sub_expr, target_ty, 0, ...]
+const ND_EXPR_ARG: u64    = 41u64;  // [expr, 0, 0, 0, 0, 0, next]
+
+// Fixup kinds
+const FIX_CALL: u64   = 1u64;
+const FIX_RODATA: u64 = 2u64;
+const FIX_BSS: u64    = 3u64;
+
+// Effects
+const EFF_PURE: u64 = 0u64;
+const EFF_MEM: u64  = 1u64;
+const EFF_IO: u64   = 2u64;
+
+// ---- Shared String Pool Helpers ----
+@verify(checked)
+fn pool_append_byte(mem8: inout MutSlice<u8>, mem64: inout MutSlice<u64>, ch: u8) -> void effect(pure) {
+    let cur: u64 = mem64[HDR_STR_LEN];
+    mem8[STR_BASE +% cur] = ch;
+    mem64[HDR_STR_LEN] = cur +% 1u64;
+}
+
+@verify(checked)
+fn str_eq_lit(mem8: Slice<u8>, off: u64, len: u64, lit: Slice<u8>) -> bool effect(pure) {
+    if len != lit.len { return false; }
+    let mut i: u64 = 0u64;
+    while i < len {
+        if mem8[STR_BASE +% off +% i] != lit[i] { return false; }
+        i = i +% 1u64;
+    }
+    return true;
+}
+
+@verify(checked)
+fn str_eq_pool(mem8: Slice<u8>, off1: u64, len1: u64, off2: u64, len2: u64) -> bool effect(pure) {
+    if len1 != len2 { return false; }
+    let mut i: u64 = 0u64;
+    while i < len1 {
+        if mem8[STR_BASE +% off1 +% i] != mem8[STR_BASE +% off2 +% i] { return false; }
+        i = i +% 1u64;
+    }
+    return true;
+}
+
+@verify(checked)
+fn str_lt_pool(mem8: Slice<u8>, off1: u64, len1: u64, off2: u64, len2: u64) -> bool effect(pure) {
+    let mut m: u64 = len1;
+    if len2 < m { m = len2; }
+    let mut i: u64 = 0u64;
+    while i < m {
+        let a: u8 = mem8[STR_BASE +% off1 +% i];
+        let b: u8 = mem8[STR_BASE +% off2 +% i];
+        if a != b { return a < b; }
+        i = i +% 1u64;
+    }
+    return len1 < len2;
+}
+
+@verify(checked)
+fn is_ident_start(c: u8) -> bool effect(pure) {
+    if c >= b'a' && c <= b'z' { return true; }
+    if c >= b'A' && c <= b'Z' { return true; }
+    if c == b'_' { return true; }
+    return false;
+}
+
+@verify(checked)
+fn is_ident_cont(c: u8) -> bool effect(pure) {
+    if is_ident_start(c) { return true; }
+    if c >= b'0' && c <= b'9' { return true; }
+    return false;
+}
+
+@verify(checked)
+fn is_digit(c: u8) -> bool effect(pure) {
+    return c >= b'0' && c <= b'9';
+}
+
+@verify(checked)
+fn hex_val(c: u8) -> u64 effect(pure) {
+    if c >= b'0' && c <= b'9' { return (c -% b'0') as u64; }
+    if c >= b'a' && c <= b'f' { return ((c -% b'a') as u64) +% 10u64; }
+    if c >= b'A' && c <= b'F' { return ((c -% b'A') as u64) +% 10u64; }
+    return 99u64;
+}
+
+@verify(checked)
+fn push_tok(mem64: inout MutSlice<u64>, kind: u64, val: u64, len: u64, line: u64) -> void effect(pure) {
+    let idx: u64 = mem64[HDR_TOK_CNT];
+    let base: u64 = TOK_BASE +% idx *% 4u64;
+    mem64[base] = kind;
+    mem64[base +% 1u64] = val;
+    mem64[base +% 2u64] = len;
+    mem64[base +% 3u64] = line;
+    mem64[HDR_TOK_CNT] = idx +% 1u64;
+}
+
+@verify(checked)
+fn classify_kw(mem8: Slice<u8>, off: u64, len: u64) -> u64 effect(pure) {
+    if str_eq_lit(mem8, off, len, "module") { return TK_KW_MODULE; }
+    if str_eq_lit(mem8, off, len, "import") { return TK_KW_IMPORT; }
+    if str_eq_lit(mem8, off, len, "const") { return TK_KW_CONST; }
+    if str_eq_lit(mem8, off, len, "fn") { return TK_KW_FN; }
+    if str_eq_lit(mem8, off, len, "let") { return TK_KW_LET; }
+    if str_eq_lit(mem8, off, len, "mut") { return TK_KW_MUT; }
+    if str_eq_lit(mem8, off, len, "if") { return TK_KW_IF; }
+    if str_eq_lit(mem8, off, len, "else") { return TK_KW_ELSE; }
+    if str_eq_lit(mem8, off, len, "while") { return TK_KW_WHILE; }
+    if str_eq_lit(mem8, off, len, "for") { return TK_KW_FOR; }
+    if str_eq_lit(mem8, off, len, "in") { return TK_KW_IN; }
+    if str_eq_lit(mem8, off, len, "break") { return TK_KW_BREAK; }
+    if str_eq_lit(mem8, off, len, "continue") { return TK_KW_CONTINUE; }
+    if str_eq_lit(mem8, off, len, "return") { return TK_KW_RETURN; }
+    if str_eq_lit(mem8, off, len, "arena") { return TK_KW_ARENA; }
+    if str_eq_lit(mem8, off, len, "effect") { return TK_KW_EFFECT; }
+    if str_eq_lit(mem8, off, len, "requires") { return TK_KW_REQUIRES; }
+    if str_eq_lit(mem8, off, len, "inout") { return TK_KW_INOUT; }
+    if str_eq_lit(mem8, off, len, "as") { return TK_KW_AS; }
+    if str_eq_lit(mem8, off, len, "true") { return TK_KW_TRUE; }
+    if str_eq_lit(mem8, off, len, "false") { return TK_KW_FALSE; }
+    if str_eq_lit(mem8, off, len, "theorem") { return TK_KW_THEOREM; }
+    return TK_IDENT;
+}
+
+@verify(checked)
+fn decode_escape(c: u8) -> u8 effect(pure) {
+    if c == b'n' { return 10u8; }
+    if c == b'r' { return 13u8; }
+    if c == b't' { return 9u8; }
+    if c == b'0' { return 0u8; }
+    if c == b'\\' { return 92u8; }
+    if c == b'\'' { return 39u8; }
+    if c == b'"' { return 34u8; }
+    return c;
+}
+
+@verify(checked)
+fn lex_all(mem8: inout MutSlice<u8>, mem64: inout MutSlice<u64>) -> u64 effect(pure) {
+    let n: u64 = mem64[HDR_SRC_LEN];
+    let mut i: u64 = 0u64;
+    let mut line: u64 = 1u64;
+    mem64[HDR_TOK_CNT] = 0u64;
+
+    while i < n {
+        let c: u8 = mem8[SRC_BASE +% i];
+        // Whitespace
+        if c == b' ' || c == b'\t' || c == b'\r' {
+            i = i +% 1u64;
+            continue;
+        }
+        if c == b'\n' {
+            line = line +% 1u64;
+            i = i +% 1u64;
+            continue;
+        }
+        // Line comment `//`
+        if c == b'/' && i +% 1u64 < n && mem8[SRC_BASE +% i +% 1u64] == b'/' {
+            i = i +% 2u64;
+            while i < n && mem8[SRC_BASE +% i] != b'\n' {
+                i = i +% 1u64;
+            }
+            continue;
+        }
+        // Byte char literal `b'x'`
+        if c == b'b' && i +% 1u64 < n && mem8[SRC_BASE +% i +% 1u64] == b'\'' {
+            i = i +% 2u64;
+            let mut bv: u8 = 0u8;
+            if i < n && mem8[SRC_BASE +% i] == b'\\' {
+                i = i +% 1u64;
+                if i < n { bv = decode_escape(mem8[SRC_BASE +% i]); i = i +% 1u64; }
+            } else if i < n {
+                bv = mem8[SRC_BASE +% i];
+                i = i +% 1u64;
+            }
+            if i < n && mem8[SRC_BASE +% i] == b'\'' { i = i +% 1u64; }
+            push_tok(mem64, TK_INT, bv as u64, 0u64, line);
+            continue;
+        }
+        // Byte string `b"..."` or string `"..."`
+        if c == b'"' || (c == b'b' && i +% 1u64 < n && mem8[SRC_BASE +% i +% 1u64] == b'"') {
+            if c == b'b' { i = i +% 2u64; } else { i = i +% 1u64; }
+            let soff: u64 = mem64[HDR_STR_LEN];
+            while i < n && mem8[SRC_BASE +% i] != b'"' {
+                let ch: u8 = mem8[SRC_BASE +% i];
+                if ch == b'\\' && i +% 1u64 < n {
+                    i = i +% 1u64;
+                    let esc: u8 = decode_escape(mem8[SRC_BASE +% i]);
+                    pool_append_byte(mem8, mem64, esc);
+                    i = i +% 1u64;
+                } else {
+                    pool_append_byte(mem8, mem64, ch);
+                    i = i +% 1u64;
+                }
+            }
+            if i < n && mem8[SRC_BASE +% i] == b'"' { i = i +% 1u64; }
+            let slen: u64 = mem64[HDR_STR_LEN] -% soff;
+            push_tok(mem64, TK_STR, soff, slen, line);
+            continue;
+        }
+        // Identifier or keyword
+        if is_ident_start(c) {
+            let soff: u64 = mem64[HDR_STR_LEN];
+            while i < n && is_ident_cont(mem8[SRC_BASE +% i]) {
+                pool_append_byte(mem8, mem64, mem8[SRC_BASE +% i]);
+                i = i +% 1u64;
+            }
+            let slen: u64 = mem64[HDR_STR_LEN] -% soff;
+            let k: u64 = classify_kw(mem8, soff, slen);
+            push_tok(mem64, k, soff, slen, line);
+            continue;
+        }
+        // Integer literal (decimal or 0x hex + optional u64/i64/u8/u32/i32 suffix)
+        if is_digit(c) {
+            let mut val: u64 = 0u64;
+            if c == b'0' && i +% 1u64 < n && (mem8[SRC_BASE +% i +% 1u64] == b'x' || mem8[SRC_BASE +% i +% 1u64] == b'X') {
+                i = i +% 2u64;
+                while i < n {
+                    let hc: u8 = mem8[SRC_BASE +% i];
+                    if hc == b'_' { i = i +% 1u64; continue; }
+                    let hv: u64 = hex_val(hc);
+                    if hv >= 16u64 { break; }
+                    val = (val << 4u64) | hv;
+                    i = i +% 1u64;
+                }
+            } else {
+                while i < n {
+                    let dc: u8 = mem8[SRC_BASE +% i];
+                    if dc == b'_' { i = i +% 1u64; continue; }
+                    if !is_digit(dc) { break; }
+                    val = val *% 10u64 +% ((dc -% b'0') as u64);
+                    i = i +% 1u64;
+                }
+            }
+            // Optional type suffix `u64`/`i64`/`u32`/`i32`/`u8`
+            let mut is_signed: u64 = 0u64;
+            if i < n && (mem8[SRC_BASE +% i] == b'u' || mem8[SRC_BASE +% i] == b'i') {
+                if mem8[SRC_BASE +% i] == b'i' { is_signed = 1u64; }
+                i = i +% 1u64;
+                while i < n && is_digit(mem8[SRC_BASE +% i]) { i = i +% 1u64; }
+            }
+            push_tok(mem64, TK_INT, val, is_signed, line);
+            continue;
+        }
+        // Two-character punctuation/operators
+        let mut c2: u8 = 0u8;
+        if i +% 1u64 < n { c2 = mem8[SRC_BASE +% i +% 1u64]; }
+        if c == b'+' && c2 == b'%' { push_tok(mem64, TK_PLUS, 0u64, 0u64, line); i = i +% 2u64; continue; }
+        if c == b'-' && c2 == b'%' { push_tok(mem64, TK_MINUS, 0u64, 0u64, line); i = i +% 2u64; continue; }
+        if c == b'*' && c2 == b'%' { push_tok(mem64, TK_STAR, 0u64, 0u64, line); i = i +% 2u64; continue; }
+        if c == b'-' && c2 == b'>' { push_tok(mem64, TK_ARROW, 0u64, 0u64, line); i = i +% 2u64; continue; }
+        if c == b':' && c2 == b':' { push_tok(mem64, TK_DCOLON, 0u64, 0u64, line); i = i +% 2u64; continue; }
+        if c == b'.' && c2 == b'.' { push_tok(mem64, TK_DOTDOT, 0u64, 0u64, line); i = i +% 2u64; continue; }
+        if c == b'=' && c2 == b'=' { push_tok(mem64, TK_EQEQ, 0u64, 0u64, line); i = i +% 2u64; continue; }
+        if c == b'!' && c2 == b'=' { push_tok(mem64, TK_NE, 0u64, 0u64, line); i = i +% 2u64; continue; }
+        if c == b'<' && c2 == b'=' { push_tok(mem64, TK_LE, 0u64, 0u64, line); i = i +% 2u64; continue; }
+        if c == b'>' && c2 == b'=' { push_tok(mem64, TK_GE, 0u64, 0u64, line); i = i +% 2u64; continue; }
+        if c == b'<' && c2 == b'<' { push_tok(mem64, TK_SHL, 0u64, 0u64, line); i = i +% 2u64; continue; }
+        if c == b'>' && c2 == b'>' { push_tok(mem64, TK_SHR, 0u64, 0u64, line); i = i +% 2u64; continue; }
+        if c == b'&' && c2 == b'&' { push_tok(mem64, TK_ANDAND, 0u64, 0u64, line); i = i +% 2u64; continue; }
+        if c == b'|' && c2 == b'|' { push_tok(mem64, TK_OROR, 0u64, 0u64, line); i = i +% 2u64; continue; }
+
+        // Single-character punctuation/operators
+        if c == b'(' { push_tok(mem64, TK_LPAREN, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b')' { push_tok(mem64, TK_RPAREN, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b'{' { push_tok(mem64, TK_LBRACE, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b'}' { push_tok(mem64, TK_RBRACE, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b'[' { push_tok(mem64, TK_LBRACK, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b']' { push_tok(mem64, TK_RBRACK, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b';' { push_tok(mem64, TK_SEMI, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b',' { push_tok(mem64, TK_COMMA, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b':' { push_tok(mem64, TK_COLON, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b'.' { push_tok(mem64, TK_DOT, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b'@' { push_tok(mem64, TK_AT, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b'=' { push_tok(mem64, TK_EQ, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b'<' { push_tok(mem64, TK_LT, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b'>' { push_tok(mem64, TK_GT, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b'+' { push_tok(mem64, TK_PLUS, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b'-' { push_tok(mem64, TK_MINUS, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b'*' { push_tok(mem64, TK_STAR, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b'/' { push_tok(mem64, TK_SLASH, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b'%' { push_tok(mem64, TK_PCT, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b'&' { push_tok(mem64, TK_AMP, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b'|' { push_tok(mem64, TK_PIPE, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b'^' { push_tok(mem64, TK_CARET, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b'!' { push_tok(mem64, TK_BANG, 0u64, 0u64, line); i = i +% 1u64; continue; }
+        if c == b'~' { push_tok(mem64, TK_TILDE, 0u64, 0u64, line); i = i +% 1u64; continue; }
+
+        mem64[HDR_ERR_CODE] = 1001u64;
+        mem64[HDR_ERR_LINE] = line;
+        return 1u64;
+    }
+    push_tok(mem64, TK_EOF, 0u64, 0u64, line);
+    return 0u64;
+}

@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin v0.4 Multi-Arch Self-Hosted Compiler: Direct Native AArch64 (ARMv8.5-A PAC/BTI) Codegen
+module codegen_arm64;
+
+import ./lexer;
+import ./parser;
+import ./codegen_x86;
+
+@verify(checked)
+fn a64_w(mem8: inout MutSlice<u8>, mem64: inout MutSlice<u64>, w: u64) -> void effect(pure) {
+    emit_u32(mem8, mem64, w);
+}
+
+@verify(checked)
+fn a64_mov_imm64(mem8: inout MutSlice<u8>, mem64: inout MutSlice<u64>, rd: u64, val: u64) -> void effect(pure) {
+    let lo: u64 = val & 0xFFFFu64;
+    a64_w(mem8, mem64, 0xD2800000u64 | (lo << 5u64) | (rd & 31u64));
+    let w1: u64 = (val >> 16u64) & 0xFFFFu64;
+    if w1 != 0u64 { a64_w(mem8, mem64, 0xF2A00000u64 | (w1 << 5u64) | (rd & 31u64)); }
+    let w2: u64 = (val >> 32u64) & 0xFFFFu64;
+    if w2 != 0u64 { a64_w(mem8, mem64, 0xF2C00000u64 | (w2 << 5u64) | (rd & 31u64)); }
+    let w3: u64 = (val >> 48u64) & 0xFFFFu64;
+    if w3 != 0u64 { a64_w(mem8, mem64, 0xF2E00000u64 | (w3 << 5u64) | (rd & 31u64)); }
+}
+
+@verify(checked)
+fn a64_ldr_slot(mem8: inout MutSlice<u8>, mem64: inout MutSlice<u64>, rt: u64, slot: u64) -> void effect(pure) {
+    let imm12: u64 = (slot +% 2u64) & 0xFFFu64;
+    a64_w(mem8, mem64, 0xF94003A0u64 | (imm12 << 10u64) | (rt & 31u64)); // ldr rt, [x29, #(slot+2)*8]
+}
+
+@verify(checked)
+fn a64_str_slot(mem8: inout MutSlice<u8>, mem64: inout MutSlice<u64>, rt: u64, slot: u64) -> void effect(pure) {
+    let imm12: u64 = (slot +% 2u64) & 0xFFFu64;
+    a64_w(mem8, mem64, 0xF90003A0u64 | (imm12 << 10u64) | (rt & 31u64)); // str rt, [x29, #(slot+2)*8]
+}
+
+@verify(checked)
+fn a64_push_x0(mem8: inout MutSlice<u8>, mem64: inout MutSlice<u64>) -> void effect(pure) {
+    // str x0, [sp, #-16]!
+    a64_w(mem8, mem64, 0xF81F0FE0u64);
+}
+
+@verify(checked)
+fn a64_pop_reg(mem8: inout MutSlice<u8>, mem64: inout MutSlice<u64>, rt: u64) -> void effect(pure) {
+    // ldr rt, [sp], #16
+    a64_w(mem8, mem64, 0xF84107E0u64 | (rt & 31u64));
+}
+
+@verify(checked)
+fn a64_patch_b26(mem8: inout MutSlice<u8>, pos: u64, target: u64) -> void effect(pure) {
+    let delta: u64 = target -% pos;
+    let imm26: u64 = (delta >> 2u64) & 0x03FFFFFFu64;
+    let b0: u64 = mem8[CODE_BASE +% pos] as u64;
+    let b1: u64 = mem8[CODE_BASE +% pos +% 1u64] as u64;
+    let b2: u64 = mem8[CODE_BASE +% pos +% 2u64] as u64;
+    let b3: u64 = mem8[CODE_BASE +% pos +% 3u64] as u64;
+    let orig: u64 = b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64);
+    let patched: u64 = (orig & 0xFC000000u64) | imm26;
+    patch_u32(mem8, pos, patched);
+}
+
+@verify(checked)
+fn a64_patch_b19(mem8: inout MutSlice<u8>, pos: u64, target: u64) -> void effect(pure) {
+    let delta: u64 = target -% pos;
+    let imm19: u64 = (delta >> 2u64) & 0x7FFFFu64;
+    let b0: u64 = mem8[CODE_BASE +% pos] as u64;
+    let b1: u64 = mem8[CODE_BASE +% pos +% 1u64] as u64;
+    let b2: u64 = mem8[CODE_BASE +% pos +% 2u64] as u64;
+    let b3: u64 = mem8[CODE_BASE +% pos +% 3u64] as u64;
+    let orig: u64 = b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64);
+    let patched: u64 = (orig & 0xFF00001Fu64) | (imm19 << 5u64);
+    patch_u32(mem8, pos, patched);
+}
+
+@verify(checked)
+fn a64_emit_binop(mem8: inout MutSlice<u8>, mem64: inout MutSlice<u64>, op: u64) -> void effect(pure) {
+    // lhs in x0, rhs in x1 -> result in x0
+    if op == TK_PLUS { a64_w(mem8, mem64, 0x8B010000u64); }        // add x0, x0, x1
+    else if op == TK_MINUS { a64_w(mem8, mem64, 0xCB010000u64); }  // sub x0, x0, x1
+    else if op == TK_STAR { a64_w(mem8, mem64, 0x9B017C00u64); }   // mul x0, x0, x1
+    else if op == TK_SLASH { a64_w(mem8, mem64, 0x9AC10800u64); }  // udiv x0, x0, x1
+    else if op == TK_PCT {
+        a64_w(mem8, mem64, 0x9AC10802u64); // udiv x2, x0, x1
+        a64_w(mem8, mem64, 0x9B018040u64); // msub x0, x2, x1, x0
+    }
+    else if op == TK_AMP || op == TK_ANDAND { a64_w(mem8, mem64, 0x8A010000u64); }  // and
+    else if op == TK_PIPE || op == TK_OROR { a64_w(mem8, mem64, 0xAA010000u64); }   // orr
+    else if op == TK_CARET { a64_w(mem8, mem64, 0xCA010000u64); }  // eor
+    else if op == TK_SHL { a64_w(mem8, mem64, 0x9AC12000u64); }    // lsl x0, x0, x1
+    else if op == TK_SHR { a64_w(mem8, mem64, 0x9AC12400u64); }    // lsr x0, x0, x1
+    else {
+        a64_w(mem8, mem64, 0xEB01001Fu64); // cmp x0, x1
+        if op == TK_EQEQ { a64_w(mem8, mem64, 0x9A9F17E0u64); }    // cset x0, eq
+        else if op == TK_NE { a64_w(mem8, mem64, 0x9A9F07E0u64); } // cset x0, ne
+        else if op == TK_LT { a64_w(mem8, mem64, 0x9A9F27E0u64); } // cset x0, cc
+        else if op == TK_LE { a64_w(mem8, mem64, 0x9A9F87E0u64); } // cset x0, ls
+        else if op == TK_GT { a64_w(mem8, mem64, 0x9A9F97E0u64); } // cset x0, hi
+        else { a64_w(mem8, mem64, 0x9A9F37E0u64); }                // cset x0, cs (ge)
+    }
+}
+
+@verify(checked)
+fn a64_emit_expr(mem8: inout MutSlice<u8>, mem64: inout MutSlice<u64>, eid: u64) -> void effect(pure) {
+    if eid == 0u64 { a64_mov_imm64(mem8, mem64, 0u64, 0u64); return; }
+    let tag: u64 = node_get(mem64, eid, 0u64);
+    if tag == ND_EXPR_INT {
+        a64_mov_imm64(mem8, mem64, 0u64, node_get(mem64, eid, 1u64));
+        return;
+    }
+    if tag == ND_EXPR_STR {
+        let ro_off: u64 = add_rodata(mem8, mem64, node_get(mem64, eid, 1u64), node_get(mem64, eid, 2u64));
+        let p: u64 = mem64[HDR_CODE_LEN];
+        a64_w(mem8, mem64, 0x90000000u64); // adrp x0, .rodata
+        add_fixup(mem64, FIX_RODATA, p, ro_off);
+        a64_w(mem8, mem64, 0x91000000u64); // add x0, x0, #lo12
+        a64_mov_imm64(mem8, mem64, 1u64, node_get(mem64, eid, 2u64));
+        return;
+    }
+    if tag == ND_EXPR_VAR {
+        let noff: u64 = node_get(mem64, eid, 1u64);
+        let nlen: u64 = node_get(mem64, eid, 2u64);
+        let li: u64 = find_local(mem8, mem64, noff, nlen);
+        if li != 0u64 {
+            let slot: u64 = mem64[LOC_BASE +% (li -% 1u64) *% 4u64 +% 2u64];
+            a64_ldr_slot(mem8, mem64, 0u64, slot);
+            return;
+        }
+        let ci: u64 = find_const(mem8, mem64, noff, nlen);
+        if ci != 0u64 {
+            a64_mov_imm64(mem8, mem64, 0u64, mem64[CONST_BASE +% (ci -% 1u64) *% 4u64 +% 2u64]);
+            return;
+        }
+        a64_mov_imm64(mem8, mem64, 0u64, 0u64);
+        return;
+    }
+    if tag == ND_EXPR_UNARY {
+        let op: u64 = node_get(mem64, eid, 1u64);
+        a64_emit_expr(mem8, mem64, node_get(mem64, eid, 2u64));
+        if op == TK_MINUS { a64_w(mem8, mem64, 0xCB0003E0u64); }       // neg x0, x0
+        else if op == TK_TILDE { a64_w(mem8, mem64, 0xAA2003E0u64); } // mvn x0, x0
+        else {
+            a64_w(mem8, mem64, 0xF100001Fu64); // cmp x0, #0
+            a64_w(mem8, mem64, 0x9A9F17E0u64); // cset x0, eq
+        }
+        return;
+    }
+    if tag == ND_EXPR_BIN {
+        a64_emit_expr(mem8, mem64, node_get(mem64, eid, 2u64));
+        a64_push_x0(mem8, mem64);
+        a64_emit_expr(mem8, mem64, node_get(mem64, eid, 3u64));
+        a64_w(mem8, mem64, 0xAA0003E1u64); // mov x1, x0
+        a64_pop_reg(mem8, mem64, 0u64);
+        a64_emit_binop(mem8, mem64, node_get(mem64, eid, 1u64));
+        return;
+    }
+    if tag == ND_EXPR_CAST {
+        a64_emit_expr(mem8, mem64, node_get(mem64, eid, 1u64));
+        if node_get(mem64, eid, 2u64) == TY_U8 {
+            a64_w(mem8, mem64, 0x53001C00u64); // uxtb w0, w0
+        }
+        return;
+    }
+    if tag == ND_EXPR_LEN {
+        a64_emit_expr(mem8, mem64, node_get(mem64, eid, 1u64));
+        a64_w(mem8, mem64, 0xAA0103E0u64); // mov x0, x1
+        return;
+    }
+    if tag == ND_EXPR_INDEX {
+        a64_emit_expr(mem8, mem64, node_get(mem64, eid, 1u64));
+        a64_push_x0(mem8, mem64);
+        a64_emit_expr(mem8, mem64, node_get(mem64, eid, 2u64));
+        a64_w(mem8, mem64, 0xAA0003E1u64); // mov x1, x0
+        a64_pop_reg(mem8, mem64, 0u64);
+        a64_w(mem8, mem64, 0xF8617800u64); // ldr x0, [x0, x1, lsl #3]
+        return;
+    }
+    if tag == ND_EXPR_CALL {
+        let moff: u64 = node_get(mem64, eid, 1u64);
+        let mlen: u64 = node_get(mem64, eid, 2u64);
+        let foff: u64 = node_get(mem64, eid, 3u64);
+        let flen: u64 = node_get(mem64, eid, 4u64);
+        let mut acur: u64 = node_get(mem64, eid, 5u64);
+        if mlen > 0u64 && str_eq_lit(mem8, moff, mlen, "os") {
+            if acur != 0u64 { a64_emit_expr(mem8, mem64, node_get(mem64, acur, 1u64)); }
+            if str_eq_lit(mem8, foff, flen, "stdout_write") {
+                a64_w(mem8, mem64, 0xAA0103E2u64); // mov x2, x1 (len)
+                a64_w(mem8, mem64, 0xAA0003E1u64); // mov x1, x0 (ptr)
+                a64_mov_imm64(mem8, mem64, 0u64, 1u64);
+                a64_mov_imm64(mem8, mem64, 8u64, 64u64); // SYS_write
+                a64_w(mem8, mem64, 0xD4000001u64); // svc #0
+                return;
+            }
+            a64_mov_imm64(mem8, mem64, 8u64, 94u64); // SYS_exit_group
+            a64_w(mem8, mem64, 0xD4000001u64); // svc #0
+            return;
+        }
+        let mut narg: u64 = 0u64;
+        while acur != 0u64 && narg < 6u64 {
+            a64_emit_expr(mem8, mem64, node_get(mem64, acur, 1u64));
+            a64_push_x0(mem8, mem64);
+            narg = narg +% 1u64;
+            acur = node_get(mem64, acur, 7u64);
+        }
+        let mut k: u64 = narg;
+        while k > 0u64 {
+            k = k -% 1u64;
+            a64_pop_reg(mem8, mem64, k);
+        }
+        let fi: u64 = find_fn(mem8, mem64, foff, flen);
+        if fi != 0u64 {
+            let cp: u64 = mem64[HDR_CODE_LEN];
+            a64_w(mem8, mem64, 0x94000000u64); // bl rel26
+            add_fixup(mem64, FIX_CALL, cp, fi -% 1u64);
+        }
+        return;
+    }
+    a64_mov_imm64(mem8, mem64, 0u64, 0u64);
+}
+
+@verify(checked)
+fn a64_emit_stmts(mem8: inout MutSlice<u8>, mem64: inout MutSlice<u64>, head: u64) -> void effect(pure) {
+    let mut s: u64 = head;
+    while s != 0u64 && mem64[HDR_ERR_CODE] == 0u64 {
+        let tag: u64 = node_get(mem64, s, 0u64);
+        if tag == ND_STMT_LET {
+            let slot: u64 = push_local(mem64, node_get(mem64, s, 1u64), node_get(mem64, s, 2u64), ty_to_flags(node_get(mem64, s, 3u64), node_get(mem64, s, 4u64)));
+            a64_emit_expr(mem8, mem64, node_get(mem64, s, 5u64));
+            a64_str_slot(mem8, mem64, 0u64, slot);
+        } else if tag == ND_STMT_ASSIGN {
+            let li: u64 = find_local(mem8, mem64, node_get(mem64, s, 1u64), node_get(mem64, s, 2u64));
+            a64_emit_expr(mem8, mem64, node_get(mem64, s, 3u64));
+            if li != 0u64 {
+                a64_str_slot(mem8, mem64, 0u64, mem64[LOC_BASE +% (li -% 1u64) *% 4u64 +% 2u64]);
+            }
+        } else if tag == ND_STMT_IF {
+            a64_emit_expr(mem8, mem64, node_get(mem64, s, 1u64));
+            let j_else: u64 = mem64[HDR_CODE_LEN];
+            a64_w(mem8, mem64, 0xB4000000u64); // cbz x0, else
+            a64_emit_stmts(mem8, mem64, node_get(mem64, s, 2u64));
+            let eb: u64 = node_get(mem64, s, 3u64);
+            if eb != 0u64 {
+                let j_end: u64 = mem64[HDR_CODE_LEN];
+                a64_w(mem8, mem64, 0x14000000u64); // b end
+                a64_patch_b19(mem8, j_else, mem64[HDR_CODE_LEN]);
+                a64_emit_stmts(mem8, mem64, eb);
+                a64_patch_b26(mem8, j_end, mem64[HDR_CODE_LEN]);
+            } else {
+                a64_patch_b19(mem8, j_else, mem64[HDR_CODE_LEN]);
+            }
+        } else if tag == ND_STMT_WHILE {
+            let top: u64 = mem64[HDR_CODE_LEN];
+            a64_emit_expr(mem8, mem64, node_get(mem64, s, 1u64));
+            let j_out: u64 = mem64[HDR_CODE_LEN];
+            a64_w(mem8, mem64, 0xB4000000u64); // cbz x0, out
+            a64_emit_stmts(mem8, mem64, node_get(mem64, s, 2u64));
+            let j_back: u64 = mem64[HDR_CODE_LEN];
+            a64_w(mem8, mem64, 0x14000000u64); // b top
+            a64_patch_b26(mem8, j_back, top);
+            a64_patch_b19(mem8, j_out, mem64[HDR_CODE_LEN]);
+        } else if tag == ND_STMT_FOR {
+            let slot: u64 = push_local(mem64, node_get(mem64, s, 1u64), node_get(mem64, s, 2u64), LF_MUT);
+            let hi_slot: u64 = push_local(mem64, 0u64, 0u64, 0u64);
+            a64_emit_expr(mem8, mem64, node_get(mem64, s, 3u64));
+            a64_str_slot(mem8, mem64, 0u64, slot);
+            a64_emit_expr(mem8, mem64, node_get(mem64, s, 4u64));
+            a64_str_slot(mem8, mem64, 0u64, hi_slot);
+            let top: u64 = mem64[HDR_CODE_LEN];
+            a64_ldr_slot(mem8, mem64, 0u64, slot);
+            a64_ldr_slot(mem8, mem64, 1u64, hi_slot);
+            a64_w(mem8, mem64, 0xEB01001Fu64); // cmp x0, x1
+            let j_out: u64 = mem64[HDR_CODE_LEN];
+            a64_w(mem8, mem64, 0x54000002u64); // b.cs out
+            a64_emit_stmts(mem8, mem64, node_get(mem64, s, 5u64));
+            a64_ldr_slot(mem8, mem64, 0u64, slot);
+            a64_w(mem8, mem64, 0x91000400u64); // add x0, x0, #1
+            a64_str_slot(mem8, mem64, 0u64, slot);
+            let jb: u64 = mem64[HDR_CODE_LEN];
+            a64_w(mem8, mem64, 0x14000000u64);
+            a64_patch_b26(mem8, jb, top);
+            a64_patch_b19(mem8, j_out, mem64[HDR_CODE_LEN]);
+        } else if tag == ND_STMT_ARENA {
+            a64_emit_stmts(mem8, mem64, node_get(mem64, s, 4u64));
+        } else if tag == ND_STMT_RET {
+            let ve: u64 = node_get(mem64, s, 1u64);
+            if ve != 0u64 { a64_emit_expr(mem8, mem64, ve); }
+            let rc: u64 = mem64[HDR_RET_CNT];
+            mem64[RET_PATCH_BASE +% rc] = mem64[HDR_CODE_LEN];
+            mem64[HDR_RET_CNT] = rc +% 1u64;
+            a64_w(mem8, mem64, 0x14000000u64); // b epilogue
+        } else if tag == ND_STMT_EXPR {
+            a64_emit_expr(mem8, mem64, node_get(mem64, s, 1u64));
+        }
+        s = node_get(mem64, s, 7u64);
+    }
+}
+
+@verify(checked)
+fn a64_emit_fn(mem8: inout MutSlice<u8>, mem64: inout MutSlice<u64>, fn_idx: u64) -> void effect(pure) {
+    let fb: u64 = FN_BASE +% fn_idx *% 8u64;
+    mem64[fb +% 6u64] = mem64[HDR_CODE_LEN];
+    mem64[HDR_LOCAL_CNT] = 0u64;
+    mem64[HDR_SLOT_TOP] = 0u64;
+    mem64[HDR_RET_CNT] = 0u64;
+
+    // ARMv8.5-A BTI c + PACIASP + AAPCS64 FP-anchored frame prologue
+    a64_w(mem8, mem64, 0xD503245Fu64); // bti c
+    a64_w(mem8, mem64, 0xD503233Fu64); // paciasp
+    let fsz_pos: u64 = mem64[HDR_CODE_LEN];
+    a64_w(mem8, mem64, 0xD10103FFu64); // sub sp, sp, #fsz (patched)
+    a64_w(mem8, mem64, 0xA9007BFDu64); // stp x29, x30, [sp]
+    a64_w(mem8, mem64, 0x910003FDu64); // mov x29, sp
+
+    let mut pcur: u64 = mem64[fb +% 2u64];
+    let mut ri: u64 = 0u64;
+    while pcur != 0u64 && ri < 6u64 {
+        let slot: u64 = push_local(mem64, node_get(mem64, pcur, 1u64), node_get(mem64, pcur, 2u64), ty_to_flags(node_get(mem64, pcur, 3u64), node_get(mem64, pcur, 4u64)));
+        a64_str_slot(mem8, mem64, ri, slot);
+        ri = ri +% 1u64;
+        pcur = node_get(mem64, pcur, 7u64);
+    }
+
+    a64_emit_stmts(mem8, mem64, mem64[fb +% 5u64]);
+
+    let ep_pos: u64 = mem64[HDR_CODE_LEN];
+    let rcnt: u64 = mem64[HDR_RET_CNT];
+    let mut k: u64 = 0u64;
+    while k < rcnt {
+        a64_patch_b26(mem8, mem64[RET_PATCH_BASE +% k], ep_pos);
+        k = k +% 1u64;
+    }
+
+    let fsz: u64 = (((mem64[HDR_SLOT_TOP] +% 4u64) *% 8u64) +% 15u64) & 0xFF0u64;
+    patch_u32(mem8, fsz_pos, 0xD10003FFu64 | (fsz << 10u64));
+
+    // Epilogue: mov sp, x29; ldp x29, x30, [sp]; add sp, sp, #fsz; autiasp; ret
+    a64_w(mem8, mem64, 0x910003BFu64); // mov sp, x29
+    a64_w(mem8, mem64, 0xA9407BFDu64); // ldp x29, x30, [sp]
+    a64_w(mem8, mem64, 0x910003FFu64 | (fsz << 10u64)); // add sp, sp, #fsz
+    a64_w(mem8, mem64, 0xD50323BFu64); // autiasp
+    a64_w(mem8, mem64, 0xD65F03C0u64); // ret
+}
+
+@verify(checked)
+fn codegen_arm64_all(mem8: inout MutSlice<u8>, mem64: inout MutSlice<u64>) -> u64 effect(pure) {
+    mem64[HDR_CODE_LEN] = 0u64;
+    mem64[HDR_RO_LEN] = 0u64;
+    mem64[HDR_FIXUP_CNT] = 0u64;
+    let fcnt: u64 = mem64[HDR_FN_CNT];
+    let mut i: u64 = 0u64;
+    while i < fcnt && mem64[HDR_ERR_CODE] == 0u64 {
+        a64_emit_fn(mem8, mem64, mem64[FN_ORDER_BASE +% i]);
+        i = i +% 1u64;
+    }
+    if mem64[HDR_ERR_CODE] != 0u64 { return mem64[HDR_ERR_CODE]; }
+    let fxc: u64 = mem64[HDR_FIXUP_CNT];
+    let mut fi: u64 = 0u64;
+    while fi < fxc {
+        let fb: u64 = FIX_BASE +% fi *% 4u64;
+        if mem64[fb] == FIX_CALL {
+            let coff: u64 = mem64[fb +% 1u64];
+            let tgt_off: u64 = mem64[FN_BASE +% mem64[fb +% 2u64] *% 8u64 +% 6u64];
+            a64_patch_b26(mem8, coff, tgt_off);
+        }
+        fi = fi +% 1u64;
+    }
+    return 0u64;
+}
