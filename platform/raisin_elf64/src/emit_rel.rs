@@ -60,6 +60,8 @@ pub fn emit_elf64_rel(input: &ElfImageInput) -> Result<Vec<u8>, String> {
     let sh_tdata = if has_tdata { Some(next_idx()) } else { None };
     let sh_tbss = if has_tbss { Some(next_idx()) } else { None };
     let _sh_debug_line = next_idx();
+    let has_rv_attr = input.arch == ElfArch::RiscV64;
+    let _sh_rv_attr = if has_rv_attr { Some(next_idx()) } else { None };
     let sh_rela_text = if !text_relocs.is_empty() { Some(next_idx()) } else { None };
     let sh_rela_data = if !data_relocs.is_empty() && has_data { Some(next_idx()) } else { None };
     let sh_symtab = next_idx();
@@ -291,6 +293,21 @@ pub fn emit_elf64_rel(input: &ElfImageInput) -> Result<Vec<u8>, String> {
         sh_entsize: 0,
         bytes: debug_line,
     });
+    if has_rv_attr {
+        let rv_attr = encode_riscv_attributes();
+        secs.push(RelSection {
+            name_off: shstr.add(".riscv.attributes"),
+            sh_type: SHT_RISCV_ATTRIBUTES,
+            sh_flags: 0,
+            sh_offset: 0,
+            sh_size: rv_attr.len() as u64,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 1,
+            sh_entsize: 0,
+            bytes: rv_attr,
+        });
+    }
     if sh_rela_text.is_some() {
         secs.push(RelSection {
             name_off: shstr.add(".rela.text"),

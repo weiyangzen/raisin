@@ -213,6 +213,8 @@ pub fn emit_elf64_dyn(input: &ElfImageInput) -> Result<Vec<u8>, String> {
     let sh_data = if has_data { Some(next_idx()) } else { None };
     let sh_bss = if has_bss { Some(next_idx()) } else { None };
     let _sh_debug_line = next_idx();
+    let has_rv_attr = input.arch == ElfArch::RiscV64;
+    let _sh_rv_attr = if has_rv_attr { Some(next_idx()) } else { None };
     let _sh_symtab = next_idx();
     let sh_strtab = next_idx();
     let sh_shstrtab = next_idx();
@@ -495,8 +497,10 @@ pub fn emit_elf64_dyn(input: &ElfImageInput) -> Result<Vec<u8>, String> {
     }
 
     // Non-ALLOC sections placed after PT_LOAD #2's file extent (`data_end`)
+    let rv_attr_bytes = if has_rv_attr { encode_riscv_attributes() } else { Vec::new() };
     let debug_line_off = align_up(data_end, 8);
-    let symtab_off = align_up(debug_line_off + debug_line_bytes.len() as u64, 8);
+    let rv_attr_off = debug_line_off + debug_line_bytes.len() as u64;
+    let symtab_off = align_up(rv_attr_off + rv_attr_bytes.len() as u64, 8);
     let strtab_off = symtab_off + symtab_bytes.len() as u64;
     let shstrtab_off = strtab_off + strtab.bytes.len() as u64;
 
@@ -512,6 +516,20 @@ pub fn emit_elf64_dyn(input: &ElfImageInput) -> Result<Vec<u8>, String> {
         sh_addralign: 1,
         sh_entsize: 0,
     });
+    if has_rv_attr {
+        secs.push(DynSectionRec {
+            name_off: shstr.add(".riscv.attributes"),
+            sh_type: SHT_RISCV_ATTRIBUTES,
+            sh_flags: 0,
+            sh_addr: 0,
+            sh_offset: rv_attr_off,
+            sh_size: rv_attr_bytes.len() as u64,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 1,
+            sh_entsize: 0,
+        });
+    }
     secs.push(DynSectionRec {
         name_off: shstr.add(".symtab"),
         sh_type: SHT_SYMTAB,
@@ -673,6 +691,9 @@ pub fn emit_elf64_dyn(input: &ElfImageInput) -> Result<Vec<u8>, String> {
         out.resize(data_end as usize, 0);
     }
     write_at(&mut out, debug_line_off, &debug_line_bytes);
+    if has_rv_attr {
+        write_at(&mut out, rv_attr_off, &rv_attr_bytes);
+    }
     write_at(&mut out, symtab_off, &symtab_bytes);
     write_at(&mut out, strtab_off, &strtab.bytes);
     write_at(&mut out, shstrtab_off, &shstr.bytes);
