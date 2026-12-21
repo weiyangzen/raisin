@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! `raisin-aarch64` CLI driver for native AArch64 (`EM_AARCH64 = 183`) compilation.
 
-use raisin_aarch64::{build_isa_coverage_pie, compile_rsn_source_aarch64};
+use raisin_aarch64::{build_isa_coverage_pie, compile_rsn_source_aarch64, emit_and_coalesce_spill_demo_elf};
 use raisin_elf64::inspect_elf64;
 use raisin_prove_opt::OptLevel;
 use std::env;
@@ -25,6 +25,34 @@ fn run() -> Result<(), String> {
         return Err(usage().to_string());
     }
     match args[1].as_str() {
+        "ngp-coalesce-selftest" => {
+            let mut raw_out = String::new();
+            let mut opt_out = String::new();
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--raw-out" && i + 1 < args.len() {
+                    raw_out = args[i + 1].clone();
+                    i += 2;
+                } else if args[i] == "--opt-out" && i + 1 < args.len() {
+                    opt_out = args[i + 1].clone();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if raw_out.is_empty() || opt_out.is_empty() {
+                return Err("missing --raw-out <path> --opt-out <path>".to_string());
+            }
+            let (raw_elf, opt_elf, rep) = emit_and_coalesce_spill_demo_elf()?;
+            fs::write(&raw_out, &raw_elf).map_err(|e| format!("{}: {}", raw_out, e))?;
+            fs::write(&opt_out, &opt_elf).map_err(|e| format!("{}: {}", opt_out, e))?;
+            println!(
+                "raisin-aarch64 ngp-coalesce-selftest OK: words={}->{} stp_x={} ldp_x={} stp_q={} ldp_q={} hazards_avoided={} bytes_saved={}",
+                rep.words_before, rep.words_after, rep.stp_x_formed, rep.ldp_x_formed,
+                rep.stp_q_formed, rep.ldp_q_formed, rep.hazards_avoided, rep.bytes_saved
+            );
+            Ok(())
+        }
         "isa-selftest" => {
             let mut out_path = String::new();
             let mut i = 2;

@@ -7,11 +7,13 @@
 pub mod asm_a64;
 pub mod lower_a64;
 pub mod mach_ir;
+pub mod pair_coalesce;
 pub mod regalloc_a64;
 
 pub use asm_a64::{A64Asm, Cond};
 pub use lower_a64::{build_isa_coverage_pie, compile_mir_to_aarch64, CompiledA64Fn, CompiledA64Module};
 pub use mach_ir::{lower_mir_to_mach, MachBlock, MachFn, MachInst, MachModule, MachTerm, RegClass};
+pub use pair_coalesce::{coalesce_a64_bytes, coalesce_a64_load_store_pairs, emit_and_coalesce_spill_demo_elf, CoalesceReport};
 pub use regalloc_a64::{allocate_a64_regs, A64Loc, A64RegAlloc, GPR_ALLOC_POOL, VEC_ALLOC_POOL};
 
 use raisin_core::compile_to_mir;

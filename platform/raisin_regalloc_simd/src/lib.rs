@@ -5,6 +5,7 @@
 
 pub mod disjoint_traits;
 pub mod regalloc_split;
+pub mod ngp_tuner;
 pub mod simd128;
 
 pub use disjoint_traits::{
@@ -15,6 +16,7 @@ pub use regalloc_split::{
     allocate_with_live_range_splitting, build_intervals_from_mir, target_gpr_pool, AllocLoc,
     ClobberHole, LiveInterval, PhysReg, SplitMove, SplitRegAllocResult, SplitSegment,
 };
+pub use ngp_tuner::{allocate_with_tuned_cost, plan_and_emit_autovec, AutoVecReport, RegAllocCostModel, SpillXRayReport};
 pub use simd128::{encode_simd128_insn, eval_simd128, Simd128Kind, Simd128Op, Vec128};
 
 #[cfg(test)]
