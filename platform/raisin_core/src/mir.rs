@@ -1191,7 +1191,7 @@ fn resolve_type_names(
             let sn = te.args.first().map(|a| a.name.clone()).unwrap_or_default();
             MirType::Table { struct_name: sn, region: te.region.clone(), prov }
         }
-        "Str" => MirType::Slice { elem: PrimType::U8, region: te.region.clone(), prov },
+        "Str" if !struct_names.contains("Str") => MirType::Slice { elem: PrimType::U8, region: te.region.clone(), prov },
         "RawPtr" | "RawPtrMut" => MirType::Prim(PrimType::U64),
         "MmioPtr" => {
             let inner = te.args.first()
@@ -1277,7 +1277,7 @@ fn resolve_type_full(
             }
             MirType::Table { struct_name: sn, region: te.region.clone(), prov }
         }
-        "Str" => MirType::Slice { elem: PrimType::U8, region: te.region.clone(), prov },
+        "Str" if !struct_layouts.contains_key("Str") && !structs.contains_key("Str") => MirType::Slice { elem: PrimType::U8, region: te.region.clone(), prov },
         "RawPtr" | "RawPtrMut" => MirType::Prim(PrimType::U64),
         "MmioPtr" => {
             let inner = te.args.first()
