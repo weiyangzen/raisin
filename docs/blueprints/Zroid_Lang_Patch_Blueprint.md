@@ -110,7 +110,7 @@ budget_enforcement: empirical
   - est_loc: 3900
   - estimate_basis: RV64GC + RVV 1.0 encoder, psABI regalloc, R_RISCV_* relocations & RefEval parity oracle
 
-- [ ] [RSN-Z-010] Multi-Arch 3-Stage Bit-Exact Self-Hosting Bootstrap (`sha256(stage2) == sha256(stage3)`) (Closes Zroid Blocker `R10`, triggered by `plt#PLT-007`)
+- [x] [RSN-Z-010] Multi-Arch 3-Stage Bit-Exact Self-Hosting Bootstrap (`sha256(stage2) == sha256(stage3)`) (Closes Zroid Blocker `R10`, triggered by `plt#PLT-007`)
   - layer: L3
   - depends_on: [RSN-Z-007, RSN-Z-008, RSN-Z-009]
   - owned_paths: bootstrap/raisin_self_zroid/, verify/gates/RSN-Z-010.sh
