@@ -1,0 +1,24 @@
+{
+  "schema_version": "b3ehive-blueprint-stack/v1",
+  "stack_id": "raisin_zroid_patch-stack",
+  "owned_paths_policy": "dag_ordered",
+  "budget_enforcement": "empirical",
+  "default_budget_loc_cap": 5000,
+  "max_owned_prefixes_per_item": 8,
+  "layers": [
+    "L0",
+    "L1",
+    "L2",
+    "L3",
+    "L4"
+  ],
+  "blueprints": [
+    {
+      "blueprint_id": "raisin_zroid_patch",
+      "role": "master",
+      "path": "docs/blueprints/Zroid_Lang_Patch_Blueprint.md",
+      "gantt": "docs/blueprints/Zroid_Lang_Patch_Gantt.md",
+      "stable_id_pattern": "^RSN-Z-\\d{3}$"
+    }
+  ]
+}
