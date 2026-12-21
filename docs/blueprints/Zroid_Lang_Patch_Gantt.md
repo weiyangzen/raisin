@@ -1,20 +1,20 @@
 # Zroid_Lang_Patch — Read-Only Gantt Projection
 
-> **READ-ONLY PROJECTION** generated from `docs/blueprints/Zroid_Lang_Patch_Blueprint.md` (`blueprint_id: raisin_zroid_patch`, `sha256: a38b9088e48d5482`).
+> **READ-ONLY PROJECTION** generated from `docs/blueprints/Zroid_Lang_Patch_Blueprint.md` (`blueprint_id: raisin_zroid_patch`, `sha256: 9b9d985f5cb605df`).
 > Do not edit manually or parse back as authority (b3ehive Law 1).
 
-- Items: **10** | Accepted `[x]`: **6** | Submitted `[_]`: **0** | Open `[ ]`: **4** | Total Est LOC: **28,300**
+- Items: **10** | Accepted `[x]`: **9** | Submitted `[_]`: **0** | Open `[ ]`: **1** | Total Est LOC: **28,300**
 
 | Layer | Mark | ID | Title | Est / Budget | Depends On | Oracle |
 |:---:|:---:|:---:|---|:---:|---|---|
 | `L1` | `[x]` | `RSN-Z-001` | Backend-Neutral `MachineIR` & Direct Native AArch64 (`EM_AARCH64=183`) Encoder/Lowering (Closes Zroid Blocker `R1`, triggered by `plt#PLT-002`) | `3,800 / loc<4950` | `[]` | `verify/gates/RSN-Z-001.sh` |
 | `L1` | `[x]` | `RSN-Z-002` | Complete Systems Scalar & Pointer Type System (`i8/i16/u16/u128`, Raw/Volatile `MmioPtr<T>`, Tagged Unions) (Closes Zroid Blocker `R2`, triggered by `plt#PLT-004`) | `2,400 / loc<3200` | `[]` | `verify/gates/RSN-Z-002.sh` |
 | `L2` | `[x]` | `RSN-Z-003` | `@repr(C)` / `@repr(packed)` / `[T; N]` Exact Kernel-UAPI Struct Layout & `sizeof`/`offsetof` Tactics (Closes Zroid Blocker `R3`, triggered by `plt#PLT-004`) | `2,200 / loc<3000` | `[RSN-Z-002]` | `verify/gates/RSN-Z-003.sh` |
-| `L2` | `[ ]` | `RSN-Z-004` | 3-ISA Hardware Atomics (`SeqCst`/`AcqRel` + Futex) & `@realtime` Static Zero-Alloc Prover (Closes Zroid Blocker `R4`, triggered by `plt#PLT-005`) | `2,400 / loc<3200` | `[RSN-Z-001, RSN-Z-002]` | `verify/gates/RSN-Z-004.sh` |
+| `L2` | `[x]` | `RSN-Z-004` | 3-ISA Hardware Atomics (`SeqCst`/`AcqRel` + Futex) & `@realtime` Static Zero-Alloc Prover (Closes Zroid Blocker `R4`, triggered by `plt#PLT-005`) | `2,400 / loc<3200` | `[RSN-Z-001, RSN-Z-002]` | `verify/gates/RSN-Z-004.sh` |
 | `L2` | `[x]` | `RSN-Z-005` | Lexical `ArenaScope` Deterministic `SYS_munmap` Epilogue Lowering (Closes Zroid Blocker `R5`, triggered by `plt#PLT-004`) | `1,500 / loc<2200` | `[RSN-Z-002]` | `verify/gates/RSN-Z-005.sh` |
 | `L2` | `[x]` | `RSN-Z-006` | 16 KiB-Aligned `ET_DYN` PIE, Shared `.so` (`DT_RELR`, `PT_GNU_RELRO`, `.data`/`.bss`), TLS & DWARF5 Line Tables (Closes Zroid Blocker `R6`, triggered by `plt#PLT-002`) | `2,300 / loc<3200` | `[RSN-Z-001]` | `verify/gates/RSN-Z-006.sh` |
-| `L2` | `[ ]` | `RSN-Z-007` | Symbol-Mangled Hierarchical Module System, Separate Parallel `.rmeta`/`.o` Compilation & `mmap` `RSNCV34` Cache (Closes Zroid Blocker `R7`, triggered by `plt#PLT-006`) | `3,500 / loc<4400` | `[RSN-Z-003, RSN-Z-006]` | `verify/gates/RSN-Z-007.sh` |
-| `L2` | `[ ]` | `RSN-Z-008` | Eliminate `regalloc.rs:255` Spill Bailout + Portable 128-Bit NEON/SVE2/AVX2 SIMD Intrinsics (Closes Zroid Blocker `R8`, triggered by `plt#PLT-005`) | `2,700 / loc<3500` | `[RSN-Z-001, RSN-Z-004]` | `verify/gates/RSN-Z-008.sh` |
+| `L2` | `[x]` | `RSN-Z-007` | Symbol-Mangled Hierarchical Module System, Separate Parallel `.rmeta`/`.o` Compilation & `mmap` `RSNCV34` Cache (Closes Zroid Blocker `R7`, triggered by `plt#PLT-006`) | `3,500 / loc<4400` | `[RSN-Z-003, RSN-Z-006]` | `verify/gates/RSN-Z-007.sh` |
+| `L2` | `[x]` | `RSN-Z-008` | Eliminate `regalloc.rs:255` Spill Bailout + Portable 128-Bit NEON/SVE2/AVX2 SIMD Intrinsics (Closes Zroid Blocker `R8`, triggered by `plt#PLT-005`) | `2,700 / loc<3500` | `[RSN-Z-001, RSN-Z-004]` | `verify/gates/RSN-Z-008.sh` |
 | `L2` | `[x]` | `RSN-Z-009` | Direct Native RISC-V 64 (`RV64GC` + `RVV 1.0`, `EM_RISCV=243`) Backend & Relocation Emitter (Closes Zroid Blocker `R9`, triggered by `plt#PLT-003`) | `3,900 / loc<4700` | `[RSN-Z-001, RSN-Z-006]` | `verify/gates/RSN-Z-009.sh` |
 | `L3` | `[ ]` | `RSN-Z-010` | Multi-Arch 3-Stage Bit-Exact Self-Hosting Bootstrap (`sha256(stage2) == sha256(stage3)`) (Closes Zroid Blocker `R10`, triggered by `plt#PLT-007`) | `3,600 / loc<4500` | `[RSN-Z-007, RSN-Z-008, RSN-Z-009]` | `verify/gates/RSN-Z-010.sh` |
 
@@ -23,11 +23,11 @@ flowchart LR
     RSN_Z_001["RSN-Z-001 [x]"]
     RSN_Z_002["RSN-Z-002 [x]"]
     RSN_Z_003["RSN-Z-003 [x]"]
-    RSN_Z_004["RSN-Z-004 [ ]"]
+    RSN_Z_004["RSN-Z-004 [x]"]
     RSN_Z_005["RSN-Z-005 [x]"]
     RSN_Z_006["RSN-Z-006 [x]"]
-    RSN_Z_007["RSN-Z-007 [ ]"]
-    RSN_Z_008["RSN-Z-008 [ ]"]
+    RSN_Z_007["RSN-Z-007 [x]"]
+    RSN_Z_008["RSN-Z-008 [x]"]
     RSN_Z_009["RSN-Z-009 [x]"]
     RSN_Z_010["RSN-Z-010 [ ]"]
     RSN_Z_002 --> RSN_Z_003

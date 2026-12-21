@@ -50,7 +50,7 @@ budget_enforcement: empirical
   - est_loc: 2200
   - estimate_basis: replaces uniform 8B struct slot lowering in targets/x86_backend/raisin_x86/src/lower_x86.rs:55-82 across x86-64/AArch64/RV64 Linux ioctl UAPIs
 
-- [ ] [RSN-Z-004] 3-ISA Hardware Atomics (`SeqCst`/`AcqRel` + Futex) & `@realtime` Static Zero-Alloc Prover (Closes Zroid Blocker `R4`, triggered by `plt#PLT-005`)
+- [x] [RSN-Z-004] 3-ISA Hardware Atomics (`SeqCst`/`AcqRel` + Futex) & `@realtime` Static Zero-Alloc Prover (Closes Zroid Blocker `R4`, triggered by `plt#PLT-005`)
   - layer: L2
   - depends_on: [RSN-Z-001, RSN-Z-002]
   - owned_paths: platform/raisin_core/src/atomics_rt/, verify/gates/RSN-Z-004.sh
@@ -80,7 +80,7 @@ budget_enforcement: empirical
   - est_loc: 2300
   - estimate_basis: removes fixed 4KiB .bss cap in targets/x86_backend/raisin_x86/src/elf64.rs:109 and adds 16KiB PIE/ET_DYN/DWARF5 emission
 
-- [ ] [RSN-Z-007] Symbol-Mangled Hierarchical Module System, Separate Parallel `.rmeta`/`.o` Compilation & `mmap` `RSNCV34` Cache (Closes Zroid Blocker `R7`, triggered by `plt#PLT-006`)
+- [x] [RSN-Z-007] Symbol-Mangled Hierarchical Module System, Separate Parallel `.rmeta`/`.o` Compilation & `mmap` `RSNCV34` Cache (Closes Zroid Blocker `R7`, triggered by `plt#PLT-006`)
   - layer: L2
   - depends_on: [RSN-Z-003, RSN-Z-006]
   - owned_paths: platform/raisin_mod_cache/, verify/gates/RSN-Z-007.sh
@@ -90,7 +90,7 @@ budget_enforcement: empirical
   - est_loc: 3500
   - estimate_basis: eliminates flat module symbol collisions in platform/raisin_core/src/module_loader.rs and scales clean builds to 823K-LOC Zroid workspaces
 
-- [ ] [RSN-Z-008] Eliminate `regalloc.rs:255` Spill Bailout + Portable 128-Bit NEON/SVE2/AVX2 SIMD Intrinsics (Closes Zroid Blocker `R8`, triggered by `plt#PLT-005`)
+- [x] [RSN-Z-008] Eliminate `regalloc.rs:255` Spill Bailout + Portable 128-Bit NEON/SVE2/AVX2 SIMD Intrinsics (Closes Zroid Blocker `R8`, triggered by `plt#PLT-005`)
   - layer: L2
   - depends_on: [RSN-Z-001, RSN-Z-004]
   - owned_paths: platform/raisin_regalloc_simd/, verify/gates/RSN-Z-008.sh
