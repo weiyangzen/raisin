@@ -20,7 +20,7 @@ budget_enforcement: empirical
 
 ## Initial Seeded Blockers (`RSN-Z-001..RSN-Z-010`, Mirroring Zroid `R1..R10`)
 
-- [ ] [RSN-Z-001] Backend-Neutral `MachineIR` & Direct Native AArch64 (`EM_AARCH64=183`) Encoder/Lowering (Closes Zroid Blocker `R1`, triggered by `plt#PLT-002`)
+- [x] [RSN-Z-001] Backend-Neutral `MachineIR` & Direct Native AArch64 (`EM_AARCH64=183`) Encoder/Lowering (Closes Zroid Blocker `R1`, triggered by `plt#PLT-002`)
   - layer: L1
   - depends_on: []
   - owned_paths: targets/aarch64_backend/raisin_aarch64/, verify/gates/RSN-Z-001.sh
@@ -70,7 +70,7 @@ budget_enforcement: empirical
   - est_loc: 1500
   - estimate_basis: closes targets/x86_backend/raisin_x86/src/lower_x86.rs:2471 missing SYS_munmap VMA leak + 100K-iteration VMA conservation soak oracle
 
-- [ ] [RSN-Z-006] 16 KiB-Aligned `ET_DYN` PIE, Shared `.so` (`DT_RELR`, `PT_GNU_RELRO`, `.data`/`.bss`), TLS & DWARF5 Line Tables (Closes Zroid Blocker `R6`, triggered by `plt#PLT-002`)
+- [x] [RSN-Z-006] 16 KiB-Aligned `ET_DYN` PIE, Shared `.so` (`DT_RELR`, `PT_GNU_RELRO`, `.data`/`.bss`), TLS & DWARF5 Line Tables (Closes Zroid Blocker `R6`, triggered by `plt#PLT-002`)
   - layer: L2
   - depends_on: [RSN-Z-001]
   - owned_paths: platform/raisin_elf64/, verify/gates/RSN-Z-006.sh
