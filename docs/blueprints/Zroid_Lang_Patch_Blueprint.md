@@ -123,3 +123,13 @@ budget_enforcement: empirical
 ## Dynamic Escalation Section (`RSN-Z-011+`)
 
 <!-- Append newly discovered Wave 1-4 Raisin language/compiler/stdlib/harvest patches here before writing fix code. -->
+
+- [ ] [RSN-Z-011] Wave-2 NGP-Boost Compiler Optimization Passes: Live-Range Split Cost Tuner, ARM64 `LDP`/`STP` Pair Coalescer, NEON/AVX2 Auto-Vectorization Unroll Heuristic & Critical-Path `.rmeta` Work-Stealing Shard Scheduler (Triggered by `plt#PLT-023`)
+  - layer: L4
+  - depends_on: [RSN-Z-001, RSN-Z-007, RSN-Z-008, RSN-Z-010]
+  - owned_paths: platform/raisin_regalloc_simd/src/ngp_tuner.rs, targets/aarch64_backend/raisin_aarch64/src/pair_coalesce.rs, platform/raisin_mod_cache/src/shard_sched.rs, verify/gates/RSN-Z-011.sh
+  - oracle: verify/gates/RSN-Z-011.sh
+  - tier: T3
+  - budget: loc<3200
+  - est_loc: 2100
+  - estimate_basis: NGP-Boost live-range split cost tuner + remat/pair-pack + NEON/AVX2 unroll planner (~600 LOC) + ARM64 LDP/STP pair peephole coalescer with branch repatching (~600 LOC) + LPT critical-path work-stealing .rmeta shard scheduler (~500 LOC) + multi-arch objdump & regression gate (~400 LOC)

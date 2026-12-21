@@ -6,6 +6,7 @@ pub mod bitset_proof_env;
 pub mod mangle_rmeta;
 pub mod parallel_build;
 pub mod sha256_zero;
+pub mod shard_sched;
 pub mod slab_cache;
 
 pub use bitset_proof_env::{
@@ -16,6 +17,7 @@ pub use mangle_rmeta::{
 };
 pub use parallel_build::{run_100k_loc_parallel_scale_check, SyntheticWorkspaceReport};
 pub use sha256_zero::sha256;
+pub use shard_sched::{build_skewed_zroid_module_dag, run_rmeta_shard_benchmark, ModuleTaskSpec, ShardBenchReport, ShardPolicy};
 pub use slab_cache::{MmapSlabCache, SLAB_MAGIC};
 
 #[cfg(test)]
