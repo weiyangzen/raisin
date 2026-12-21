@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+[package]
+name = "raisin_regalloc_simd"
+version = "0.1.0"
+edition = "2021"
+license-file = "../../LICENSE"
+
+[dependencies]
+raisin_core = { path = "../raisin_core" }
+# Ring-0: strictly ZERO external crates.io dependencies.

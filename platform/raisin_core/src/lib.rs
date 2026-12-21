@@ -11,6 +11,7 @@ pub mod mono;
 pub mod parser;
 pub mod abi_layout;
 pub mod arena_drop;
+pub mod atomics_rt;
 pub mod ref_eval;
 pub mod types_sys;
 
