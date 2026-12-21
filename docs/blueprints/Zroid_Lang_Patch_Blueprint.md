@@ -100,7 +100,7 @@ budget_enforcement: empirical
   - est_loc: 2700
   - estimate_basis: full stack-slot live-range splitting fixing targets/x86_backend/raisin_x86/src/regalloc.rs:255 + portable 128b SIMD lowering across 3 ISAs
 
-- [ ] [RSN-Z-009] Direct Native RISC-V 64 (`RV64GC` + `RVV 1.0`, `EM_RISCV=243`) Backend & Relocation Emitter (Closes Zroid Blocker `R9`, triggered by `plt#PLT-003`)
+- [x] [RSN-Z-009] Direct Native RISC-V 64 (`RV64GC` + `RVV 1.0`, `EM_RISCV=243`) Backend & Relocation Emitter (Closes Zroid Blocker `R9`, triggered by `plt#PLT-003`)
   - layer: L2
   - depends_on: [RSN-Z-001, RSN-Z-006]
   - owned_paths: targets/rv64_backend/raisin_rv64/, verify/gates/RSN-Z-009.sh

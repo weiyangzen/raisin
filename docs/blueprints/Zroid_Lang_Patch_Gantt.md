@@ -1,9 +1,9 @@
 # Zroid_Lang_Patch — Read-Only Gantt Projection
 
-> **READ-ONLY PROJECTION** generated from `docs/blueprints/Zroid_Lang_Patch_Blueprint.md` (`blueprint_id: raisin_zroid_patch`, `sha256: b8bd7bb51ebbc47e`).
+> **READ-ONLY PROJECTION** generated from `docs/blueprints/Zroid_Lang_Patch_Blueprint.md` (`blueprint_id: raisin_zroid_patch`, `sha256: a38b9088e48d5482`).
 > Do not edit manually or parse back as authority (b3ehive Law 1).
 
-- Items: **10** | Accepted `[x]`: **5** | Submitted `[_]`: **0** | Open `[ ]`: **5** | Total Est LOC: **28,300**
+- Items: **10** | Accepted `[x]`: **6** | Submitted `[_]`: **0** | Open `[ ]`: **4** | Total Est LOC: **28,300**
 
 | Layer | Mark | ID | Title | Est / Budget | Depends On | Oracle |
 |:---:|:---:|:---:|---|:---:|---|---|
@@ -15,7 +15,7 @@
 | `L2` | `[x]` | `RSN-Z-006` | 16 KiB-Aligned `ET_DYN` PIE, Shared `.so` (`DT_RELR`, `PT_GNU_RELRO`, `.data`/`.bss`), TLS & DWARF5 Line Tables (Closes Zroid Blocker `R6`, triggered by `plt#PLT-002`) | `2,300 / loc<3200` | `[RSN-Z-001]` | `verify/gates/RSN-Z-006.sh` |
 | `L2` | `[ ]` | `RSN-Z-007` | Symbol-Mangled Hierarchical Module System, Separate Parallel `.rmeta`/`.o` Compilation & `mmap` `RSNCV34` Cache (Closes Zroid Blocker `R7`, triggered by `plt#PLT-006`) | `3,500 / loc<4400` | `[RSN-Z-003, RSN-Z-006]` | `verify/gates/RSN-Z-007.sh` |
 | `L2` | `[ ]` | `RSN-Z-008` | Eliminate `regalloc.rs:255` Spill Bailout + Portable 128-Bit NEON/SVE2/AVX2 SIMD Intrinsics (Closes Zroid Blocker `R8`, triggered by `plt#PLT-005`) | `2,700 / loc<3500` | `[RSN-Z-001, RSN-Z-004]` | `verify/gates/RSN-Z-008.sh` |
-| `L2` | `[ ]` | `RSN-Z-009` | Direct Native RISC-V 64 (`RV64GC` + `RVV 1.0`, `EM_RISCV=243`) Backend & Relocation Emitter (Closes Zroid Blocker `R9`, triggered by `plt#PLT-003`) | `3,900 / loc<4700` | `[RSN-Z-001, RSN-Z-006]` | `verify/gates/RSN-Z-009.sh` |
+| `L2` | `[x]` | `RSN-Z-009` | Direct Native RISC-V 64 (`RV64GC` + `RVV 1.0`, `EM_RISCV=243`) Backend & Relocation Emitter (Closes Zroid Blocker `R9`, triggered by `plt#PLT-003`) | `3,900 / loc<4700` | `[RSN-Z-001, RSN-Z-006]` | `verify/gates/RSN-Z-009.sh` |
 | `L3` | `[ ]` | `RSN-Z-010` | Multi-Arch 3-Stage Bit-Exact Self-Hosting Bootstrap (`sha256(stage2) == sha256(stage3)`) (Closes Zroid Blocker `R10`, triggered by `plt#PLT-007`) | `3,600 / loc<4500` | `[RSN-Z-007, RSN-Z-008, RSN-Z-009]` | `verify/gates/RSN-Z-010.sh` |
 
 ```mermaid
@@ -28,7 +28,7 @@ flowchart LR
     RSN_Z_006["RSN-Z-006 [x]"]
     RSN_Z_007["RSN-Z-007 [ ]"]
     RSN_Z_008["RSN-Z-008 [ ]"]
-    RSN_Z_009["RSN-Z-009 [ ]"]
+    RSN_Z_009["RSN-Z-009 [x]"]
     RSN_Z_010["RSN-Z-010 [ ]"]
     RSN_Z_002 --> RSN_Z_003
     RSN_Z_001 --> RSN_Z_004
