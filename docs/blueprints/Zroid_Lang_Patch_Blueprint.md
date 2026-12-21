@@ -124,7 +124,7 @@ budget_enforcement: empirical
 
 <!-- Append newly discovered Wave 1-4 Raisin language/compiler/stdlib/harvest patches here before writing fix code. -->
 
-- [ ] [RSN-Z-011] Wave-2 NGP-Boost Compiler Optimization Passes: Live-Range Split Cost Tuner, ARM64 `LDP`/`STP` Pair Coalescer, NEON/AVX2 Auto-Vectorization Unroll Heuristic & Critical-Path `.rmeta` Work-Stealing Shard Scheduler (Triggered by `plt#PLT-023`)
+- [x] [RSN-Z-011] Wave-2 NGP-Boost Compiler Optimization Passes: Live-Range Split Cost Tuner, ARM64 `LDP`/`STP` Pair Coalescer, NEON/AVX2 Auto-Vectorization Unroll Heuristic & Critical-Path `.rmeta` Work-Stealing Shard Scheduler (Triggered by `plt#PLT-023`)
   - layer: L4
   - depends_on: [RSN-Z-001, RSN-Z-007, RSN-Z-008, RSN-Z-010]
   - owned_paths: platform/raisin_regalloc_simd/src/ngp_tuner.rs, targets/aarch64_backend/raisin_aarch64/src/pair_coalesce.rs, platform/raisin_mod_cache/src/shard_sched.rs, verify/gates/RSN-Z-011.sh
