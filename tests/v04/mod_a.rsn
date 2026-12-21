@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Issue #4 helper module defining module-private const, fn, struct, and enum
+module v04_mod_a;
+
+const COLS: u64 = 10u64;
+const ROWS: u64 = 20u64;
+
+struct GridInfo {
+    total: u64,
+}
+
+enum Kind {
+    Alpha,
+    Beta,
+}
+
+fn helper() -> u64 effect(pure) {
+    let g: GridInfo = GridInfo { total: COLS *% ROWS };
+    return g.total;
+}
+
+fn kind_code(k: Kind) -> u64 effect(pure) {
+    match k {
+        Kind::Alpha => { return 100u64; }
+        Kind::Beta => { return 200u64; }
+    }
+    return 0u64;
+}

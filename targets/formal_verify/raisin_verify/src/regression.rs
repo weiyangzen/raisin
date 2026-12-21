@@ -12,8 +12,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use raisin_core::{
-    compile_file_to_mir, compile_to_mir, eval_fn, lex, lower_module, parse, BinOp, EvalHeap,
-    MirBlock, MirInst, MirTerm, MirType, PrimType, Val,
+    compile_file_to_mir, compile_file_to_mir_with_stdlib, compile_to_mir, eval_fn, lex,
+    lower_module, parse, resolve_stdlib_dir, BinOp, EvalHeap, MirBlock, MirInst, MirTerm,
+    MirType, PrimType, Val,
 };
 use raisin_prove_opt::{optimize_module, prove_module, OptLevel};
 use raisin_tt::{
@@ -1298,6 +1299,151 @@ fn m102() -> MutationResult {
         "E_IMMUT_ASSIGN",
     )
 }
+fn m103() -> MutationResult {
+    // Issue #2: generalized inout scalar/enum/field write-back + forwarding parity across O0 and O3!
+    let src = "module m103;\nenum St { A, B }\nstruct Pair { n: u64, s: St }\nfn inc(x: inout u64) -> void effect(pure) { x = x +% 1u64; }\nfn inc2(x: inout u64) -> void effect(pure) { inc(x); inc(x); }\nfn flip(s: inout St) -> void effect(pure) { match s { St::A => { s = St::B; } St::B => { s = St::A; } } }\nfn run() -> u64 effect(pure) { let mut p: Pair = Pair { n: 10u64, s: St::A }; inc2(p.n); flip(p.s); let mut bonus: u64 = 0u64; if p.s == St::B { bonus = 100u64; } return p.n +% bonus; }\n";
+    let mut mir_o0 = compile_to_mir(src).unwrap();
+    prove_module(&mut mir_o0).unwrap();
+    let mut mir_o3 = mir_o0.clone();
+    optimize_module(&mut mir_o3, OptLevel::O3);
+    let mut h0 = EvalHeap::default();
+    let mut h3 = EvalHeap::default();
+    let r0 = eval_fn(&mir_o0, "run", &[], &mut h0);
+    let r3 = eval_fn(&mir_o3, "run", &[], &mut h3);
+    let killed = r0 == Ok(Val::Int(112)) && r3 == Ok(Val::Int(112));
+    MutationResult { id: 103, name: "v04_inout_scalar_enum_field_o0_o3_parity", killed, detail: format!("o0={:?} o3={:?}", r0, r3) }
+}
+fn m104() -> MutationResult {
+    check_twin_rejects(
+        104, "v04_inout_scalar_immut_rejected",
+        "module m104_ok;\nfn inc(x: inout u64) -> void effect(pure) { x = x +% 1u64; }\nfn ok() -> u64 effect(pure) { let mut v: u64 = 1u64; inc(v); return v; }\n",
+        "module m104;\nfn inc(x: inout u64) -> void effect(pure) { x = x +% 1u64; }\nfn bad() -> u64 effect(pure) { let v: u64 = 1u64; inc(v); return v; }\n",
+        "E_IMMUT_ASSIGN",
+    )
+}
+fn m105() -> MutationResult {
+    check_twin_rejects(
+        105, "v04_inout_scalar_rvalue_not_lvalue",
+        "module m105_ok;\nfn inc(x: inout u64) -> void effect(pure) { x = x +% 1u64; }\nfn ok() -> u64 effect(pure) { let mut v: u64 = 1u64; inc(v); return v; }\n",
+        "module m105;\nfn inc(x: inout u64) -> void effect(pure) { x = x +% 1u64; }\nfn bad() -> u64 effect(pure) { inc(1u64); return 0u64; }\n",
+        "E_INOUT_NOT_LVALUE",
+    )
+}
+fn m106() -> MutationResult {
+    check_twin_rejects(
+        106, "v04_inout_scalar_dup_alias_rejected",
+        "module m106_ok;\nfn sw(a: inout u64, b: inout u64) -> void effect(pure) { let t: u64 = a; a = b; b = t; }\nfn ok() -> u64 effect(pure) { let mut x: u64 = 1u64; let mut y: u64 = 2u64; sw(x, y); return x +% y; }\n",
+        "module m106;\nfn sw(a: inout u64, b: inout u64) -> void effect(pure) { let t: u64 = a; a = b; b = t; }\nfn bad() -> u64 effect(pure) { let mut x: u64 = 1u64; sw(x, x); return x; }\n",
+        "E_ALIAS_DUPLICATE_INOUT",
+    )
+}
+fn m107() -> MutationResult {
+    check_twin_rejects(
+        107, "v04_inout_scalar_kills_prover_bounds_fact",
+        "module m107_ok;\nfn bump(i: inout u64) -> void effect(pure) { i = 99u64; }\nfn ok(s: Slice<u32>) -> u32 effect(pure) requires(s.len >= 4) { let mut i: u64 = 0u64; bump(i); if i < s.len { return s[i]; } return 0u32; }\n",
+        "module m107;\nfn bump(i: inout u64) -> void effect(pure) { i = 99u64; }\nfn bad(s: Slice<u32>) -> u32 effect(pure) requires(s.len >= 4) { let mut i: u64 = 0u64; bump(i); return s[i]; }\n",
+        "E_BOUNDS_UNPROVEN",
+    )
+}
+fn m108() -> MutationResult {
+    check_twin_rejects(
+        108, "v04_extern_c_inout_scalar_rejected",
+        "module m108_ok;\nfn inc(x: inout u64) -> void effect(pure) { x = x +% 1u64; }\nfn ok() -> u64 effect(pure) { let mut v: u64 = 1u64; inc(v); return v; }\n",
+        "module m108;\nextern \"C\" fn c_inc(x: inout u64) -> void effect(io);\nfn bad() -> u64 effect(io) { let mut v: u64 = 1u64; c_inc(v); return v; }\n",
+        "E_EXTERN_ABI_UNSUPPORTED",
+    )
+}
+fn m109() -> MutationResult {
+    let r1 = check_twin_rejects(
+        109, "os_monotonic_pure",
+        "module m109a_ok; fn ok() -> u64 effect(io) { return os::monotonic_ms(); }",
+        "module m109a; fn bad() -> u64 effect(pure) { return os::monotonic_ms(); }",
+        "E_EFFECT_VIOLATION",
+    );
+    let r2 = check_twin_rejects(
+        109, "os_sleep_pure",
+        "module m109b_ok; fn ok() -> i64 effect(io) { return os::sleep_ms(1u64); }",
+        "module m109b; fn bad() -> i64 effect(pure) { return os::sleep_ms(1u64); }",
+        "E_EFFECT_VIOLATION",
+    );
+    MutationResult { id: 109, name: "v04_os_monotonic_and_sleep_require_effect_io", killed: r1.killed && r2.killed, detail: format!("mono=({}) sleep=({})", r1.detail, r2.detail) }
+}
+fn m110() -> MutationResult {
+    check_twin_rejects(
+        110, "v04_os_stdin_timeout_uaf_after_reset",
+        "module m110_ok;\nfn ok(a: inout Arena) -> i64 effect(io) { let mut buf: MutSlice<u8> = a.alloc_slice::<u8>(8u64); let n: i64 = os::stdin_read_timeout(0u64, buf); a.reset(); return n; }\n",
+        "module m110;\nfn bad(a: inout Arena) -> i64 effect(io) { let mut buf: MutSlice<u8> = a.alloc_slice::<u8>(8u64); a.reset(); return os::stdin_read_timeout(0u64, buf); }\n",
+        "E_ARENA_USE_AFTER_RESET",
+    )
+}
+fn m111() -> MutationResult {
+    let r1 = check_twin_rejects(
+        111, "os_stdin_raw_type",
+        "module m111a_ok; fn ok() -> i64 effect(io) { return os::stdin_raw(false); }",
+        "module m111a; fn bad() -> i64 effect(io) { return os::stdin_raw(1u64); }",
+        "E_CALL_ARG_TYPE",
+    );
+    let r2 = check_twin_rejects(
+        111, "os_stdin_raw_eff",
+        "module m111b_ok; fn ok() -> i64 effect(io) { return os::stdin_raw(false); }",
+        "module m111b; fn bad() -> i64 effect(pure) { return os::stdin_raw(false); }",
+        "E_EFFECT_VIOLATION",
+    );
+    MutationResult { id: 111, name: "v04_os_stdin_raw_requires_bool_and_effect_io", killed: r1.killed && r2.killed, detail: format!("ty=({}) eff=({})", r1.detail, r2.detail) }
+}
+fn m112() -> MutationResult {
+    check_twin_rejects(
+        112, "v04_generic_enum_or_pattern_non_exhaustive",
+        "module m112_ok;\nenum Choice<T> { One(T), Two(T), None }\nfn ok(c: Choice<u64>) -> u64 effect(pure) { match c { Choice::<u64>::One(v) => { return v; } Choice::<u64>::Two(v) => { return v +% 1u64; } Choice::<u64>::None => { return 0u64; } } return 0u64; }\n",
+        "module m112;\nenum Choice<T> { One(T), Two(T), None }\nfn bad(c: Choice<u64>) -> u64 effect(pure) { match c { Choice::<u64>::One(v) => { return v; } Choice::<u64>::Two(v) => { return v +% 1u64; } } return 0u64; }\n",
+        "E_MATCH_NON_EXHAUSTIVE",
+    )
+}
+fn m113() -> MutationResult {
+    check_twin_rejects(
+        113, "v04_impl_inout_self_immut_binding_rejected",
+        "module m113_ok;\nstruct Acc { v: u64 }\nimpl Acc { fn bump(inout self, d: u64) -> void effect(pure) { self.v = self.v +% d; } }\nfn ok() -> u64 effect(pure) { let mut a: Acc = Acc { v: 1u64 }; a.bump(2u64); return a.v; }\n",
+        "module m113;\nstruct Acc { v: u64 }\nimpl Acc { fn bump(inout self, d: u64) -> void effect(pure) { self.v = self.v +% d; } }\nfn bad() -> u64 effect(pure) { let a: Acc = Acc { v: 1u64 }; a.bump(2u64); return a.v; }\n",
+        "E_IMMUT_ASSIGN",
+    )
+}
+fn m114() -> MutationResult {
+    // Issues #4 & #5: cross-module const/fn/struct hygiene + explicit stdlib override!
+    let tmp = std::env::temp_dir().join(format!("raisin_m114_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let std_dir = tmp.join("my_std");
+    let _ = fs::create_dir_all(&std_dir);
+    let _ = fs::write(
+        std_dir.join("mini.rsn"),
+        "module stdlib::mini;\nconst MASK: u64 = 7u64;\nfn val() -> u64 effect(pure) { return MASK; }\n",
+    );
+    let _ = fs::write(
+        tmp.join("mod_x.rsn"),
+        "module mod_x;\nconst MASK: u64 = 100u64;\nfn get() -> u64 effect(pure) { return MASK; }\n",
+    );
+    let entry = tmp.join("main_hyg.rsn");
+    let _ = fs::write(
+        &entry,
+        "module main_hyg;\nimport stdlib::mini;\nimport mod_x;\nconst MASK: u64 = 5u64;\nfn total() -> u64 effect(pure) { return MASK +% mod_x::MASK +% mod_x::get() +% mini::val(); }\n",
+    );
+    let resolved = resolve_stdlib_dir(Some(tmp.as_path()), Some(std_dir.as_path())).ok().flatten();
+    let canon_std = fs::canonicalize(&std_dir).unwrap_or_else(|_| std_dir.clone());
+    let mut killed = false;
+    let detail = match compile_file_to_mir_with_stdlib(&entry, Some(&std_dir)) {
+        Ok((mut mir, _)) => match prove_module(&mut mir) {
+            Ok(_) => {
+                let mut h = EvalHeap::default();
+                let v = eval_fn(&mir, "total", &[], &mut h);
+                killed = resolved.as_deref() == Some(canon_std.as_path()) && v == Ok(Val::Int(212));
+                format!("resolved={:?} val={:?}", resolved.is_some(), v)
+            }
+            Err(es) => format!("prove err: {:?}", es),
+        },
+        Err((es, _)) => format!("compile err: {:?}", es),
+    };
+    let _ = fs::remove_dir_all(&tmp);
+    MutationResult { id: 114, name: "v04_module_hygiene_and_stdlib_override", killed, detail }
+}
 
 pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 1, name: "unproven_oob_load", run: m01 },
@@ -1402,6 +1548,18 @@ pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 100, name: "v03_extern_generic_abi_rejected", run: m100 },
     RegressionCase { id: 101, name: "v03_generic_constraint_nonprim_rejected", run: m101 },
     RegressionCase { id: 102, name: "v03_inout_struct_immut_binding_rejected", run: m102 },
+    RegressionCase { id: 103, name: "v04_inout_scalar_enum_field_o0_o3_parity", run: m103 },
+    RegressionCase { id: 104, name: "v04_inout_scalar_immut_rejected", run: m104 },
+    RegressionCase { id: 105, name: "v04_inout_scalar_rvalue_not_lvalue", run: m105 },
+    RegressionCase { id: 106, name: "v04_inout_scalar_dup_alias_rejected", run: m106 },
+    RegressionCase { id: 107, name: "v04_inout_scalar_kills_prover_bounds_fact", run: m107 },
+    RegressionCase { id: 108, name: "v04_extern_c_inout_scalar_rejected", run: m108 },
+    RegressionCase { id: 109, name: "v04_os_monotonic_and_sleep_require_effect_io", run: m109 },
+    RegressionCase { id: 110, name: "v04_os_stdin_timeout_uaf_after_reset", run: m110 },
+    RegressionCase { id: 111, name: "v04_os_stdin_raw_requires_bool_and_effect_io", run: m111 },
+    RegressionCase { id: 112, name: "v04_generic_enum_or_pattern_non_exhaustive", run: m112 },
+    RegressionCase { id: 113, name: "v04_impl_inout_self_immut_binding_rejected", run: m113 },
+    RegressionCase { id: 114, name: "v04_module_hygiene_and_stdlib_override", run: m114 },
 ];
 
 pub fn parse_expect_err_header(src: &str) -> Option<(String, Option<usize>, Option<usize>)> {

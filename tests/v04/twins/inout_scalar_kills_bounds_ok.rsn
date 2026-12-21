@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v04_twin_inout_kills_bounds_ok;
+fn bump(i: inout u64) -> void effect(pure) { i = i +% 1u64; }
+@test
+fn test_ok() -> u64 effect(pure) {
+    arena a(4096u64) {
+        let s: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+        s[1u64] = 77u64;
+        let mut idx: u64 = 0u64;
+        bump(idx);
+        if idx < s.len {
+            if s[idx] != 77u64 { return 1u64; }
+        } else {
+            return 2u64;
+        }
+    }
+    return 0u64;
+}

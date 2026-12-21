@@ -14,8 +14,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use raisin_core::{
-    compile_file_to_mir, eval_fn, lex, lower_module, parse, BinOp, BoundsProof, EvalHeap, MirInst,
-    MirModule, MirTerm, PrimType, UnaryOp,
+    compile_file_to_mir, eval_fn, is_value_inout_ty, lex, lower_module, parse, BinOp, BoundsProof,
+    EvalHeap, MirInst, MirModule, MirTerm, OsOp, PrimType, UnaryOp,
 };
 use raisin_prove_opt::{optimize_module, prove_module, OptLevel};
 use raisin_tt::{
@@ -666,6 +666,130 @@ pub fn run_pass_mutation_suite(repo_root: &Path) -> Result<MutateReport, String>
     push(&mut results, "MUT-48", "v03_frontend", "v03_frontend_skip_continue_outside_loop",
          kill_diag_suppression_mutant(&corpus, "E_CONTINUE_OUTSIDE_LOOP"));
 
+    // ========================================================================
+    // Stage 6 (VER-006): 10 Targeted Wave-4 v0.4 Live Compiler-Pass Mutants (MUT-49..MUT-58)
+    // ========================================================================
+    fn kill_diag_suppression_in_dir(corpus: &[CorpusFile], dir_prefix: &str, suppressed_code: &str) -> Option<String> {
+        for cf in corpus {
+            if !cf.rel.starts_with(dir_prefix) {
+                continue;
+            }
+            let Some(ref exp_code) = cf.expect_err else {
+                continue;
+            };
+            if exp_code != suppressed_code {
+                continue;
+            }
+            let baseline_diags = match compile_file_to_mir(&cf.path)
+                .map_err(|(es, _)| es)
+                .and_then(|(mut m, _)| prove_module(&mut m).map(|_| ()))
+            {
+                Ok(()) => continue,
+                Err(es) => es,
+            };
+            if !baseline_diags.iter().any(|d| d.code == suppressed_code) {
+                continue;
+            }
+            let remaining: Vec<_> = baseline_diags
+                .into_iter()
+                .filter(|d| d.code != suppressed_code)
+                .collect();
+            if remaining.is_empty() {
+                return Some(format!("{} (suppressed {} allowed unsound v0.4 .rsn)", cf.rel, suppressed_code));
+            }
+        }
+        None
+    }
+    fn mut_v04_drop_scalar_inout_writeback(m: &mut MirModule) -> bool {
+        let mut touched = false;
+        for f in &mut m.funcs {
+            for bb in &mut f.blocks {
+                let before = bb.insts.len();
+                bb.insts.retain(|inst| match inst {
+                    MirInst::InoutWriteBack { ty, .. } => {
+                        !is_value_inout_ty(ty) || matches!(ty, raisin_core::MirType::Struct(_))
+                    }
+                    _ => true,
+                });
+                if bb.insts.len() < before {
+                    touched = true;
+                }
+            }
+        }
+        touched
+    }
+    fn mut_v04_swap_inout_writeback_param_idx(m: &mut MirModule) -> bool {
+        let mut touched = false;
+        for f in &mut m.funcs {
+            let inout_vregs: Vec<u32> = f.params.iter()
+                .filter(|p| p.is_inout && is_value_inout_ty(&p.ty))
+                .map(|p| p.vreg)
+                .collect();
+            if inout_vregs.len() >= 2 {
+                let a = inout_vregs[0];
+                let b = inout_vregs[1];
+                for bb in &mut f.blocks {
+                    for inst in &mut bb.insts {
+                        if let MirInst::InoutWriteBack { param, .. } = inst {
+                            if *param == a { *param = b; touched = true; }
+                            else if *param == b { *param = a; touched = true; }
+                        }
+                    }
+                }
+            }
+        }
+        touched
+    }
+    fn mut_v04_corrupt_os_sleep_ms(m: &mut MirModule) -> bool {
+        let mut touched = false;
+        for f in &mut m.funcs {
+            for bb in &mut f.blocks {
+                for inst in &mut bb.insts {
+                    if let MirInst::OsCall { dst: Some(dst), op: OsOp::SleepMs, .. } = *inst {
+                        *inst = MirInst::ConstInt { dst, val: 1, ty: PrimType::I64 };
+                        touched = true;
+                    }
+                }
+            }
+        }
+        touched
+    }
+    fn mut_v04_corrupt_os_stdin_raw(m: &mut MirModule) -> bool {
+        let mut touched = false;
+        for f in &mut m.funcs {
+            for bb in &mut f.blocks {
+                for inst in &mut bb.insts {
+                    if let MirInst::OsCall { dst: Some(dst), op: OsOp::StdinRaw, .. } = *inst {
+                        *inst = MirInst::ConstInt { dst, val: (-25i64) as u64, ty: PrimType::I64 };
+                        touched = true;
+                    }
+                }
+            }
+        }
+        touched
+    }
+
+    push(&mut results, "MUT-49", "v04_lowering", "v04_drop_scalar_inout_writeback",
+         kill_mir_mutant(&corpus, mut_v04_drop_scalar_inout_writeback, true));
+    push(&mut results, "MUT-50", "v04_lowering", "v04_swap_inout_writeback_param_idx",
+         kill_mir_mutant(&corpus, mut_v04_swap_inout_writeback_param_idx, true));
+    push(&mut results, "MUT-51", "v04_lowering", "v04_corrupt_os_sleep_ms_ret",
+         kill_mir_mutant(&corpus, mut_v04_corrupt_os_sleep_ms, true));
+    push(&mut results, "MUT-52", "v04_lowering", "v04_corrupt_os_stdin_raw_ret",
+         kill_mir_mutant(&corpus, mut_v04_corrupt_os_stdin_raw, true));
+    push(&mut results, "MUT-53", "v04_frontend", "v04_frontend_skip_inout_not_lvalue",
+         kill_diag_suppression_in_dir(&corpus, "tests/v04/", "E_INOUT_NOT_LVALUE"));
+    push(&mut results, "MUT-54", "v04_frontend", "v04_frontend_skip_immut_assign_inout",
+         kill_diag_suppression_in_dir(&corpus, "tests/v04/", "E_IMMUT_ASSIGN"));
+    push(&mut results, "MUT-55", "v04_prover", "v04_prover_skip_inout_dup_alias",
+         kill_diag_suppression_in_dir(&corpus, "tests/v04/", "E_ALIAS_DUPLICATE_INOUT"));
+    push(&mut results, "MUT-56", "v04_prover", "v04_prover_skip_inout_bounds_kill",
+         kill_diag_suppression_in_dir(&corpus, "tests/v04/", "E_BOUNDS_UNPROVEN"));
+    push(&mut results, "MUT-57", "v04_prover", "v04_prover_skip_os_tui_effect_check",
+         kill_diag_suppression_in_dir(&corpus, "tests/v04/", "E_EFFECT_VIOLATION"));
+    push(&mut results, "MUT-58", "v04_prover", "v04_prover_skip_os_stdin_timeout_uaf",
+         kill_diag_suppression_in_dir(&corpus, "tests/v04/", "E_ARENA_USE_AFTER_RESET"));
+
     let total_mutants = results.len();
     let killed = results.iter().filter(|r| r.killed).count();
     let survivors = total_mutants - killed;
@@ -780,6 +904,7 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         "concrete_multiblock_loop_pipeline_soundness",
         "linear_scan_interference_refines_mir",
         "master_v03_cross_machine_soundness",
+        "master_v04_cross_machine_soundness",
     ];
     let found_mh = multihop_markers.iter().filter(|m| has_thm(m)).count();
 
@@ -810,6 +935,16 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         "linear_scan_rcx_across_syscall_corrupts",
         "canonSort_perm_eq",
         "unsorted_emission_breaks_determinism",
+        "inout_scalar_writeback_sound",
+        "inout_duplicate_alias_rejected",
+        "inout_call_kills_caller_fact_sound",
+        "inout_buggy_preserve_fact_oob",
+        "hygienic_const_shadowing_no_collision",
+        "flat_merge_const_collision_fails",
+        "or_pattern_exhaustive_total",
+        "or_pattern_missing_variant_unhandled",
+        "os_tui_requires_io_and_live_buf",
+        "os_tui_buggy_skip_uaf_reads_freed",
     ];
     let found_fid = fidelity_markers.iter().filter(|m| has_thm(m)).count();
 
@@ -823,9 +958,21 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         .and_then(|v| v.as_arr())
         .map(|a| a.iter().filter(|x| x.get("reachable").and_then(|b| b.as_bool()) == Some(false)).count())
         .unwrap_or(0);
-    let machines_covered = cov.machines.len() + if v03_cells > 0 { 1 } else { 0 };
-    let total_typed_cells = cov.total_cells + v03_cells;
-    let total_unreach_cells = cov.unreachable_cells + v03_unreach;
+    let v04_cells = manifest_val
+        .get("v04_obligations")
+        .and_then(|v| v.as_arr())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let v04_unreach = manifest_val
+        .get("v04_obligations")
+        .and_then(|v| v.as_arr())
+        .map(|a| a.iter().filter(|x| x.get("reachable").and_then(|b| b.as_bool()) == Some(false)).count())
+        .unwrap_or(0);
+    let machines_covered = cov.machines.len()
+        + if v03_cells > 0 { 1 } else { 0 }
+        + if v04_cells > 0 { 1 } else { 0 };
+    let total_typed_cells = cov.total_cells + v03_cells + v04_cells;
+    let total_unreach_cells = cov.unreachable_cells + v03_unreach + v04_unreach;
     let axioms_clean = cov.schema_version >= 3 && cov.total_axiom_audits >= 220;
     let all_ok = axioms_clean
         && reg_passed == reg_total
@@ -856,7 +1003,7 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
     let total_kills = reg_passed + mut_rep.killed;
 
     Ok(format!(
-        "{{\n  \"oracle_version\": \"raisin_v0_3_native\",\n  \"oracle_passed\": {},\n  \"composite_score\": {:.2},\n  \"axis1_soundness_and_pass_mutations\": {:.2},\n  \"axis2_linear_coverage\": {:.2},\n  \"axis3_multihop_depth\": {:.2},\n  \"axis4_spec_fidelity\": {:.2},\n  \"regression_passed\": {},\n  \"regression_total\": {},\n  \"disk_twins_passed\": {},\n  \"disk_twins_total\": {},\n  \"live_pass_mutants_killed\": {},\n  \"live_pass_mutants_total\": {},\n  \"mutation_kill\": {},\n  \"lean_theorems\": {},\n  \"lean_public_theorem_count\": {},\n  \"lean_total_theorem_count\": {},\n  \"typed_cells\": {},\n  \"multihop_machines\": {},\n  \"unreachable_cells\": {},\n  \"axioms_clean\": {},\n  \"multihop_markers_found\": {},\n  \"multihop_markers_total\": {},\n  \"fidelity_markers_found\": {},\n  \"fidelity_markers_total\": {}\n}}\n",
+        "{{\n  \"oracle_version\": \"raisin_v0_4_native\",\n  \"oracle_passed\": {},\n  \"composite_score\": {:.2},\n  \"axis1_soundness_and_pass_mutations\": {:.2},\n  \"axis2_linear_coverage\": {:.2},\n  \"axis3_multihop_depth\": {:.2},\n  \"axis4_spec_fidelity\": {:.2},\n  \"regression_passed\": {},\n  \"regression_total\": {},\n  \"disk_twins_passed\": {},\n  \"disk_twins_total\": {},\n  \"live_pass_mutants_killed\": {},\n  \"live_pass_mutants_total\": {},\n  \"mutation_kill\": {},\n  \"lean_theorems\": {},\n  \"lean_public_theorem_count\": {},\n  \"lean_total_theorem_count\": {},\n  \"typed_cells\": {},\n  \"multihop_machines\": {},\n  \"unreachable_cells\": {},\n  \"axioms_clean\": {},\n  \"multihop_markers_found\": {},\n  \"multihop_markers_total\": {},\n  \"fidelity_markers_found\": {},\n  \"fidelity_markers_total\": {}\n}}\n",
         all_ok,
         composite,
         axis1,

@@ -477,6 +477,9 @@ struct InterprocTables {
     fn_id_map: FastMap<String, usize>,
     fn_effects: Vec<EffectKind>,
     fn_inout_flags: Vec<Vec<bool>>,
+    /// v0.4 (Issue #2): Per-param flag for value-inout params (`Prim | Struct | Enum`)
+    /// whose caller facts MUST be killed across `Call`.
+    fn_value_inout_flags: Vec<Vec<bool>>,
     fn_contracts: Vec<(Vec<String>, Vec<ContractExpr>)>,
     fn_resets: Vec<Vec<usize>>,
     extern_effects: FastMap<String, EffectKind>,
@@ -494,6 +497,7 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
         HashMap::with_capacity_and_hasher(nfuncs, BuildHasherDefault::default());
     let mut fn_effects: Vec<EffectKind> = Vec::with_capacity(nfuncs);
     let mut fn_inout_flags: Vec<Vec<bool>> = Vec::with_capacity(nfuncs);
+    let mut fn_value_inout_flags: Vec<Vec<bool>> = Vec::with_capacity(nfuncs);
     let mut fn_contracts: Vec<(Vec<String>, Vec<ContractExpr>)> = Vec::with_capacity(nfuncs);
     let mut has_any_arena = false;
 
@@ -501,11 +505,14 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
         fn_id_map.insert(f.name.clone(), fi);
         fn_effects.push(f.effect);
         let mut io_flags = Vec::with_capacity(f.params.len());
+        let mut val_io_flags = Vec::with_capacity(f.params.len());
         for p in &f.params {
             if matches!(p.ty, MirType::Arena(_)) { has_any_arena = true; }
             io_flags.push(p.is_inout && (p.ty.is_slice_like() || matches!(p.ty, MirType::Table { .. } | MirType::Arena(_))));
+            val_io_flags.push(p.is_inout && is_value_inout_ty(&p.ty));
         }
         fn_inout_flags.push(io_flags);
+        fn_value_inout_flags.push(val_io_flags);
         if f.requires.is_empty() {
             fn_contracts.push((Vec::new(), Vec::new()));
         } else {
@@ -641,6 +648,7 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
         fn_id_map,
         fn_effects,
         fn_inout_flags,
+        fn_value_inout_flags,
         fn_contracts,
         fn_resets,
         extern_effects,
@@ -1628,6 +1636,20 @@ fn prove_fn(
                                     }
                                 }
                             }
+                            // v0.4 (Issue #2): Kill caller DBM/interval/nonzero facts for every value-inout arg!
+                            // Callee can arbitrarily mutate `x: inout u64` / `enum` / `struct`, so prior
+                            // facts like `x == 0` MUST NOT survive across the call.
+                            let val_inouts = &tables.fn_value_inout_flags[cid];
+                            for (i, &arg_v) in args.iter().enumerate() {
+                                if val_inouts.get(i).copied().unwrap_or(false) {
+                                    env.kill_vreg(arg_v);
+                                    if let Some(MirType::Prim(pt)) = f.vreg_types.get(arg_v as usize) {
+                                        if let Some((lo, hi)) = prim_bounds(*pt) {
+                                            env.intervals.insert(arg_v, Interval { lo, hi });
+                                        }
+                                    }
+                                }
+                            }
                         }
                     } else {
                         if let Some(inouts) = tables.extern_inout_flags.get(callee) {
@@ -1929,6 +1951,17 @@ fn transfer_block_readonly(
                                 if let Some(rs) = env.region_origins.get(&arg_v).cloned() {
                                     for rn in rs {
                                         env.invalidate_region(&rn, Some(arg_v));
+                                    }
+                                }
+                            }
+                        }
+                        let val_inouts = &tables.fn_value_inout_flags[cid];
+                        for (i, &arg_v) in args.iter().enumerate() {
+                            if val_inouts.get(i).copied().unwrap_or(false) {
+                                env.kill_vreg(arg_v);
+                                if let Some(MirType::Prim(pt)) = vreg_types.get(arg_v as usize) {
+                                    if let Some((lo, hi)) = prim_bounds(*pt) {
+                                        env.intervals.insert(arg_v, Interval { lo, hi });
                                     }
                                 }
                             }

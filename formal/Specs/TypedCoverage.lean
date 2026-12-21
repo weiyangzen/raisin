@@ -5,6 +5,7 @@ import Specs.MirTV
 import Specs.X86Refinement
 import Specs.PipelineRefinement
 import Specs.V03Soundness
+import Specs.V04Soundness
 
 /-!
 SPDX-License-Identifier: LicenseRef-MITNC-1.0
@@ -3421,5 +3422,286 @@ theorem master_v03_cross_machine_soundness :
 
 #print axioms v03_exhaustive
 #print axioms master_v03_cross_machine_soundness
+
+-- ============================================================================
+-- Machine 10 (VER-006): `V04Ext` (`10` typed cells: `6` reachable + `4` unreachable)
+-- ============================================================================
+
+open RaisinFormal.V04Soundness
+
+structure V04State where
+  arenaGen : Nat
+  callerFact : CallerBoundsFact
+  deriving DecidableEq, Repr
+
+inductive V04Event where
+  | inoutCall     (args : List InoutArg)
+  | resolveScoped (curMod : Nat) (tbl : List ModSym) (qualMod : Option Nat) (name : String)
+  | matchOr       (numV : Nat) (arms : List OrArm) (wild : Option Int) (tag : Nat) (payload : Int)
+  | checkOsCall   (eff : V04Effect) (op : V04OsOp) (bufGen : Nat) (bufMut : Bool)
+  deriving DecidableEq, Repr
+
+inductive V04Outcome where
+  | okInout      (postFact : CallerBoundsFact)
+  | errInout     (err : InoutCallErr)
+  | okScoped     (val : Int)
+  | errScoped
+  | okOrMatch    (val : Int)
+  | errOrMatch
+  | okOsCall
+  | errOsCall    (out : V04OsOutcome)
+  deriving DecidableEq, Repr
+
+def inoutTargetIds (args : List InoutArg) : List Nat :=
+  (args.filter (fun a => a.isInout)).map (fun a => a.varId)
+
+def v04StepFn (st : V04State) (ev : V04Event) : V04State × V04Outcome :=
+  match ev with
+  | .inoutCall args =>
+      match v04CheckInoutCall args with
+      | .ok =>
+          let postFact := v04KillFactAcrossInout st.callerFact (inoutTargetIds args)
+          ({ st with callerFact := postFact }, .okInout postFact)
+      | err => (st, .errInout err)
+  | .resolveScoped curMod tbl qualMod name =>
+      if v04HasScopedCollision tbl then (st, .errScoped)
+      else match v04ResolveScoped curMod tbl qualMod name with
+      | some v => (st, .okScoped v)
+      | none   => (st, .errScoped)
+  | .matchOr numV arms wild tag payload =>
+      if v04IsOrExhaustive numV arms wild && decide (tag < numV) then
+        match v04EvalOrMatch arms wild tag payload with
+        | some r => (st, .okOrMatch r)
+        | none   => (st, .errOrMatch)
+      else (st, .errOrMatch)
+  | .checkOsCall eff op bufGen bufMut =>
+      match v04CheckOsCall eff op st.arenaGen bufGen bufMut with
+      | .ok => (st, .okOsCall)
+      | err => (st, .errOsCall err)
+
+def V04Init (st : V04State) : Prop :=
+  st.arenaGen = 0 ∧ st.callerFact = ⟨0, 0, 4, true⟩
+
+def V04Inv (st : V04State) : Prop :=
+  st.callerFact.len = 4
+
+inductive V04Cell where
+  | inoutScalarWritebackOk | inoutAliasRejectErr
+  | hygienicScopedResolveOk | orPatternExhaustiveOk
+  | osTuiIoLiveBufOk | osTuiPureOrStaleErr
+  | inoutDupAliasPassUnreach | inoutStaleFactLiveUnreach
+  | orPatternExhaustiveNoneUnreach | osTuiPureAcceptedUnreach
+  deriving DecidableEq, Repr
+
+def allCells_V04 : List V04Cell :=
+  [.inoutScalarWritebackOk, .inoutAliasRejectErr,
+   .hygienicScopedResolveOk, .orPatternExhaustiveOk,
+   .osTuiIoLiveBufOk, .osTuiPureOrStaleErr,
+   .inoutDupAliasPassUnreach, .inoutStaleFactLiveUnreach,
+   .orPatternExhaustiveNoneUnreach, .osTuiPureAcceptedUnreach]
+
+theorem allCells_V04_complete (c : V04Cell) : c ∈ allCells_V04 := by
+  cases c <;> simp [allCells_V04]
+
+def v04CellReachable : V04Cell → Bool
+  | .inoutDupAliasPassUnreach | .inoutStaleFactLiveUnreach
+  | .orPatternExhaustiveNoneUnreach | .osTuiPureAcceptedUnreach => false
+  | _ => true
+
+def cellSpec_V04 : V04Cell → CellMeta
+  | .inoutScalarWritebackOk         => ⟨"W01", "valid_mut_lvalue",      "inoutCall",     "ok_writeback_kills_fact"⟩
+  | .inoutAliasRejectErr            => ⟨"W02", "dup_or_immut_or_rval",  "inoutCall",     "err_rejected"⟩
+  | .hygienicScopedResolveOk        => ⟨"W03", "distinct_mod_const",    "resolveScoped", "ok_local_shadowed"⟩
+  | .orPatternExhaustiveOk          => ⟨"W04", "exhaustive_or_tag",     "matchOr",       "ok_total_result"⟩
+  | .osTuiIoLiveBufOk               => ⟨"W05", "effect_io_live_mut",    "checkOsCall",   "ok_syscall"⟩
+  | .osTuiPureOrStaleErr            => ⟨"W06", "pure_or_stale_immut",   "checkOsCall",   "err_rejected"⟩
+  | .inoutDupAliasPassUnreach       => ⟨"W07", "dup_inout_same_var",    "inoutCall",     "unreachable_ok"⟩
+  | .inoutStaleFactLiveUnreach      => ⟨"W08", "inout_mutated_target",  "inoutCall",     "unreachable_fact_valid"⟩
+  | .orPatternExhaustiveNoneUnreach => ⟨"W09", "exhaustive_or_tag",     "matchOr",       "unreachable_none"⟩
+  | .osTuiPureAcceptedUnreach       => ⟨"W10", "effect_pure",           "checkOsCall",   "unreachable_ok"⟩
+
+def hasDupInoutArgs (args : List InoutArg) : Bool :=
+  match v04CheckInoutCall args with
+  | .errDupAlias => true
+  | _ => false
+
+def classifyV04 (st : V04State) (ev : V04Event) (out : V04Outcome) : V04Cell :=
+  match ev with
+  | .inoutCall args =>
+      match out with
+      | .okInout postFact =>
+          if hasDupInoutArgs args then .inoutDupAliasPassUnreach
+          else if natMem st.callerFact.varId (inoutTargetIds args) && postFact.valid then .inoutStaleFactLiveUnreach
+          else .inoutScalarWritebackOk
+      | _ => .inoutAliasRejectErr
+  | .resolveScoped _ _ _ _ =>
+      match out with
+      | .okScoped _ => .hygienicScopedResolveOk
+      | _ => .inoutAliasRejectErr
+  | .matchOr numV arms wild tag _ =>
+      match out with
+      | .okOrMatch _ => .orPatternExhaustiveOk
+      | _ =>
+          if v04IsOrExhaustive numV arms wild && decide (tag < numV) then .orPatternExhaustiveNoneUnreach
+          else .inoutAliasRejectErr
+  | .checkOsCall eff _ _ _ =>
+      match out with
+      | .okOsCall =>
+          if eff == .pure then .osTuiPureAcceptedUnreach else .osTuiIoLiveBufOk
+      | _ => .osTuiPureOrStaleErr
+
+def v04Machine : LinearCellMachine V04State V04Event V04Outcome V04Cell :=
+  { Init := V04Init, Inv := V04Inv, run := v04StepFn, classify := classifyV04 }
+
+theorem v04_init_implies_inv (st : V04State) (h : V04Init st) : V04Inv st := by
+  rcases h with ⟨_, hf⟩
+  unfold V04Inv
+  rw [hf]
+
+private theorem v04_step_preserves_inv (s1 s2 : V04State) (hinv : V04Inv s1) (hstep : MStep v04Machine s1 s2) :
+    V04Inv s2 := by
+  rcases hstep with ⟨ev, heq⟩
+  cases ev with
+  | inoutCall args =>
+      simp only [v04Machine, v04StepFn] at heq
+      cases hc : v04CheckInoutCall args <;> simp [hc] at heq
+      · subst heq
+        unfold V04Inv v04KillFactAcrossInout at *
+        split <;> exact hinv
+      · subst heq; exact hinv
+      · subst heq; exact hinv
+      · subst heq; exact hinv
+  | resolveScoped curMod tbl qualMod name =>
+      simp only [v04Machine, v04StepFn] at heq
+      split at heq
+      · simp at heq; subst heq; exact hinv
+      · cases hr : v04ResolveScoped curMod tbl qualMod name <;> simp [hr] at heq <;> subst heq <;> exact hinv
+  | matchOr numV arms wild tag payload =>
+      simp only [v04Machine, v04StepFn] at heq
+      split at heq
+      · cases hm : v04EvalOrMatch arms wild tag payload <;> simp [hm] at heq <;> subst heq <;> exact hinv
+      · simp at heq; subst heq; exact hinv
+  | checkOsCall eff op bufGen bufMut =>
+      simp only [v04Machine, v04StepFn] at heq
+      cases ho : v04CheckOsCall eff op s1.arenaGen bufGen bufMut <;> simp [ho] at heq <;> subst heq <;> exact hinv
+
+private def v04InitState : V04State := ⟨0, ⟨0, 0, 4, true⟩⟩
+
+private theorem v04InitState_reach : Reachable v04Machine v04InitState :=
+  reachable_zero ⟨rfl, rfl⟩
+
+theorem cell_W01 : CellObligation v04Machine true .inoutScalarWritebackOk :=
+  ⟨⟨v04InitState, .inoutCall [⟨0, true, true, true⟩], v04InitState_reach, by decide⟩,
+   preservesInv_of_step v04_step_preserves_inv _⟩
+
+theorem cell_W02 : CellObligation v04Machine true .inoutAliasRejectErr :=
+  ⟨⟨v04InitState, .inoutCall [⟨0, true, true, true⟩, ⟨0, true, true, true⟩], v04InitState_reach, by decide⟩,
+   preservesInv_of_step v04_step_preserves_inv _⟩
+
+theorem cell_W03 : CellObligation v04Machine true .hygienicScopedResolveOk :=
+  ⟨⟨v04InitState, .resolveScoped 1 [⟨1, "MASK", 255⟩, ⟨2, "MASK", 15⟩] none "MASK", v04InitState_reach, by decide⟩,
+   preservesInv_of_step v04_step_preserves_inv _⟩
+
+theorem cell_W04 : CellObligation v04Machine true .orPatternExhaustiveOk :=
+  ⟨⟨v04InitState, .matchOr 3 [⟨[0, 1], 10⟩, ⟨[2], 20⟩] none 1 5, v04InitState_reach, by decide⟩,
+   preservesInv_of_step v04_step_preserves_inv _⟩
+
+theorem cell_W05 : CellObligation v04Machine true .osTuiIoLiveBufOk :=
+  ⟨⟨v04InitState, .checkOsCall .io .stdinReadTimeout 0 true, v04InitState_reach, by decide⟩,
+   preservesInv_of_step v04_step_preserves_inv _⟩
+
+theorem cell_W06 : CellObligation v04Machine true .osTuiPureOrStaleErr :=
+  ⟨⟨v04InitState, .checkOsCall .pure .monotonicMs 0 false, v04InitState_reach, by decide⟩,
+   preservesInv_of_step v04_step_preserves_inv _⟩
+
+private theorem v04_always_reachable (st : V04State) (ev : V04Event) :
+    v04CellReachable (classifyV04 st ev (v04StepFn st ev).2) = true := by
+  cases ev with
+  | inoutCall args =>
+      simp only [v04StepFn, classifyV04]
+      cases hc : v04CheckInoutCall args with
+      | ok =>
+          have hnd : hasDupInoutArgs args = false := by
+            unfold hasDupInoutArgs; rw [hc]
+          simp only [hnd, Bool.false_eq_true, ↓reduceIte]
+          by_cases hmem : natMem st.callerFact.varId (inoutTargetIds args) = true
+          · have hkill := inout_call_kills_caller_fact_sound st.callerFact (inoutTargetIds args) hmem
+            simp [hmem, hkill, v04CellReachable]
+          · have hmemF : natMem st.callerFact.varId (inoutTargetIds args) = false :=
+              Bool.eq_false_iff.mpr hmem
+            simp [hmemF, v04CellReachable]
+      | errNotLvalue => rfl
+      | errImmut => rfl
+      | errDupAlias => rfl
+  | resolveScoped curMod tbl qualMod name =>
+      simp only [v04StepFn, classifyV04]
+      cases v04HasScopedCollision tbl with
+      | true => rfl
+      | false =>
+          cases v04ResolveScoped curMod tbl qualMod name <;> rfl
+  | matchOr numV arms wild tag payload =>
+      simp only [v04StepFn, classifyV04]
+      by_cases hcond : (v04IsOrExhaustive numV arms wild && decide (tag < numV)) = true
+      · simp only [hcond, ↓reduceIte]
+        have ⟨hexh, hlt_d⟩ := Bool.and_eq_true_iff.mp hcond
+        have hlt : tag < numV := of_decide_eq_true hlt_d
+        rcases or_pattern_exhaustive_total numV arms wild hexh tag payload hlt with ⟨r, hr⟩
+        simp [hr, v04CellReachable]
+      · have hcondF : (v04IsOrExhaustive numV arms wild && decide (tag < numV)) = false :=
+          Bool.eq_false_iff.mpr hcond
+        simp [hcondF, v04CellReachable]
+  | checkOsCall eff op bufGen bufMut =>
+      simp only [v04StepFn, classifyV04]
+      cases ho : v04CheckOsCall eff op st.arenaGen bufGen bufMut with
+      | ok =>
+          have hio : eff = .io := (os_tui_requires_io_and_live_buf eff op st.arenaGen bufGen bufMut ho).1
+          subst hio
+          rfl
+      | errEffect => rfl
+      | errStaleBuf => rfl
+      | errImmutBuf => rfl
+
+theorem cell_W07 : CellObligation v04Machine false .inoutDupAliasPassUnreach :=
+  not_hit_of_always_reachable v04_always_reachable V04Cell.inoutDupAliasPassUnreach rfl
+
+theorem cell_W08 : CellObligation v04Machine false .inoutStaleFactLiveUnreach :=
+  not_hit_of_always_reachable v04_always_reachable V04Cell.inoutStaleFactLiveUnreach rfl
+
+theorem cell_W09 : CellObligation v04Machine false .orPatternExhaustiveNoneUnreach :=
+  not_hit_of_always_reachable v04_always_reachable V04Cell.orPatternExhaustiveNoneUnreach rfl
+
+theorem cell_W10 : CellObligation v04Machine false .osTuiPureAcceptedUnreach :=
+  not_hit_of_always_reachable v04_always_reachable V04Cell.osTuiPureAcceptedUnreach rfl
+
+theorem v04_exhaustive (c : V04Cell) : CellObligation v04Machine (v04CellReachable c) c := by
+  cases c with
+  | inoutScalarWritebackOk         => exact cell_W01
+  | inoutAliasRejectErr            => exact cell_W02
+  | hygienicScopedResolveOk        => exact cell_W03
+  | orPatternExhaustiveOk          => exact cell_W04
+  | osTuiIoLiveBufOk               => exact cell_W05
+  | osTuiPureOrStaleErr            => exact cell_W06
+  | inoutDupAliasPassUnreach       => exact cell_W07
+  | inoutStaleFactLiveUnreach      => exact cell_W08
+  | orPatternExhaustiveNoneUnreach => exact cell_W09
+  | osTuiPureAcceptedUnreach       => exact cell_W10
+
+theorem master_v04_cross_machine_soundness :
+    (∀ c : V04Cell, CellObligation v04Machine (v04CellReachable c) c) ∧
+    (∀ st, V04Init st → V04Inv st) ∧
+    (∀ f ts, natMem f.varId ts = true → (v04KillFactAcrossInout f ts).valid = false) ∧
+    (∀ m1 m2 n v1 v2, m1 ≠ m2 → v04HasScopedCollision [⟨m1, n, v1⟩, ⟨m2, n, v2⟩] = false) ∧
+    (∀ numV arms wild tag pay, v04IsOrExhaustive numV arms wild = true → tag < numV →
+      ∃ res, v04EvalOrMatch arms wild tag pay = some res) ∧
+    (∀ eff op ag bg bm, v04CheckOsCall eff op ag bg bm = .ok →
+      eff = .io ∧ (op = .stdinReadTimeout → bg = ag ∧ bm = true)) :=
+  ⟨v04_exhaustive, v04_init_implies_inv,
+   fun f ts hm => inout_call_kills_caller_fact_sound f ts hm,
+   fun m1 m2 n v1 v2 hne => (hygienic_const_shadowing_no_collision m1 m2 n v1 v2 hne).1,
+   fun numV arms wild tag pay hexh hlt => or_pattern_exhaustive_total numV arms wild hexh tag pay hlt,
+   fun eff op ag bg bm hok => os_tui_requires_io_and_live_buf eff op ag bg bm hok⟩
+
+#print axioms v04_exhaustive
+#print axioms master_v04_cross_machine_soundness
 
 end RaisinFormal.TypedCoverage

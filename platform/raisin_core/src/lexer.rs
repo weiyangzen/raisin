@@ -5,9 +5,9 @@ use crate::diag::{Diagnostic, Span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenKind {
-    // Keywords (26 systems + 3 theorem/proof keywords)
-    KwModule, KwImport, KwConst, KwFn, KwStruct, KwEnum, KwLet, KwMut, KwInout,
-    KwIf, KwElse, KwFor, KwIn, KwWhile, KwBreak, KwContinue, KwMatch, KwReturn,
+    // Keywords (28 systems + 3 theorem/proof keywords)
+    KwModule, KwImport, KwConst, KwFn, KwStruct, KwEnum, KwImpl, KwLet, KwMut, KwInout,
+    KwIf, KwElse, KwFor, KwIn, KwWhile, KwLoop, KwBreak, KwContinue, KwMatch, KwReturn,
     KwRequires, KwEnsures, KwInvariant, KwLease, KwEffect,
     KwArena, KwSimd, KwExtern,
     KwTheorem, KwBy, KwForall,
@@ -184,6 +184,7 @@ pub fn lex_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, Vec<Diagnost
                 b"fn" => TokenKind::KwFn,
                 b"struct" => TokenKind::KwStruct,
                 b"enum" => TokenKind::KwEnum,
+                b"impl" => TokenKind::KwImpl,
                 b"let" => TokenKind::KwLet,
                 b"mut" => TokenKind::KwMut,
                 b"inout" => TokenKind::KwInout,
@@ -192,6 +193,7 @@ pub fn lex_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, Vec<Diagnost
                 b"for" => TokenKind::KwFor,
                 b"in" => TokenKind::KwIn,
                 b"while" => TokenKind::KwWhile,
+                b"loop" => TokenKind::KwLoop,
                 b"break" => TokenKind::KwBreak,
                 b"continue" => TokenKind::KwContinue,
                 b"match" => TokenKind::KwMatch,

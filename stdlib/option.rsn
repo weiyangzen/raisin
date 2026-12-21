@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::option;
+
+// Zero-cost monomorphized Option<T: PrimType> with inherent `impl<T>` methods.
+enum Option<T> {
+    Some(T),
+    None,
+}
+
+theorem option_tag_count : (1 + 1) == 2 := by refl;
+
+impl<T> Option<T> {
+    fn is_some(self) -> bool effect(pure) {
+        match self {
+            Option::Some(_) => { return true; }
+            Option::None => { return false; }
+        }
+        return false;
+    }
+
+    fn is_none(self) -> bool effect(pure) {
+        match self {
+            Option::Some(_) => { return false; }
+            Option::None => { return true; }
+        }
+        return true;
+    }
+
+    fn unwrap_or(self, default_val: T) -> T effect(pure) {
+        match self {
+            Option::Some(v) => { return v; }
+            Option::None => { return default_val; }
+        }
+        return default_val;
+    }
+}
+
+@test
+fn test_option_generic_impl() -> u64 effect(pure) {
+    let a: Option<u64> = Option::<u64>::Some(42u64);
+    let b: Option<u64> = Option::<u64>::None;
+    if !a.is_some() || a.is_none() { return 1u64; }
+    if b.is_some() || !b.is_none() { return 2u64; }
+    if a.unwrap_or(99u64) != 42u64 { return 3u64; }
+    if b.unwrap_or(99u64) != 99u64 { return 4u64; }
+
+    let c: Option<u8> = Option::<u8>::Some(b'Z');
+    let d: Option<u8> = Option::<u8>::None;
+    if c.unwrap_or(b'A') != b'Z' { return 5u64; }
+    if d.unwrap_or(b'A') != b'A' { return 6u64; }
+    return 0u64;
+}

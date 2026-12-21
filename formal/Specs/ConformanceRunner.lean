@@ -3,6 +3,7 @@ import Specs.LeanEquivSuperset
 import Specs.X86Refinement
 import Specs.TypedCoverage
 import Specs.V03Soundness
+import Specs.V04Soundness
 
 /-!
 SPDX-License-Identifier: LicenseRef-MITNC-1.0
@@ -22,6 +23,7 @@ open RaisinFormal.StateMachines
 open RaisinFormal.LeanEquivSuperset
 open RaisinFormal.X86Refinement
 open RaisinFormal.V03Soundness
+open RaisinFormal.V04Soundness
 
 private def parseIntStr (s : String) : Option Int :=
   s.trimAscii.toString.toInt?
@@ -307,6 +309,86 @@ private def runV03Case (fields : List String) : String :=
       | none => "parse_err"
   | _ => "unknown_v03"
 
+private def runV04Case (fields : List String) : String :=
+  match fields with
+  | ["inout_check", argsS] =>
+      let args : List InoutArg :=
+        (argsS.splitOn ";").filterMap (fun s =>
+          match s.splitOn "," with
+          | [vidS, mutS, lvS, inS] =>
+              match parseNatStr vidS with
+              | some vid => some ⟨vid, mutS == "1", lvS == "1", inS == "1"⟩
+              | none => none
+          | _ => none)
+      match v04CheckInoutCall args with
+      | .ok => "ok"
+      | .errNotLvalue => "err_not_lvalue"
+      | .errImmut => "err_immut"
+      | .errDupAlias => "err_dup_alias"
+  | ["inout_kill", vidS, targetsS] =>
+      match parseNatStr vidS with
+      | some vid =>
+          let targets := (targetsS.splitOn ",").filterMap parseNatStr
+          let f0 : CallerBoundsFact := ⟨vid, 0, 4, true⟩
+          let f1 := v04KillFactAcrossInout f0 targets
+          if f1.valid then "valid" else "killed"
+      | none => "parse_err"
+  | ["hygiene", curModS, qualS, name, symsS] =>
+      match parseNatStr curModS with
+      | some curMod =>
+          let qualMod : Option Nat := if qualS == "-" then none else parseNatStr qualS
+          let tbl : List ModSym :=
+            (symsS.splitOn ";").filterMap (fun s =>
+              match s.splitOn "," with
+              | [mS, nS, vS] =>
+                  match parseNatStr mS, parseIntStr vS with
+                  | some m, some v => some ⟨m, nS, v⟩
+                  | _, _ => none
+              | _ => none)
+          let coll := v04HasScopedCollision tbl
+          let res := match v04ResolveScoped curMod tbl qualMod name with
+                     | some v => toString v
+                     | none => "none"
+          s!"coll={coll}:val={res}"
+      | none => "parse_err"
+  | ["or_match", numVS, hasWildS, tagS, payloadS, armsS] =>
+      match parseNatStr numVS, parseNatStr tagS, parseIntStr payloadS with
+      | some numV, some tag, some pay =>
+          let arms : List OrArm :=
+            (armsS.splitOn ";").filterMap (fun s =>
+              match s.splitOn ":" with
+              | [tagsS, kS] =>
+                  match parseIntStr kS with
+                  | some k =>
+                      let tags := (tagsS.splitOn ",").filterMap parseNatStr
+                      some ⟨tags, k⟩
+                  | none => none
+              | _ => none)
+          let wild : Option Int := if hasWildS == "1" then some 0 else none
+          let exh := v04IsOrExhaustive numV arms wild
+          let res := match v04EvalOrMatch arms wild tag pay with
+                     | some r => toString r
+                     | none => "none"
+          s!"exh={exh}:res={res}"
+      | _, _, _ => "parse_err"
+  | ["os_tui", effS, opS, agS, bgS, mutS] =>
+      match parseNatStr agS, parseNatStr bgS with
+      | some ag, some bg =>
+          let eff : V04Effect := if effS == "io" then .io else .pure
+          let op : V04OsOp :=
+            match opS with
+            | "monotonic_ms" => .monotonicMs
+            | "sleep_ms" => .sleepMs
+            | "stdin_read_timeout" => .stdinReadTimeout
+            | _ => .stdinRaw
+          match v04CheckOsCall eff op ag bg (mutS == "1") with
+          | .ok => "ok"
+          | .errEffect => "err_effect"
+          | .errStaleBuf => "err_stale_buf"
+          | .errImmutBuf => "err_immut_buf"
+      | _, _ => "parse_err"
+  | _ => "unknown_v04"
+
 private def processLine (line : String) : String :=
   let fs := line.splitOn "\t"
   match fs with
@@ -334,6 +416,8 @@ private def processLine (line : String) : String :=
       s!"RESULT\t{id}\t{runOverlapCase rest}"
   | "V03" :: id :: rest =>
       s!"RESULT\t{id}\t{runV03Case rest}"
+  | "V04" :: id :: rest =>
+      s!"RESULT\t{id}\t{runV04Case rest}"
   | _ => ""
 
 def main : IO Unit := do

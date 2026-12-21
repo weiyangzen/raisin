@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Issue #4 exact regression: imports mod_a which defines const COLS/ROWS, fn helper,
+// struct GridInfo, and enum Kind, while defining its own identically named items!
+module v04_mod_b;
+
+import ./mod_a;
+
+const COLS: u64 = 25u64;
+const ROWS: u64 = 4u64;
+
+struct GridInfo {
+    total: u64,
+    extra: u64,
+}
+
+enum Kind {
+    Alpha,
+    Gamma,
+}
+
+fn helper() -> u64 effect(pure) {
+    let g: GridInfo = GridInfo { total: COLS *% ROWS, extra: 7u64 };
+    return g.total +% g.extra;
+}
+
+@test
+fn test_cross_module_hygiene_no_collision() -> u64 effect(pure) {
+    // mod_a uses its own COLS=10, ROWS=20 -> 200
+    let from_a: u64 = mod_a::helper();
+    if from_a != 200u64 { return 1u64; }
+
+    // Local uses its own COLS=25, ROWS=4 -> 100 + 7 = 107
+    let from_b: u64 = helper();
+    if from_b != 107u64 { return 2u64; }
+
+    // Qualified const access across module boundary
+    if mod_a::COLS != 10u64 || COLS != 25u64 { return 3u64; }
+
+    // Qualified enum from mod_a vs local enum with same name
+    let ka: u64 = mod_a::kind_code(mod_a::Kind::Beta);
+    if ka != 200u64 { return 4u64; }
+
+    let kb: Kind = Kind::Gamma;
+    let mut local_k: u64 = 0u64;
+    match kb {
+        Kind::Alpha => { local_k = 1u64; }
+        Kind::Gamma => { local_k = 9u64; }
+    }
+    if local_k != 9u64 { return 5u64; }
+    return 0u64;
+}

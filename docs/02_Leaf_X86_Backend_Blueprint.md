@@ -78,3 +78,14 @@ budget_enforcement: empirical
   - est_loc: 4650
   - estimate_basis: self-hosted .rsn compiler modules in frozen SoA slab subset (lexer/parser/prover/codegen_x86/elf64/main, ~3,050 LOC) + B8/B9 .rsn workloads + driver.c/rust_peers.rs B6-rand/B8/B9 parity (~780 LOC) + bench_runner.rs B8-B10 & grand_table.rs --schema v03 linter (~720 LOC) + 3-stage fixed-point & bench gate X86-006.sh (~100 LOC)
   - canon: [C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [X86-007] Raisin `v0.4` x86-64 Backend, CLI & Test-Runner Closure (`targets/x86_backend/raisin_x86/`): Resolve Issues `#1`/`#2`/`#3`/`#5` End-to-End on Native Linux x86-64: (1) Fix `test_runner.rs` So Integer-Returning `@test` Functions Returning Nonzero (`!= 0`) Fail Loudly with Nonzero Exit Code While Preserving `RefEval(O0/O2/O3)` == `Native` Differential Parity; (2) Wire `--stdlib <dir>` / `--stdlib=<dir>` Across `check`/`build`/`prove`/`run`/`test`/`xray` and Verify Out-of-Repo `/tmp` `stdlib::` Compilation; (3) Implement Native x86-64 `inout` Scalar & Unit-Enum Pointer ABI (`inout_ptr_slot`, Pre-Call Flush & Post-Call Register Reload, Callee Prologue Deref + `InoutWriteBack` Store for Int/Bool/Enum/F32/F64 & Forwarding Chains); (4) Emit Freestanding Linux x86-64 Syscalls for `os::monotonic_ms` (`clock_gettime=228`), `os::sleep_ms` (`nanosleep=35` + `EINTR`), `os::stdin_read_timeout` (`ppoll=271` + `read=0` + `EINTR`), and `os::stdin_raw` (`ioctl=16` `TCGETS`/`TCSETS` with `.bss[16..88]` Save/Restore, `lea_rip_bss` + 128B `ET_REL` `.bss` + `disasm_oracle` Coverage)
+  - layer: L13
+  - depends_on: [X86-006, plt#PLT-006]
+  - owned_paths: targets/x86_backend/raisin_x86/src/asm_x86.rs, targets/x86_backend/raisin_x86/src/elf64.rs, targets/x86_backend/raisin_x86/src/lower_x86.rs, targets/x86_backend/raisin_x86/src/disasm_oracle.rs, targets/x86_backend/raisin_x86/src/main.rs, targets/x86_backend/raisin_x86/src/test_runner.rs, verify/gates/X86-007.sh
+  - oracle: verify/gates/X86-007.sh
+  - tier: T3
+  - budget: loc<3500
+  - est_loc: 1450
+  - estimate_basis: incremental delta over X86-006: asm_x86 lea_rip_bss + elf64 128B ET_REL bss + disasm_oracle checks (~140 LOC) + lower_x86 inout scalar/enum ABI & 4 freestanding TUI syscalls (~540 LOC) + main.rs/test_runner.rs --stdlib flag & nonzero @test enforcement + unit tests (~490 LOC) + dual-mode gate X86-007.sh (~280 LOC)
+  - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

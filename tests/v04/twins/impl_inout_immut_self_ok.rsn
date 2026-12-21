@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v04_twin_impl_inout_ok;
+struct Acc { v: u64 }
+impl Acc {
+    fn add(inout self, d: u64) -> void effect(pure) { self.v = self.v +% d; }
+}
+@test
+fn test_ok() -> u64 effect(pure) {
+    let mut a: Acc = Acc { v: 10u64 };
+    a.add(32u64);
+    if a.v != 42u64 { return 1u64; }
+    return 0u64;
+}

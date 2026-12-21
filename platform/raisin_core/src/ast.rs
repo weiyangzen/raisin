@@ -76,6 +76,7 @@ pub struct ConstDef {
 pub enum MatchPat {
     Variant { enum_name: Option<String>, variant: String, bindings: Vec<String> },
     Int(i64),
+    Or(Vec<MatchPat>),
     Wildcard,
 }
 
@@ -119,7 +120,17 @@ pub struct VariantDef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumDef {
     pub name: String,
+    pub type_params: Vec<String>,
     pub variants: Vec<VariantDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImplBlock {
+    pub type_params: Vec<String>,
+    pub target_name: String,
+    pub target_args: Vec<TypeExpr>,
+    pub methods: Vec<FnDef>,
     pub span: Span,
 }
 
@@ -191,6 +202,7 @@ pub enum ExprKind {
     BoolLit(bool),
     ByteStrLit(Vec<u8>),
     Ident(String),
+    GenericIdent { name: String, type_args: Vec<TypeExpr> },
     Unary { op: UnaryOp, expr: ExprId },
     Binary { op: BinOp, lhs: ExprId, rhs: ExprId },
     Cast { expr: ExprId, ty: TypeExpr },
@@ -240,6 +252,7 @@ pub struct AstArena {
     pub consts: Vec<ConstDef>,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
+    pub impls: Vec<ImplBlock>,
     pub externs: Vec<ExternFnDef>,
     pub funcs: Vec<FnDef>,
     pub theorems: Vec<TheoremDef>,

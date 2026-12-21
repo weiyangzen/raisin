@@ -72,3 +72,15 @@ budget_enforcement: empirical
   - estimate_basis: incremental delta over PLT-001..004: v0.3 frontend/MIR/RefEval constructs (~2,050 LOC) + prover.rs FnId dense Vec & SubSlice/OsCall/(inout,any) alias proving (~750 LOC) + opt.rs & RaisinTT dedup (~320 LOC) + 5 stdlib modules (~720 LOC) + 2 examples & >=18 v0.3 twins (~560 LOC) + refreshed GUIDE.md & gate PLT-005.sh (~250 LOC)
   - capability: raisin_v03_general_frontend_prover_stdlib
   - canon: [C-VURO-CORE, C-LEARN-OPT, C-LEARN-ELF, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [PLT-006] Raisin `v0.4` Module Hygiene, Generalized `inout` Scalars/Enums/Fields, Interactive `os::*` TUI Primitives, Zero-Cost `impl` Methods, Generic `enum` (`Option<T>`/`Result<T,E>`), `loop`/`|` Or-Patterns & 14-Pattern Stdlib/Corpus (`platform/raisin_core/`, `platform/raisin_prove_opt/`, `stdlib/`, `examples/`, `tests/v04/`, `docs/V04_SPEC_AND_PATTERNS.md`): Resolve Issues `#1`/`#2`/`#4`/`#5` in Frontend, Prover, Optimizer & `RefEval`: (1) Module-Scoped Canonical Mangling (`__m{i}__{name}`) with Local-First Shadowing + Qualified `mod::item` / Direct-Import Resolution Eliminating Cross-Module `const`/`fn`/`struct`/`enum` Collisions; (2) 6-Step CWD-Independent `resolve_stdlib_dir` (`--stdlib` -> `RAISIN_STDLIB` -> `RAISIN_ROOT/stdlib` -> `current_exe()` Sibling/Share/Ancestor -> `entry_dir` -> CWD) & `compile_file_to_mir_with_stdlib`; (3) Unified `inout` Write-Back (`InoutWriteBack`) for Scalars, Unit/Payload Enums & Mutable Struct Fields with `E_IMMUT_ASSIGN`/`E_INOUT_NOT_LVALUE`/`E_ALIAS_DUPLICATE_INOUT`, Prover Caller Fact Invalidation & Optimizer `const_ints`/`copy_map`/Coalesce Invalidation Across `inout` Calls; (4) `OsOp::{MonotonicMs, SleepMs, StdinReadTimeout, StdinRaw}` with Deterministic Virtual `RefEval` Clock/Stdin/Raw-Mode & `effect(io)`/UAF Checks; (5) Zero-Cost `impl Type` Inherent Methods & Associated Constructors, Generic `enum` Monomorphization (`Option<T>`, `Result<T, E>`), `loop { ... }`, and `match` `|` Or-Patterns; (6) Author `stdlib/{option,result,ringbuf}.rsn`, Update `stdlib/os.rsn`, Author 14-Pattern `examples/06_design_patterns_and_tui.rsn`, `tests/v04/` Issue `#1`–`#5` & Pattern Twins, and Author `docs/V04_SPEC_AND_PATTERNS.md`
+  - layer: L12
+  - depends_on: [PLT-005]
+  - owned_paths: platform/raisin_core/, platform/raisin_prove_opt/, stdlib/, examples/, tests/v04/, docs/V04_SPEC_AND_PATTERNS.md, verify/gates/PLT-006.sh
+  - oracle: verify/gates/PLT-006.sh
+  - tier: T3
+  - budget: loc<4950
+  - est_loc: 3850
+  - estimate_basis: incremental delta over PLT-005: hygienic module_loader.rs & resolve_stdlib_dir (~480 LOC) + lexer/parser/ast/mono impl/generic-enum/loop/or-pat (~680 LOC) + mir.rs/ref_eval.rs/prover.rs/opt.rs generalized inout & 4 TUI OsOps (~840 LOC) + stdlib/{option,result,ringbuf,os}.rsn (~460 LOC) + examples/06_design_patterns_and_tui.rsn & tests/v04/ twins (~980 LOC) + LANGUAGE_SPEC/GUIDE updates & gate PLT-006.sh (~410 LOC)
+  - capability: raisin_v04_hygiene_inout_tui_patterns
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

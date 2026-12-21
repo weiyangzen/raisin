@@ -278,9 +278,9 @@ impl FnLayout {
                 }
             }
         }
-        // Reserve caller-pointer slot for each `inout` aggregate parameter
+        // Reserve caller-pointer slot for EVERY `inout` value parameter (`Struct`, `Enum`, `Prim` scalars)
         for p in &f.params {
-            if p.is_inout && is_agg_ty(&p.ty, module) {
+            if p.is_inout && is_value_inout_ty(&p.ty) {
                 cur = (cur + 7) & !7;
                 cur += 8;
                 inout_ptr_slot.insert(p.vreg, -cur);
@@ -343,6 +343,16 @@ impl FnLayout {
                 }
                 if matches!(inst, MirInst::Call { .. } | MirInst::OsCall { .. } | MirInst::ArenaInit { .. }) {
                     has_call = true;
+                }
+                if let MirInst::Call { callee, args, is_extern: false, .. } = inst {
+                    if let Some(cf) = module.funcs.iter().find(|mf| mf.name == *callee) {
+                        for (ai, &ar) in args.iter().enumerate() {
+                            if cf.params.get(ai).is_some_and(|p| p.is_inout && is_value_inout_ty(&p.ty)) {
+                                def_count[ar as usize] += 1;
+                                const_cand[ar as usize] = None;
+                            }
+                        }
+                    }
                 }
                 if let MirInst::ConstInt { dst, val, .. } = *inst {
                     def_count[dst as usize] += 1;
@@ -767,9 +777,16 @@ fn lower_fn(
         }
     };
 
-    // Spill incoming non-aggregate args into slots, and record aggregate arg pointers to copy right after
+    // Spill incoming non-aggregate args into slots, and record aggregate / scalar-inout arg pointers to load right after
     let mut agg_param_ptrs: Vec<(VReg, i32, usize, Option<i32>)> = Vec::new();
+    let mut scalar_inout_ptrs: Vec<(VReg, i32)> = Vec::new();
     for p in &f.params {
+        if p.is_inout && is_value_inout_ty(&p.ty) && !is_agg_ty(&p.ty, module) {
+            let io_off = layout.inout_ptr_slot[&p.vreg];
+            spill_gpr_arg(asm, io_off, &mut gpr_idx, &mut stack_arg_off);
+            scalar_inout_ptrs.push((p.vreg, io_off));
+            continue;
+        }
         match &p.ty {
             MirType::Prim(PrimType::F32) | MirType::Prim(PrimType::F64) => {
                 if xmm_idx < 8 {
@@ -810,10 +827,15 @@ fn lower_fn(
             }
         }
     }
-    // Materialize local copies of aggregate parameters from incoming caller pointers
+    // Materialize local copies of aggregate & scalar-inout parameters from incoming caller pointers
     for (pvr, ptr_slot, bytes, _) in agg_param_ptrs {
         asm.mov_load64(Reg::Rcx, Reg::Rbp, ptr_slot);
         emit_memcpy_words(asm, Reg::Rbp, layout.slot_off[pvr as usize], Reg::Rcx, 0, bytes);
+    }
+    for (pvr, ptr_slot) in scalar_inout_ptrs {
+        asm.mov_load64(Reg::Rcx, Reg::Rbp, ptr_slot);
+        asm.mov_load64(Reg::Rax, Reg::Rcx, 0);
+        asm.mov_store64(Reg::Rbp, layout.slot_off[pvr as usize], Reg::Rax);
     }
 
     // Populate pinned GPRs & XMMs for parameters cleanly from their stack slots!
@@ -2288,8 +2310,15 @@ fn lower_inst(
             let mut gpr_regs_plan: Vec<(usize, ArgSrc)> = Vec::new();
             let mut xmm_regs_plan: Vec<(u8, VReg, bool)> = Vec::new();
             let mut stack_plan: Vec<ArgSrc> = Vec::new();
+            let mut scalar_inout_args: Vec<(VReg, MirType)> = Vec::new();
             let mut gpr = 0usize;
             let mut xmm = 0u8;
+
+            let callee_fn = if !*is_extern {
+                module.funcs.iter().find(|cf| cf.name == *callee)
+            } else {
+                None
+            };
 
             if agg_ret {
                 let sret_off = match dst {
@@ -2300,8 +2329,23 @@ fn lower_inst(
                 gpr = 1;
             }
 
-            for &ar in args {
-                match &f.vreg_types[ar as usize] {
+            for (ai, &ar) in args.iter().enumerate() {
+                let arg_ty = &f.vreg_types[ar as usize];
+                let is_scalar_inout = callee_fn
+                    .and_then(|cf| cf.params.get(ai))
+                    .is_some_and(|p| p.is_inout && is_value_inout_ty(&p.ty) && !is_agg_ty(&p.ty, module));
+                if is_scalar_inout {
+                    scalar_inout_args.push((ar, arg_ty.clone()));
+                    let off = layout.slot_off[ar as usize];
+                    if gpr < ARG_GPRS.len() {
+                        gpr_regs_plan.push((gpr, ArgSrc::RbpLea(off)));
+                        gpr += 1;
+                    } else {
+                        stack_plan.push(ArgSrc::RbpLea(off));
+                    }
+                    continue;
+                }
+                match arg_ty {
                     MirType::Simd(st) => {
                         return Err(format!("F06: SIMD call argument {:?} to '{}' unsupported across scalar SysV ABI", st, callee));
                     }
@@ -2348,6 +2392,31 @@ fn lower_inst(
                             gpr += 1;
                         } else {
                             stack_plan.push(ArgSrc::GprVReg(ar));
+                        }
+                    }
+                }
+            }
+            // v0.4 (Issue #2): Flush any scalar/unit-enum inout argument from its GPR/XMM/const into
+            // its stack home `[rbp + slot_off[ar]]` BEFORE marshaling call arguments!
+            for &(ar, ref aty) in &scalar_inout_args {
+                let off = layout.slot_off[ar as usize];
+                match aty {
+                    MirType::Prim(PrimType::F32) => {
+                        if let Some(xr) = layout.xmm_map[ar as usize] {
+                            asm.movss_store(Reg::Rbp, off, xr);
+                        }
+                    }
+                    MirType::Prim(PrimType::F64) => {
+                        if let Some(xr) = layout.xmm_map[ar as usize] {
+                            asm.movsd_store(Reg::Rbp, off, xr);
+                        }
+                    }
+                    _ => {
+                        if let Some(gr) = layout.reg_map[ar as usize] {
+                            asm.mov_store64(Reg::Rbp, off, gr);
+                        } else if let Some(imm) = layout.const_imm[ar as usize] {
+                            asm.mov_ri64(Reg::Rax, imm);
+                            asm.mov_store64(Reg::Rbp, off, Reg::Rax);
                         }
                     }
                 }
@@ -2426,6 +2495,27 @@ fn lower_inst(
             }
             if stack_alloc > 0 {
                 asm.add_ri32(Reg::Rsp, stack_alloc);
+            }
+            // v0.4 (Issue #2): Reload mutated scalar/unit-enum inout arguments from their stack homes!
+            for &(ar, ref aty) in &scalar_inout_args {
+                let off = layout.slot_off[ar as usize];
+                match aty {
+                    MirType::Prim(PrimType::F32) => {
+                        if let Some(xr) = layout.xmm_map[ar as usize] {
+                            asm.movss_load(xr, Reg::Rbp, off);
+                        }
+                    }
+                    MirType::Prim(PrimType::F64) => {
+                        if let Some(xr) = layout.xmm_map[ar as usize] {
+                            asm.movsd_load(xr, Reg::Rbp, off);
+                        }
+                    }
+                    _ => {
+                        if let Some(gr) = layout.reg_map[ar as usize] {
+                            asm.mov_load64(gr, Reg::Rbp, off);
+                        }
+                    }
+                }
             }
             if let Some(d) = dst {
                 match ret_ty {
@@ -2697,12 +2787,42 @@ fn lower_inst(
             }
         }
         MirInst::InoutWriteBack { param, val, ty } => {
-            let bytes = ty_agg_bytes(ty, module);
-            // Update local param copy AND write back directly through caller's inout pointer!
-            emit_memcpy_words(asm, Reg::Rbp, layout.slot_off[*param as usize], Reg::Rbp, layout.slot_off[*val as usize], bytes);
-            if let Some(&ptr_off) = layout.inout_ptr_slot.get(param) {
-                asm.mov_load64(Reg::Rcx, Reg::Rbp, ptr_off);
-                emit_memcpy_words(asm, Reg::Rcx, 0, Reg::Rbp, layout.slot_off[*val as usize], bytes);
+            if is_agg_ty(ty, module) {
+                let bytes = ty_agg_bytes(ty, module);
+                // Update local param copy AND write back directly through caller's inout pointer!
+                emit_memcpy_words(asm, Reg::Rbp, layout.slot_off[*param as usize], Reg::Rbp, layout.slot_off[*val as usize], bytes);
+                if let Some(&ptr_off) = layout.inout_ptr_slot.get(param) {
+                    asm.mov_load64(Reg::Rcx, Reg::Rbp, ptr_off);
+                    emit_memcpy_words(asm, Reg::Rcx, 0, Reg::Rbp, layout.slot_off[*val as usize], bytes);
+                }
+            } else {
+                // v0.4 (Issue #2): Scalar (`Prim`) or unit `Enum` inout write-back!
+                match ty {
+                    MirType::Prim(PrimType::F32) => {
+                        let x = layout.read_xmm(asm, *val, false, 0);
+                        asm.movss_store(Reg::Rbp, layout.slot_off[*param as usize], x);
+                        if let Some(&ptr_off) = layout.inout_ptr_slot.get(param) {
+                            asm.mov_load64(Reg::Rcx, Reg::Rbp, ptr_off);
+                            asm.movss_store(Reg::Rcx, 0, x);
+                        }
+                    }
+                    MirType::Prim(PrimType::F64) => {
+                        let x = layout.read_xmm(asm, *val, true, 0);
+                        asm.movsd_store(Reg::Rbp, layout.slot_off[*param as usize], x);
+                        if let Some(&ptr_off) = layout.inout_ptr_slot.get(param) {
+                            asm.mov_load64(Reg::Rcx, Reg::Rbp, ptr_off);
+                            asm.movsd_store(Reg::Rcx, 0, x);
+                        }
+                    }
+                    _ => {
+                        let r = layout.read_gpr(asm, *val, Reg::Rax);
+                        asm.mov_store64(Reg::Rbp, layout.slot_off[*param as usize], r);
+                        if let Some(&ptr_off) = layout.inout_ptr_slot.get(param) {
+                            asm.mov_load64(Reg::Rcx, Reg::Rbp, ptr_off);
+                            asm.mov_store64(Reg::Rcx, 0, r);
+                        }
+                    }
+                }
             }
         }
         MirInst::LeaseEnter { .. } | MirInst::LeaseExit { .. }
@@ -2942,6 +3062,194 @@ fn emit_os_call(
             asm.mov_ri64(Reg::Rax, 231); // SYS_exit_group
             asm.syscall();
             asm.ud2();
+        }
+        OsOp::MonotonicMs => {
+            // SYS_clock_gettime(CLOCK_MONOTONIC=1, rsp) -> tv_sec * 1000 + tv_nsec / 1_000_000
+            asm.sub_ri32(Reg::Rsp, 16);
+            asm.mov_ri64(Reg::Rdi, 1); // CLOCK_MONOTONIC
+            asm.mov_rr(Reg::Rsi, Reg::Rsp);
+            asm.mov_ri64(Reg::Rax, 228); // SYS_clock_gettime
+            asm.syscall();
+            asm.mov_load64(Reg::Rax, Reg::Rsp, 8); // tv_nsec
+            asm.xor_rr32(Reg::Rdx, Reg::Rdx);
+            asm.mov_ri64(Reg::Rcx, 1_000_000);
+            asm.div_r(Reg::Rcx, false, true); // rax = tv_nsec / 1_000_000
+            asm.mov_rr(Reg::R8, Reg::Rax);
+            asm.mov_load64(Reg::Rax, Reg::Rsp, 0); // tv_sec
+            asm.mov_ri64(Reg::Rcx, 1000);
+            asm.imul_rr(Reg::Rax, Reg::Rcx, true);
+            asm.add_rr(Reg::Rax, Reg::R8);
+            asm.add_ri32(Reg::Rsp, 16);
+            if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
+        }
+        OsOp::SleepMs => {
+            // SYS_nanosleep(req, rem) retrying on EINTR (-4) copying rem -> req
+            let ms_r = layout.read_gpr(asm, args[0], Reg::Rax);
+            if ms_r != Reg::Rax { asm.mov_rr(Reg::Rax, ms_r); }
+            asm.sub_ri32(Reg::Rsp, 32); // [rsp+0..16]=req, [rsp+16..32]=rem
+            asm.xor_rr32(Reg::Rdx, Reg::Rdx);
+            asm.mov_ri64(Reg::Rcx, 1000);
+            asm.div_r(Reg::Rcx, false, true); // rax = sec, rdx = rem_ms
+            asm.mov_store64(Reg::Rsp, 0, Reg::Rax);
+            asm.mov_ri64(Reg::Rcx, 1_000_000);
+            asm.imul_rr(Reg::Rdx, Reg::Rcx, true);
+            asm.mov_store64(Reg::Rsp, 8, Reg::Rdx);
+
+            let lp = asm.new_label();
+            let done = asm.new_label();
+            asm.bind_label(lp);
+            asm.mov_rr(Reg::Rdi, Reg::Rsp);
+            asm.lea_disp(Reg::Rsi, Reg::Rsp, 16);
+            asm.mov_ri64(Reg::Rax, 35); // SYS_nanosleep
+            asm.syscall();
+            asm.cmp_ri32(Reg::Rax, EINTR);
+            asm.jcc(Cond::Ne, done);
+            asm.mov_load64(Reg::Rcx, Reg::Rsp, 16);
+            asm.mov_store64(Reg::Rsp, 0, Reg::Rcx);
+            asm.mov_load64(Reg::Rcx, Reg::Rsp, 24);
+            asm.mov_store64(Reg::Rsp, 8, Reg::Rcx);
+            asm.jmp(lp);
+
+            asm.bind_label(done);
+            asm.add_ri32(Reg::Rsp, 32);
+            if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
+        }
+        OsOp::StdinReadTimeout => {
+            // SYS_ppoll(pollfd{fd=0, POLLIN=1}, 1, timespec(timeout_ms), NULL, 0) + SYS_read(0, dst, len)
+            let tmo_r = layout.read_gpr(asm, args[0], Reg::Rax);
+            if tmo_r != Reg::Rax { asm.mov_rr(Reg::Rax, tmo_r); }
+            let dst_ptr = layout.read_gpr(asm, args[1], Reg::R8);
+            if dst_ptr != Reg::R8 { asm.mov_rr(Reg::R8, dst_ptr); }
+            let &dst_loff = layout.len_slot.get(&args[1])
+                .ok_or_else(|| "OsCall::StdinReadTimeout missing dst len_slot".to_string())?;
+            asm.mov_load64(Reg::R9, Reg::Rbp, dst_loff);
+
+            // Stack frame (48B, 16B aligned):
+            // [rsp+0]=dst_ptr, [rsp+8]=dst_len, [rsp+16]=tv_sec, [rsp+24]=tv_nsec, [rsp+32]=pollfd
+            asm.sub_ri32(Reg::Rsp, 48);
+            asm.mov_store64(Reg::Rsp, 0, Reg::R8);
+            asm.mov_store64(Reg::Rsp, 8, Reg::R9);
+            asm.xor_rr32(Reg::Rdx, Reg::Rdx);
+            asm.mov_ri64(Reg::Rcx, 1000);
+            asm.div_r(Reg::Rcx, false, true); // rax = tv_sec, rdx = rem_ms
+            asm.mov_store64(Reg::Rsp, 16, Reg::Rax);
+            asm.mov_ri64(Reg::Rcx, 1_000_000);
+            asm.imul_rr(Reg::Rdx, Reg::Rcx, true);
+            asm.mov_store64(Reg::Rsp, 24, Reg::Rdx);
+            // struct pollfd { i32 fd = 0; i16 events = POLLIN (1); i16 revents = 0; }
+            asm.mov_ri64(Reg::Rcx, 0x0000_0001_0000_0000);
+            asm.mov_store64(Reg::Rsp, 32, Reg::Rcx);
+
+            let poll_lp = asm.new_label();
+            let read_lp = asm.new_label();
+            let ret_zero = asm.new_label();
+            let done = asm.new_label();
+
+            asm.bind_label(poll_lp);
+            asm.lea_disp(Reg::Rdi, Reg::Rsp, 32); // fds
+            asm.mov_ri64(Reg::Rsi, 1);            // nfds = 1
+            asm.lea_disp(Reg::Rdx, Reg::Rsp, 16); // tmo_p
+            asm.xor_rr32(Reg::R10, Reg::R10);     // sigmask = NULL
+            asm.xor_rr32(Reg::R8, Reg::R8);       // sigsetsize = 0
+            asm.mov_ri64(Reg::Rax, 271);          // SYS_ppoll
+            asm.syscall();
+            asm.cmp_ri32(Reg::Rax, EINTR);
+            asm.jcc(Cond::E, poll_lp);
+            asm.test_rr(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::Le, done); // 0 = timeout, <0 = -errno
+
+            asm.mov_load64(Reg::Rdx, Reg::Rsp, 8);
+            asm.test_rr(Reg::Rdx, Reg::Rdx);
+            asm.jcc(Cond::E, ret_zero);
+
+            asm.bind_label(read_lp);
+            asm.xor_rr32(Reg::Rdi, Reg::Rdi);      // fd = 0 (stdin)
+            asm.mov_load64(Reg::Rsi, Reg::Rsp, 0); // buf
+            asm.mov_load64(Reg::Rdx, Reg::Rsp, 8); // len
+            asm.xor_rr32(Reg::Rax, Reg::Rax);      // SYS_read = 0
+            asm.syscall();
+            asm.cmp_ri32(Reg::Rax, EINTR);
+            asm.jcc(Cond::E, read_lp);
+            asm.jmp(done);
+
+            asm.bind_label(ret_zero);
+            asm.xor_rr32(Reg::Rax, Reg::Rax);
+
+            asm.bind_label(done);
+            asm.add_ri32(Reg::Rsp, 48);
+            if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
+        }
+        OsOp::StdinRaw => {
+            // SYS_ioctl(0, TCGETS=0x5401 / TCSETS=0x5402, &termios) using .bss[16]=saved_flag, .bss[24..88]=saved_termios
+            let on_r = layout.read_gpr(asm, args[0], Reg::R8);
+            if on_r != Reg::R8 { asm.mov_rr(Reg::R8, on_r); }
+            asm.sub_ri32(Reg::Rsp, 64);
+
+            let disable_lbl = asm.new_label();
+            let already_saved = asm.new_label();
+            let ret_zero = asm.new_label();
+            let done = asm.new_label();
+
+            asm.test_rr32(Reg::R8, Reg::R8);
+            asm.jcc(Cond::E, disable_lbl);
+
+            // Enable raw mode: save original termios once if .bss[16] == 0
+            asm.mov_load64_rip_bss(Reg::Rax, 16);
+            asm.test_rr(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::Ne, already_saved);
+
+            asm.xor_rr32(Reg::Rdi, Reg::Rdi);        // fd = 0
+            asm.mov_ri64(Reg::Rsi, 0x5401);          // TCGETS
+            asm.lea_rip_bss(Reg::Rdx, 24);           // &saved_termios
+            asm.mov_ri64(Reg::Rax, 16);              // SYS_ioctl
+            asm.syscall();
+            asm.test_rr(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::L, done);
+            asm.mov_ri64(Reg::Rcx, 1);
+            asm.mov_store64_rip_bss(16, Reg::Rcx);
+
+            asm.bind_label(already_saved);
+            // Copy 64 bytes from .bss[24..88] to [rsp..rsp+64]
+            asm.lea_rip_bss(Reg::Rcx, 24);
+            emit_memcpy_words(asm, Reg::Rsp, 0, Reg::Rcx, 0, 64);
+            // Clear ICANON (0x2) | ECHO (0x8) = 0xA in u32 c_lflag at [rsp+12] (upper 32 bits of [rsp+8])
+            asm.mov_load64(Reg::Rax, Reg::Rsp, 8);
+            asm.mov_ri64(Reg::Rcx, 0xFFFF_FFF5_FFFF_FFFF);
+            asm.and_rr(Reg::Rax, Reg::Rcx);
+            asm.mov_store64(Reg::Rsp, 8, Reg::Rax);
+            // Set c_cc[VTIME=5] = 0 (@22) and c_cc[VMIN=6] = 1 (@23)
+            asm.xor_rr32(Reg::Rax, Reg::Rax);
+            asm.mov_store8_disp(Reg::Rsp, 22, Reg::Rax);
+            asm.mov_ri64(Reg::Rax, 1);
+            asm.mov_store8_disp(Reg::Rsp, 23, Reg::Rax);
+
+            asm.xor_rr32(Reg::Rdi, Reg::Rdi);
+            asm.mov_ri64(Reg::Rsi, 0x5402);          // TCSETS
+            asm.mov_rr(Reg::Rdx, Reg::Rsp);
+            asm.mov_ri64(Reg::Rax, 16);              // SYS_ioctl
+            asm.syscall();
+            asm.jmp(done);
+
+            // Disable raw mode: restore saved termios if .bss[16] != 0, else no-op returning 0
+            asm.bind_label(disable_lbl);
+            asm.mov_load64_rip_bss(Reg::Rax, 16);
+            asm.test_rr(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::E, ret_zero);
+            asm.xor_rr32(Reg::Rdi, Reg::Rdi);
+            asm.mov_ri64(Reg::Rsi, 0x5402);          // TCSETS
+            asm.lea_rip_bss(Reg::Rdx, 24);
+            asm.mov_ri64(Reg::Rax, 16);              // SYS_ioctl
+            asm.syscall();
+            asm.xor_rr32(Reg::Rcx, Reg::Rcx);
+            asm.mov_store64_rip_bss(16, Reg::Rcx);
+            asm.jmp(done);
+
+            asm.bind_label(ret_zero);
+            asm.xor_rr32(Reg::Rax, Reg::Rax);
+
+            asm.bind_label(done);
+            asm.add_ri32(Reg::Rsp, 64);
+            if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
         }
     }
     Ok(())

@@ -4,8 +4,10 @@ module stdlib::os;
 const EXIT_OK: i32 = 0i32;
 const EXIT_ERR: i32 = 1i32;
 const ERR_EINVAL: i64 = -22i64;
+const ERR_ENOTTY: i64 = -25i64;
 
 theorem os_exit_code_refl : (0 + 1) == 1 := by refl;
+theorem os_ms_monotonic_dbm : dbm([(0, 1, 0), (1, 2, 0)] |- (0, 2, 0)) := by dbm_decide;
 
 fn os_print(msg: Slice<u8>) -> i64 effect(io) {
     return os::stdout_write(msg);
@@ -26,6 +28,22 @@ fn os_read_arg(idx: u64, dst: inout MutSlice<u8>) -> i64 effect(io) {
     return os::arg_copy(idx, dst);
 }
 
+fn os_monotonic_ms() -> u64 effect(io) {
+    return os::monotonic_ms();
+}
+
+fn os_sleep_ms(ms: u64) -> i64 effect(io) {
+    return os::sleep_ms(ms);
+}
+
+fn os_stdin_read_timeout(timeout_ms: u64, dst: inout MutSlice<u8>) -> i64 effect(io) {
+    return os::stdin_read_timeout(timeout_ms, dst);
+}
+
+fn os_stdin_raw(on: bool) -> i64 effect(io) {
+    return os::stdin_raw(on);
+}
+
 @test
 fn test_os_virtual_roundtrip() -> u64 effect(io) {
     arena a(4096u64) {
@@ -39,6 +57,25 @@ fn test_os_virtual_roundtrip() -> u64 effect(io) {
         if bad != ERR_EINVAL { return 4u64; }
         let sw: i64 = os_print(buf[0..12]);
         if sw != 12i64 { return 5u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_os_monotonic_sleep_and_timed_stdin() -> u64 effect(io) {
+    let t0: u64 = os_monotonic_ms();
+    let s_rc: i64 = os_sleep_ms(2u64);
+    if s_rc != 0i64 { return 1u64; }
+    let t1: u64 = os_monotonic_ms();
+    if t1 < t0 { return 2u64; }
+    arena a(4096u64) {
+        let mut inbuf: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        // Zero-timeout poll must succeed cleanly (0 bytes or available bytes, never crash)
+        let n: i64 = os_stdin_read_timeout(0u64, inbuf);
+        if n < 0i64 { return 3u64; }
+        // Disabling raw mode when not enabled is a safe no-op returning 0
+        let raw_off: i64 = os_stdin_raw(false);
+        if raw_off != 0i64 { return 4u64; }
     }
     return 0u64;
 }

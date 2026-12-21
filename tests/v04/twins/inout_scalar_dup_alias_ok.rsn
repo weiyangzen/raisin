@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v04_twin_inout_dup_ok;
+fn swap_u64(a: inout u64, b: inout u64) -> void effect(pure) { let t: u64 = a; a = b; b = t; }
+@test
+fn test_ok() -> u64 effect(pure) {
+    let mut x: u64 = 1u64;
+    let mut y: u64 = 2u64;
+    swap_u64(x, y);
+    if x != 2u64 || y != 1u64 { return 1u64; }
+    return 0u64;
+}

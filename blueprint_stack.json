@@ -17,7 +17,10 @@
     "L8",
     "L9",
     "L10",
-    "L11"
+    "L11",
+    "L12",
+    "L13",
+    "L14"
   ],
   "blueprints": [
     {
@@ -60,7 +63,8 @@
     "raisin_interproc_prover_and_isolated_opt",
     "raisintt_deterministic_rsn_proof_kernel",
     "raisin_stdlib_and_twin_rsn_corpus",
-    "raisin_v03_general_frontend_prover_stdlib"
+    "raisin_v03_general_frontend_prover_stdlib",
+    "raisin_v04_hygiene_inout_tui_patterns"
   ],
   "boundaries": {
     "platform_root": "platform",

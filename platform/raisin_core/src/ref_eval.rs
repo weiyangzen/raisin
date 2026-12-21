@@ -32,6 +32,13 @@ pub struct OsHostState {
     pub stderr: Vec<u8>,
     pub exit_code: Option<i32>,
     pub allow_host_fs: bool,
+    /// v0.4 (Issue #1): deterministic monotonic clock (ms) for virtual RefEval
+    pub monotonic_ms: u64,
+    /// v0.4 (Issue #1): virtual stdin byte stream + cursor
+    pub stdin_buf: Vec<u8>,
+    pub stdin_pos: usize,
+    /// v0.4 (Issue #1): virtual raw terminal mode state
+    pub stdin_raw: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -521,9 +528,14 @@ fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &mut [Val], heap: &mut
                         if let Val::Buf { id, .. } = a { heap.check_buf_live(*id)?; }
                     }
                     let r = eval_fn_depth(module, callee, &mut call_args, heap, depth + 1)?;
-                    // Propagate `InoutWriteBack` struct mutations back to caller's argument vregs!
-                    for (arg_vr, new_val) in cargs.iter().zip(call_args.into_iter()) {
-                        if matches!(new_val, Val::Agg(_)) {
+                    // v0.4 (Issue #2): Propagate `InoutWriteBack` mutations for ALL value-inout params
+                    // (scalars, unit/payload enums, and structs), not just `Val::Agg(_)`!
+                    let callee_fn = module.funcs.iter().find(|f| f.name == *callee);
+                    for (idx, (arg_vr, new_val)) in cargs.iter().zip(call_args.into_iter()).enumerate() {
+                        let is_val_inout = callee_fn
+                            .and_then(|cf| cf.params.get(idx))
+                            .is_some_and(|p| p.is_inout && is_value_inout_ty(&p.ty));
+                        if is_val_inout || matches!(new_val, Val::Agg(_)) {
                             regs[*arg_vr as usize] = new_val;
                         }
                     }
@@ -948,6 +960,42 @@ fn eval_os_call(op: OsOp, oargs: &[VReg], regs: &[Val], heap: &mut EvalHeap) -> 
             let code = as_u64(&regs[oargs[0] as usize]) as i32;
             heap.os.exit_code = Some(code);
             Ok(Val::Void)
+        }
+        OsOp::MonotonicMs => {
+            Ok(Val::Int(heap.os.monotonic_ms))
+        }
+        OsOp::SleepMs => {
+            let ms = as_u64(&regs[oargs[0] as usize]);
+            heap.os.monotonic_ms = heap.os.monotonic_ms.saturating_add(ms);
+            Ok(Val::Int(0))
+        }
+        OsOp::StdinReadTimeout => {
+            let timeout_ms = as_u64(&regs[oargs[0] as usize]);
+            let Val::Buf { id, len, .. } = regs[oargs[1] as usize] else {
+                return Err("stdin_read_timeout expects MutSlice<u8>".into());
+            };
+            heap.check_buf_live(id)?;
+            let avail = heap.os.stdin_buf.len().saturating_sub(heap.os.stdin_pos);
+            if avail == 0 {
+                heap.os.monotonic_ms = heap.os.monotonic_ms.saturating_add(timeout_ms);
+                return Ok(Val::Int(0));
+            }
+            let n = avail.min(len as usize);
+            let start = heap.os.stdin_pos;
+            let bytes = heap.os.stdin_buf[start..start + n].to_vec();
+            heap.os.stdin_pos += n;
+            let dst = heap.buf_col_slice_mut(id, 0)?;
+            dst[..n].copy_from_slice(&bytes);
+            Ok(Val::Int(n as i64 as u64))
+        }
+        OsOp::StdinRaw => {
+            let on = match regs[oargs[0] as usize] {
+                Val::Bool(b) => b,
+                Val::Int(v) => v != 0,
+                _ => false,
+            };
+            heap.os.stdin_raw = on;
+            Ok(Val::Int(0))
         }
     }
 }

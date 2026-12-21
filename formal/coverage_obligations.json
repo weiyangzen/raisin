@@ -1701,5 +1701,118 @@
       "reachable": false,
       "proof_ref": "RaisinFormal.TypedCoverage.cell_V12"
     }
+  ],
+  "v04_oracle_theorem": "RaisinFormal.TypedCoverage.master_v04_cross_machine_soundness",
+  "v04_obligations": [
+    {
+      "id": "W01",
+      "machine": "V04Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v04Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V04Cell.inoutScalarWritebackOk",
+      "state_class": "valid_mut_lvalue",
+      "event_class": "inoutCall",
+      "guard_outcome": "ok_writeback_kills_fact",
+      "reachable": true,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_W01"
+    },
+    {
+      "id": "W02",
+      "machine": "V04Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v04Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V04Cell.inoutAliasRejectErr",
+      "state_class": "dup_or_immut_or_rval",
+      "event_class": "inoutCall",
+      "guard_outcome": "err_rejected",
+      "reachable": true,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_W02"
+    },
+    {
+      "id": "W03",
+      "machine": "V04Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v04Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V04Cell.hygienicScopedResolveOk",
+      "state_class": "distinct_mod_const",
+      "event_class": "resolveScoped",
+      "guard_outcome": "ok_local_shadowed",
+      "reachable": true,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_W03"
+    },
+    {
+      "id": "W04",
+      "machine": "V04Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v04Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V04Cell.orPatternExhaustiveOk",
+      "state_class": "exhaustive_or_tag",
+      "event_class": "matchOr",
+      "guard_outcome": "ok_total_result",
+      "reachable": true,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_W04"
+    },
+    {
+      "id": "W05",
+      "machine": "V04Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v04Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V04Cell.osTuiIoLiveBufOk",
+      "state_class": "effect_io_live_mut",
+      "event_class": "checkOsCall",
+      "guard_outcome": "ok_syscall",
+      "reachable": true,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_W05"
+    },
+    {
+      "id": "W06",
+      "machine": "V04Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v04Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V04Cell.osTuiPureOrStaleErr",
+      "state_class": "pure_or_stale_immut",
+      "event_class": "checkOsCall",
+      "guard_outcome": "err_rejected",
+      "reachable": true,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_W06"
+    },
+    {
+      "id": "W07",
+      "machine": "V04Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v04Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V04Cell.inoutDupAliasPassUnreach",
+      "state_class": "dup_inout_same_var",
+      "event_class": "inoutCall",
+      "guard_outcome": "unreachable_ok",
+      "reachable": false,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_W07"
+    },
+    {
+      "id": "W08",
+      "machine": "V04Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v04Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V04Cell.inoutStaleFactLiveUnreach",
+      "state_class": "inout_mutated_target",
+      "event_class": "inoutCall",
+      "guard_outcome": "unreachable_fact_valid",
+      "reachable": false,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_W08"
+    },
+    {
+      "id": "W09",
+      "machine": "V04Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v04Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V04Cell.orPatternExhaustiveNoneUnreach",
+      "state_class": "exhaustive_or_tag",
+      "event_class": "matchOr",
+      "guard_outcome": "unreachable_none",
+      "reachable": false,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_W09"
+    },
+    {
+      "id": "W10",
+      "machine": "V04Ext",
+      "machine_def": "RaisinFormal.TypedCoverage.v04Machine",
+      "cell_ctor": "RaisinFormal.TypedCoverage.V04Cell.osTuiPureAcceptedUnreach",
+      "state_class": "effect_pure",
+      "event_class": "checkOsCall",
+      "guard_outcome": "unreachable_ok",
+      "reachable": false,
+      "proof_ref": "RaisinFormal.TypedCoverage.cell_W10"
+    }
   ]
 }

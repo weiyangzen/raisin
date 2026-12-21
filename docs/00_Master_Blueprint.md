@@ -25,6 +25,7 @@ DECIDE primary_bench_cpu=sansha_165_zen4_avx512_plus_sansha_55_epyc64_avx2 becau
 DECIDE v03_general_purpose_surface=rodata_subslice_import_sroa_payload_generics_os_syscalls because general-purpose systems/CLI/compiler development requires byte-strings, sub-slices, multi-file imports, payload enums, monomorphized generics, and freestanding OS I/O without sacrificing <3ms safety proofs; else micro-kernel-only toy language
 DECIDE self_hosting_bootstrap=3stage_bitexact_fixedpoint_rsn_compiler because compiling bootstrap/raisin_self in .rsn across Stage-0(Rust)->Stage-1(.rsn)->Stage-2(.rsn)==Stage-3(.rsn) proves real language completeness and eliminates hidden host-compiler crutches; else unverifiable self-hosting claims
 DECIDE sota_perf_envelope=linear_scan_regalloc_plus_dense_compile_plus_b1_to_b10 because eliminating 22%-32% loop-body stack spills, hoisting 64-bit consts/broadcasts, 4-way CRC folding, and zero-HashMap parallel compile close every gap against rustc/gcc -O3 (B1-B10) and AnTT/Lean; else leaving B6/B5 behind gcc/rustc
+DECIDE v04_hygiene_inout_tui_patterns=module_scoped_symbols_general_inout_tui_syscalls_and_impl_generics because real external .rsn programs (interactive TUI/games, multi-module apps, builders/FSMs/Result-Option) require cross-module const/fn/struct/enum hygiene, CWD-independent --stdlib discovery, true scalar/enum/field inout write-back with prover/opt invalidation, strict nonzero @test failure, freestanding clock_gettime/nanosleep/ppoll/ioctl syscalls, and zero-cost impl methods + generic Option/Result + loop/or-patterns; else silent miscompiles and toy single-file ergonomics
 ```
 
 ## Checklist
@@ -71,4 +72,15 @@ DECIDE sota_perf_envelope=linear_scan_regalloc_plus_dense_compile_plus_b1_to_b10
   - budget: loc<3800
   - est_loc: 2850
   - estimate_basis: dual-host v0.3 diff/bootstrap/bench JSON receipts (~1,620 LOC) + verified unified GRAND_TABLE_V03.md & wave3 X-Ray/formal score (~580 LOC) + updated README.md & docs/GUIDE.md (~550 LOC) + zero-.py/zero-crate/20-gate M-004.sh (~100 LOC)
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [M-005] Wave-4 Issue Closure (`#1`–`#5`), Language Hygiene & Design-Pattern Coverage Release (`v0.4`, Dual-Host `50.165` AVX-512 + `50.55` AVX2): Verify Full `v0.4` `.rsn` Corpus Across `RefEval(O0/O2/O3)` == `Native(Scalar/AVX2/AVX-512)` (Including All 14 Classic & Systems Design Patterns in `examples/06_design_patterns_and_tui.rsn` + `stdlib/{option,result,ringbuf,os}.rsn`), Execute Live Linux Silicon Checks for Issues `#1`–`#5` (Real `clock_gettime`/`nanosleep`/`ppoll+read`/`ioctl`, Native `inout` Scalar/Enum/Field Write-Back, Nonzero `@test` Failure, Cross-Module `const`/`fn`/`struct`/`enum` Shadowing, Out-of-Repo `/tmp` `stdlib::` Resolution & `--stdlib`), Record Wave-4 Conformance & Formal Score Receipts, Refresh `README.md` (Passing `raisin table --lint-file`) & `docs/GUIDE.md`, Preserve `M-004.sh` 100% Green, and Certify `24/24` `b3ehive` + `b3elean` Stack
+  - layer: L14
+  - depends_on: [M-004, x86#X86-007, ver#VER-006]
+  - owned_paths: verify/waves/wave4_diff_50165.json, verify/waves/wave4_diff_5055.json, verify/waves/wave4_issues_50165.json, verify/waves/wave4_issues_5055.json, verify/waves/wave4_conformance.json, verify/waves/wave4_formal_score.json, README.md, docs/GUIDE.md, verify/gates/M-005.sh
+  - oracle: verify/gates/M-005.sh
+  - tier: T3
+  - budget: loc<2800
+  - est_loc: 1650
+  - estimate_basis: dual-host v0.4 diff/issues/conformance/formal JSON receipts (~980 LOC) + README.md & docs/GUIDE.md v0.4 updates (~560 LOC) + zero-.py/zero-crate/24-gate M-005.sh (~110 LOC)
   - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]

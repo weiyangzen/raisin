@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_ALIAS_DUPLICATE_INOUT")
+module v04_twin_inout_dup_err;
+fn swap_u64(a: inout u64, b: inout u64) -> void effect(pure) { let t: u64 = a; a = b; b = t; }
+fn bad() -> u64 effect(pure) {
+    let mut x: u64 = 1u64;
+    swap_u64(x, x);
+    return x;
+}

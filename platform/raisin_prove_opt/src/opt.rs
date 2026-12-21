@@ -3,6 +3,7 @@
 //! Replaces all per-block `HashMap`/`HashSet` with dense `VReg`-indexed `Vec` tables,
 //! adds dead-copy folding, power-of-two strength reduction, and single-pass flat-bitset DCE.
 
+use std::collections::HashMap;
 use raisin_core::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,8 +63,19 @@ pub fn optimize_module_with_config(module: &mut MirModule, cfg: PassConfig) -> O
         stats.elapsed_us = t0.elapsed().as_micros() as u64;
         return stats;
     }
+    // v0.4 (Issue #2): Precompute per-callee value-inout parameter masks so Pass 1/2/2.5
+    // NEVER constant-fold, copy-prop, or single-def-coalesce across a mutating `inout` call!
+    let mut fn_inout_masks: HashMap<String, Vec<bool>> = HashMap::with_capacity(module.funcs.len());
+    for f in &module.funcs {
+        if f.params.iter().any(|p| p.is_inout && is_value_inout_ty(&p.ty)) {
+            fn_inout_masks.insert(
+                f.name.clone(),
+                f.params.iter().map(|p| p.is_inout && is_value_inout_ty(&p.ty)).collect(),
+            );
+        }
+    }
     for f in &mut module.funcs {
-        optimize_fn(f, cfg, &mut stats);
+        optimize_fn(f, &fn_inout_masks, cfg, &mut stats);
     }
     stats.elapsed_us = t0.elapsed().as_micros() as u64;
     stats
@@ -89,7 +101,12 @@ pub fn run_dce(module: &mut MirModule) -> OptStats {
     optimize_module_with_config(module, PassConfig { dce: true, ..PassConfig::for_level(OptLevel::O0) })
 }
 
-fn optimize_fn(f: &mut MirFn, cfg: PassConfig, stats: &mut OptStats) {
+fn optimize_fn(
+    f: &mut MirFn,
+    fn_inout_masks: &HashMap<String, Vec<bool>>,
+    cfg: PassConfig,
+    stats: &mut OptStats,
+) {
     // Pre-compute dense `is_named` table indexed by VReg (zero HashMap lookups in inner loop!)
     let mut nregs = f.vreg_types.len();
     let mut is_named = vec![false; nregs];
@@ -157,7 +174,16 @@ fn optimize_fn(f: &mut MirFn, cfg: PassConfig, stats: &mut OptStats) {
                     }
                     MirInst::ArenaInit { cap_bytes, .. } => prop(cap_bytes, &copy_map, stats),
                     MirInst::ArenaAllocSlice { len, .. } | MirInst::ArenaAllocTable { len, .. } => prop(len, &copy_map, stats),
-                    MirInst::Call { args, .. } | MirInst::OsCall { args, .. } => {
+                    MirInst::Call { callee, args, is_extern, .. } => {
+                        let mask = if !*is_extern { fn_inout_masks.get(callee.as_str()) } else { None };
+                        for (idx, a) in args.iter_mut().enumerate() {
+                            if mask.and_then(|m| m.get(idx).copied()).unwrap_or(false) {
+                                continue; // Never copy-prop an inout argument away from its lvalue vreg!
+                            }
+                            prop(a, &copy_map, stats);
+                        }
+                    }
+                    MirInst::OsCall { args, .. } => {
                         for a in args.iter_mut() { prop(a, &copy_map, stats); }
                     }
                     MirInst::SubSlice { lo, hi, .. } => {
@@ -173,7 +199,8 @@ fn optimize_fn(f: &mut MirFn, cfg: PassConfig, stats: &mut OptStats) {
                 }
             }
 
-            // F42: Kill any copy_map entry whose source is redefined by `inst`!
+            // F42 + v0.4 (Issue #2): Kill any const_ints / copy_map entries redefined by `inst`
+            // OR mutated in-place as a value-inout argument of `MirInst::Call`!
             if let Some(def_r) = opt_inst_dst(&inst) {
                 let di = def_r as usize;
                 if di < const_ints.len() { const_ints[di] = None; }
@@ -181,6 +208,24 @@ fn optimize_fn(f: &mut MirFn, cfg: PassConfig, stats: &mut OptStats) {
                 for &ti in &touched {
                     if copy_map.get(ti).copied().flatten() == Some(def_r) {
                         copy_map[ti] = None;
+                    }
+                }
+            }
+            if let MirInst::Call { callee, args, is_extern, .. } = &inst {
+                if !*is_extern {
+                    if let Some(mask) = fn_inout_masks.get(callee.as_str()) {
+                        for (idx, &a) in args.iter().enumerate() {
+                            if mask.get(idx).copied().unwrap_or(false) {
+                                let ai = a as usize;
+                                if ai < const_ints.len() { const_ints[ai] = None; }
+                                if ai < copy_map.len() { copy_map[ai] = None; }
+                                for &ti in &touched {
+                                    if copy_map.get(ti).copied().flatten() == Some(a) {
+                                        copy_map[ti] = None;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -330,7 +375,7 @@ fn optimize_fn(f: &mut MirFn, cfg: PassConfig, stats: &mut OptStats) {
 
     // Pass 2.5: Safe Single-Def MIR Copy-Coalescing
     if cfg.copy_coalesce {
-        coalesce_single_def_copies(f, nregs, &is_named, stats);
+        coalesce_single_def_copies(f, fn_inout_masks, nregs, &is_named, stats);
     }
 
     // Pass 3: Zero-HashSet Flat `Vec<bool>` Fixpoint Dead Code Elimination (F42: Pure ∧ Total only — never DCE trapping Div/Rem or SliceLen!)
@@ -456,7 +501,11 @@ fn collect_used_vregs_flat(f: &MirFn, nregs: usize) -> Vec<bool> {
     u
 }
 
-fn count_defs_and_uses_exhaustive(f: &MirFn, nregs: usize) -> (Vec<u32>, Vec<u32>) {
+fn count_defs_and_uses_exhaustive(
+    f: &MirFn,
+    fn_inout_masks: &HashMap<String, Vec<bool>>,
+    nregs: usize,
+) -> (Vec<u32>, Vec<u32>) {
     let mut defs = vec![0u32; nregs];
     let mut uses = vec![0u32; nregs];
     #[inline]
@@ -505,7 +554,17 @@ fn count_defs_and_uses_exhaustive(f: &MirFn, nregs: usize) -> (Vec<u32>, Vec<u32
                 MirInst::LeaseEnter { targets, .. } | MirInst::LeaseExit { targets, .. } => {
                     for &t in targets { inc(&mut uses, t); }
                 }
-                MirInst::Call { dst, args, .. } | MirInst::OsCall { dst, args, .. } => {
+                MirInst::Call { dst, callee, args, is_extern, .. } => {
+                    if let Some(d) = dst { inc(&mut defs, *d); }
+                    let mask = if !*is_extern { fn_inout_masks.get(callee.as_str()) } else { None };
+                    for (idx, &a) in args.iter().enumerate() {
+                        inc(&mut uses, a);
+                        if mask.and_then(|m| m.get(idx).copied()).unwrap_or(false) {
+                            inc(&mut defs, a);
+                        }
+                    }
+                }
+                MirInst::OsCall { dst, args, .. } => {
                     if let Some(d) = dst { inc(&mut defs, *d); }
                     for &a in args { inc(&mut uses, a); }
                 }
@@ -540,9 +599,15 @@ fn count_defs_and_uses_exhaustive(f: &MirFn, nregs: usize) -> (Vec<u32>, Vec<u32
     (defs, uses)
 }
 
-fn coalesce_single_def_copies(f: &mut MirFn, nregs: usize, is_named: &[bool], stats: &mut OptStats) {
+fn coalesce_single_def_copies(
+    f: &mut MirFn,
+    fn_inout_masks: &HashMap<String, Vec<bool>>,
+    nregs: usize,
+    is_named: &[bool],
+    stats: &mut OptStats,
+) {
     let nb = f.blocks.len();
-    let (defs, uses) = count_defs_and_uses_exhaustive(f, nregs);
+    let (defs, uses) = count_defs_and_uses_exhaustive(f, fn_inout_masks, nregs);
 
     // Mark loop headers & if-diamond arms so we don't erase trailing `Copy` expected by 2-arm CMOV detector
     let mut is_loop_header = vec![false; nb];

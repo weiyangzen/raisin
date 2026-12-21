@@ -383,4 +383,69 @@ fn bad() -> i64 effect(pure) {
         let errs = prove_module(&mut mir).unwrap_err();
         assert!(errs.iter().any(|d| d.code == "E_EFFECT_VIOLATION"), "got {:?}", errs);
     }
+
+    #[test]
+    fn v04_inout_scalar_prover_fact_kill_opt_invalidation_and_corpus_smoke() {
+        // 1. Prover MUST kill `idx == 0` after `bump(idx)` so `s[idx]` is rejected in @verify(strict)!
+        let stale_bounds = r#"
+module m_inout_bounds;
+fn bump(i: inout u64) -> void effect(pure) { i = i +% 100u64; }
+fn bad(s: Slice<u64>) -> u64 effect(pure) requires(s.len >= 4) {
+    let mut idx: u64 = 0u64;
+    bump(idx);
+    return s[idx];
+}
+"#;
+        let mut mir_bad = compile_to_mir(stale_bounds).unwrap();
+        let errs = prove_module(&mut mir_bad).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "E_BOUNDS_UNPROVEN"), "got {:?}", errs);
+
+        // 2. Optimizer O3 MUST NOT constant-fold `x` across `inc(x)`!
+        let opt_src = r#"
+module m_inout_opt;
+fn inc(x: inout u64) -> void effect(pure) { x = x +% 1u64; }
+fn run() -> u64 effect(pure) {
+    let mut x: u64 = 10u64;
+    inc(x);
+    return x +% 5u64;
+}
+"#;
+        let mut mir_o0 = compile_to_mir(opt_src).unwrap();
+        prove_module(&mut mir_o0).unwrap();
+        let mut mir_o3 = mir_o0.clone();
+        optimize_module(&mut mir_o3, OptLevel::O3);
+        let mut h0 = EvalHeap::default();
+        let mut h3 = EvalHeap::default();
+        assert_eq!(eval_fn(&mir_o0, "run", &[], &mut h0).unwrap(), Val::Int(16));
+        assert_eq!(eval_fn(&mir_o3, "run", &[], &mut h3).unwrap(), Val::Int(16));
+
+        // 3. Compile, prove, optimize O3, and RefEval all new v0.4 stdlib/example/test .rsn files!
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let checks = [
+            ("stdlib/os.rsn", "test_os_monotonic_sleep_and_timed_stdin"),
+            ("stdlib/option.rsn", "test_option_generic_impl"),
+            ("stdlib/result.rsn", "test_result_generic_impl"),
+            ("stdlib/ringbuf.rsn", "test_ringbuf_fifo_wraparound"),
+            ("tests/v04/inout_general_ok.rsn", "test_inout_scalars_enums_fields_and_forwarding"),
+            ("tests/v04/mod_b_hygiene_ok.rsn", "test_cross_module_hygiene_no_collision"),
+            ("examples/06_design_patterns_and_tui.rsn", "test_all_14_design_patterns"),
+        ];
+        for (rel, fn_name) in checks {
+            let path = root.join(rel);
+            let (mut m, sm) = compile_file_to_mir(&path).unwrap_or_else(|(es, sm)| {
+                panic!("compile {} failed:\n{}", rel, es.iter().map(|d| d.format_with_source(&sm)).collect::<Vec<_>>().join("\n"));
+            });
+            prove_module(&mut m).unwrap_or_else(|es| {
+                panic!("prove {} failed:\n{}", rel, es.iter().map(|d| d.format_with_source(&sm)).collect::<Vec<_>>().join("\n"));
+            });
+            let mut m3 = m.clone();
+            optimize_module(&mut m3, OptLevel::O3);
+            let mut h0 = EvalHeap::default();
+            let mut h3 = EvalHeap::default();
+            let v0 = eval_fn(&m, fn_name, &[], &mut h0).unwrap_or_else(|e| panic!("eval O0 {}::{}: {}", rel, fn_name, e));
+            let v3 = eval_fn(&m3, fn_name, &[], &mut h3).unwrap_or_else(|e| panic!("eval O3 {}::{}: {}", rel, fn_name, e));
+            assert_eq!(v0, Val::Int(0), "O0 {}::{} returned {:?}", rel, fn_name, v0);
+            assert_eq!(v3, Val::Int(0), "O3 {}::{} returned {:?}", rel, fn_name, v3);
+        }
+    }
 }

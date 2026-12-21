@@ -182,6 +182,17 @@ pub enum OsOp {
     StdoutWrite,
     StderrWrite,
     Exit,
+    MonotonicMs,
+    SleepMs,
+    StdinReadTimeout,
+    StdinRaw,
+}
+
+/// True iff an `inout` parameter of this type requires value-level pass-by-pointer & write-back
+/// (`Prim` scalars, unit/payload `Enum`, and `Struct`), as opposed to buffer/arena handles.
+#[inline]
+pub fn is_value_inout_ty(ty: &MirType) -> bool {
+    matches!(ty, MirType::Prim(_) | MirType::Struct(_) | MirType::Enum(_))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -556,6 +567,13 @@ pub fn lower_module(ast: &AstArena) -> Result<MirModule, Vec<Diagnostic>> {
         for p in &ex.params {
             let pt = resolve_type_full(&p.ty, &structs, &struct_layouts, &enum_defs, Provenance::ExternMayAlias, &mut errs);
             check_extern_abi_type(&ex.name, Some(&p.name), &pt, &enums, p.span, &mut errs);
+            if p.is_inout && is_value_inout_ty(&pt) {
+                errs.push(Diagnostic::err(
+                    "E_EXTERN_ABI_UNSUPPORTED",
+                    format!("extern function '{}' parameter '{}' cannot use inout on value type {:?}", ex.name, p.name, pt),
+                    p.span,
+                ));
+            }
             ptys.push(pt);
             pinouts.push(p.is_inout);
         }
@@ -1124,8 +1142,8 @@ struct FnLower<'a> {
     vreg_names: HashMap<VReg, String>,
     /// SROA local struct field map: struct-typed `VReg` -> `(field_name -> field_vreg)`
     struct_fields: HashMap<VReg, HashMap<String, VReg>>,
-    /// `inout Struct` parameters to write back before every `Return`
-    inout_struct_params: Vec<(VReg, String)>,
+    /// `inout` value parameters (`Struct`, `Prim` scalars, unit/payload `Enum`) to write back before every `Return`
+    inout_value_params: Vec<(VReg, MirType)>,
     /// Flat push/pop local variable scope stack: `(name, vreg, is_mut)`
     vars: Vec<(&'a str, VReg, bool)>,
     /// Active lexical `lease(...)` scopes to unwind in reverse order before every `return`/`break`/`continue`
@@ -1164,7 +1182,7 @@ impl<'a> FnLower<'a> {
             vreg_types: Vec::with_capacity(32),
             vreg_names: HashMap::new(),
             struct_fields: HashMap::new(),
-            inout_struct_params: Vec::new(),
+            inout_value_params: Vec::new(),
             vars: Vec::with_capacity(16),
             lexical_leases: Vec::new(),
             loop_stack: Vec::new(),
@@ -1256,6 +1274,8 @@ impl<'a> FnLower<'a> {
             } else { None };
             if let MirType::Struct(ref sn) = ty {
                 struct_params_to_unpack.push((vreg, sn.clone(), p.is_inout));
+            } else if p.is_inout && is_value_inout_ty(&ty) {
+                self.inout_value_params.push((vreg, ty.clone()));
             }
             self.vars.push((p.name.as_str(), vreg, p.is_mut || p.is_inout));
             let alias_class = if p.is_inout { AliasClass::NoAlias(alias_id) } else { AliasClass::MayAlias };
@@ -1272,7 +1292,7 @@ impl<'a> FnLower<'a> {
         for (pvr, sn, is_inout) in struct_params_to_unpack {
             self.unpack_agg_into_sroa(pvr, pvr, &sn);
             if is_inout {
-                self.inout_struct_params.push((pvr, sn));
+                self.inout_value_params.push((pvr, MirType::Struct(sn)));
             }
         }
 
@@ -1284,9 +1304,9 @@ impl<'a> FnLower<'a> {
         for &s in &f.body {
             self.lower_stmt(s);
         }
-        // Emit implicit inout struct write-backs on void fallthrough before closing open blocks
-        if self.is_unterminated(self.cur_bb) && ret_ty == MirType::Prim(PrimType::Void) && !self.inout_struct_params.is_empty() {
-            self.emit_inout_struct_writebacks();
+        // Emit implicit inout value write-backs on void fallthrough before closing open blocks
+        if self.is_unterminated(self.cur_bb) && ret_ty == MirType::Prim(PrimType::Void) && !self.inout_value_params.is_empty() {
+            self.emit_inout_writebacks();
         }
         // F04: Compute reachable blocks from entry 0 and reject reachable non-void fallthrough!
         let nbb = self.blocks.len();
@@ -1708,7 +1728,7 @@ impl<'a> FnLower<'a> {
                                 continue;
                             };
                             if let Some(en) = enum_name {
-                                if en != expected_enum {
+                                if !enum_pat_matches_expected(en, expected_enum) {
                                     self.errs.push(Diagnostic::err("E_MATCH_PATTERN", format!("match arm enum '{}' does not match scrutinee enum '{}'", en, expected_enum), arm.span));
                                     continue;
                                 }
@@ -1757,6 +1777,106 @@ impl<'a> FnLower<'a> {
                                 self.terminate(MirTerm::Goto(merge_bb));
                             }
                             self.cur_bb = next_bb;
+                        }
+                        MatchPat::Or(alts) => {
+                            let mut combined_cond: Option<VReg> = None;
+                            let mut saw_wild = false;
+                            for alt in alts {
+                                match alt {
+                                    MatchPat::Wildcard => {
+                                        saw_wild = true;
+                                        has_wildcard = true;
+                                    }
+                                    MatchPat::Int(iv) => {
+                                        if enum_name_opt.is_some() {
+                                            self.errs.push(Diagnostic::err("E_MATCH_PATTERN", "integer pattern used on enum scrutinee", arm.span));
+                                            continue;
+                                        }
+                                        if !seen_tags.insert(*iv) {
+                                            self.errs.push(Diagnostic::err("E_MATCH_DUP_ARM", format!("duplicate integer match arm {}", iv), arm.span));
+                                        }
+                                        let mask_v = match cmp_ty {
+                                            PrimType::U8 => (*iv as u64) & 0xFF,
+                                            PrimType::I32 | PrimType::U32 => (*iv as u64) & 0xFFFF_FFFF,
+                                            _ => *iv as u64,
+                                        };
+                                        let c_reg = self.alloc_vreg(MirType::Prim(cmp_ty), None);
+                                        self.emit(MirInst::ConstInt { dst: c_reg, ty: cmp_ty, val: mask_v });
+                                        let eq_r = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
+                                        self.emit(MirInst::Binary { dst: eq_r, op: BinOp::Eq, lhs: sv, rhs: c_reg, ty: cmp_ty, no_overflow_proven: true });
+                                        combined_cond = Some(match combined_cond {
+                                            None => eq_r,
+                                            Some(prev) => {
+                                                let or_r = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
+                                                self.emit(MirInst::Binary { dst: or_r, op: BinOp::Or, lhs: prev, rhs: eq_r, ty: PrimType::Bool, no_overflow_proven: true });
+                                                or_r
+                                            }
+                                        });
+                                    }
+                                    MatchPat::Variant { enum_name, variant, bindings } => {
+                                        let Some(ref expected_enum) = enum_name_opt else {
+                                            self.errs.push(Diagnostic::err("E_MATCH_PATTERN", "enum variant pattern used on non-enum match scrutinee", arm.span));
+                                            continue;
+                                        };
+                                        if let Some(en) = enum_name {
+                                            if !enum_pat_matches_expected(en, expected_enum) {
+                                                self.errs.push(Diagnostic::err("E_MATCH_PATTERN", format!("match arm enum '{}' does not match scrutinee enum '{}'", en, expected_enum), arm.span));
+                                                continue;
+                                            }
+                                        }
+                                        let Some(tag_idx) = self.enum_tags.get(expected_enum).and_then(|vs| vs.iter().position(|v| v == variant)) else {
+                                            self.errs.push(Diagnostic::err("E_ENUM_UNKNOWN_VARIANT", format!("unknown variant '{}::{}'", expected_enum, variant), arm.span));
+                                            continue;
+                                        };
+                                        let payload_arity = self.enum_layouts.get(expected_enum)
+                                            .and_then(|el| el.variants.get(tag_idx))
+                                            .map(|vl| vl.payload_tys.len())
+                                            .unwrap_or(0);
+                                        if bindings.iter().any(|b| b != "_") || (!bindings.is_empty() && bindings.len() != payload_arity) {
+                                            self.errs.push(Diagnostic::err("E_MATCH_PATTERN", "or-pattern alternatives cannot bind payload variables (use '_' wildcards)", arm.span));
+                                        }
+                                        if payload_arity > 0 && bindings.is_empty() {
+                                            self.errs.push(Diagnostic::err("E_MATCH_PATTERN_ARITY", format!("variant '{}::{}' expects {} wildcard(s) in or-pattern", expected_enum, variant, payload_arity), arm.span));
+                                        }
+                                        if !seen_tags.insert(tag_idx as i64) {
+                                            self.errs.push(Diagnostic::err("E_MATCH_DUP_ARM", format!("duplicate match arm for '{}::{}'", expected_enum, variant), arm.span));
+                                        }
+                                        let c_reg = self.alloc_vreg(MirType::Prim(PrimType::U32), None);
+                                        self.emit(MirInst::ConstInt { dst: c_reg, ty: PrimType::U32, val: tag_idx as u64 });
+                                        let eq_r = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
+                                        self.emit(MirInst::Binary { dst: eq_r, op: BinOp::Eq, lhs: tag_vreg, rhs: c_reg, ty: PrimType::U32, no_overflow_proven: true });
+                                        combined_cond = Some(match combined_cond {
+                                            None => eq_r,
+                                            Some(prev) => {
+                                                let or_r = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
+                                                self.emit(MirInst::Binary { dst: or_r, op: BinOp::Or, lhs: prev, rhs: eq_r, ty: PrimType::Bool, no_overflow_proven: true });
+                                                or_r
+                                            }
+                                        });
+                                    }
+                                    MatchPat::Or(_) => {}
+                                }
+                            }
+                            if saw_wild {
+                                let saved = self.vars.len();
+                                for &s in &arm.body { self.lower_stmt(s); }
+                                self.vars.truncate(saved);
+                                if self.is_unterminated(self.cur_bb) {
+                                    self.terminate(MirTerm::Goto(merge_bb));
+                                }
+                            } else if let Some(cond_r) = combined_cond {
+                                let arm_bb = self.new_block();
+                                let next_bb = if ai + 1 < arms.len() { self.new_block() } else { merge_bb };
+                                self.terminate(MirTerm::Branch { cond: cond_r, then_bb: arm_bb, else_bb: next_bb });
+                                self.cur_bb = arm_bb;
+                                let saved = self.vars.len();
+                                for &s in &arm.body { self.lower_stmt(s); }
+                                self.vars.truncate(saved);
+                                if self.is_unterminated(self.cur_bb) {
+                                    self.terminate(MirTerm::Goto(merge_bb));
+                                }
+                                self.cur_bb = next_bb;
+                            }
                         }
                         MatchPat::Int(iv) => {
                             if enum_name_opt.is_some() {
@@ -1836,7 +1956,7 @@ impl<'a> FnLower<'a> {
                 let unwind_frames: Vec<(Vec<VReg>, Span)> = self.lexical_leases.iter().rev().cloned().collect();
                 match (value, &ret_hint) {
                     (None, MirType::Prim(PrimType::Void)) => {
-                        self.emit_inout_struct_writebacks();
+                        self.emit_inout_writebacks();
                         for (tv, lsp) in unwind_frames {
                             self.emit(MirInst::LeaseExit { targets: tv, span: lsp });
                         }
@@ -1857,7 +1977,7 @@ impl<'a> FnLower<'a> {
                             "cannot return a value from void function",
                             st.span,
                         ));
-                        self.emit_inout_struct_writebacks();
+                        self.emit_inout_writebacks();
                         for (tv, lsp) in unwind_frames {
                             self.emit(MirInst::LeaseExit { targets: tv, span: lsp });
                         }
@@ -1882,7 +2002,7 @@ impl<'a> FnLower<'a> {
                         } else {
                             raw_rv
                         };
-                        self.emit_inout_struct_writebacks();
+                        self.emit_inout_writebacks();
                         for (tv, lsp) in unwind_frames {
                             self.emit(MirInst::LeaseExit { targets: tv, span: lsp });
                         }
@@ -2153,11 +2273,27 @@ impl<'a> FnLower<'a> {
         }
     }
 
-    fn emit_inout_struct_writebacks(&mut self) {
-        let params = self.inout_struct_params.clone();
-        for (pvr, sn) in params {
-            let packed = self.pack_sroa_to_agg(pvr, &sn);
-            self.emit(MirInst::InoutWriteBack { param: pvr, val: packed, ty: MirType::Struct(sn) });
+    fn emit_inout_writebacks(&mut self) {
+        let params = self.inout_value_params.clone();
+        for (pvr, ty) in params {
+            match ty {
+                MirType::Struct(sn) => {
+                    let packed = self.pack_sroa_to_agg(pvr, &sn);
+                    self.emit(MirInst::InoutWriteBack { param: pvr, val: packed, ty: MirType::Struct(sn) });
+                }
+                other => {
+                    self.emit(MirInst::InoutWriteBack { param: pvr, val: pvr, ty: other });
+                }
+            }
+        }
+    }
+
+    fn collect_sroa_leaf_vregs(&self, vr: VReg, out: &mut Vec<VReg>) {
+        out.push(vr);
+        if let Some(fmap) = self.struct_fields.get(&vr) {
+            for &fvr in fmap.values() {
+                self.collect_sroa_leaf_vregs(fvr, out);
+            }
         }
     }
 
@@ -2315,6 +2451,12 @@ impl<'a> FnLower<'a> {
                     self.emit(MirInst::ConstInt { dst: z, ty: PrimType::U64, val: 0 });
                     z
                 }
+            }
+            ExprKind::GenericIdent { name, .. } => {
+                self.errs.push(Diagnostic::err("E_UNDEF_VAR", format!("unresolved generic path '{}'", name), sp));
+                let z = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                self.emit(MirInst::ConstInt { dst: z, ty: PrimType::U64, val: 0 });
+                z
             }
             ExprKind::Unary { op, expr } => {
                 // Handle signed MIN literals like `-2147483648i32` / `-9223372036854775808i64` cleanly without false overflow
@@ -2652,6 +2794,15 @@ impl<'a> FnLower<'a> {
                     (MirType::Arena(rname), "reset") => {
                         self.emit(MirInst::ArenaReset { arena: rr, region_name: rname.unwrap_or_else(|| "arena".into()), span: sp });
                         self.alloc_vreg(MirType::Prim(PrimType::Void), None)
+                    }
+                    (MirType::Struct(tn), m) | (MirType::Enum(tn), m) => {
+                        let mfn = format!("{}__{}", tn, m);
+                        if self.fn_id_map.contains_key(mfn.as_str()) {
+                            self.lower_user_call(&mfn, Some((*receiver, rr)), args, sp)
+                        } else {
+                            self.errs.push(Diagnostic::err("E_METHOD_UNKNOWN", format!("unknown method '{}' on type '{}'", m, tn), sp));
+                            self.alloc_vreg(MirType::Prim(PrimType::Void), None)
+                        }
                     }
                     _ => {
                         self.errs.push(Diagnostic::err("E_METHOD_UNKNOWN", format!("unknown method '{}'", method), sp));
@@ -3006,6 +3157,42 @@ impl<'a> FnLower<'a> {
                 self.emit(MirInst::OsCall { dst: None, op: OsOp::Exit, args: vec![code], span: sp });
                 return self.alloc_vreg(MirType::Prim(PrimType::Void), None);
             }
+            "os::monotonic_ms" if args.is_empty() => {
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::MonotonicMs, args: vec![], span: sp });
+                return dst;
+            }
+            "os::sleep_ms" if args.len() == 1 => {
+                let ms = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::U64)));
+                if self.vreg_types[ms as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::sleep_ms arg 0 requires u64", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::SleepMs, args: vec![ms], span: sp });
+                return dst;
+            }
+            "os::stdin_read_timeout" if args.len() == 2 => {
+                let timeout_ms = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::U64)));
+                let dst_buf = self.lower_expr(args[1], None);
+                if self.vreg_types[timeout_ms as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::stdin_read_timeout arg 0 requires u64", sp));
+                }
+                if !matches!(self.vreg_types[dst_buf as usize], MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::stdin_read_timeout arg 1 requires MutSlice<u8>", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::StdinReadTimeout, args: vec![timeout_ms, dst_buf], span: sp });
+                return dst;
+            }
+            "os::stdin_raw" if args.len() == 1 => {
+                let on = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::Bool)));
+                if self.vreg_types[on as usize] != MirType::Prim(PrimType::Bool) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::stdin_raw arg 0 requires bool", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::StdinRaw, args: vec![on], span: sp });
+                return dst;
+            }
             _ => {}
         }
 
@@ -3046,24 +3233,45 @@ impl<'a> FnLower<'a> {
                     return dst;
                 }
             }
+            // Associated function call `Type::method(...)` from `impl Type { fn method(...) }`
+            let assoc = format!("{}__{}", en, var);
+            if self.fn_id_map.contains_key(assoc.as_str()) {
+                return self.lower_user_call(&assoc, None, args, sp);
+            }
         }
 
-        // User function or extern call (dense FnId lookup + internal SROA struct / inout Struct ABI!)
-        let mut arg_regs = Vec::with_capacity(args.len());
+        self.lower_user_call(callee, None, args, sp)
+    }
+
+    fn lower_user_call(&mut self, callee: &str, pre_first: Option<(ExprId, VReg)>, args: &[ExprId], sp: Span) -> VReg {
+        let total_args = args.len() + usize::from(pre_first.is_some());
+        let mut arg_regs = Vec::with_capacity(total_args);
         let mut inout_struct_writebacks: Vec<(VReg, VReg, String)> = Vec::new();
+        let mut seen_inout_vregs: HashSet<VReg> = HashSet::new();
+
         let (ret_ty, is_extern) = if let Some(&fid) = self.fn_id_map.get(callee) {
             let ps = self.fn_sigs[fid].params.clone();
             let r = self.fn_sigs[fid].ret_ty.clone();
-            if args.len() != ps.len() {
+            if total_args != ps.len() {
                 self.errs.push(Diagnostic::err(
                     "E_CALL_ARITY",
-                    format!("function '{}' expects {} argument(s), got {}", callee, ps.len(), args.len()),
+                    format!("function '{}' expects {} argument(s), got {}", callee, ps.len(), total_args),
                     sp,
                 ));
             }
-            for (i, &ae) in args.iter().enumerate() {
+            for i in 0..total_args {
                 let exp_opt = ps.get(i).map(|(t, _)| t);
-                let raw_arg = self.lower_expr(ae, exp_opt);
+                let (ae, raw_arg) = match (i, pre_first) {
+                    (0, Some((reid, rvr))) => (reid, rvr),
+                    (_, Some(_)) => {
+                        let e = args[i - 1];
+                        (e, self.lower_expr(e, exp_opt))
+                    }
+                    (_, None) => {
+                        let e = args[i];
+                        (e, self.lower_expr(e, exp_opt))
+                    }
+                };
                 let mut passed_arg = raw_arg;
                 if let Some((exp_ty, is_io)) = ps.get(i) {
                     let act_ty = self.vreg_types[raw_arg as usize].clone();
@@ -3075,17 +3283,52 @@ impl<'a> FnLower<'a> {
                         };
                         self.errs.push(Diagnostic::err(code, format!("call '{}' arg {} type mismatch: expected {:?}, got {:?}", callee, i, exp_ty, act_ty), sp));
                     }
+                    // v0.4 (Issue #2): Generalized lvalue, mutability & aliasing validation for ALL
+                    // value-inout arguments (scalars, unit/payload enums, structs, and mutable struct fields!).
+                    if *is_io && is_value_inout_ty(exp_ty) {
+                        let lval = match &self.ast.expr(ae).kind {
+                            ExprKind::Ident(vname) => self.lookup_var(vname),
+                            ExprKind::Field { .. } => self.resolve_local_struct_field(ae),
+                            _ => None,
+                        };
+                        match lval {
+                            Some((lvr, is_mut)) => {
+                                if !is_mut {
+                                    self.errs.push(Diagnostic::err(
+                                        "E_IMMUT_ASSIGN",
+                                        format!("cannot pass immutable binding to inout parameter #{} of '{}'", i, callee),
+                                        self.ast.expr(ae).span,
+                                    ));
+                                }
+                                let mut leaves = Vec::new();
+                                self.collect_sroa_leaf_vregs(lvr, &mut leaves);
+                                let mut dup = false;
+                                for lv in leaves {
+                                    if !seen_inout_vregs.insert(lv) {
+                                        dup = true;
+                                    }
+                                }
+                                if dup {
+                                    self.errs.push(Diagnostic::err(
+                                        "E_ALIAS_DUPLICATE_INOUT",
+                                        format!("duplicate aliasing lvalue passed to multiple inout parameters of '{}'", callee),
+                                        self.ast.expr(ae).span,
+                                    ));
+                                }
+                            }
+                            None => {
+                                self.errs.push(Diagnostic::err(
+                                    "E_INOUT_NOT_LVALUE",
+                                    format!("inout parameter #{} of '{}' requires a mutable variable or struct field lvalue", i, callee),
+                                    self.ast.expr(ae).span,
+                                ));
+                            }
+                        }
+                    }
                     if let MirType::Struct(ref sn) = exp_ty {
                         if self.struct_fields.contains_key(&raw_arg) {
                             passed_arg = self.pack_sroa_to_agg(raw_arg, sn);
                             if *is_io {
-                                if let ExprKind::Ident(vname) = &self.ast.expr(ae).kind {
-                                    if let Some((_, is_mut)) = self.lookup_var(vname) {
-                                        if !is_mut {
-                                            self.errs.push(Diagnostic::err("E_IMMUT_ASSIGN", format!("cannot pass immutable struct '{}' to inout param", vname), sp));
-                                        }
-                                    }
-                                }
                                 inout_struct_writebacks.push((passed_arg, raw_arg, sn.clone()));
                             }
                         }
@@ -3095,10 +3338,10 @@ impl<'a> FnLower<'a> {
             }
             (r, false)
         } else if let Some(ex) = self.externs.get(callee).cloned() {
-            if args.len() != ex.param_tys.len() {
+            if total_args != ex.param_tys.len() {
                 self.errs.push(Diagnostic::err(
                     "E_CALL_ARITY",
-                    format!("extern '{}' expects {} argument(s), got {}", callee, ex.param_tys.len(), args.len()),
+                    format!("extern '{}' expects {} argument(s), got {}", callee, ex.param_tys.len(), total_args),
                     sp,
                 ));
             }
@@ -3132,6 +3375,13 @@ impl<'a> FnLower<'a> {
         }
         dst.unwrap_or_else(|| self.alloc_vreg(MirType::Prim(PrimType::Void), None))
     }
+}
+
+fn enum_pat_matches_expected(pat_enum: &str, expected_enum: &str) -> bool {
+    if pat_enum == expected_enum {
+        return true;
+    }
+    expected_enum.starts_with(pat_enum) && expected_enum[pat_enum.len()..].starts_with("__")
 }
 
 fn body_has_continue(ast: &AstArena, stmts: &[StmtId]) -> bool {

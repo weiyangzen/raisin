@@ -1,0 +1,14 @@
+{
+  "host": "192.168.50.55",
+  "cpu": "AMD EPYC 7B12 64-Core Processor",
+  "isa": "avx2",
+  "status": "PASS",
+  "issue_1_os_tui_native_silicon": "PASS",
+  "issue_1_idle_timeout_ppoll": "PASS",
+  "issue_2_inout_general_o0_o3_native": "PASS",
+  "issue_3_nonzero_test_exit_code": 1,
+  "issue_4_module_hygiene_native": "PASS",
+  "issue_5_out_of_repo_stdlib_auto_and_cli": "PASS",
+  "patterns_14_showcase_native_et_exec": "PASS",
+  "x86_007_gate": "PASS"
+}

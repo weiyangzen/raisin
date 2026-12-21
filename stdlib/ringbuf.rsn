@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::ringbuf;
+
+import stdlib::option;
+
+// Fixed-capacity Arena-backed circular FIFO queue (Command / Event Queue / Ring-Buffer pattern).
+struct RingBuf<T> {
+    data: MutSlice<T>,
+    head: u64,
+    tail: u64,
+    count: u64,
+    cap: u64,
+}
+
+theorem ringbuf_wrap_dbm : dbm([(0, 1, -1), (1, 2, 0)] |- (0, 2, -1)) := by dbm_decide;
+
+impl<T> RingBuf<T> {
+    fn new(a: inout Arena, cap: u64) -> RingBuf<T>
+        effect(pure)
+        requires(cap > 0)
+    {
+        let backing: MutSlice<T> = a.alloc_slice::<T>(cap);
+        return RingBuf::<T> {
+            data: backing,
+            head: 0u64,
+            tail: 0u64,
+            count: 0u64,
+            cap: cap,
+        };
+    }
+
+    fn len(self) -> u64 effect(pure) {
+        return self.count;
+    }
+
+    fn is_empty(self) -> bool effect(pure) {
+        return self.count == 0u64;
+    }
+
+    fn is_full(self) -> bool effect(pure) {
+        return self.count >= self.cap;
+    }
+
+    @verify(checked)
+    fn push(inout self, val: T) -> bool effect(pure) {
+        if self.count >= self.cap {
+            return false;
+        }
+        let idx: u64 = self.tail;
+        self.data[idx] = val;
+        let next_tail: u64 = idx +% 1u64;
+        if next_tail >= self.cap {
+            self.tail = 0u64;
+        } else {
+            self.tail = next_tail;
+        }
+        self.count = self.count +% 1u64;
+        return true;
+    }
+
+    @verify(checked)
+    fn pop(inout self) -> Option<T> effect(pure) {
+        if self.count == 0u64 {
+            return Option::<T>::None;
+        }
+        let idx: u64 = self.head;
+        let val: T = self.data[idx];
+        let next_head: u64 = idx +% 1u64;
+        if next_head >= self.cap {
+            self.head = 0u64;
+        } else {
+            self.head = next_head;
+        }
+        self.count = self.count -% 1u64;
+        return Option::<T>::Some(val);
+    }
+}
+
+@test
+fn test_ringbuf_fifo_wraparound() -> u64 effect(pure) {
+    arena a(4096u64) {
+        let mut q: RingBuf<u64> = RingBuf::<u64>::new(a, 4u64);
+        if !q.is_empty() { return 1u64; }
+        if !q.push(10u64) || !q.push(20u64) || !q.push(30u64) || !q.push(40u64) { return 2u64; }
+        if !q.is_full() || q.push(50u64) { return 3u64; }
+
+        let v1: Option<u64> = q.pop();
+        let v2: Option<u64> = q.pop();
+        if v1.unwrap_or(0u64) != 10u64 || v2.unwrap_or(0u64) != 20u64 { return 4u64; }
+
+        // Wrap around tail past end of backing slice
+        if !q.push(50u64) || !q.push(60u64) { return 5u64; }
+        if q.len() != 4u64 { return 6u64; }
+
+        let mut acc: u64 = 0u64;
+        loop {
+            let item: Option<u64> = q.pop();
+            if item.is_none() {
+                break;
+            }
+            acc = acc +% item.unwrap_or(0u64);
+        }
+        // 30 + 40 + 50 + 60 = 180
+        if acc != 180u64 { return 7u64; }
+        if !q.is_empty() { return 8u64; }
+    }
+    return 0u64;
+}

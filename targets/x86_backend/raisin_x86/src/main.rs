@@ -20,8 +20,8 @@ use asm_x86::CpuTarget;
 use elf64::{emit_elf64_exec, emit_elf64_obj};
 use lower_x86::compile_module_x86;
 use raisin_core::{
-    compile_file_to_mir, eval_fn, lex, load_program_from_file, lower_module, parse, EvalHeap,
-    LoadedProgram, SourceMap,
+    compile_file_to_mir_with_stdlib, eval_fn, lex, load_program_from_file, lower_module, parse,
+    EvalHeap, LoadedProgram, SourceMap,
 };
 use raisin_prove_opt::{optimize_module, prove_module, sha256_hex, IncrementalCache, OptLevel};
 use raisin_tt::{
@@ -33,6 +33,7 @@ use raisin_tt::{
 pub struct CheckOpts {
     pub path: String,
     pub json: bool,
+    pub stdlib: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +44,7 @@ pub struct BuildOpts {
     pub cpu: CpuTarget,
     pub emit_obj: bool,
     pub cache_dir: Option<PathBuf>,
+    pub stdlib: Option<PathBuf>,
     pub xray: bool,
 }
 
@@ -52,6 +54,7 @@ pub struct ProveOpts {
     pub bench_n: Option<usize>,
     pub threads: usize,
     pub export_path: Option<String>,
+    pub stdlib: Option<PathBuf>,
 }
 
 fn split_flag<'a>(arg: &'a str) -> (&'a str, Option<&'a str>) {
@@ -104,10 +107,20 @@ fn parse_emit_val(v: &str) -> Result<bool, String> {
 pub fn parse_check_args(args: &[String]) -> Result<CheckOpts, String> {
     let mut path: Option<String> = None;
     let mut json = false;
-    for a in args {
-        match a.as_str() {
-            "--json" => json = true,
-            s if s.starts_with('-') => return Err(format!("unknown flag for `check`: {}", s)),
+    let mut stdlib: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--json" => {
+                if inline.is_some() { return Err("--json does not take a value".into()); }
+                json = true;
+            }
+            "--stdlib" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                stdlib = Some(PathBuf::from(v));
+            }
+            s if s.starts_with('-') => return Err(format!("unknown flag for `check`: {}", args[i])),
             s => {
                 if path.is_some() {
                     return Err(format!("unexpected extra positional argument: {}", s));
@@ -115,9 +128,10 @@ pub fn parse_check_args(args: &[String]) -> Result<CheckOpts, String> {
                 path = Some(s.to_string());
             }
         }
+        i += 1;
     }
     let path = path.ok_or_else(|| "missing input .rsn file or directory".to_string())?;
-    Ok(CheckOpts { path, json })
+    Ok(CheckOpts { path, json, stdlib })
 }
 
 pub fn parse_build_args(args: &[String]) -> Result<BuildOpts, String> {
@@ -127,6 +141,7 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOpts, String> {
     let mut cpu = CpuTarget::Avx512;
     let mut emit_obj = false;
     let mut cache_dir: Option<PathBuf> = None;
+    let mut stdlib: Option<PathBuf> = None;
     let mut xray = false;
 
     let mut i = 0;
@@ -153,6 +168,10 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOpts, String> {
                 let v = take_val(args, &mut i, inline, flag)?;
                 cache_dir = Some(PathBuf::from(v));
             }
+            "--stdlib" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                stdlib = Some(PathBuf::from(v));
+            }
             "--xray" => {
                 if inline.is_some() {
                     return Err("--xray does not take a value".into());
@@ -170,7 +189,7 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOpts, String> {
         i += 1;
     }
     let input = input.ok_or_else(|| "missing input .rsn file".to_string())?;
-    Ok(BuildOpts { input, output, opt, cpu, emit_obj, cache_dir, xray })
+    Ok(BuildOpts { input, output, opt, cpu, emit_obj, cache_dir, stdlib, xray })
 }
 
 pub fn parse_prove_args(args: &[String]) -> Result<ProveOpts, String> {
@@ -178,6 +197,7 @@ pub fn parse_prove_args(args: &[String]) -> Result<ProveOpts, String> {
     let mut bench_n: Option<usize> = None;
     let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let mut export_path: Option<String> = None;
+    let mut stdlib: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -203,6 +223,10 @@ pub fn parse_prove_args(args: &[String]) -> Result<ProveOpts, String> {
                 let v = take_val(args, &mut i, inline, flag)?;
                 export_path = Some(v.to_string());
             }
+            "--stdlib" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                stdlib = Some(PathBuf::from(v));
+            }
             s if s.starts_with('-') => return Err(format!("unknown flag for `prove`: {}", args[i])),
             s => {
                 if path.is_some() {
@@ -213,7 +237,7 @@ pub fn parse_prove_args(args: &[String]) -> Result<ProveOpts, String> {
         }
         i += 1;
     }
-    Ok(ProveOpts { path, bench_n, threads, export_path })
+    Ok(ProveOpts { path, bench_n, threads, export_path, stdlib })
 }
 
 fn collect_rsn_files(p: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -243,7 +267,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage:\n  raisin check <file.rsn|dir> [--json]\n  raisin build <file.rsn> [-o <out>] [--opt O0|O2|O3] [--cpu avx512|avx2|scalar] [--emit elf|bin|obj] [--cache-dir DIR] [--xray]\n  raisin prove [<file.rsn|dir>] [--bench N] [--threads T] [--export-lean PATH]\n  raisin test [<file.rsn|dir>...] [--diff] [--cpu auto|scalar|avx2|avx512|all] [--seed N] [--rand-count N] [--json] [--json-out PATH]\n  raisin bench [--repo-root DIR] [--cpu auto|avx512|avx2|scalar] [--suite all|b1|exec|b7] [--tag TAG] [--out-json PATH] [--xray-md PATH]\n  raisin table [--input Label=PATH]... [--peer Tag=PATH]... [--rattle-antt PATH] [--formal-json PATH] [--lint-file PATH] [--verify] [--out PATH]\n  raisin xray <file.rsn> [--opt O0|O2|O3] [--cpu avx512|avx2|scalar]\n  raisin run <file.rsn> [--opt O0|O2|O3] [--cpu avx512|avx2|scalar] [--ref]"
+            "Usage:\n  raisin check <file.rsn|dir> [--json] [--stdlib DIR]\n  raisin build <file.rsn> [-o <out>] [--opt O0|O2|O3] [--cpu avx512|avx2|scalar] [--emit elf|bin|obj] [--cache-dir DIR] [--stdlib DIR] [--xray]\n  raisin prove [<file.rsn|dir>] [--bench N] [--threads T] [--export-lean PATH] [--stdlib DIR]\n  raisin test [<file.rsn|dir>...] [--diff] [--cpu auto|scalar|avx2|avx512|all] [--stdlib DIR] [--seed N] [--rand-count N] [--json] [--json-out PATH]\n  raisin bench [--repo-root DIR] [--cpu auto|avx512|avx2|scalar] [--suite all|b1|exec|b7] [--tag TAG] [--out-json PATH] [--xray-md PATH]\n  raisin table [--input Label=PATH]... [--peer Tag=PATH]... [--rattle-antt PATH] [--formal-json PATH] [--lint-file PATH] [--verify] [--out PATH]\n  raisin xray <file.rsn> [--opt O0|O2|O3] [--cpu avx512|avx2|scalar] [--stdlib DIR]\n  raisin run <file.rsn> [--opt O0|O2|O3] [--cpu avx512|avx2|scalar] [--stdlib DIR] [--ref]"
         );
         std::process::exit(2);
     }
@@ -280,7 +304,7 @@ fn cmd_check(args: &[String]) {
     let mut total_static = 0usize;
     let mut total_aligned = 0usize;
     for f in &files {
-        let (mut mir, sm) = match compile_file_to_mir(f) {
+        let (mut mir, sm) = match compile_file_to_mir_with_stdlib(f, opts.stdlib.as_deref()) {
             Ok(v) => v,
             Err((es, sm)) => exit_diags_with_map(&es, Some(&sm), opts.json),
         };
@@ -326,16 +350,16 @@ fn cmd_build(args: &[String]) {
     let mut preloaded_imports: Option<(LoadedProgram, u128)> = None;
     let cache_key = if !has_imports {
         sha256_hex(
-            format!("raisin-v0.3|{:?}|{:?}|{}|{}", opts.opt, opts.cpu, opts.emit_obj, src).as_bytes(),
+            format!("raisin-v0.4|{:?}|{:?}|{}|{}", opts.opt, opts.cpu, opts.emit_obj, src).as_bytes(),
         )
     } else {
         let tl = Instant::now();
-        let loaded = match load_program_from_file(Path::new(&opts.input), None) {
+        let loaded = match load_program_from_file(Path::new(&opts.input), opts.stdlib.as_deref()) {
             Ok(v) => v,
             Err((es, sm)) => exit_diags_with_map(&es, Some(&sm), opts.xray),
         };
         let load_us = tl.elapsed().as_micros();
-        let mut combined = format!("raisin-v0.3|{:?}|{:?}|{}|", opts.opt, opts.cpu, opts.emit_obj);
+        let mut combined = format!("raisin-v0.4|{:?}|{:?}|{}|", opts.opt, opts.cpu, opts.emit_obj);
         for sf in &loaded.source_map.files {
             combined.push_str(&sf.path);
             combined.push('\0');
@@ -437,7 +461,7 @@ fn cmd_prove(args: &[String]) {
         });
         let mut all = Vec::new();
         for f in &files {
-            let (mir, _sm) = match compile_file_to_mir(f) {
+            let (mir, _sm) = match compile_file_to_mir_with_stdlib(f, opts.stdlib.as_deref()) {
                 Ok(v) => v,
                 Err((es, sm)) => exit_diags_with_map(&es, Some(&sm), true),
             };
@@ -483,6 +507,7 @@ fn cmd_run(args: &[String]) {
     let mut input: Option<String> = None;
     let mut opt = OptLevel::O3;
     let mut cpu = CpuTarget::Avx512;
+    let mut stdlib: Option<PathBuf> = None;
     let mut use_ref = false;
     let mut i = 0;
     while i < args.len() {
@@ -495,6 +520,10 @@ fn cmd_run(args: &[String]) {
             "--cpu" => {
                 let v = take_val(args, &mut i, inline, flag).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
                 cpu = parse_cpu_val(v).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+            }
+            "--stdlib" => {
+                let v = take_val(args, &mut i, inline, flag).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+                stdlib = Some(PathBuf::from(v));
             }
             "--ref" => {
                 if inline.is_some() { eprintln!("--ref takes no value"); std::process::exit(2); }
@@ -509,7 +538,7 @@ fn cmd_run(args: &[String]) {
         i += 1;
     }
     let file = input.unwrap_or_else(|| { eprintln!("missing input .rsn file"); std::process::exit(2); });
-    let (mut mir, sm) = match compile_file_to_mir(Path::new(&file)) {
+    let (mut mir, sm) = match compile_file_to_mir_with_stdlib(Path::new(&file), stdlib.as_deref()) {
         Ok(v) => v,
         Err((es, sm)) => exit_diags_with_map(&es, Some(&sm), false),
     };

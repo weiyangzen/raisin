@@ -1,13 +1,14 @@
 # 02_Leaf_X86_Backend — Read-Only Gantt Projection
 
-> **READ-ONLY PROJECTION** generated from `docs/02_Leaf_X86_Backend_Blueprint.md` (`blueprint_id: x86`, `sha256: 12194be96e3eca8d`).
+> **READ-ONLY PROJECTION** generated from `docs/02_Leaf_X86_Backend_Blueprint.md` (`blueprint_id: x86`, `sha256: 60659dd9ba38b985`).
 > Do not edit manually or parse back as authority (b3ehive Law 1).
 
-- Items: **6** | Accepted `[x]`: **6** | Submitted `[_]`: **0** | Open `[ ]`: **0** | Total Est LOC: **18,000**
+- Items: **7** | Accepted `[x]`: **7** | Submitted `[_]`: **0** | Open `[ ]`: **0** | Total Est LOC: **19,450**
 
 | Layer | Mark | ID | Title | Est / Budget | Depends On | Oracle |
 |:---:|:---:|:---:|---|:---:|---|---|
 | `L10` | `[x]` | `X86-006` | Self-Hosted `.rsn` Compiler (`bootstrap/raisin_self/`) with 3-Stage Fixed-Point Bootstrap (`Stage-0 -> Stage-1 -> Stage-2 == Stage-3` + ≥3 Unseen External `.rsn` Programs) & SOTA `B1`–`B10` Benchmark / `--schema v03` Grand Table Suite: Author Modular `.rsn` Compiler (`lexer.rsn`, `parser.rsn`, `prover.rsn`, `codegen_x86.rsn`, `elf64.rsn`, `main.rsn`) in Frozen Deterministic SoA Slab-Arena Subset (Pinned `--cpu`, Sorted Symbol Tables, Zero Timestamps/Paths, Freestanding `os::*` Syscalls), Prove `sha256(raisin-stage2) == sha256(raisin-stage3)` Bit-for-Bit + External Program Parity on Linux x86-64 Silicon; Add Fair Head-to-Head `B6-Rand` (LFSR), `B8` (4 MiB JSON Scanner), `B9` (262K Identical FNV-1a Linear-Probing HashMap), and `B10` (Stage-1→Stage-2 Bootstrap Latency) to `benchmarks/workloads/`, `driver.c`, `rust_peers.rs`, `raisin bench`, and `raisin table --schema v03 --verify` (Preserving Frozen Wave-2 `GRAND_TABLE.md`) | `4,650 / loc<4900` | `[X86-005]` | `verify/gates/X86-006.sh` |
+| `L13` | `[x]` | `X86-007` | Raisin `v0.4` x86-64 Backend, CLI & Test-Runner Closure (`targets/x86_backend/raisin_x86/`): Resolve Issues `#1`/`#2`/`#3`/`#5` End-to-End on Native Linux x86-64: (1) Fix `test_runner.rs` So Integer-Returning `@test` Functions Returning Nonzero (`!= 0`) Fail Loudly with Nonzero Exit Code While Preserving `RefEval(O0/O2/O3)` == `Native` Differential Parity; (2) Wire `--stdlib <dir>` / `--stdlib=<dir>` Across `check`/`build`/`prove`/`run`/`test`/`xray` and Verify Out-of-Repo `/tmp` `stdlib::` Compilation; (3) Implement Native x86-64 `inout` Scalar & Unit-Enum Pointer ABI (`inout_ptr_slot`, Pre-Call Flush & Post-Call Register Reload, Callee Prologue Deref + `InoutWriteBack` Store for Int/Bool/Enum/F32/F64 & Forwarding Chains); (4) Emit Freestanding Linux x86-64 Syscalls for `os::monotonic_ms` (`clock_gettime=228`), `os::sleep_ms` (`nanosleep=35` + `EINTR`), `os::stdin_read_timeout` (`ppoll=271` + `read=0` + `EINTR`), and `os::stdin_raw` (`ioctl=16` `TCGETS`/`TCSETS` with `.bss[16..88]` Save/Restore, `lea_rip_bss` + 128B `ET_REL` `.bss` + `disasm_oracle` Coverage) | `1,450 / loc<3500` | `[X86-006, plt#PLT-006]` | `verify/gates/X86-007.sh` |
 | `L3` | `[x]` | `X86-001` | Direct Ring-0 x86-64 / VEX AVX2 / EVEX AVX-512 Encoder with Decoded Disassembly Oracle, Freestanding `ET_EXEC` + Relocatable `ET_REL` (`SHN_UNDEF`, `R_X86_64_PLT32` Addend `-4`) ELF64 Writer, and Fail-Closed `raisin` CLI (`targets/x86_backend/raisin_x86/`): Close `P1-01` & `P1-04` by Hard-Rejecting Unknown/Malformed CLI Flags (Supporting `--cpu`/`--cpu=`, `--opt`/`--opt=`, `--emit`/`--emit=`), Verifying Emitted ELF Types & Relocations Against C-Linked Executables, and Decoding Every Emitted Instruction Form (`rax..r15`, `xmm0..zmm31`, `k1..k7`, `rbp`/`r13` disp0, `rsp`/`r12` SIB, `disp8`/`disp32`) Against System Disassembler Output | `2,350 / loc<4200` | `[plt#PLT-001, plt#PLT-002, plt#PLT-003]` | `verify/gates/X86-001.sh` |
 | `L4` | `[x]` | `X86-002` | Sound MIR-to-x86-64 / AVX2 / AVX-512 Lowering, 5/8/11-Pool GPR & Vector Register Allocator, and Hardware `crc32c` + `pclmulqdq` Emitter (`targets/x86_backend/raisin_x86/`): Close `P0-01` (Consume Prover Alias Tags; Emit Runtime Non-Overlap Guard on `ExternMayAlias` Slice Pairs & Fix EVEX `{k1}` Masked Tail for Arbitrary Remainder Lengths `1..VL-1`), `P1-03` & `P1-04` (5/8/11-GPR Pool Spill-Pressure Matrix Preserving `rbx, rbp, r12..r15, rsp` Across Nested Calls, Guard-Page Inactive-Lane Masked Load/Store Safety, Trap-Safe `CMOV` Cost Model, 64-Bit Const `LICM` + Inverted Loop Latches, `crc_fold.rs` `tail_4x`/`tail_1x`, and `ud2` Safety Traps) | `3,450 / loc<4800` | `[X86-001]` | `verify/gates/X86-002.sh` |
 | `L4` | `[x]` | `X86-003` | Zero-Python Native `.rsn` Test & 5-Way Differential Execution Engine (`raisin test [--diff]` in `targets/x86_backend/raisin_x86/`): Execute `stdlib/` & `tests/` `.rsn` Corpus Comparing `RefEval(O0)` == `RefEval(O2)` == `RefEval(O3)` == `Native(Scalar)` == `Native(AVX2)` == `Native(AVX-512)` on `{ReturnBits, FullBackingMemory, ArenaCursor, Return|Trap(SIGILL/SIGFPE)}` Across Integer/Shift/Div/NaN Boundaries, SIMD/CRC Lengths `0..193`, Overlapping Views `{-VL,-1,0,+1,+VL}`, Cold==Warm Authenticated Cache Recovery, and 1-Mutation Positive/Negative Twins | `2,150 / loc<4200` | `[X86-002, plt#PLT-004]` | `verify/gates/X86-003.sh` |
@@ -22,9 +23,11 @@ flowchart LR
     X86_004["X86-004 [x]"]
     X86_005["X86-005 [x]"]
     X86_006["X86-006 [x]"]
+    X86_007["X86-007 [x]"]
     X86_001 --> X86_002
     X86_002 --> X86_003
     X86_003 --> X86_004
     X86_004 --> X86_005
     X86_005 --> X86_006
+    X86_006 --> X86_007
 ```

@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::result;
+
+// Zero-cost monomorphized Result<T: PrimType, E: PrimType> for explicit error handling.
+enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+theorem result_variants_refl : (1 + 1) == 2 := by refl;
+
+impl<T, E> Result<T, E> {
+    fn is_ok(self) -> bool effect(pure) {
+        match self {
+            Result::Ok(_) => { return true; }
+            Result::Err(_) => { return false; }
+        }
+        return false;
+    }
+
+    fn is_err(self) -> bool effect(pure) {
+        match self {
+            Result::Ok(_) => { return false; }
+            Result::Err(_) => { return true; }
+        }
+        return true;
+    }
+
+    fn unwrap_or(self, default_val: T) -> T effect(pure) {
+        match self {
+            Result::Ok(v) => { return v; }
+            Result::Err(_) => { return default_val; }
+        }
+        return default_val;
+    }
+
+    fn err_or(self, default_err: E) -> E effect(pure) {
+        match self {
+            Result::Ok(_) => { return default_err; }
+            Result::Err(e) => { return e; }
+        }
+        return default_err;
+    }
+}
+
+fn checked_div_u64(a: u64, b: u64) -> Result<u64, i32> effect(pure) {
+    if b == 0u64 {
+        return Result::<u64, i32>::Err(-1i32);
+    }
+    return Result::<u64, i32>::Ok(a / b);
+}
+
+@test
+fn test_result_generic_impl() -> u64 effect(pure) {
+    let r1: Result<u64, i32> = checked_div_u64(84u64, 2u64);
+    let r2: Result<u64, i32> = checked_div_u64(84u64, 0u64);
+    if !r1.is_ok() || r1.is_err() { return 1u64; }
+    if r2.is_ok() || !r2.is_err() { return 2u64; }
+    if r1.unwrap_or(0u64) != 42u64 { return 3u64; }
+    if r2.unwrap_or(77u64) != 77u64 { return 4u64; }
+    if r2.err_or(0i32) != -1i32 { return 5u64; }
+    if r1.err_or(0i32) != 0i32 { return 6u64; }
+    return 0u64;
+}

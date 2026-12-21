@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin v0.4 Design-Pattern & Interactive TUI Showcase (14 Zero-Alloc Verified Patterns):
+//  1. Fluent Builder Pattern           (`GameConfig::new().with_dims(...).with_tick(...)`)
+//  2. Factory / Static Constructor     (`Cursor::from_slice`, `RingBuf::<u8>::new`)
+//  3. Arena / Lease RAII Scope Guard   (`arena ws(cap) { lease(ws) { ... } }`)
+//  4. Zero-Copy SubSlice Flyweight     (`buf[lo..hi]` + `.rodata` byte LUT)
+//  5. Auto-SoA Data-Oriented ECS       (`Table<Particle>`)
+//  6. Adapter / Iterator Cursor        (`Cursor::next(inout self) -> Option<u8>`)
+//  7. Finite State Machine (FSM)       (`enum GameState { Menu, Playing(u64, u64), Paused(u64), Over(u64) }`)
+//  8. Static Strategy Dispatch         (`enum Scorer` + `impl Scorer { fn score(self, n) }`)
+//  9. Command Pattern + RingBuf Queue  (`enum Cmd` + `RingBuf<u8>`)
+// 10. Visitor / AST Evaluator          (`enum Expr` + exhaustive `match`)
+// 11. Observer / Event Bus Fan-Out     (`EventBus` dispatching `Event` to multiple `inout` counters)
+// 12. Option<T> & Result<T, E>         (`stdlib::option`, `stdlib::result`)
+// 13. Generalized `inout` Scalar/Field (`bump_scalar`, `swap_u64`, `inc(state.ticks)`)
+// 14. Interactive Real-Time TUI Loop   (`loop` + `os::monotonic_ms`/`sleep_ms`/`stdin_read_timeout` + `|` or-patterns)
+module examples::design_patterns_and_tui;
+
+import stdlib::option;
+import stdlib::result;
+import stdlib::ringbuf;
+import stdlib::os;
+
+// 4. Flyweight `.rodata` lookup table (e.g., tetromino/key legend)
+const KEY_MAP: Slice<u8> = b"wasdqWASDQ";
+
+// 1. Fluent Builder Pattern
+struct GameConfig {
+    cols: u64,
+    rows: u64,
+    tick_ms: u64,
+    combo_bonus: u64,
+}
+
+impl GameConfig {
+    fn new() -> GameConfig effect(pure) {
+        return GameConfig { cols: 10u64, rows: 20u64, tick_ms: 50u64, combo_bonus: 100u64 };
+    }
+
+    fn with_dims(self, cols: u64, rows: u64) -> GameConfig effect(pure) {
+        return GameConfig { cols: cols, rows: rows, tick_ms: self.tick_ms, combo_bonus: self.combo_bonus };
+    }
+
+    fn with_tick(self, tick_ms: u64) -> GameConfig effect(pure) {
+        return GameConfig { cols: self.cols, rows: self.rows, tick_ms: tick_ms, combo_bonus: self.combo_bonus };
+    }
+
+    fn with_bonus(self, bonus: u64) -> GameConfig effect(pure) {
+        return GameConfig { cols: self.cols, rows: self.rows, tick_ms: self.tick_ms, combo_bonus: bonus };
+    }
+
+    fn cells(self) -> u64 effect(pure) {
+        return self.cols *% self.rows;
+    }
+}
+
+// 5. Auto-SoA ECS Entity
+struct Particle {
+    x: i32,
+    y: i32,
+    vx: i32,
+    vy: i32,
+}
+
+// 6. Adapter / Iterator Cursor wrapping zero-copy Slice<u8>
+struct ByteCursor {
+    src: Slice<u8>,
+    pos: u64,
+}
+
+impl ByteCursor {
+    fn from_slice(src: Slice<u8>) -> ByteCursor effect(pure) {
+        return ByteCursor { src: src, pos: 0u64 };
+    }
+
+    fn remaining(self) -> u64 effect(pure) {
+        if self.pos >= self.src.len {
+            return 0u64;
+        }
+        return self.src.len -% self.pos;
+    }
+
+    fn next(inout self) -> Option<u8> effect(pure) {
+        if self.pos < self.src.len {
+            let b: u8 = self.src[self.pos];
+            self.pos = self.pos +% 1u64;
+            return Option::<u8>::Some(b);
+        }
+        return Option::<u8>::None;
+    }
+}
+
+// 7. Finite State Machine (FSM) with payload variants + `impl` transitions
+enum GameState {
+    Menu,
+    Playing(u64, u64), // (score, level)
+    Paused(u64),       // (saved_score)
+    Over(u64),         // (final_score)
+}
+
+impl GameState {
+    fn score(self) -> u64 effect(pure) {
+        match self {
+            GameState::Menu => { return 0u64; }
+            GameState::Playing(sc, _) => { return sc; }
+            GameState::Paused(sc) => { return sc; }
+            GameState::Over(sc) => { return sc; }
+        }
+        return 0u64;
+    }
+
+    fn is_halted(self) -> bool effect(pure) {
+        match self {
+            GameState::Menu | GameState::Paused(_) | GameState::Over(_) => { return true; }
+            GameState::Playing(_, _) => { return false; }
+        }
+        return true;
+    }
+}
+
+// 8. Static Zero-VTable Strategy Pattern
+enum Scorer {
+    Linear(u64),
+    Combo(u64, u64),
+    Quadratic,
+}
+
+impl Scorer {
+    fn compute(self, lines: u64) -> u64 effect(pure) {
+        match self {
+            Scorer::Linear(base) => { return lines *% base; }
+            Scorer::Combo(base, bonus) => { return lines *% base +% bonus; }
+            Scorer::Quadratic => { return lines *% lines *% 50u64; }
+        }
+        return 0u64;
+    }
+}
+
+// 9. Command Pattern decoded from keystroke bytes using `|` or-patterns
+enum Cmd {
+    Move(i32, i32),
+    Rotate,
+    PauseToggle,
+    Quit,
+    Noop,
+}
+
+fn decode_key(ch: u8) -> Cmd effect(pure) {
+    match ch {
+        b'a' | b'A' => { return Cmd::Move(-1i32, 0i32); }
+        b'd' | b'D' => { return Cmd::Move(1i32, 0i32); }
+        b's' | b'S' => { return Cmd::Move(0i32, 1i32); }
+        b'w' | b'W' => { return Cmd::Rotate; }
+        b'p' | b'P' => { return Cmd::PauseToggle; }
+        b'q' | b'Q' | 27u8 => { return Cmd::Quit; }
+        _ => { return Cmd::Noop; }
+    }
+    return Cmd::Noop;
+}
+
+// 10. Visitor / AST Evaluator Pattern
+enum Expr {
+    Lit(i64),
+    Add(i64, i64),
+    Mul(i64, i64),
+    Div(i64, i64),
+}
+
+fn eval_expr(e: Expr) -> Result<i64, i32> effect(pure) {
+    match e {
+        Expr::Lit(v) => { return Result::<i64, i32>::Ok(v); }
+        Expr::Add(a, b) => { return Result::<i64, i32>::Ok(a +% b); }
+        Expr::Mul(a, b) => { return Result::<i64, i32>::Ok(a *% b); }
+        Expr::Div(a, b) => {
+            if b <= 0i64 {
+                return Result::<i64, i32>::Err(-1i32);
+            }
+            return Result::<i64, i32>::Ok(a / b);
+        }
+    }
+    return Result::<i64, i32>::Err(-2i32);
+}
+
+// 11. Observer / Event Bus Pattern + 13. Generalized `inout` scalars & struct fields
+enum Event {
+    LineClear(u64),
+    Tick(u64),
+    Shutdown,
+}
+
+struct Telemetry {
+    total_lines: u64,
+    total_ticks: u64,
+    shutdown_seen: bool,
+}
+
+fn inc_u64(x: inout u64, delta: u64) -> void effect(pure) {
+    x = x +% delta;
+}
+
+fn swap_i32(a: inout i32, b: inout i32) -> void effect(pure) {
+    let tmp: i32 = a;
+    a = b;
+    b = tmp;
+}
+
+fn dispatch_event(ev: Event, tel: inout Telemetry, score: inout u64, scorer: Scorer) -> void effect(pure) {
+    match ev {
+        Event::LineClear(n) => {
+            inc_u64(tel.total_lines, n);
+            inc_u64(score, scorer.compute(n));
+        }
+        Event::Tick(dt) => {
+            inc_u64(tel.total_ticks, dt);
+        }
+        Event::Shutdown => {
+            tel.shutdown_seen = true;
+        }
+    }
+}
+
+// 14. Interactive Real-Time TUI Loop Step (purely deterministic under RefEval & real Linux syscalls!)
+fn run_tui_session(script: Slice<u8>, cfg: GameConfig) -> u64 effect(io) {
+    let mut state: GameState = GameState::Playing(0u64, 1u64);
+    let mut tel: Telemetry = Telemetry { total_lines: 0u64, total_ticks: 0u64, shutdown_seen: false };
+    let mut score: u64 = 0u64;
+    let mut px: i32 = 5i32;
+    let mut py: i32 = 0i32;
+    let scorer: Scorer = Scorer::Combo(100u64, cfg.combo_bonus);
+
+    arena ws(16384u64) {
+        let mut cmd_q: RingBuf<u8> = RingBuf::<u8>::new(ws, 16u64);
+        let mut cur: ByteCursor = ByteCursor::from_slice(script);
+        loop {
+            let opt_b: Option<u8> = cur.next();
+            if opt_b.is_none() {
+                break;
+            }
+            let _ok: bool = cmd_q.push(opt_b.unwrap_or(0u8));
+        }
+
+        // Probe real monotonic clock + 0ms stdin poll inside the session
+        let t_start: u64 = os::os_monotonic_ms();
+        let mut poll_buf: MutSlice<u8> = ws.alloc_slice::<u8>(8u64);
+        let _polled: i64 = os::os_stdin_read_timeout(0u64, poll_buf);
+        let t_now: u64 = os::os_monotonic_ms();
+        if t_now < t_start {
+            return 999999u64;
+        }
+
+        // Drain queued commands via FSM + Observer + Strategy
+        loop {
+            let next_key: Option<u8> = cmd_q.pop();
+            if next_key.is_none() {
+                break;
+            }
+            let cmd: Cmd = decode_key(next_key.unwrap_or(0u8));
+            match cmd {
+                Cmd::Move(dx, dy) => {
+                    px = px +% dx;
+                    py = py +% dy;
+                    dispatch_event(Event::Tick(cfg.tick_ms), tel, score, scorer);
+                }
+                Cmd::Rotate => {
+                    swap_i32(px, py);
+                    dispatch_event(Event::LineClear(2u64), tel, score, scorer);
+                }
+                Cmd::PauseToggle => {
+                    match state {
+                        GameState::Playing(sc, _) => { state = GameState::Paused(sc); }
+                        GameState::Paused(sc) => { state = GameState::Playing(sc, 1u64); }
+                        _ => {}
+                    }
+                }
+                Cmd::Quit => {
+                    dispatch_event(Event::Shutdown, tel, score, scorer);
+                    state = GameState::Over(score);
+                    break;
+                }
+                Cmd::Noop => {}
+            }
+        }
+
+        // Auto-SoA ECS integration inside a scoped lease
+        lease(ws) {
+            let parts = ws.alloc_table::<Particle>(4u64);
+            for i in 0..4u64 {
+                parts[i].x = px;
+                parts[i].y = py;
+                parts[i].vx = 1i32;
+                parts[i].vy = 2i32;
+            }
+            for i in 0..4u64 {
+                parts[i].x = parts[i].x +% parts[i].vx;
+                parts[i].y = parts[i].y +% parts[i].vy;
+            }
+            if parts[0u64].x != (px +% 1i32) {
+                return 888888u64;
+            }
+        }
+    }
+
+    if !tel.shutdown_seen || !state.is_halted() {
+        return 777777u64;
+    }
+    return state.score() +% tel.total_lines +% tel.total_ticks;
+}
+
+@test
+fn test_all_14_design_patterns() -> u64 effect(io) {
+    // Pattern 1 (Builder)
+    let cfg: GameConfig = GameConfig::new()
+        .with_dims(10u64, 20u64)
+        .with_tick(16u64)
+        .with_bonus(50u64);
+    if cfg.cells() != 200u64 { return 1u64; }
+
+    // Pattern 4 (Flyweight sub-slice)
+    let upper_keys: Slice<u8> = KEY_MAP[5..10];
+    if upper_keys.len != 5u64 || upper_keys[0] != b'W' { return 2u64; }
+
+    // Pattern 10 + 12 (Visitor + Result<T, E>)
+    let ok_div: Result<i64, i32> = eval_expr(Expr::Div(42i64, 6i64));
+    let bad_div: Result<i64, i32> = eval_expr(Expr::Div(42i64, 0i64));
+    if ok_div.unwrap_or(0i64) != 7i64 || !bad_div.is_err() { return 3u64; }
+
+    // Patterns 2, 3, 5, 6, 7, 8, 9, 11, 13, 14 combined end-to-end:
+    // Script "dswq":
+    //   'd' -> Move(+1, 0), Tick(16)
+    //   's' -> Move(0, +1), Tick(16)
+    //   'w' -> Rotate (swap px/py), LineClear(2) -> score += 2*100 + 50 = 250, lines += 2
+    //   'q' -> Shutdown, state = Over(250), break
+    // Expected: 250 + 2 + 32 = 284
+    let res: u64 = run_tui_session(b"dswq", cfg);
+    if res != 284u64 { return 4u64; }
+    return 0u64;
+}
+
+fn main() -> i32 effect(io) {
+    let rc: u64 = test_all_14_design_patterns();
+    return rc as i32;
+}

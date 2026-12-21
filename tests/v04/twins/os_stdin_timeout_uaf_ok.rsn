@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v04_twin_os_stdin_uaf_ok;
+@test
+fn test_ok() -> u64 effect(io) {
+    arena a(4096u64) {
+        let mut buf: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        let n: i64 = os::stdin_read_timeout(0u64, buf);
+        if n < 0i64 { return 1u64; }
+        a.reset();
+    }
+    return 0u64;
+}

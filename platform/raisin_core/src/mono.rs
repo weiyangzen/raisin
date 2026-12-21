@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-//! Deterministic AST-level `PrimType` monomorphizer for Raisin v0.3 (`fn<T>`, `struct<T>`).
-//! Fast-path zero-copy when a module declares no generic structs or functions.
+//! Deterministic AST-level `PrimType` monomorphizer & zero-cost `impl` method desugarer
+//! for Raisin v0.4 (`fn<T>`, `struct<T>`, `enum<T, E>`, `impl [TypeParams] Type`).
+//! Fast-path zero-copy when a module declares no generics or `impl` blocks.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -11,18 +12,23 @@ use crate::mir::PrimType;
 
 const MAX_MONO_INSTANCES: usize = 256;
 
-/// Monomorphize all generic structs and generic functions referenced from concrete items.
-/// Returns `Cow::Borrowed(ast)` with zero allocations when no generics are present.
+/// Monomorphize all generic structs, generic enums, generic functions, and `impl` blocks
+/// referenced from concrete items. Returns `Cow::Borrowed(ast)` with zero allocations
+/// when no generics or `impl` blocks are present.
 pub fn monomorphize_ast<'a>(ast: &'a AstArena) -> Result<Cow<'a, AstArena>, Vec<Diagnostic>> {
-    let has_generics = ast.structs.iter().any(|s| !s.type_params.is_empty())
-        || ast.funcs.iter().any(|f| !f.type_params.is_empty());
-    if !has_generics {
+    let has_work = ast.structs.iter().any(|s| !s.type_params.is_empty())
+        || ast.enums.iter().any(|e| !e.type_params.is_empty())
+        || ast.funcs.iter().any(|f| !f.type_params.is_empty())
+        || !ast.impls.is_empty();
+    if !has_work {
         return Ok(Cow::Borrowed(ast));
     }
 
     let mut errs = Vec::new();
     let mut struct_templates: HashMap<String, StructDef> = HashMap::new();
+    let mut enum_templates: HashMap<String, EnumDef> = HashMap::new();
     let mut fn_templates: HashMap<String, FnDef> = HashMap::new();
+    let mut impl_templates: HashMap<String, Vec<(Vec<String>, FnDef)>> = HashMap::new();
 
     let mut out = AstArena {
         module_name: ast.module_name.clone(),
@@ -30,7 +36,8 @@ pub fn monomorphize_ast<'a>(ast: &'a AstArena) -> Result<Cow<'a, AstArena>, Vec<
         imports: ast.imports.clone(),
         consts: ast.consts.clone(),
         structs: Vec::new(),
-        enums: ast.enums.clone(),
+        enums: Vec::new(),
+        impls: Vec::new(),
         externs: ast.externs.clone(),
         funcs: Vec::new(),
         theorems: ast.theorems.clone(),
@@ -45,6 +52,13 @@ pub fn monomorphize_ast<'a>(ast: &'a AstArena) -> Result<Cow<'a, AstArena>, Vec<
             struct_templates.insert(s.name.clone(), s.clone());
         }
     }
+    for e in &ast.enums {
+        if e.type_params.is_empty() {
+            out.enums.push(e.clone());
+        } else {
+            enum_templates.insert(e.name.clone(), e.clone());
+        }
+    }
     for f in &ast.funcs {
         if f.type_params.is_empty() {
             out.funcs.push(f.clone());
@@ -52,19 +66,41 @@ pub fn monomorphize_ast<'a>(ast: &'a AstArena) -> Result<Cow<'a, AstArena>, Vec<
             fn_templates.insert(f.name.clone(), f.clone());
         }
     }
+    // Desugar concrete `impl Type { fn m(...) }` into `Type__m(...)` and register generic `impl<T> Type<T>` templates.
+    for ib in &ast.impls {
+        if ib.type_params.is_empty() && ib.target_args.is_empty() {
+            for m in &ib.methods {
+                let mut f2 = m.clone();
+                f2.name = format!("{}__{}", ib.target_name, m.name);
+                if f2.type_params.is_empty() {
+                    out.funcs.push(f2);
+                } else {
+                    fn_templates.insert(f2.name.clone(), f2);
+                }
+            }
+        } else {
+            let entry = impl_templates.entry(ib.target_name.clone()).or_default();
+            for m in &ib.methods {
+                entry.push((ib.type_params.clone(), m.clone()));
+            }
+        }
+    }
 
     let mut ctx = MonoCtx {
         src_ast: ast,
         struct_templates,
+        enum_templates,
         fn_templates,
+        impl_templates,
         inst_structs: BTreeMap::new(),
+        inst_enums: BTreeMap::new(),
         inst_funcs: BTreeMap::new(),
         fn_worklist: VecDeque::new(),
         out,
         errs: &mut errs,
     };
 
-    // Walk concrete structs & enums & externs & consts for generic struct types
+    // Walk concrete structs, enums, and consts for generic type instantiations
     let n_structs = ctx.out.structs.len();
     for i in 0..n_structs {
         let fields = ctx.out.structs[i].fields.clone();
@@ -93,7 +129,7 @@ pub fn monomorphize_ast<'a>(ast: &'a AstArena) -> Result<Cow<'a, AstArena>, Vec<
         ctx.rewrite_expr_in_place(eid);
     }
 
-    // Queue all concrete functions
+    // Queue all concrete functions (including concrete `impl` methods)
     for idx in 0..ctx.out.funcs.len() {
         ctx.fn_worklist.push_back(idx);
     }
@@ -127,8 +163,11 @@ pub fn monomorphize_ast<'a>(ast: &'a AstArena) -> Result<Cow<'a, AstArena>, Vec<
 struct MonoCtx<'a> {
     src_ast: &'a AstArena,
     struct_templates: HashMap<String, StructDef>,
+    enum_templates: HashMap<String, EnumDef>,
     fn_templates: HashMap<String, FnDef>,
+    impl_templates: HashMap<String, Vec<(Vec<String>, FnDef)>>,
     inst_structs: BTreeMap<String, ()>,
+    inst_enums: BTreeMap<String, ()>,
     inst_funcs: BTreeMap<String, ()>,
     fn_worklist: VecDeque<usize>,
     out: AstArena,
@@ -171,6 +210,47 @@ impl<'a> MonoCtx<'a> {
         s
     }
 
+    fn instantiate_impl_methods(&mut self, base_name: &str, mangled_ty: &str, args: &[TypeExpr], span: Span) {
+        let Some(methods) = self.impl_templates.get(base_name).cloned() else { return; };
+        for (tps, tmpl) in methods {
+            let Some(subst) = self.validate_prim_type_args(base_name, &tps, args, span) else { continue; };
+            let fn_name = format!("{}__{}", mangled_ty, tmpl.name);
+            if self.inst_funcs.contains_key(&fn_name) {
+                continue;
+            }
+            if self.inst_funcs.len() >= MAX_MONO_INSTANCES {
+                self.errs.push(Diagnostic::err("E_GENERIC_RECURSION", format!("monomorphization limit exceeded instantiating '{}'", fn_name), span));
+                return;
+            }
+            self.inst_funcs.insert(fn_name.clone(), ());
+            let new_params: Vec<Param> = tmpl.params.iter().map(|p| Param {
+                name: p.name.clone(),
+                is_inout: p.is_inout,
+                is_mut: p.is_mut,
+                ty: subst_type_expr(&p.ty, &subst),
+                span: p.span,
+            }).collect();
+            let new_ret = subst_type_expr(&tmpl.ret, &subst);
+            let new_reqs: Vec<ExprId> = tmpl.requires.iter().map(|&e| self.clone_expr_subst(e, &subst)).collect();
+            let new_enss: Vec<ExprId> = tmpl.ensures.iter().map(|&e| self.clone_expr_subst(e, &subst)).collect();
+            let new_body: Vec<StmtId> = tmpl.body.iter().map(|&s| self.clone_stmt_subst(s, &subst)).collect();
+            let idx = self.out.funcs.len();
+            self.out.funcs.push(FnDef {
+                attrs: tmpl.attrs,
+                name: fn_name,
+                type_params: Vec::new(),
+                params: new_params,
+                ret: new_ret,
+                effect: tmpl.effect,
+                requires: new_reqs,
+                ensures: new_enss,
+                body: new_body,
+                span: tmpl.span,
+            });
+            self.fn_worklist.push_back(idx);
+        }
+    }
+
     fn instantiate_struct(&mut self, name: &str, args: &[TypeExpr], span: Span) -> String {
         let Some(tmpl) = self.struct_templates.get(name).cloned() else {
             return name.to_string();
@@ -199,6 +279,43 @@ impl<'a> MonoCtx<'a> {
             fields: new_fields,
             span: tmpl.span,
         });
+        self.instantiate_impl_methods(name, &mangled, args, span);
+        mangled
+    }
+
+    fn instantiate_enum(&mut self, name: &str, args: &[TypeExpr], span: Span) -> String {
+        let Some(tmpl) = self.enum_templates.get(name).cloned() else {
+            return name.to_string();
+        };
+        let Some(subst) = self.validate_prim_type_args(name, &tmpl.type_params, args, span) else {
+            return name.to_string();
+        };
+        let mangled = Self::mangle(name, args);
+        if self.inst_enums.contains_key(&mangled) {
+            return mangled;
+        }
+        if self.inst_enums.len() >= MAX_MONO_INSTANCES {
+            self.errs.push(Diagnostic::err("E_GENERIC_RECURSION", format!("monomorphization limit exceeded instantiating '{}'", mangled), span));
+            return mangled;
+        }
+        self.inst_enums.insert(mangled.clone(), ());
+        let mut new_vars = Vec::with_capacity(tmpl.variants.len());
+        for v in &tmpl.variants {
+            let mut new_payload = Vec::with_capacity(v.payload.len());
+            for pte in &v.payload {
+                let sub_ty = subst_type_expr(pte, &subst);
+                let final_ty = self.rewrite_type_expr(&sub_ty);
+                new_payload.push(final_ty);
+            }
+            new_vars.push(VariantDef { name: v.name.clone(), payload: new_payload, span: v.span });
+        }
+        self.out.enums.push(EnumDef {
+            name: mangled.clone(),
+            type_params: Vec::new(),
+            variants: new_vars,
+            span: tmpl.span,
+        });
+        self.instantiate_impl_methods(name, &mangled, args, span);
         mangled
     }
 
@@ -253,6 +370,10 @@ impl<'a> MonoCtx<'a> {
             let mangled = self.instantiate_struct(&te.name, &te.args, te.span);
             return TypeExpr { name: mangled, args: Vec::new(), region: te.region.clone(), span: te.span };
         }
+        if self.enum_templates.contains_key(&te.name) {
+            let mangled = self.instantiate_enum(&te.name, &te.args, te.span);
+            return TypeExpr { name: mangled, args: Vec::new(), region: te.region.clone(), span: te.span };
+        }
         let new_args = te.args.iter().map(|a| self.rewrite_type_expr(a)).collect();
         TypeExpr { name: te.name.clone(), args: new_args, region: te.region.clone(), span: te.span }
     }
@@ -261,6 +382,19 @@ impl<'a> MonoCtx<'a> {
         let node = self.out.exprs[eid as usize].clone();
         let sp = node.span;
         let new_kind = match node.kind {
+            ExprKind::GenericIdent { name, type_args } => {
+                let rew_ta: Vec<TypeExpr> = type_args.iter().map(|t| self.rewrite_type_expr(t)).collect();
+                if let Some((base, member)) = name.rsplit_once("::") {
+                    if self.enum_templates.contains_key(base) {
+                        let mangled = self.instantiate_enum(base, &rew_ta, sp);
+                        ExprKind::Ident(format!("{}::{}", mangled, member))
+                    } else {
+                        ExprKind::Ident(name)
+                    }
+                } else {
+                    ExprKind::Ident(name)
+                }
+            }
             ExprKind::Unary { op, expr } => {
                 self.rewrite_expr_in_place(expr);
                 ExprKind::Unary { op, expr }
@@ -281,6 +415,28 @@ impl<'a> MonoCtx<'a> {
                 if self.fn_templates.contains_key(&callee) {
                     let mangled = self.instantiate_fn(&callee, &rew_ta, sp);
                     ExprKind::Call { callee: mangled, type_args: Vec::new(), args }
+                } else if let Some((base, member)) = callee.rsplit_once("::") {
+                    if !rew_ta.is_empty() && self.enum_templates.contains_key(base) {
+                        let is_variant = self.enum_templates[base].variants.iter().any(|v| v.name == member);
+                        let mangled = self.instantiate_enum(base, &rew_ta, sp);
+                        let new_callee = if is_variant {
+                            format!("{}::{}", mangled, member)
+                        } else {
+                            format!("{}__{}", mangled, member)
+                        };
+                        ExprKind::Call { callee: new_callee, type_args: Vec::new(), args }
+                    } else if !rew_ta.is_empty() && self.struct_templates.contains_key(base) {
+                        let mangled = self.instantiate_struct(base, &rew_ta, sp);
+                        ExprKind::Call { callee: format!("{}__{}", mangled, member), type_args: Vec::new(), args }
+                    } else {
+                        let assoc = format!("{}__{}", base, member);
+                        if self.fn_templates.contains_key(&assoc) {
+                            let mangled = self.instantiate_fn(&assoc, &rew_ta, sp);
+                            ExprKind::Call { callee: mangled, type_args: Vec::new(), args }
+                        } else {
+                            ExprKind::Call { callee, type_args: rew_ta, args }
+                        }
+                    }
                 } else {
                     ExprKind::Call { callee, type_args: rew_ta, args }
                 }
@@ -392,6 +548,10 @@ impl<'a> MonoCtx<'a> {
             ExprKind::BoolLit(b) => ExprKind::BoolLit(b),
             ExprKind::ByteStrLit(v) => ExprKind::ByteStrLit(v),
             ExprKind::Ident(s) => ExprKind::Ident(s),
+            ExprKind::GenericIdent { name, type_args } => ExprKind::GenericIdent {
+                name,
+                type_args: type_args.iter().map(|t| subst_type_expr(t, subst)).collect(),
+            },
             ExprKind::Unary { op, expr } => ExprKind::Unary { op, expr: self.clone_expr_subst(expr, subst) },
             ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
                 op,

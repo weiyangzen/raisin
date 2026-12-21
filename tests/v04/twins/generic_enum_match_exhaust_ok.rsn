@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v04_twin_gen_enum_exhaust_ok;
+import stdlib::option;
+@test
+fn test_ok() -> u64 effect(pure) {
+    let o: Option<u64> = Option::<u64>::Some(7u64);
+    let mut out: u64 = 0u64;
+    match o {
+        Option::Some(v) => { out = v; }
+        Option::None => { out = 1u64; }
+    }
+    if out != 7u64 { return 1u64; }
+    return 0u64;
+}

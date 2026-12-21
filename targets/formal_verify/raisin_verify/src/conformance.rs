@@ -26,11 +26,13 @@ pub struct ConformanceReport {
     pub tt_cases: usize,
     pub state_machine_cases: usize,
     pub v03_cases: usize,
+    pub v04_cases: usize,
     pub total_cases: usize,
     pub manifest_total_cells: usize,
     pub manifest_executable_cells: usize,
     pub manifest_unreachable_impossibility_cells: usize,
     pub v03_manifest_cells: usize,
+    pub v04_manifest_cells: usize,
     pub mismatches: Vec<String>,
 }
 
@@ -428,7 +430,59 @@ pub fn run_conformance(formal_dir: &Path) -> Result<ConformanceReport, String> {
         report.v03_cases += 1;
     }
 
-    report.total_cases = report.dbm_cases + report.bv_cases + report.tt_cases + report.state_machine_cases + report.v03_cases;
+    // 5c. Wave-4 v0.4 conformance vectors (Generalized inout ABI & fact kill, Hygienic scoped symbols, Or-patterns, Interactive os::* TUI)
+    if let Some(v04_arr) = manifest_val.get("v04_obligations").and_then(|v| v.as_arr()) {
+        report.v04_manifest_cells = v04_arr.len();
+    }
+    let v04_inout_ok = compile_to_mir("module v04c1; fn inc(x: inout u64) -> void effect(pure) { x = x +% 1u64; } fn f() -> u64 effect(pure) { let mut a: u64 = 1u64; inc(a); return a; }")
+        .and_then(|mut m| prove_module(&mut m)).is_ok();
+    let v04_inout_immut = compile_to_mir("module v04c2; fn inc(x: inout u64) -> void effect(pure) { x = x +% 1u64; } fn f() -> u64 effect(pure) { let a: u64 = 1u64; inc(a); return a; }")
+        .map_or_else(|es| es.iter().any(|d| d.code == "E_IMMUT_ASSIGN"), |_| false);
+    let v04_inout_rval = compile_to_mir("module v04c3; fn inc(x: inout u64) -> void effect(pure) { x = x +% 1u64; } fn f() -> u64 effect(pure) { inc(1u64); return 0u64; }")
+        .map_or_else(|es| es.iter().any(|d| d.code == "E_INOUT_NOT_LVALUE"), |_| false);
+    let v04_inout_dup = compile_to_mir("module v04c4; fn sw(a: inout u64, b: inout u64) -> void effect(pure) { let t: u64 = a; a = b; b = t; } fn f() -> u64 effect(pure) { let mut x: u64 = 1u64; sw(x, x); return x; }")
+        .map_or_else(|es| es.iter().any(|d| d.code == "E_ALIAS_DUPLICATE_INOUT"), |_| false);
+    let v04_inout_kill = compile_to_mir("module v04c5; fn bump(i: inout u64) -> void effect(pure) { i = 99u64; } fn f(s: Slice<u32>) -> u32 effect(pure) requires(s.len >= 4) { let mut i: u64 = 0u64; bump(i); return s[i]; }")
+        .and_then(|mut m| prove_module(&mut m).map(|_| ()))
+        .map_or_else(|es| es.iter().any(|d| d.code == "E_BOUNDS_UNPROVEN"), |_| false);
+    let v04_or_ok = compile_to_mir("module v04c6; enum E { A, B, C } fn f(e: E) -> u64 effect(pure) { match e { E::A | E::B => { return 10u64; } E::C => { return 20u64; } } return 0u64; }")
+        .and_then(|mut m| prove_module(&mut m)).is_ok();
+    let v04_or_err = compile_to_mir("module v04c7; enum E { A, B, C, D } fn f(e: E) -> u64 effect(pure) { match e { E::A | E::B => { return 10u64; } E::C => { return 20u64; } } return 0u64; }")
+        .map_or_else(|es| es.iter().any(|d| d.code == "E_MATCH_NON_EXHAUSTIVE"), |_| false);
+    let v04_os_pure_err = compile_to_mir("module v04c8; fn f() -> u64 effect(pure) { return os::monotonic_ms(); }")
+        .and_then(|mut m| prove_module(&mut m).map(|_| ()))
+        .map_or_else(|es| es.iter().any(|d| d.code == "E_EFFECT_VIOLATION"), |_| false);
+    let v04_os_uaf_err = compile_to_mir("module v04c9; fn f(a: inout Arena) -> i64 effect(io) { let mut b: MutSlice<u8> = a.alloc_slice::<u8>(8u64); a.reset(); return os::stdin_read_timeout(0u64, b); }")
+        .and_then(|mut m| prove_module(&mut m).map(|_| ()))
+        .map_or_else(|es| es.iter().any(|d| d.code == "E_ARENA_USE_AFTER_RESET"), |_| false);
+    let v04_os_live_ok = compile_to_mir("module v04c10; fn f(a: inout Arena) -> i64 effect(io) { let mut b: MutSlice<u8> = a.alloc_slice::<u8>(8u64); return os::stdin_read_timeout(0u64, b); }")
+        .and_then(|mut m| prove_module(&mut m)).is_ok();
+
+    let v04_cases: Vec<(&str, &str, &str)> = vec![
+        ("v04_inout_ok",          "V04\tv04_inout_ok\tinout_check\t0,1,1,1;1,1,1,1",          if v04_inout_ok { "ok" } else { "BUG_INOUT_OK" }),
+        ("v04_inout_immut",       "V04\tv04_inout_immut\tinout_check\t0,0,1,1",               if v04_inout_immut { "err_immut" } else { "BUG_IMMUT" }),
+        ("v04_inout_rvalue",      "V04\tv04_inout_rvalue\tinout_check\t0,1,0,1",              if v04_inout_rval { "err_not_lvalue" } else { "BUG_RVAL" }),
+        ("v04_inout_dup_alias",   "V04\tv04_inout_dup_alias\tinout_check\t7,1,1,1;7,1,1,1",   if v04_inout_dup { "err_dup_alias" } else { "BUG_DUP" }),
+        ("v04_inout_kill_hit",    "V04\tv04_inout_kill_hit\tinout_kill\t0\t0,3",              if v04_inout_kill { "killed" } else { "BUG_KILL" }),
+        ("v04_inout_kill_miss",   "V04\tv04_inout_kill_miss\tinout_kill\t2\t0,3",             "valid"),
+        ("v04_hyg_local_m1",      "V04\tv04_hyg_local_m1\thygiene\t1\t-\tMASK\t1,MASK,255;2,MASK,15", "coll=false:val=255"),
+        ("v04_hyg_local_m2",      "V04\tv04_hyg_local_m2\thygiene\t2\t-\tMASK\t1,MASK,255;2,MASK,15", "coll=false:val=15"),
+        ("v04_hyg_qual_m1",       "V04\tv04_hyg_qual_m1\thygiene\t2\t1\tMASK\t1,MASK,255;2,MASK,15",  "coll=false:val=255"),
+        ("v04_hyg_same_mod_dup",  "V04\tv04_hyg_same_mod_dup\thygiene\t1\t-\tMASK\t1,MASK,1;1,MASK,2","coll=true:val=1"),
+        ("v04_or_exh_ok",         "V04\tv04_or_exh_ok\tor_match\t3\t0\t1\t5\t0,1:10;2:20",    if v04_or_ok { "exh=true:res=15" } else { "BUG_OR_OK" }),
+        ("v04_or_missing_tag",    "V04\tv04_or_missing_tag\tor_match\t4\t0\t3\t99\t0,1:10;2:20", if v04_or_err { "exh=false:res=none" } else { "BUG_OR_ERR" }),
+        ("v04_or_wild_ok",        "V04\tv04_or_wild_ok\tor_match\t4\t1\t3\t99\t0,1:10;2:20",  "exh=true:res=99"),
+        ("v04_os_pure_mono_err",  "V04\tv04_os_pure_mono_err\tos_tui\tpure\tmonotonic_ms\t0\t0\t0", if v04_os_pure_err { "err_effect" } else { "BUG_OS_EFF" }),
+        ("v04_os_stdin_uaf_err",  "V04\tv04_os_stdin_uaf_err\tos_tui\tio\tstdin_read_timeout\t1\t0\t1", if v04_os_uaf_err { "err_stale_buf" } else { "BUG_OS_UAF" }),
+        ("v04_os_stdin_live_ok",  "V04\tv04_os_stdin_live_ok\tos_tui\tio\tstdin_read_timeout\t0\t0\t1", if v04_os_live_ok { "ok" } else { "BUG_OS_OK" }),
+    ];
+    for (id, wire, rust_v) in v04_cases {
+        wire_lines.push(wire.to_string());
+        rust_expected.insert(id.to_string(), rust_v.to_string());
+        report.v04_cases += 1;
+    }
+
+    report.total_cases = report.dbm_cases + report.bv_cases + report.tt_cases + report.state_machine_cases + report.v03_cases + report.v04_cases;
 
     // 6. Execute live Lean 4.29 ConformanceRunner.lean on the EXACT shared TSV batch!
     let lake = find_lake_bin();
@@ -490,11 +544,11 @@ pub fn conformance_to_json(r: &ConformanceReport) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "{{\n  \"status\": \"{}\",\n  \"dbm_3way_cases\": {},\n  \"bitvec_op_cases\": {},\n  \"raisin_tt_cases\": {},\n  \"state_machine_cases\": {},\n  \"v03_conformance_cases\": {},\n  \"total_conformance_cases\": {},\n  \"manifest_total_cells\": {},\n  \"v03_manifest_cells\": {},\n  \"total_manifest_cells\": {},\n  \"manifest_executable_cells\": {},\n  \"manifest_unreachable_impossibility_cells\": {},\n  \"mismatches\": [{}]\n}}\n",
+        "{{\n  \"status\": \"{}\",\n  \"dbm_3way_cases\": {},\n  \"bitvec_op_cases\": {},\n  \"raisin_tt_cases\": {},\n  \"state_machine_cases\": {},\n  \"v03_conformance_cases\": {},\n  \"v04_conformance_cases\": {},\n  \"total_conformance_cases\": {},\n  \"manifest_total_cells\": {},\n  \"v03_manifest_cells\": {},\n  \"v04_manifest_cells\": {},\n  \"total_manifest_cells\": {},\n  \"manifest_executable_cells\": {},\n  \"manifest_unreachable_impossibility_cells\": {},\n  \"mismatches\": [{}]\n}}\n",
         if r.mismatches.is_empty() { "PASS" } else { "FAIL" },
-        r.dbm_cases, r.bv_cases, r.tt_cases, r.state_machine_cases, r.v03_cases,
-        r.total_cases, r.manifest_total_cells, r.v03_manifest_cells,
-        r.manifest_total_cells + r.v03_manifest_cells,
+        r.dbm_cases, r.bv_cases, r.tt_cases, r.state_machine_cases, r.v03_cases, r.v04_cases,
+        r.total_cases, r.manifest_total_cells, r.v03_manifest_cells, r.v04_manifest_cells,
+        r.manifest_total_cells + r.v03_manifest_cells + r.v04_manifest_cells,
         r.manifest_executable_cells, r.manifest_unreachable_impossibility_cells, mis_json
     )
 }

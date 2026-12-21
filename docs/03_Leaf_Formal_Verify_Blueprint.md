@@ -67,3 +67,14 @@ budget_enforcement: empirical
   - est_loc: 2550
   - estimate_basis: incremental delta over VER-001..004: Lean 4.29 v0.3 specs, proofs & negative counterexamples across formal/Specs/ (~1,080 LOC) + extended coverage_obligations.json & ConformanceRunner.lean fixtures (~420 LOC) + regression.rs (>=96 cases) & mutate.rs (>=48 live pass mutants) + score oracle update (~970 LOC) + gate VER-005.sh (~80 LOC)
   - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
+
+- [x] [VER-006] Lean 4.29 `v0.4` Non-Vacuous Soundness Extension, Extended Rust↔Lean Conformance & ≥56-Mutant Live Pass-Mutation Suite (`formal/`, `targets/formal_verify/raisin_verify/`): Mechanize with Negative Sensitivity Counterexamples (`0 sorry`, `{propext, Classical.choice, Quot.sound}` Only): (1) Generalized `inout` Scalar/Enum Write-Back, Duplicate-`inout` Aliasing Rejection & Caller Fact Invalidation Across `inout` Calls; (2) Hygienic Module-Scoped Symbol Resolution (Local `const` Shadowing Without Cross-Module Collision vs Flat-Merge Collision Counterexample); (3) Generic `Option<T>`/`Result<T, E>` + `|` Or-Pattern Match Exhaustiveness & Static `impl` Dispatch Refinement; (4) Interactive `os::*` `effect(io)` & Stale-Buffer Isolation; Extend Authoritative `coverage_obligations.json` + `TypedCoverage.lean` + `ConformanceRunner.lean` (`0` Mismatches), `raisin-verify regression` (`>= 112` Exact-Code Twin Cases), and `raisin-verify mutate` (`>= 56` Live Pass Mutants Including ≥8 Targeted `v0.4` Faults, `0` Survivors)
+  - layer: L13
+  - depends_on: [VER-005, plt#PLT-006]
+  - owned_paths: formal/lakefile.toml, formal/Specs/V04Soundness.lean, formal/Specs/TypedCoverage.lean, formal/Specs/ConformanceRunner.lean, formal/coverage_obligations.json, targets/formal_verify/raisin_verify/src/conformance.rs, targets/formal_verify/raisin_verify/src/regression.rs, targets/formal_verify/raisin_verify/src/mutate.rs, verify/gates/VER-006.sh
+  - oracle: verify/gates/VER-006.sh
+  - tier: T3
+  - budget: loc<4200
+  - est_loc: 2150
+  - estimate_basis: incremental delta over VER-005: formal/Specs/V04Soundness.lean proofs & negative counterexamples (~620 LOC) + TypedCoverage.lean/coverage_obligations.json/ConformanceRunner.lean v0.4 cells & vectors (~460 LOC) + conformance.rs/regression.rs (>=112 cases)/mutate.rs (>=56 live pass mutants) (~970 LOC) + gate VER-006.sh (~100 LOC)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]

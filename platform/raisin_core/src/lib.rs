@@ -12,18 +12,21 @@ pub mod parser;
 pub mod ref_eval;
 
 pub use ast::{
-    AstArena, Attr, BinOp, ConstDef, EffectKind, ImportDecl, MatchArm, MatchPat, TheoremDef,
-    TheoremGoal, TheoremTactic, UnaryOp, VerifyMode,
+    AstArena, Attr, BinOp, ConstDef, EffectKind, ImplBlock, ImportDecl, MatchArm, MatchPat,
+    TheoremDef, TheoremGoal, TheoremTactic, UnaryOp, VerifyMode,
 };
 pub use diag::{default_fix_hint, Diagnostic, SourceFile, SourceMap, Span};
 pub use lexer::{decode_byte_char, decode_str_bytes, lex, lex_with_file, Token, TokenKind};
 pub use mir::{
-    lower_module, AlignProof, AliasClass, BlockId, BoundsProof, ContractExpr, MirBlock, MirBvExpr,
-    MirEnumLayout, MirFn, MirInst, MirModule, MirParam, MirStructLayout, MirTerm, MirTheorem,
-    MirTheoremKind, MirType, MirVariantLayout, OsOp, PrimType, Provenance, RegionId, SimdOp,
-    SimdType, SoaLayout, VReg, MAX_CANONICAL_LEN,
+    is_value_inout_ty, lower_module, AlignProof, AliasClass, BlockId, BoundsProof, ContractExpr,
+    MirBlock, MirBvExpr, MirEnumLayout, MirFn, MirInst, MirModule, MirParam, MirStructLayout,
+    MirTerm, MirTheorem, MirTheoremKind, MirType, MirVariantLayout, OsOp, PrimType, Provenance,
+    RegionId, SimdOp, SimdType, SoaLayout, VReg, MAX_CANONICAL_LEN,
 };
-pub use module_loader::{find_stdlib_dir, load_program_from_file, load_program_virtual, LoadedProgram};
+pub use module_loader::{
+    find_stdlib_dir, load_program_from_file, load_program_virtual, resolve_stdlib_dir,
+    LoadedProgram,
+};
 pub use parser::{parse, parse_with_file};
 pub use ref_eval::{crc32c_sw_u64, crc32c_sw_u8, eval_fn, EvalHeap, OsHostState, Val};
 
@@ -34,7 +37,14 @@ pub fn compile_to_mir(src: &str) -> Result<MirModule, Vec<Diagnostic>> {
 }
 
 pub fn compile_file_to_mir(path: &std::path::Path) -> Result<(MirModule, SourceMap), (Vec<Diagnostic>, SourceMap)> {
-    let loaded = load_program_from_file(path, None)?;
+    compile_file_to_mir_with_stdlib(path, None)
+}
+
+pub fn compile_file_to_mir_with_stdlib(
+    path: &std::path::Path,
+    stdlib_override: Option<&std::path::Path>,
+) -> Result<(MirModule, SourceMap), (Vec<Diagnostic>, SourceMap)> {
+    let loaded = load_program_from_file(path, stdlib_override)?;
     match lower_module(&loaded.ast) {
         Ok(mir) => Ok((mir, loaded.source_map)),
         Err(errs) => Err((errs, loaded.source_map)),
@@ -435,5 +445,84 @@ fn run_io(out: inout MutSlice<u8>) -> i64 effect(io) requires(out.len >= 32) {
         // 2 + 10 + 10 + (-22) = 0
         assert_eq!(res, Val::Int(0));
         assert_eq!(heap.os.stdout, b"raisin-v03");
+    }
+
+    #[test]
+    fn v04_issues_1_2_4_5_and_impl_generic_enum_loop_or_patterns() {
+        // Issue #4: cross-module const, fn, struct & enum hygiene (local-first shadowing, zero collision)
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(
+            "a.rsn".into(),
+            "module a;\nconst COLS: u64 = 10u64;\nstruct Boxed { v: u64 }\nfn get() -> u64 effect(pure) { let b: Boxed = Boxed { v: COLS }; return b.v; }\n".into(),
+        );
+        files.insert(
+            "b.rsn".into(),
+            "module b;\nimport ./a;\nconst COLS: u64 = 20u64;\nstruct Boxed { v: u64, w: u64 }\nfn get() -> u64 effect(pure) { let b: Boxed = Boxed { v: COLS, w: a::COLS }; return b.v +% b.w +% a::get(); }\n".into(),
+        );
+        let loaded = load_program_virtual("b.rsn", &files).expect("hygienic module merge");
+        let mir = lower_module(&loaded.ast).expect("lower hygienic modules");
+        let mut heap = EvalHeap::default();
+        assert_eq!(eval_fn(&mir, "get", &[], &mut heap).unwrap(), Val::Int(20 + 10 + 10));
+
+        // Issue #2 + impl + generic enum + loop + `|` or-patterns
+        let src = r#"
+module v04_all;
+enum Opt<T> { Some(T), None }
+impl<T> Opt<T> {
+    fn or_else(self, def: T) -> T effect(pure) {
+        match self {
+            Opt::Some(v) => { return v; }
+            Opt::None => { return def; }
+        }
+        return def;
+    }
+}
+struct Counter { n: u64 }
+impl Counter {
+    fn new(v: u64) -> Counter effect(pure) { return Counter { n: v }; }
+    fn step(inout self, d: u64) -> void effect(pure) { self.n = self.n +% d; }
+}
+fn inc(x: inout u64) -> void effect(pure) { x = x +% 1u64; }
+fn run() -> u64 effect(io) {
+    let mut c: Counter = Counter::new(5u64);
+    c.step(3u64);
+    inc(c.n);
+    let mut x: u64 = 0u64;
+    loop {
+        inc(x);
+        match x {
+            1u64 | 2u64 => { continue; }
+            3u64 => { break; }
+            _ => { break; }
+        }
+    }
+    let o: Opt<u64> = Opt::<u64>::Some(c.n +% x);
+    let t0: u64 = os::monotonic_ms();
+    let _s: i64 = os::sleep_ms(10u64);
+    let t1: u64 = os::monotonic_ms();
+    arena a(1024u64) {
+        let mut buf: MutSlice<u8> = a.alloc_slice::<u8>(8u64);
+        let n: i64 = os::stdin_read_timeout(5u64, buf);
+        let _r: i64 = os::stdin_raw(true);
+        let _r2: i64 = os::stdin_raw(false);
+        return o.or_else(0u64) +% (t1 -% t0) +% (n as u64);
+    }
+}
+"#;
+        let mir2 = compile_to_mir(src).expect("compile v04_all");
+        let mut h2 = EvalHeap::default();
+        h2.os.stdin_buf = b"xy".to_vec();
+        let res = eval_fn(&mir2, "run", &[], &mut h2).unwrap();
+        // c.n = 5 + 3 + 1 = 9; x = 3; o = 12; sleep = 10ms; stdin read = 2 bytes => 24
+        assert_eq!(res, Val::Int(24));
+
+        // Issue #2 negative checks: immutable, rvalue, duplicate alias, extern inout scalar
+        assert!(compile_to_mir("module m; fn f(x: inout u64) -> void effect(pure) { x = 1u64; } fn g() -> void effect(pure) { let v: u64 = 0u64; f(v); }").unwrap_err().iter().any(|d| d.code == "E_IMMUT_ASSIGN"));
+        assert!(compile_to_mir("module m; fn f(x: inout u64) -> void effect(pure) { x = 1u64; } fn g() -> void effect(pure) { f(7u64); }").unwrap_err().iter().any(|d| d.code == "E_INOUT_NOT_LVALUE"));
+        assert!(compile_to_mir("module m; fn f(a: inout u64, b: inout u64) -> void effect(pure) { a = b; } fn g() -> void effect(pure) { let mut v: u64 = 0u64; f(v, v); }").unwrap_err().iter().any(|d| d.code == "E_ALIAS_DUPLICATE_INOUT"));
+        assert!(compile_to_mir("module m; extern \"C\" fn f(a: inout u64) -> void effect(io);").unwrap_err().iter().any(|d| d.code == "E_EXTERN_ABI_UNSUPPORTED"));
+
+        // Issue #5: resolve_stdlib_dir rejects missing explicit override cleanly
+        assert!(resolve_stdlib_dir(None, Some(std::path::Path::new("/nonexistent/raisin/stdlib/dir"))).is_err());
     }
 }

@@ -24,8 +24,8 @@ use crate::asm_x86::{CpuTarget, Reg, X86Asm};
 use crate::elf64::{emit_elf64_exec, emit_elf64_exec_with_stub, emit_elf64_obj};
 use crate::lower_x86::{compile_module_x86, CompiledModule};
 use raisin_core::{
-    compile_file_to_mir, eval_fn, lex, lower_module, parse, EvalHeap, MirFn, MirModule, MirType,
-    PrimType, Val,
+    compile_file_to_mir_with_stdlib, eval_fn, lex, lower_module, parse, EvalHeap, MirFn, MirModule,
+    MirType, PrimType, Val,
 };
 use raisin_prove_opt::{optimize_module, prove_module, sha256_hex, IncrementalCache, OptLevel};
 use raisin_tt::{batch::dedup_obligations, check_batch_parallel, obligations_from_mir};
@@ -35,6 +35,7 @@ pub struct TestOpts {
     pub paths: Vec<String>,
     pub diff: bool,
     pub cpu_mode: String, // auto | scalar | avx2 | avx512 | all
+    pub stdlib: Option<PathBuf>,
     pub json: bool,
     pub json_out: Option<String>,
     pub seed: u64,
@@ -70,6 +71,7 @@ pub fn parse_test_args(args: &[String]) -> Result<TestOpts, String> {
     let mut paths = Vec::new();
     let mut diff = false;
     let mut cpu_mode = "auto".to_string();
+    let mut stdlib: Option<PathBuf> = None;
     let mut json = false;
     let mut json_out = None;
     let mut seed = 0x5241_4953_494E_3333u64;
@@ -108,6 +110,9 @@ pub fn parse_test_args(args: &[String]) -> Result<TestOpts, String> {
             "--json-out" => {
                 json_out = Some(need_val("--json-out")?);
             }
+            "--stdlib" => {
+                stdlib = Some(PathBuf::from(need_val("--stdlib")?));
+            }
             "--seed" => {
                 let v = need_val("--seed")?;
                 seed = v.parse().map_err(|_| format!("invalid --seed `{}`", v))?;
@@ -125,7 +130,7 @@ pub fn parse_test_args(args: &[String]) -> Result<TestOpts, String> {
         paths.push("stdlib".into());
         paths.push("tests".into());
     }
-    Ok(TestOpts { paths, diff, cpu_mode, json, json_out, seed, rand_count })
+    Ok(TestOpts { paths, diff, cpu_mode, stdlib, json, json_out, seed, rand_count })
 }
 
 fn detect_host_cpus(mode: &str) -> Vec<CpuTarget> {
@@ -329,8 +334,11 @@ fn compile_and_prove_source(src: &str) -> Result<MirModule, Vec<raisin_core::Dia
     Ok(mir)
 }
 
-fn compile_and_prove_file(path: &Path) -> Result<MirModule, Vec<raisin_core::Diagnostic>> {
-    let (mut mir, _sm) = compile_file_to_mir(path).map_err(|(es, _)| es)?;
+fn compile_and_prove_file(
+    path: &Path,
+    stdlib_override: Option<&Path>,
+) -> Result<MirModule, Vec<raisin_core::Diagnostic>> {
+    let (mut mir, _sm) = compile_file_to_mir_with_stdlib(path, stdlib_override).map_err(|(es, _)| es)?;
     prove_module(&mut mir)?;
     Ok(mir)
 }
@@ -358,6 +366,7 @@ fn parse_header_expect_err(src: &str) -> Option<(String, Option<u32>, Option<u32
 fn verify_one_module(
     path: &Path,
     native_cpus: &[CpuTarget],
+    stdlib_override: Option<&Path>,
     tmp_dir: &Path,
     report: &mut TestReport,
 ) {
@@ -373,7 +382,7 @@ fn verify_one_module(
     // Handle header `@expect_err("E_CODE" [, line, col])` BEFORE parse() so lex/parse/import-phase errors match cleanly!
     if let Some((exp_code, exp_line, exp_col)) = parse_header_expect_err(&src) {
         report.negative_modules += 1;
-        let res = compile_and_prove_file(path);
+        let res = compile_and_prove_file(path, stdlib_override);
         match res {
             Ok(_) => report.failures.push(format!("{}: expected error {}, but compiled cleanly!", disp, exp_code)),
             Err(diags) => {
@@ -392,7 +401,7 @@ fn verify_one_module(
     }
 
     report.positive_modules += 1;
-    let base_mir = match compile_and_prove_file(path) {
+    let base_mir = match compile_and_prove_file(path, stdlib_override) {
         Ok(m) => m,
         Err(es) => {
             report.failures.push(format!("{}: compile/prove failed: {:?}", disp, es));
@@ -505,10 +514,23 @@ fn verify_one_module(
                 ));
                 continue;
             }
-            // Convention: `@test fn ... -> bool` must return `true`; `-> u64/u32/i64/i32` != 0 or check exact RefEval==Native!
-            if matches!(tf.ret_ty, MirType::Prim(PrimType::Bool)) && v0 != Val::Bool(true) {
-                report.failures.push(format!("{}::{}: @test returned false!", disp, tf.name));
-                continue;
+            // Issue #3: Strict `@test` pass/fail contract:
+            //   - `-> bool`: must return `true` (false = fail)
+            //   - `-> u8|i32|u32|i64|u64`: must return `0` (nonzero = fail)
+            // Always still runs RefEval(O0/O2/O3) == Native differential parity!
+            match (&tf.ret_ty, &v0) {
+                (MirType::Prim(PrimType::Bool), Val::Bool(false)) => {
+                    report.failures.push(format!("{}::{}: @test returned false!", disp, tf.name));
+                    continue;
+                }
+                (MirType::Prim(p), Val::Int(n)) if p.is_int() && *n != 0 => {
+                    report.failures.push(format!(
+                        "{}::{}: @test returned non-zero status {} (expected 0)",
+                        disp, tf.name, n
+                    ));
+                    continue;
+                }
+                _ => {}
             }
             if !native_cpus.is_empty() {
                 let is_fp = matches!(tf.ret_ty, MirType::Prim(PrimType::F32 | PrimType::F64));
@@ -1205,7 +1227,7 @@ pub fn cmd_test(args: &[String]) {
 
     verify_twins(&files, &mut report);
     for f in &files {
-        verify_one_module(f, &native_cpus, &tmp_dir, &mut report);
+        verify_one_module(f, &native_cpus, opts.stdlib.as_deref(), &tmp_dir, &mut report);
     }
 
     if opts.diff {

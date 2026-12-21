@@ -53,6 +53,7 @@ Starter walkthroughs:
 - [`examples/03_proofs_traps_and_lean.rsn`](../examples/03_proofs_traps_and_lean.rsn) — inline `theorem ... := by refl | bv_norm | dbm_decide;` proofs, Lean 4.29 export, `@test`, and `@expect_trap`.
 - [`examples/04_cli_json_tool.rsn`](../examples/04_cli_json_tool.rsn) — multi-file `import stdlib::{str,json,os}`, `.rodata` byte-strings, sub-slices `out[pos..64]`, `const`, and freestanding OS I/O (`effect(io)`).
 - [`examples/05_generics_and_payload_enums.rsn`](../examples/05_generics_and_payload_enums.rsn) — `PrimType`-monomorphized generics (`max_prim<T>`, `ArenaBuf<T>`), tagged-union payload `enum` + exhaustive destructuring `match`, `inout Struct`, and `stdlib::hashmap`.
+- [`examples/06_design_patterns_and_tui.rsn`](../examples/06_design_patterns_and_tui.rsn) — **all 14 classic & systems design patterns** (`impl` Fluent Builder, Factory, Arena/Lease RAII, Zero-Copy View, Auto-SoA ECS, Adapter/Cursor, FSM, Static Strategy, Command + `RingBuf<T>`, Visitor, Iterator, Observer, `Option<T>`/`Result<T, E>`, Interactive TUI Event Loop with `os::monotonic_ms`/`sleep_ms`/`stdin_read_timeout`/`stdin_raw`; full matrix in [`V04_SPEC_AND_PATTERNS.md`](V04_SPEC_AND_PATTERNS.md)).
 
 ---
 
@@ -83,48 +84,61 @@ Raisin has **no silent mixed-width integer promotions** (a top source of C bugs)
   - **Zero-copy sub-slices**: `s[lo..hi]`, `s[..hi]`, `s[lo..]` create a bounded view `(ptr + lo * elem_bytes, hi - lo)` preserving exact root provenance, arena lifetime (`reset()` invalidation), and immutability while clearing `Aligned64` on non-64B-aligned offsets. Overlapping sub-slices `f(s[0..16], s[4..20])` passed alongside an `inout` parameter are statically rejected (`E_ALIAS_DUPLICATE_INOUT`).
 - **`.len` is a field, not a method**: write `s.len` and `table.len` (never `s.len()`).
 
-### 3.3 Structs, Auto-SoA `Table<T>`, Payload Enums, Generics & Multi-File `import`
-- **Structs (SROA value & `inout Struct` across internal functions)**:
+### 3.3 Structs, `impl` Methods, Generalized `inout`, Generic Enums, `|` Or-Patterns & Hygienic `import`
+- **Generalized `inout` (scalars, enums, structs & mutable fields)**:
   ```rust
-  struct Pair<T> { a: T, b: T }
-
-  fn swap_pair<T>(p: inout Pair<T>) -> void effect(pure) {
-      let tmp: T = p.a;
-      p.a = p.b;
-      p.b = tmp;
+  fn bump(x: inout u64) -> void effect(pure) { x = x +% 1u64; }
+  fn swap_u64(a: inout u64, b: inout u64) -> void effect(pure) {
+      let t: u64 = a; a = b; b = t;
   }
   ```
-  Flat structs (including `Slice<T>` / `MutSlice<T>` fields like `ArenaBuf<T>` and `HashMap64`) can be passed by value, mutated via `inout Struct`, and returned across internal functions via zero-GC scalarization. At `extern "C"` boundaries, raw structs, payload enums, `Table<T>`, SIMD, and generics are explicitly rejected (`E_EXTERN_ABI_UNSUPPORTED` / `E_EXTERN_SIMD_ABI`) so C FFI stays unambiguous.
-- **Tagged-union payload `enum` & exhaustive destructuring `match`**:
+  `inout` works uniformly on **primitive scalars (`u8`/`i32`/`u32`/`i64`/`u64`/`f32`/`f64`/`bool`), unit & payload `enum`s, flat `struct`s, mutable struct fields (`bump(counter.val)`), and arbitrary forwarding chains**. Passing an immutable binding fails `E_IMMUT_ASSIGN`, passing an rvalue fails `E_INOUT_NOT_LVALUE`, aliasing the same variable twice (`swap_u64(x, x)`) fails `E_ALIAS_DUPLICATE_INOUT`, and caller bounds/interval facts are soundly invalidated across every `inout` call!
+- **Zero-cost `impl` inherent methods & associated functions**:
   ```rust
-  enum Tok {
-      Ident(u32, u32),
-      Int(u64),
-      Eof,
+  struct Counter { val: u64 }
+  impl Counter {
+      fn new(start: u64) -> Counter effect(pure) { return Counter { val: start }; }
+      fn add(inout self, d: u64) -> void effect(pure) { self.val = self.val +% d; }
+      fn get(self) -> u64 effect(pure) { return self.val; }
   }
+  ```
+  Works for both concrete types (`impl Counter`) and generic types (`impl<T> Option<T>`, `impl<T, E> Result<T, E>`, `impl<T> RingBuf<T>`). Compiles statically to zero-overhead monomorphized direct calls (`Type__method`), zero vtables!
+- **Generic & Tagged-Union Payload `enum`s + `|` Or-Patterns**:
+  ```rust
+  enum Option<T> { Some(T), None }
+  enum Key { Quit, Esc, Up, Down }
 
-  match tok {
-      Tok::Ident(start, len) => { ... }
-      Tok::Int(val) => { ... }
-      Tok::Eof => { ... }
+  match key {
+      Key::Quit | Key::Esc => { break; }
+      Key::Up | Key::Down => { step(state); }
   }
   ```
   Forgetting any variant is a compile-time error (`E_MATCH_NON_EXHAUSTIVE`); wrong binding counts fail `E_MATCH_PATTERN_ARITY`. Pure unit enums remain zero-overhead 32-bit tags.
-- **Zero-cost `PrimType`-monomorphized generics**: `struct ArenaBuf<T>` and `fn max_prim<T>(a: T, b: T) -> T` specialize deterministically at compile time (`max_prim::<u64>(...)`, `ArenaBuf::<u32>`).
-- **Multi-file `import` (canonical-path DAG)**:
+- **Hygienic Multi-File `import` & CWD-Independent `stdlib::` Resolution**:
   ```rust
-  import stdlib::str;
-  import stdlib::json;
+  import stdlib::option;
+  import stdlib::result;
+  import stdlib::ringbuf;
+  import stdlib::os;
   import ./lexer as lex;
   ```
-  Diamond imports are deduplicated by canonical path; circular imports fail `E_IMPORT_CYCLE` with cross-file caret diagnostics (`--> file.rsn:line:col`).
+  - **Module-scoped hygiene**: `const`, `fn`, `struct`, and `enum` declarations are scoped per module with local-first shadowing — distinct modules can safely define identical `const` or helper names without `E_DUP_CONST` collisions, and qualify cross-module items via `mod::item` or `alias::item`.
+  - **6-step `stdlib::` discovery (works from `/tmp` or any external project directory)**:
+    1. CLI flag `--stdlib <dir>` / `--stdlib=<dir>` (supported on `check`, `build`, `prove`, `run`, `test`, `xray`)
+    2. Environment variable `RAISIN_STDLIB`
+    3. `$RAISIN_ROOT/stdlib`
+    4. Directory beside or above the `raisin` executable (`<exe_dir>/stdlib`, `<exe_dir>/../share/raisin/stdlib`, ancestor `stdlib/`)
+    5. Entry `.rsn` file ancestor `stdlib/`
+    6. Current working directory ancestor `stdlib/`
+  - Diamond imports are deduplicated by canonical path; circular imports fail `E_IMPORT_CYCLE` with cross-file caret diagnostics (`--> file.rsn:line:col`).
 
-### 3.4 Loops (`for`, `while`, `break`, `continue`)
+### 3.4 Loops (`for`, `while`, `loop`, `break`, `continue`)
 ```rust
 for i in 0..n { ... }          // Half-open [0, n)
 for i in 0..=n { ... }         // Inclusive [0, n]
 for i in 0..n step 8 { ... }   // Strided loop (step must be u64 and non-zero)
-while i < n {                  // General loop with break / continue
+while i < n { ... }            // Condition-checked loop
+loop {                         // Infinite loop (TUI / state-machine loops)
     if skip { continue; }
     if done { break; }
 }
@@ -181,7 +195,7 @@ fn process(src: Slice<u32>, dst: inout MutSlice<u32>, scratch: inout Arena) -> u
   theorem idx_bound : dbm([(0, 1, -1), (1, 2, 0)] |- (0, 2, -1)) := by dbm_decide;
   ```
   Verify with `raisin prove file.rsn` or export 1:1 to Lean 4.29 via `raisin prove file.rsn --export-lean out.lean`.
-- **Built-in tests**: tag zero-arg functions returning `0u64` on success with `@test`, trap tests with `@test @expect_trap`, and negative compiler tests with `@expect_err("E_CODE", line, col)`. Run everything via `raisin test path/`.
+- **Built-in tests**: tag zero-arg functions with `@test` (integer-returning tests **must return `0`** to pass; any nonzero return fails `raisin test` with exit code `1`; `-> bool` tests must return `true`), trap tests with `@test @expect_trap`, and negative compiler tests with `@expect_err("E_CODE", line, col)`. Run everything via `raisin test path/ [--stdlib <dir>]`.
 
 ---
 
@@ -195,7 +209,10 @@ fn process(src: Slice<u32>, dst: inout MutSlice<u32>, scratch: inout Arena) -> u
 | `E_DIV_BY_ZERO_POSSIBLE` | Divisor `d` could be `0`. | Add `requires(d > 0)` or guard with `if d != 0u64 { ... }`. |
 | `E_DIV_OVERFLOW_POSSIBLE` | Signed `i32`/`i64` division could hit `INT_MIN / -1`. | Add `requires(d > 0)` (or guard `d != -1i64` / `a != i64_min`). |
 | `E_ARENA_USE_AFTER_RESET` | Used a slice/sub-slice/table after `a.reset()` (including via alias/callee). | Read/finish using `s` before `a.reset()`, or allocate fresh after `reset()`. |
-| `E_ALIAS_DUPLICATE_INOUT` | Passed aliasing slice/sub-slice/arena roots alongside an `inout` param (`f(s[0..16], s[4..20])`). | Pass distinct non-aliasing buffers/arenas or prove disjointness via `disjoint_check(a, b);`. |
+| `E_ALIAS_DUPLICATE_INOUT` | Passed aliasing slice/sub-slice/arena roots or the same variable twice to `inout` params (`swap(x, x)` or `f(s[0..16], s[4..20])`). | Pass distinct non-aliasing variables/buffers or prove disjointness via `disjoint_check(a, b);`. |
+| `E_INOUT_NOT_LVALUE` | Passed an rvalue/literal (`inc(1u64)`) to an `inout` parameter. | Bind to a `let mut x = ...;` variable first and pass `x`. |
+| `E_IMMUT_ASSIGN` | Mutated an immutable `let` binding or passed it to `inout` / `inout self`. | Declare the binding with `let mut`. |
+| `E_STDLIB_NOT_FOUND` | Explicit `--stdlib <dir>` path does not exist or `stdlib::` could not be located. | Pass `--stdlib /path/to/raisin/stdlib` or export `RAISIN_STDLIB`. |
 | `E_ALIAS_EXTERN_UNCHECKED` | Passed an `extern`-sourced or non-`inout` slice alongside an `inout` param. | Insert `disjoint_check(a, b);` before the call. |
 | `E_EXTERN_ABI_UNSUPPORTED` | Used raw `struct`, payload `enum`, `Table<T>`, or generics in `extern "C"`. | Use primitive scalars, `Slice<T>`, `MutSlice<T>`, or `Arena` at C FFI boundaries. |
 | `E_GENERIC_CONSTRAINT` | Instantiated a generic with a non-primitive type argument. | Pass a non-void primitive (`u8`, `i32`, `u32`, `i64`, `u64`, `f32`, `f64`, `bool`). |
@@ -205,13 +222,15 @@ fn process(src: Slice<u32>, dst: inout MutSlice<u32>, scratch: inout Arena) -> u
 
 ---
 
-## 5. General-Purpose Standard Library & v0.3 Architecture
+## 5. General-Purpose Standard Library & v0.4 Architecture
 
-### Built-In `stdlib/` Modules
+### Built-In `stdlib/` Modules (`16` Modules)
+- **`stdlib::option`** (`Option<T>`) & **`stdlib::result`** (`Result<T, E>`) — zero-cost monomorphized generic error/absence ADTs with `impl` methods (`is_some`, `is_none`, `unwrap_or`, `is_ok`, `is_err`, `unwrap_err_or`).
+- **`stdlib::ringbuf`** (`RingBuf<T>`) — fixed-capacity arena-backed circular queue (`new`, `push`, `pop`, `is_empty`, `is_full`, `len`) for event/command queues and streaming I/O.
+- **`stdlib::os`** — freestanding Linux CLI, file I/O, monotonic timing & interactive terminal syscalls (`os::arg_count`, `os::arg_len`, `os::arg_copy`, `os::read_file`, `os::write_file`, `os::stdout_write`, `os::stderr_write`, `os::exit`, **`os::monotonic_ms`** via `clock_gettime(CLOCK_MONOTONIC)`, **`os::sleep_ms`** via `nanosleep`+`EINTR`, **`os::stdin_read_timeout`** via `ppoll`+`read`+`EINTR`, and **`os::stdin_raw`** via `ioctl(TCGETS/TCSETS)` with `.bss` termios save/restore — all `effect(io)`-gated and UAF-checked!).
 - **`stdlib::buf`** (`ArenaBuf<T>`) — bounded-slab copy-on-grow generic dynamic buffer (`buf_new`, `buf_push`, `buf_get`, `buf_set`, `buf_view`).
 - **`stdlib::str`** — zero-copy byte/UTF-8 scanning & formatting (`str_eq`, `str_starts_with`, `str_find_byte`, `str_trim_ws`, `str_parse_u64`, `str_fmt_u64`, `str_copy`).
 - **`stdlib::hashmap`** (`HashMap64`) — open-addressed linear-probing `u64 -> u64` FNV-1a table with power-of-two masking.
-- **`stdlib::os`** — freestanding Linux CLI & file I/O (`os::arg_count`, `os::arg_len`, `os::arg_copy`, `os::read_file`, `os::write_file`, `os::stdout_write`, `os::stderr_write`, `os::exit`, all `effect(io)`-gated and rejecting embedded `\0` / paths `>= 4096`).
 - **`stdlib::json`** (`JsonStats`) — zero-copy single-pass JSON structural scanner.
 - Plus Wave-1/2 systems modules: `stdlib::slice`, `stdlib::arena`, `stdlib::soa`, `stdlib::simd`, `stdlib::crc`, `stdlib::math`, `stdlib::crypto_hash`, `stdlib::algorithms`.
 

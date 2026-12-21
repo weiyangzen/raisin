@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_IMMUT_ASSIGN")
+module v04_twin_inout_immut_err;
+fn inc(x: inout u64) -> void effect(pure) { x = x +% 1u64; }
+fn bad() -> u64 effect(pure) {
+    let v: u64 = 41u64;
+    inc(v);
+    return v;
+}

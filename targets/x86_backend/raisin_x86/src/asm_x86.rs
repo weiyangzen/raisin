@@ -457,6 +457,16 @@ impl X86Asm {
         self.reloc_bss.push((pos, bss_off));
     }
 
+    /// `lea dst, [rip + disp32]` taking address of `.bss + bss_off`
+    pub fn lea_rip_bss(&mut self, dst: Reg, bss_off: u32) {
+        self.rex(true, dst.hi(), 0, 0);
+        self.emit(0x8D);
+        self.emit((dst.lo() << 3) | 5);
+        let pos = self.code.len();
+        self.emit_i32(0);
+        self.reloc_bss.push((pos, bss_off));
+    }
+
     /// `movzx dst64, byte ptr [base + disp]`
     pub fn movzx_load8_disp(&mut self, dst: Reg, base: Reg, disp: i32) {
         self.rex(true, dst.hi(), 0, base.hi());

@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v04_twin_inout_lvalue_ok;
+fn inc(x: inout u64) -> void effect(pure) { x = x +% 1u64; }
+@test
+fn test_ok() -> u64 effect(pure) {
+    let mut v: u64 = 5u64;
+    inc(v);
+    if v != 6u64 { return 1u64; }
+    return 0u64;
+}

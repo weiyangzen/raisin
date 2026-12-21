@@ -296,7 +296,7 @@ pub fn emit_elf64_obj(compiled: &CompiledModule) -> Vec<u8> {
         write_shdr(&mut shdrs, s as usize, sh_rodata, 1 /* SHT_PROGBITS */, 2 /* SHF_ALLOC */, rodata_off, rodata_sz, 0, 0, 16, 0);
     }
     if let Some(s) = sec_bss {
-        write_shdr(&mut shdrs, s as usize, sh_bss, 8 /* SHT_NOBITS */, 3 /* ALLOC|WRITE */, shstr_off, 16, 0, 0, 8, 0);
+        write_shdr(&mut shdrs, s as usize, sh_bss, 8 /* SHT_NOBITS */, 3 /* ALLOC|WRITE */, shstr_off, 128, 0, 0, 8, 0);
     }
     write_shdr(&mut shdrs, sec_symtab as usize, sh_symtab, 2 /* SHT_SYMTAB */, 0, sym_off, sym_sz, sec_strtab as u32, first_global_sym, 8, 24);
     write_shdr(&mut shdrs, sec_strtab as usize, sh_strtab, 3 /* SHT_STRTAB */, 0, str_off, str_sz, 0, 0, 1, 0);

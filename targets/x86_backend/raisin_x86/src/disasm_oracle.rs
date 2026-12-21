@@ -500,4 +500,63 @@ fn main() -> u64 effect(pure) {
             rel_txt
         );
     }
+
+    #[test]
+    fn oracle_verifies_v04_tui_syscalls_inout_scalar_abi_and_stdlib_cli() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
+        assert_eq!(
+            parse_check_args(&s(&["foo.rsn", "--stdlib", "/opt/raisin/stdlib"])).unwrap().stdlib,
+            Some(PathBuf::from("/opt/raisin/stdlib"))
+        );
+        assert_eq!(
+            parse_build_args(&s(&["foo.rsn", "--stdlib=/opt/raisin/stdlib"])).unwrap().stdlib,
+            Some(PathBuf::from("/opt/raisin/stdlib"))
+        );
+        assert_eq!(
+            parse_prove_args(&s(&["foo.rsn", "--stdlib=/opt/raisin/stdlib"])).unwrap().stdlib,
+            Some(PathBuf::from("/opt/raisin/stdlib"))
+        );
+        assert_eq!(
+            crate::test_runner::parse_test_args(&s(&["tests", "--stdlib", "/opt/raisin/stdlib"])).unwrap().stdlib,
+            Some(PathBuf::from("/opt/raisin/stdlib"))
+        );
+
+        let src = r#"
+module m_v04_oracle;
+fn inc(x: inout u64) -> void effect(pure) { x = x +% 1u64; }
+fn add_f64(x: inout f64, d: f64) -> void effect(pure) { x = x + d; }
+fn tui_probe() -> i64 effect(io) {
+    let mut c: u64 = 10u64;
+    inc(c);
+    let mut f: f64 = 1.5f64;
+    add_f64(f, 2.5f64);
+    let t0: u64 = os::monotonic_ms();
+    let _s: i64 = os::sleep_ms(1u64);
+    let r0: i64 = os::stdin_raw(true);
+    let r1: i64 = os::stdin_raw(false);
+    arena a(4096u64) {
+        let mut buf: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        let n: i64 = os::stdin_read_timeout(5u64, buf);
+        return (t0 as i64) +% (c as i64) +% r0 +% r1 +% n;
+    }
+}
+fn main() -> i32 effect(io) {
+    let _v: i64 = tui_probe();
+    return 0i32;
+}
+"#;
+        let mut mir = compile_to_mir(src).unwrap();
+        prove_module(&mut mir).unwrap();
+        optimize_module(&mut mir, OptLevel::O3);
+        let compiled = compile_module_x86(&mir, CpuTarget::Avx512, OptLevel::O3).unwrap();
+        assert!(!compiled.reloc_bss.is_empty(), "stdin_raw must reference .bss saved termios");
+        let exec = emit_elf64_exec(&compiled).unwrap();
+        assert_eq!(&exec[0..4], b"\x7fELF");
+        let obj = emit_elf64_obj(&compiled);
+        let insns = disassemble_and_check_clean(&obj, "v04_tui_inout");
+        let joined = insns.join("\n");
+        let syscall_count = insns.iter().filter(|l| l.starts_with("syscall")).count();
+        assert!(syscall_count >= 7, "expected >=7 syscalls (mmap + clock_gettime + nanosleep + ioctl*3 + ppoll + read), got {}:\n{}", syscall_count, joined);
+        assert!(joined.contains("lea") && joined.contains("rip"), "expected RIP-relative lea for .bss termios:\n{}", joined);
+    }
 }
