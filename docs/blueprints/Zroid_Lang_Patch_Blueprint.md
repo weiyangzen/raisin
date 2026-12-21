@@ -30,7 +30,7 @@ budget_enforcement: empirical
   - est_loc: 3800
   - estimate_basis: anchored to targets/x86_backend/raisin_x86/src/{asm_x86.rs,regalloc.rs,lower_x86.rs} for AArch64 ARMv8.5-A NEON + PAC/BTI + RefEval differential oracle
 
-- [ ] [RSN-Z-002] Complete Systems Scalar & Pointer Type System (`i8/i16/u16/u128`, Raw/Volatile `MmioPtr<T>`, Tagged Unions) (Closes Zroid Blocker `R2`, triggered by `plt#PLT-004`)
+- [x] [RSN-Z-002] Complete Systems Scalar & Pointer Type System (`i8/i16/u16/u128`, Raw/Volatile `MmioPtr<T>`, Tagged Unions) (Closes Zroid Blocker `R2`, triggered by `plt#PLT-004`)
   - layer: L1
   - depends_on: []
   - owned_paths: platform/raisin_core/src/types_sys/, verify/gates/RSN-Z-002.sh
@@ -40,7 +40,7 @@ budget_enforcement: empirical
   - est_loc: 2400
   - estimate_basis: MIR scalar/pointer extensions anchored to platform/raisin_core/src/mir.rs:35 + RaisinTT soundness checks + kernel-UAPI reproducer gate
 
-- [ ] [RSN-Z-003] `@repr(C)` / `@repr(packed)` / `[T; N]` Exact Kernel-UAPI Struct Layout & `sizeof`/`offsetof` Tactics (Closes Zroid Blocker `R3`, triggered by `plt#PLT-004`)
+- [x] [RSN-Z-003] `@repr(C)` / `@repr(packed)` / `[T; N]` Exact Kernel-UAPI Struct Layout & `sizeof`/`offsetof` Tactics (Closes Zroid Blocker `R3`, triggered by `plt#PLT-004`)
   - layer: L2
   - depends_on: [RSN-Z-002]
   - owned_paths: platform/raisin_core/src/abi_layout/, verify/gates/RSN-Z-003.sh
@@ -60,7 +60,7 @@ budget_enforcement: empirical
   - est_loc: 2400
   - estimate_basis: x86 LOCK / AArch64 LSE / RV64 A-ext atomics + static @realtime callgraph zero-alloc prover
 
-- [ ] [RSN-Z-005] Lexical `ArenaScope` Deterministic `SYS_munmap` Epilogue Lowering (Closes Zroid Blocker `R5`, triggered by `plt#PLT-004`)
+- [x] [RSN-Z-005] Lexical `ArenaScope` Deterministic `SYS_munmap` Epilogue Lowering (Closes Zroid Blocker `R5`, triggered by `plt#PLT-004`)
   - layer: L2
   - depends_on: [RSN-Z-002]
   - owned_paths: platform/raisin_core/src/arena_drop/, verify/gates/RSN-Z-005.sh
