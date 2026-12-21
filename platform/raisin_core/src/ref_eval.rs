@@ -582,7 +582,8 @@ fn as_f64(v: &Val) -> f64 { match v { Val::F64(x) => *x, Val::F32(x) => *x as f6
 
 fn mask_int(v: u64, ty: PrimType) -> u64 {
     match ty {
-        PrimType::U8 => v & 0xFF,
+        PrimType::I8 | PrimType::U8 => v & 0xFF,
+        PrimType::I16 | PrimType::U16 => v & 0xFFFF,
         PrimType::I32 | PrimType::U32 => v & 0xFFFF_FFFF,
         _ => v,
     }
@@ -638,7 +639,8 @@ fn eval_binary(op: BinOp, l: &Val, r: &Val, ty: PrimType) -> Result<Val, String>
     }
     let (a, b) = (mask_int(as_u64(l), ty), mask_int(as_u64(r), ty));
     let shift_mask = match ty {
-        PrimType::U8 => 7,
+        PrimType::I8 | PrimType::U8 => 7,
+        PrimType::I16 | PrimType::U16 => 15,
         PrimType::I32 | PrimType::U32 => 31,
         _ => 63,
     };
@@ -648,39 +650,89 @@ fn eval_binary(op: BinOp, l: &Val, r: &Val, ty: PrimType) -> Result<Val, String>
         BinOp::Mul | BinOp::MulWrap => Val::Int(mask_int(a.wrapping_mul(b), ty)),
         BinOp::Div => {
             if b == 0 { return Err("division by zero".into()); }
-            if ty == PrimType::I32 {
-                if (a as i32) == i32::MIN && (b as i32) == -1 { return Err("i32 signed division overflow".into()); }
-                Val::Int(((a as i32).wrapping_div(b as i32)) as u32 as u64)
-            } else if ty == PrimType::I64 {
-                if (a as i64) == i64::MIN && (b as i64) == -1 { return Err("i64 signed division overflow".into()); }
-                Val::Int(((a as i64).wrapping_div(b as i64)) as u64)
-            } else { Val::Int(mask_int(a / b, ty)) }
+            match ty {
+                PrimType::I8 => {
+                    if (a as i8) == i8::MIN && (b as i8) == -1 { return Err("i8 signed division overflow".into()); }
+                    Val::Int(((a as i8).wrapping_div(b as i8)) as u8 as u64)
+                }
+                PrimType::I16 => {
+                    if (a as i16) == i16::MIN && (b as i16) == -1 { return Err("i16 signed division overflow".into()); }
+                    Val::Int(((a as i16).wrapping_div(b as i16)) as u16 as u64)
+                }
+                PrimType::I32 => {
+                    if (a as i32) == i32::MIN && (b as i32) == -1 { return Err("i32 signed division overflow".into()); }
+                    Val::Int(((a as i32).wrapping_div(b as i32)) as u32 as u64)
+                }
+                PrimType::I64 => {
+                    if (a as i64) == i64::MIN && (b as i64) == -1 { return Err("i64 signed division overflow".into()); }
+                    Val::Int(((a as i64).wrapping_div(b as i64)) as u64)
+                }
+                _ => Val::Int(mask_int(a / b, ty)),
+            }
         }
         BinOp::Rem => {
             if b == 0 { return Err("rem by zero".into()); }
-            if ty == PrimType::I32 {
-                if (a as i32) == i32::MIN && (b as i32) == -1 { return Err("i32 signed rem overflow".into()); }
-                Val::Int(((a as i32).wrapping_rem(b as i32)) as u32 as u64)
-            } else if ty == PrimType::I64 {
-                if (a as i64) == i64::MIN && (b as i64) == -1 { return Err("i64 signed rem overflow".into()); }
-                Val::Int(((a as i64).wrapping_rem(b as i64)) as u64)
-            } else { Val::Int(mask_int(a % b, ty)) }
+            match ty {
+                PrimType::I8 => {
+                    if (a as i8) == i8::MIN && (b as i8) == -1 { return Err("i8 signed rem overflow".into()); }
+                    Val::Int(((a as i8).wrapping_rem(b as i8)) as u8 as u64)
+                }
+                PrimType::I16 => {
+                    if (a as i16) == i16::MIN && (b as i16) == -1 { return Err("i16 signed rem overflow".into()); }
+                    Val::Int(((a as i16).wrapping_rem(b as i16)) as u16 as u64)
+                }
+                PrimType::I32 => {
+                    if (a as i32) == i32::MIN && (b as i32) == -1 { return Err("i32 signed rem overflow".into()); }
+                    Val::Int(((a as i32).wrapping_rem(b as i32)) as u32 as u64)
+                }
+                PrimType::I64 => {
+                    if (a as i64) == i64::MIN && (b as i64) == -1 { return Err("i64 signed rem overflow".into()); }
+                    Val::Int(((a as i64).wrapping_rem(b as i64)) as u64)
+                }
+                _ => Val::Int(mask_int(a % b, ty)),
+            }
         }
         BinOp::BitAnd => if ty == PrimType::Bool { Val::Bool((a & b) != 0) } else { Val::Int(mask_int(a & b, ty)) },
         BinOp::BitOr => if ty == PrimType::Bool { Val::Bool((a | b) != 0) } else { Val::Int(mask_int(a | b, ty)) },
         BinOp::BitXor => if ty == PrimType::Bool { Val::Bool((a ^ b) != 0) } else { Val::Int(mask_int(a ^ b, ty)) },
         BinOp::Shl => Val::Int(mask_int(a.wrapping_shl((b & shift_mask) as u32), ty)),
-        BinOp::Shr => {
-            if ty == PrimType::I32 { Val::Int(((a as i32).wrapping_shr((b & 31) as u32)) as u32 as u64) }
-            else if ty == PrimType::I64 { Val::Int(((a as i64).wrapping_shr((b & 63) as u32)) as u64) }
-            else { Val::Int(mask_int(a.wrapping_shr((b & shift_mask) as u32), ty)) }
-        }
+        BinOp::Shr => match ty {
+            PrimType::I8 => Val::Int(((a as i8).wrapping_shr((b & 7) as u32)) as u8 as u64),
+            PrimType::I16 => Val::Int(((a as i16).wrapping_shr((b & 15) as u32)) as u16 as u64),
+            PrimType::I32 => Val::Int(((a as i32).wrapping_shr((b & 31) as u32)) as u32 as u64),
+            PrimType::I64 => Val::Int(((a as i64).wrapping_shr((b & 63) as u32)) as u64),
+            _ => Val::Int(mask_int(a.wrapping_shr((b & shift_mask) as u32), ty)),
+        },
         BinOp::Eq => Val::Bool(a == b),
         BinOp::Ne => Val::Bool(a != b),
-        BinOp::Lt => Val::Bool(if ty == PrimType::I32 { (a as i32) < (b as i32) } else if ty == PrimType::I64 { (a as i64) < (b as i64) } else { a < b }),
-        BinOp::Le => Val::Bool(if ty == PrimType::I32 { (a as i32) <= (b as i32) } else if ty == PrimType::I64 { (a as i64) <= (b as i64) } else { a <= b }),
-        BinOp::Gt => Val::Bool(if ty == PrimType::I32 { (a as i32) > (b as i32) } else if ty == PrimType::I64 { (a as i64) > (b as i64) } else { a > b }),
-        BinOp::Ge => Val::Bool(if ty == PrimType::I32 { (a as i32) >= (b as i32) } else if ty == PrimType::I64 { (a as i64) >= (b as i64) } else { a >= b }),
+        BinOp::Lt => Val::Bool(match ty {
+            PrimType::I8 => (a as i8) < (b as i8),
+            PrimType::I16 => (a as i16) < (b as i16),
+            PrimType::I32 => (a as i32) < (b as i32),
+            PrimType::I64 => (a as i64) < (b as i64),
+            _ => a < b,
+        }),
+        BinOp::Le => Val::Bool(match ty {
+            PrimType::I8 => (a as i8) <= (b as i8),
+            PrimType::I16 => (a as i16) <= (b as i16),
+            PrimType::I32 => (a as i32) <= (b as i32),
+            PrimType::I64 => (a as i64) <= (b as i64),
+            _ => a <= b,
+        }),
+        BinOp::Gt => Val::Bool(match ty {
+            PrimType::I8 => (a as i8) > (b as i8),
+            PrimType::I16 => (a as i16) > (b as i16),
+            PrimType::I32 => (a as i32) > (b as i32),
+            PrimType::I64 => (a as i64) > (b as i64),
+            _ => a > b,
+        }),
+        BinOp::Ge => Val::Bool(match ty {
+            PrimType::I8 => (a as i8) >= (b as i8),
+            PrimType::I16 => (a as i16) >= (b as i16),
+            PrimType::I32 => (a as i32) >= (b as i32),
+            PrimType::I64 => (a as i64) >= (b as i64),
+            _ => a >= b,
+        }),
         BinOp::And | BinOp::Or => unreachable!(),
     };
     Ok(res)
@@ -709,12 +761,18 @@ fn eval_cast(v: &Val, from: PrimType, to: PrimType) -> Val {
         (PrimType::F64, PrimType::F32) => Val::F32(as_f64(v) as f32),
         (PrimType::F32, _) => Val::Int(mask_int(float_to_i64_x86(as_f32(v) as f64), to)),
         (PrimType::F64, _) => Val::Int(mask_int(float_to_i64_x86(as_f64(v)), to)),
+        (PrimType::I8, PrimType::F32) => Val::F32((as_u64(v) as u8 as i8) as f32),
+        (PrimType::I8, PrimType::F64) => Val::F64((as_u64(v) as u8 as i8) as f64),
+        (PrimType::I16, PrimType::F32) => Val::F32((as_u64(v) as u16 as i16) as f32),
+        (PrimType::I16, PrimType::F64) => Val::F64((as_u64(v) as u16 as i16) as f64),
         (PrimType::I32, PrimType::F32) => Val::F32((as_u64(v) as u32 as i32) as f32),
         (PrimType::I32, PrimType::F64) => Val::F64((as_u64(v) as u32 as i32) as f64),
         (PrimType::I64, PrimType::F32) => Val::F32((as_u64(v) as i64) as f32),
         (PrimType::I64, PrimType::F64) => Val::F64((as_u64(v) as i64) as f64),
         (_, PrimType::F32) => Val::F32(mask_int(as_u64(v), from) as f32),
         (_, PrimType::F64) => Val::F64(mask_int(as_u64(v), from) as f64),
+        (PrimType::I8, t) if t.is_int() => Val::Int(mask_int(((as_u64(v) as u8 as i8) as i64) as u64, t)),
+        (PrimType::I16, t) if t.is_int() => Val::Int(mask_int(((as_u64(v) as u16 as i16) as i64) as u64, t)),
         (PrimType::I32, PrimType::I64 | PrimType::U64) => Val::Int(((as_u64(v) as u32 as i32) as i64) as u64),
         (f_ty, PrimType::Bool) if f_ty.is_int() => Val::Bool(mask_int(as_u64(v), from) != 0),
         _ => Val::Int(mask_int(as_u64(v), to)),
@@ -852,7 +910,11 @@ fn write_f64(b: &mut [u8], idx: usize, v: f64) -> Result<(), String> { write_u64
 
 fn read_prim(b: &[u8], idx: usize, ty: PrimType) -> Result<Val, String> {
     Ok(match ty {
-        PrimType::U8 => Val::Int(checked_slice(b, idx, 1)?[0] as u64),
+        PrimType::I8 | PrimType::U8 => Val::Int(checked_slice(b, idx, 1)?[0] as u64),
+        PrimType::I16 | PrimType::U16 => {
+            let s = checked_slice(b, idx * 2, 2)?;
+            Val::Int(u16::from_le_bytes([s[0], s[1]]) as u64)
+        }
         PrimType::Bool => Val::Bool(checked_slice(b, idx, 1)?[0] != 0),
         PrimType::I32 | PrimType::U32 => Val::Int(read_u32(b, idx)? as u64),
         PrimType::I64 | PrimType::U64 => Val::Int(read_u64(b, idx)?),
@@ -864,7 +926,12 @@ fn read_prim(b: &[u8], idx: usize, ty: PrimType) -> Result<Val, String> {
 
 fn write_prim(b: &mut [u8], idx: usize, ty: PrimType, val: &Val) -> Result<(), String> {
     match ty {
-        PrimType::U8 | PrimType::Bool => { checked_slice_mut(b, idx, 1)?[0] = as_u64(val) as u8; Ok(()) }
+        PrimType::I8 | PrimType::U8 | PrimType::Bool => { checked_slice_mut(b, idx, 1)?[0] = as_u64(val) as u8; Ok(()) }
+        PrimType::I16 | PrimType::U16 => {
+            let s = checked_slice_mut(b, idx * 2, 2)?;
+            s.copy_from_slice(&(as_u64(val) as u16).to_le_bytes());
+            Ok(())
+        }
         PrimType::I32 | PrimType::U32 => write_u32(b, idx, as_u64(val) as u32),
         PrimType::I64 | PrimType::U64 => write_u64(b, idx, as_u64(val)),
         PrimType::F32 => write_f32(b, idx, as_f32(val)),
@@ -997,5 +1064,26 @@ fn eval_os_call(op: OsOp, oargs: &[VReg], regs: &[Val], heap: &mut EvalHeap) -> 
             heap.os.stdin_raw = on;
             Ok(Val::Int(0))
         }
+        OsOp::ClockNs => Ok(Val::Int(heap.os.monotonic_ms.saturating_mul(1_000_000))),
+        OsOp::SliceLen => match regs[oargs[0] as usize] {
+            Val::Buf { id, len, .. } => {
+                heap.check_buf_live(id)?;
+                Ok(Val::Int(len))
+            }
+            _ => Err("slice_len expects Slice/MutSlice/Table".into()),
+        },
+        OsOp::SlicePtr | OsOp::MutSlicePtr | OsOp::AddrOf => match regs[oargs[0] as usize] {
+            Val::Buf { id, .. } => Ok(Val::Int(((id as u64) + 1) << 16)),
+            _ => Ok(Val::Int(0x1000_0000)),
+        },
+        OsOp::ArenaDrop | OsOp::AtomicFence => Ok(Val::Void),
+        OsOp::MemStoreU8 | OsOp::MemStoreU16 | OsOp::MemStoreU32 | OsOp::MemStoreU64 | OsOp::AtomicStoreI64 => {
+            Ok(Val::Void)
+        }
+        OsOp::Syscall0 | OsOp::Syscall1 | OsOp::Syscall2 | OsOp::Syscall3
+        | OsOp::Syscall4 | OsOp::Syscall5 | OsOp::Syscall6
+        | OsOp::MmapFd | OsOp::MunmapRaw | OsOp::MunmapSlice
+        | OsOp::MemLoadU8 | OsOp::MemLoadU16 | OsOp::MemLoadU32 | OsOp::MemLoadU64
+        | OsOp::AtomicLoadI64 | OsOp::AtomicAddI64 | OsOp::AtomicCasI64 => Ok(Val::Int(0)),
     }
 }

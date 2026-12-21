@@ -65,6 +65,16 @@ pub fn is_blocking_os_op(op: OsOp) -> bool {
             | OsOp::SleepMs
             | OsOp::StdinReadTimeout
             | OsOp::StdinRaw
+            | OsOp::Syscall0
+            | OsOp::Syscall1
+            | OsOp::Syscall2
+            | OsOp::Syscall3
+            | OsOp::Syscall4
+            | OsOp::Syscall5
+            | OsOp::Syscall6
+            | OsOp::MmapFd
+            | OsOp::MunmapRaw
+            | OsOp::MunmapSlice
     )
 }
 

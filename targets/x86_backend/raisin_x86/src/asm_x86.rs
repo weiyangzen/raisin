@@ -381,6 +381,8 @@ impl X86Asm {
     pub fn ret(&mut self) { self.emit(0xC3); }
     pub fn ud2(&mut self) { self.emit(0x0F); self.emit(0x0B); }
     pub fn syscall(&mut self) { self.emit(0x0F); self.emit(0x05); }
+    /// Append pre-encoded, verified machine code bytes directly into the code buffer.
+    pub fn emit_raw_bytes(&mut self, bytes: &[u8]) { self.code.extend_from_slice(bytes); }
 
     pub fn mov_rr(&mut self, dst: Reg, src: Reg) {
         if dst == src { return; }
@@ -475,11 +477,87 @@ impl X86Asm {
         self.emit_mem_disp(dst.lo(), base, disp);
     }
 
+    /// `movsx dst64, byte ptr [base + disp]`
+    pub fn movsx_load8_disp(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(true, dst.hi(), 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0xBE);
+        self.emit_mem_disp(dst.lo(), base, disp);
+    }
+
+    /// `movzx dst64, word ptr [base + disp]`
+    pub fn movzx_load16_disp(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(true, dst.hi(), 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0xB7);
+        self.emit_mem_disp(dst.lo(), base, disp);
+    }
+
+    /// `movsx dst64, word ptr [base + disp]`
+    pub fn movsx_load16_disp(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(true, dst.hi(), 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0xBF);
+        self.emit_mem_disp(dst.lo(), base, disp);
+    }
+
+    /// `mov dst32, dword ptr [base + disp]` (zero-extends to 64 bits)
+    pub fn mov_load32_disp(&mut self, dst: Reg, base: Reg, disp: i32) {
+        if dst.hi() != 0 || base.hi() != 0 {
+            self.rex(false, dst.hi(), 0, base.hi());
+        }
+        self.emit(0x8B);
+        self.emit_mem_disp(dst.lo(), base, disp);
+    }
+
     /// `mov byte ptr [base + disp], src8`
     pub fn mov_store8_disp(&mut self, base: Reg, disp: i32, src: Reg) {
         self.rex_force(false, src.hi(), 0, base.hi());
         self.emit(0x88);
         self.emit_mem_disp(src.lo(), base, disp);
+    }
+
+    /// `mov word ptr [base + disp], src16`
+    pub fn mov_store16_disp(&mut self, base: Reg, disp: i32, src: Reg) {
+        self.emit(0x66);
+        if src.hi() != 0 || base.hi() != 0 {
+            self.rex(false, src.hi(), 0, base.hi());
+        }
+        self.emit(0x89);
+        self.emit_mem_disp(src.lo(), base, disp);
+    }
+
+    /// `mov dword ptr [base + disp], src32`
+    pub fn mov_store32_disp(&mut self, base: Reg, disp: i32, src: Reg) {
+        if src.hi() != 0 || base.hi() != 0 {
+            self.rex(false, src.hi(), 0, base.hi());
+        }
+        self.emit(0x89);
+        self.emit_mem_disp(src.lo(), base, disp);
+    }
+
+    /// `movsx dst64, src8` (REX.W always set so spl/bpl/sil/dil encode cleanly)
+    pub fn movsx_r8(&mut self, dst: Reg, src: Reg) {
+        self.rex(true, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0xBE);
+        self.emit(0xC0 | (dst.lo() << 3) | src.lo());
+    }
+
+    /// `movsx dst64, src16`
+    pub fn movsx_r16(&mut self, dst: Reg, src: Reg) {
+        self.rex(true, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0xBF);
+        self.emit(0xC0 | (dst.lo() << 3) | src.lo());
+    }
+
+    /// `movzx dst64, src16`
+    pub fn movzx_r16(&mut self, dst: Reg, src: Reg) {
+        self.rex(true, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0xB7);
+        self.emit(0xC0 | (dst.lo() << 3) | src.lo());
     }
 
     /// `test a32, b32` (compact 2-3 byte zero test!)
@@ -498,6 +576,12 @@ impl X86Asm {
                 self.rex(true, dst.hi(), idx.hi(), base.hi());
                 self.emit(0x0F); self.emit(0xB6);
                 self.emit_mem_sib(dst.lo(), base, idx, 1, 0);
+            }
+            2 => {
+                // movzx r64, word ptr [base + idx*2]
+                self.rex(true, dst.hi(), idx.hi(), base.hi());
+                self.emit(0x0F); self.emit(0xB7);
+                self.emit_mem_sib(dst.lo(), base, idx, 2, 0);
             }
             4 => {
                 // mov r32, dword ptr [base + idx*4] (zero-extends to 64-bit)
@@ -519,6 +603,14 @@ impl X86Asm {
                 self.rex_force(false, src.hi(), idx.hi(), base.hi());
                 self.emit(0x88);
                 self.emit_mem_sib(src.lo(), base, idx, 1, 0);
+            }
+            2 => {
+                self.emit(0x66);
+                if src.hi() != 0 || idx.hi() != 0 || base.hi() != 0 {
+                    self.rex(false, src.hi(), idx.hi(), base.hi());
+                }
+                self.emit(0x89);
+                self.emit_mem_sib(src.lo(), base, idx, 2, 0);
             }
             4 => {
                 self.rex(false, src.hi(), idx.hi(), base.hi());

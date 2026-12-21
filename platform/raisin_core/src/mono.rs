@@ -274,6 +274,7 @@ impl<'a> MonoCtx<'a> {
             new_fields.push(FieldDef { name: fd.name.clone(), ty: final_ty, span: fd.span });
         }
         self.out.structs.push(StructDef {
+            attrs: tmpl.attrs.clone(),
             name: mangled.clone(),
             type_params: Vec::new(),
             fields: new_fields,
