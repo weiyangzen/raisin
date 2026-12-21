@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+[package]
+name = "raisin_aarch64"
+version = "0.4.0"
+edition = "2021"
+license-file = "../../../LICENSE"
+
+[lib]
+name = "raisin_aarch64"
+path = "src/lib.rs"
+
+[[bin]]
+name = "raisin-aarch64"
+path = "src/main.rs"
+
+[dependencies]
+raisin_core = { path = "../../../platform/raisin_core" }
+raisin_prove_opt = { path = "../../../platform/raisin_prove_opt" }
+raisin_elf64 = { path = "../../../platform/raisin_elf64" }
+# Ring-0: strictly ZERO external crates.io dependencies.
