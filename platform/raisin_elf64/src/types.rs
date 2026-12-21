@@ -37,6 +37,7 @@ pub const SHT_DYNAMIC: u32 = 6;
 pub const SHT_NOBITS: u32 = 8;
 pub const SHT_DYNSYM: u32 = 11;
 pub const SHT_RELR: u32 = 19;
+pub const SHT_RISCV_ATTRIBUTES: u32 = 0x7000_0003;
 
 pub const SHF_WRITE: u64 = 0x1;
 pub const SHF_ALLOC: u64 = 0x2;
@@ -481,4 +482,21 @@ impl StrTab {
         self.bytes.push(0);
         off
     }
+}
+
+/// Encode ELF `.riscv.attributes` (`SHT_RISCV_ATTRIBUTES`) declaring RV64GC + RVV 1.0 (`v1p0`)
+/// so standard `riscv64-linux-gnu-objdump -d` and `readelf -A` natively decode RVV 1.0 opcodes.
+pub fn encode_riscv_attributes() -> Vec<u8> {
+    const ARCH: &[u8] = b"rv64i2p0_m2p0_a2p0_f2p0_d2p0_c2p0_v1p0_zmmul1p0_zve32f1p0_zve32x1p0_zve64d1p0_zve64f1p0_zve64x1p0_zvl128b1p0_zvl32b1p0_zvl64b1p0\0";
+    let file_sub_len = (1 + 4 + 1 + ARCH.len()) as u32;
+    let vendor_len = (4 + 6 + file_sub_len as usize) as u32;
+    let mut out = Vec::with_capacity(1 + vendor_len as usize);
+    out.push(0x41); // format-version 'A'
+    push_u32(&mut out, vendor_len);
+    out.extend_from_slice(b"riscv\0");
+    out.push(0x01); // Tag_File
+    push_u32(&mut out, file_sub_len);
+    out.push(0x05); // Tag_RISCV_arch
+    out.extend_from_slice(ARCH);
+    out
 }
