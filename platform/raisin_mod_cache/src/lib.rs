@@ -3,12 +3,17 @@
 //! Single-File `mmap` `RSNCV34` Content-Addressed Slab Cache, and Dense Arena-Bitset `ProofEnv`.
 
 pub mod bitset_proof_env;
+pub mod driver_wire;
 pub mod mangle_rmeta;
 pub mod parallel_build;
 pub mod sha256_zero;
 pub mod shard_sched;
 pub mod slab_cache;
 
+pub use driver_wire::{
+    compute_driver_cache_key, hash_single_source, hex_digest, load_program_with_mod_cache,
+    DriverBuildKey, DriverLoadOutput, DriverSlabStore,
+};
 pub use bitset_proof_env::{
     bench_bitset_vs_hashmap_join, BitsetProofEnv, CompactInterval, DenseBitset, ProofEnvBenchReport,
 };

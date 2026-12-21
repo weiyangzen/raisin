@@ -7,7 +7,29 @@ name = "raisin_core"
 version = "0.1.0"
 
 [[package]]
+name = "raisin_elf64"
+version = "0.4.0"
+dependencies = [
+ "raisin_core",
+ "raisin_prove_opt",
+]
+
+[[package]]
+name = "raisin_mod_cache"
+version = "0.1.0"
+dependencies = [
+ "raisin_core",
+]
+
+[[package]]
 name = "raisin_prove_opt"
+version = "0.1.0"
+dependencies = [
+ "raisin_core",
+]
+
+[[package]]
+name = "raisin_regalloc_simd"
 version = "0.1.0"
 dependencies = [
  "raisin_core",
@@ -26,6 +48,9 @@ name = "raisin_x86"
 version = "0.1.0"
 dependencies = [
  "raisin_core",
+ "raisin_elf64",
+ "raisin_mod_cache",
  "raisin_prove_opt",
+ "raisin_regalloc_simd",
  "raisin_tt",
 ]

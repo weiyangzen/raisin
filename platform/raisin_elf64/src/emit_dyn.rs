@@ -5,6 +5,7 @@
 //! and DWARF5 `.debug_line`.
 
 use crate::dwarf5::encode_dwarf5_debug_line;
+use crate::note::encode_zroid_lang_note;
 use crate::reloc_apply::{apply_dyn_text_relocs, SectionBases};
 use crate::relr::{encode_relr, relr_words_to_bytes};
 use crate::types::*;
@@ -72,8 +73,13 @@ pub fn emit_elf64_dyn(input: &ElfImageInput) -> Result<Vec<u8>, String> {
     let has_data = !input.data.is_empty();
     let has_bss = input.bss_size > 0;
 
-    // PHDR count: PHDR + 3*LOAD + DYNAMIC + GNU_RELRO + [TLS] + GNU_STACK
-    let ph_count: u16 = if has_tls { 8 } else { 7 };
+    let note_bytes: Option<Vec<u8>> = match input.lang_note.as_deref() {
+        Some(tag) => Some(encode_zroid_lang_note(tag)?),
+        None => None,
+    };
+    let has_note = note_bytes.is_some();
+    // PHDR count: PHDR + 3*LOAD + DYNAMIC + GNU_RELRO + [TLS] + [NOTE] + GNU_STACK
+    let ph_count: u16 = 7 + u16::from(has_tls) + u16::from(has_note);
     let ph_end: u64 = 64 + (ph_count as u64) * 56;
 
     // Collect global dynamic symbols
@@ -129,6 +135,7 @@ pub fn emit_elf64_dyn(input: &ElfImageInput) -> Result<Vec<u8>, String> {
         dynstr_off,
         relr_off,
         rodata_off,
+        note_off,
         seg0_end,
         text_off,
         text_end,
@@ -147,7 +154,13 @@ pub fn emit_elf64_dyn(input: &ElfImageInput) -> Result<Vec<u8>, String> {
         let dstr_off = ds_off + dynsym_len;
         let rl_off = align_up(dstr_off + dynstr_len, 8);
         let ro_off = align_up(rl_off + est_relr_len, 16);
-        let s0_end = ro_off + rodata_bytes.len() as u64;
+        let ro_end = ro_off + rodata_bytes.len() as u64;
+        let (nt_off, s0_end) = if let Some(ref nb) = note_bytes {
+            let no = align_up(ro_end, 4);
+            (no, no + nb.len() as u64)
+        } else {
+            (0, ro_end)
+        };
 
         let t_off = align_up(s0_end, PAGE_ALIGN_16K);
         let t_end = t_off + input.text.len() as u64;
@@ -175,11 +188,17 @@ pub fn emit_elf64_dyn(input: &ElfImageInput) -> Result<Vec<u8>, String> {
         let words = encode_relr(&relr_addrs)?;
         let bytes = relr_words_to_bytes(&words);
         let new_ro_off = align_up(rl_off + bytes.len() as u64, 16);
-        let new_t_off = align_up(new_ro_off + rodata_bytes.len() as u64, PAGE_ALIGN_16K);
+        let new_ro_end = new_ro_off + rodata_bytes.len() as u64;
+        let new_s0_end = if let Some(ref nb) = note_bytes {
+            align_up(new_ro_end, 4) + nb.len() as u64
+        } else {
+            new_ro_end
+        };
+        let new_t_off = align_up(new_s0_end, PAGE_ALIGN_16K);
         if bytes.len() as u64 == est_relr_len && new_t_off == t_off {
             relr_bytes = bytes;
             break (
-                h_off, ds_off, dstr_off, rl_off, ro_off, s0_end, t_off, t_end, r_off, td_off,
+                h_off, ds_off, dstr_off, rl_off, ro_off, nt_off, s0_end, t_off, t_end, r_off, td_off,
                 dy_off, g_off, rr_end, da_off, da_end, bs_off, bs_end,
             );
         }
@@ -205,6 +224,7 @@ pub fn emit_elf64_dyn(input: &ElfImageInput) -> Result<Vec<u8>, String> {
     let sh_dynstr = next_idx();
     let _sh_relr = next_idx();
     let sh_rodata = next_idx();
+    let _sh_note = if has_note { Some(next_idx()) } else { None };
     let sh_text = next_idx();
     let sh_tdata = if has_tdata { Some(next_idx()) } else { None };
     let sh_tbss = if has_tbss { Some(next_idx()) } else { None };
@@ -402,6 +422,20 @@ pub fn emit_elf64_dyn(input: &ElfImageInput) -> Result<Vec<u8>, String> {
         sh_addralign: 16,
         sh_entsize: 0,
     });
+    if let Some(ref nb) = note_bytes {
+        secs.push(DynSectionRec {
+            name_off: shstr.add(ZROID_LANG_NOTE_SECTION),
+            sh_type: SHT_NOTE,
+            sh_flags: SHF_ALLOC,
+            sh_addr: note_off,
+            sh_offset: note_off,
+            sh_size: nb.len() as u64,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 4,
+            sh_entsize: 0,
+        });
+    }
     secs.push(DynSectionRec {
         name_off: shstr.add(".text"),
         sh_type: SHT_PROGBITS,
@@ -645,6 +679,18 @@ pub fn emit_elf64_dyn(input: &ElfImageInput) -> Result<Vec<u8>, String> {
             tls_align,
         );
     }
+    if let Some(ref nb) = note_bytes {
+        push_phdr(
+            &mut out,
+            PT_NOTE,
+            PF_R,
+            note_off,
+            note_off,
+            nb.len() as u64,
+            nb.len() as u64,
+            4,
+        );
+    }
     push_phdr(&mut out, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 16);
 
     // 3. Emit sections at exact computed offsets
@@ -660,6 +706,9 @@ pub fn emit_elf64_dyn(input: &ElfImageInput) -> Result<Vec<u8>, String> {
     write_at(&mut out, dynstr_off, &dynstr.bytes);
     write_at(&mut out, relr_off, &relr_bytes);
     write_at(&mut out, rodata_off, &rodata_bytes);
+    if let Some(ref nb) = note_bytes {
+        write_at(&mut out, note_off, nb);
+    }
     let mut text_patched = input.text.clone();
     if !input.relocs.is_empty() {
         let bases = SectionBases {

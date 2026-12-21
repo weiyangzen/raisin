@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use crate::dwarf5::encode_dwarf5_debug_line;
+use crate::note::encode_zroid_lang_note;
 use crate::types::*;
 
 struct RelSection {
@@ -33,6 +34,11 @@ pub fn emit_elf64_rel(input: &ElfImageInput) -> Result<Vec<u8>, String> {
     let has_bss = input.bss_size > 0;
     let has_tdata = !input.tdata.is_empty();
     let has_tbss = input.tbss_size > 0;
+    let note_bytes: Option<Vec<u8>> = match input.lang_note.as_deref() {
+        Some(tag) => Some(encode_zroid_lang_note(tag)?),
+        None => None,
+    };
+    let has_note = note_bytes.is_some();
     let tls_align = input.tls_align.max(16).next_power_of_two();
 
     let text_relocs: Vec<&ElfReloc> = input
@@ -59,6 +65,7 @@ pub fn emit_elf64_rel(input: &ElfImageInput) -> Result<Vec<u8>, String> {
     let sh_bss = if has_bss { Some(next_idx()) } else { None };
     let sh_tdata = if has_tdata { Some(next_idx()) } else { None };
     let sh_tbss = if has_tbss { Some(next_idx()) } else { None };
+    let _sh_note = if has_note { Some(next_idx()) } else { None };
     let _sh_debug_line = next_idx();
     let has_rv_attr = input.arch == ElfArch::RiscV64;
     let _sh_rv_attr = if has_rv_attr { Some(next_idx()) } else { None };
@@ -279,6 +286,20 @@ pub fn emit_elf64_rel(input: &ElfImageInput) -> Result<Vec<u8>, String> {
             sh_addralign: tls_align,
             sh_entsize: 0,
             bytes: Vec::new(),
+        });
+    }
+    if let Some(nb) = note_bytes {
+        secs.push(RelSection {
+            name_off: shstr.add(ZROID_LANG_NOTE_SECTION),
+            sh_type: SHT_NOTE,
+            sh_flags: SHF_ALLOC,
+            sh_offset: 0,
+            sh_size: nb.len() as u64,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 4,
+            sh_entsize: 0,
+            bytes: nb,
         });
     }
     secs.push(RelSection {

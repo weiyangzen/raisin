@@ -1,24 +1,78 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
-//! Direct Ring-0 In-Memory Linux x86-64 ELF64 Writer:
-//! 1. Standalone freestanding 3-segment static executable (`ET_EXEC`, zero `as`/`ld`/`libc`):
+//! Direct Ring-0 In-Memory Linux x86-64 ELF64 Writer wired to `platform/raisin_elf64` (RSN-Z-014):
+//! 1. Standalone freestanding static executable (`ET_EXEC`, zero `as`/`ld`/`libc`):
 //!    - PT_LOAD #0: `.text` (`PF_R | PF_X`, vaddr `0x400000`, `e_entry = 0x401000`)
-//!    - PT_LOAD #1: `.rodata` (`PF_R`, page-aligned read-only byte-string literals)
-//!    - PT_LOAD #2: `.bss` (`PF_R | PF_W`, page-aligned 4 KiB RW holding `[argc, argv]`)
+//!    - PT_LOAD #1: `.rodata` + optional `.note.zroid.lang` (`PF_R`, read-only)
+//!    - PT_LOAD #2: `.bss` (`PF_R | PF_W`, dynamically sized >= 16 KiB with ZERO 4 KiB cap)
+//!    - PT_NOTE (when `lang_note` is provided, default `RAISIN_V04` via CLI `--lang-note`):
+//!      name `"ZROID.LANG\0"`, type `0x5A524F49`, desc `"<TAG>\0"`, paired with `.note.zroid.lang` (`SHT_NOTE`)
 //! 2. Relocatable ELF64 object (`ET_REL` `.o`, full `.symtab`/`.strtab`/`.rodata`/`.bss`/`.rela.text`
-//!    with LOCAL `STT_SECTION` symbols strictly before `STB_GLOBAL`, `R_X86_64_PLT32` & `R_X86_64_PC32`).
+//!    + optional `.note.zroid.lang`, LOCAL `STT_SECTION` before `STB_GLOBAL`, `R_X86_64_PLT32` & `R_X86_64_PC32`).
 
 use crate::asm_x86::{Reg, X86Asm};
 use crate::lower_x86::CompiledModule;
+use raisin_elf64::{
+    compute_dynamic_bss_size, emit_elf64_static_exec, encode_zroid_lang_note, ElfArch,
+    StaticExecLayout, DEFAULT_LANG_NOTE_TAG, PAGE_ALIGN_16K, SHF_ALLOC, SHT_NOTE,
+    ZROID_LANG_NOTE_SECTION,
+};
 
 const BASE_VADDR: u64 = 0x40_0000;
 const TEXT_FILE_OFF: u64 = 0x1000;
-const PAGE_SIZE: u64 = 0x1000;
-const BSS_SIZE: u64 = 0x1000;
 
-/// Emit a directly runnable freestanding Linux x86-64 ELF64 executable (zero external linker!).
-/// `_start` saves `[rsp]` (`argc`) and `rsp + 8` (`argv`) into `.bss` while keeping `rsp % 16 == 0`,
-/// invokes `main` (or function 0), and exits via `SYS_exit_group(rax)`.
-pub fn emit_elf64_exec(compiled: &CompiledModule) -> Result<Vec<u8>, String> {
+/// Options controlling freestanding ELF64 static executable emission.
+#[derive(Debug, Clone)]
+pub struct ElfExecOpts {
+    /// Optional `.note.zroid.lang` tag (e.g. `Some("RAISIN_V04")` or `Some("VURO_V16_BRIDGE")`).
+    /// `None` preserves the legacy 3-segment header (`e_phnum == 3`) for v0.3 unit tests.
+    pub lang_note: Option<String>,
+    /// Minimum `.bss` reservation in bytes (0 = auto-compute >= 16 KiB from `reloc_bss`, no 4 KiB cap).
+    pub min_bss_size: u64,
+    /// `PT_LOAD` alignment (defaults to 16 KiB `0x4000` for Zroid/Android page parity).
+    pub page_align: u64,
+    /// Emit section header table (`.text`, `.rodata`, `.note.zroid.lang`, `.bss`, `.shstrtab`).
+    pub emit_section_headers: bool,
+}
+
+impl ElfExecOpts {
+    /// Default options for live `raisin build` binaries: `.note.zroid.lang` (`RAISIN_V04`), 16 KiB align, dynamic `.bss`.
+    pub fn default_zroid() -> Self {
+        Self::for_tag(DEFAULT_LANG_NOTE_TAG)
+    }
+
+    /// Options carrying an explicit `--lang-note <TAG>` (e.g. `RAISIN_V04` or `VURO_V16_BRIDGE`).
+    pub fn for_tag(tag: &str) -> Self {
+        Self {
+            lang_note: Some(tag.to_string()),
+            min_bss_size: 0,
+            page_align: PAGE_ALIGN_16K,
+            emit_section_headers: true,
+        }
+    }
+
+    /// Options carrying an explicit `--lang-note <TAG>` and minimum `.bss` reservation.
+    pub fn for_tag_and_bss(tag: &str, min_bss_size: u64) -> Self {
+        Self {
+            lang_note: Some(tag.to_string()),
+            min_bss_size,
+            page_align: PAGE_ALIGN_16K,
+            emit_section_headers: true,
+        }
+    }
+
+    /// Legacy 3-segment `ET_EXEC` (no `PT_NOTE`, `e_phnum == 3`) while still routing through `raisin_elf64`
+    /// with dynamic `.bss` sizing (zero fixed 4 KiB cap).
+    pub fn legacy_three_segment() -> Self {
+        Self {
+            lang_note: None,
+            min_bss_size: 0,
+            page_align: PAGE_ALIGN_16K,
+            emit_section_headers: false,
+        }
+    }
+}
+
+fn build_start_stub(compiled: &CompiledModule) -> X86Asm {
     let target_off = compiled.main_offset.unwrap_or(0);
     let mut stub = X86Asm::new();
     // Linux kernel enters `_start` with `rsp % 16 == 0`, `[rsp] == argc`, `rsp + 8 == argv`.
@@ -37,49 +91,93 @@ pub fn emit_elf64_exec(compiled: &CompiledModule) -> Result<Vec<u8>, String> {
     let stub_len = stub.code.len();
     let rel = (stub_len + target_off) as isize - (call_pos + 5) as isize;
     stub.code[call_pos + 1..call_pos + 5].copy_from_slice(&(rel as i32).to_le_bytes());
-
-    emit_elf64_exec_with_stub(compiled, &stub)
+    stub
 }
 
-/// Shared 3-segment ELF64 `ET_EXEC` builder accepting a pre-assembled `_start` stub.
-/// Patches all RIP-relative `.rodata` and `.bss` disp32 relocations across both `stub` and `compiled`.
+/// Emit a directly runnable freestanding Linux x86-64 ELF64 executable (legacy 3-segment wrapper
+/// preserving `e_phnum == 3` for v0.3 tests; uses `raisin_elf64` with uncapped dynamic `.bss`).
+pub fn emit_elf64_exec(compiled: &CompiledModule) -> Result<Vec<u8>, String> {
+    let stub = build_start_stub(compiled);
+    emit_elf64_exec_with_stub_opts(compiled, &stub, &ElfExecOpts::legacy_three_segment())
+}
+
+/// Emit a directly runnable freestanding Linux x86-64 ELF64 executable carrying a real `PT_NOTE`
+/// + `.note.zroid.lang` provenance section (`name="ZROID.LANG\0"`, `type=0x5A524F49`, `desc="<tag>\0"`).
+pub fn emit_elf64_exec_with_note(compiled: &CompiledModule, lang_note: &str) -> Result<Vec<u8>, String> {
+    emit_elf64_exec_with_opts(compiled, &ElfExecOpts::for_tag(lang_note))
+}
+
+/// Emit a directly runnable freestanding Linux x86-64 ELF64 executable using full `ElfExecOpts`.
+pub fn emit_elf64_exec_with_opts(
+    compiled: &CompiledModule,
+    opts: &ElfExecOpts,
+) -> Result<Vec<u8>, String> {
+    let stub = build_start_stub(compiled);
+    emit_elf64_exec_with_stub_opts(compiled, &stub, opts)
+}
+
+/// Shared ELF64 `ET_EXEC` builder accepting a pre-assembled `_start` stub (legacy 3-segment defaults).
 pub fn emit_elf64_exec_with_stub(compiled: &CompiledModule, stub: &X86Asm) -> Result<Vec<u8>, String> {
+    emit_elf64_exec_with_stub_opts(compiled, stub, &ElfExecOpts::legacy_three_segment())
+}
+
+/// Core ELF64 `ET_EXEC` builder backed directly by `raisin_elf64::{StaticExecLayout, emit_elf64_static_exec}`.
+/// Patches all RIP-relative `.rodata` and `.bss` disp32 relocations across both `stub` and `compiled`.
+pub fn emit_elf64_exec_with_stub_opts(
+    compiled: &CompiledModule,
+    stub: &X86Asm,
+    opts: &ElfExecOpts,
+) -> Result<Vec<u8>, String> {
     if !compiled.reloc_calls.is_empty() {
         let syms: Vec<&str> = compiled.reloc_calls.iter().map(|(_, s)| s.as_str()).collect();
-        return Err(format!("F21: refusing to emit static ET_EXEC with unresolved external call(s): {:?}", syms));
+        return Err(format!(
+            "F21: refusing to emit static ET_EXEC with unresolved external call(s): {:?}",
+            syms
+        ));
     }
+
+    let note_bytes: Option<Vec<u8>> = match opts.lang_note.as_deref() {
+        Some(tag) => Some(encode_zroid_lang_note(tag)?),
+        None => None,
+    };
+    let note_len = note_bytes.as_ref().map(|b| b.len()).unwrap_or(0);
 
     let stub_len = stub.code.len();
     let mut text = stub.code.clone();
     text.extend_from_slice(&compiled.code);
 
-    let text_file_end = TEXT_FILE_OFF + text.len() as u64;
-    let rodata_file_off = align_up_u64(text_file_end, PAGE_SIZE);
-    let rodata_vaddr = BASE_VADDR + rodata_file_off;
-    let rodata_bytes: Vec<u8> = if compiled.rodata.is_empty() {
-        vec![0u8; 16]
-    } else {
-        let mut v = compiled.rodata.clone();
-        align_vec(&mut v, 16);
-        v
-    };
-    let rodata_len = rodata_bytes.len() as u64;
-    let bss_file_off = align_up_u64(rodata_file_off + rodata_len, PAGE_SIZE);
-    let bss_vaddr = BASE_VADDR + bss_file_off;
-    let text_vaddr = BASE_VADDR + TEXT_FILE_OFF;
+    // Compute dynamic `.bss` size with ZERO 4 KiB cap (via raisin_elf64)
+    let mut bss_offs = Vec::with_capacity(stub.reloc_bss.len() + compiled.reloc_bss.len());
+    for &(_, off) in &stub.reloc_bss {
+        bss_offs.push(off);
+    }
+    for &(_, off) in &compiled.reloc_bss {
+        bss_offs.push(off);
+    }
+    let bss_size = compute_dynamic_bss_size(&bss_offs, opts.min_bss_size, opts.page_align);
+
+    let layout = StaticExecLayout::plan(
+        text.len(),
+        compiled.rodata.len(),
+        note_len,
+        bss_size,
+        BASE_VADDR,
+        TEXT_FILE_OFF,
+        opts.page_align,
+    )?;
 
     // Patch RIP-relative `.bss` relocations inside `_start` stub
     for &(disp_pos, bss_off) in &stub.reloc_bss {
-        let target_va = bss_vaddr + bss_off as u64;
-        let next_ip_va = text_vaddr + (disp_pos + 4) as u64;
+        let target_va = layout.bss_vaddr + bss_off as u64;
+        let next_ip_va = layout.text_vaddr + (disp_pos + 4) as u64;
         let disp32 = (target_va as i64 - next_ip_va as i64) as i32;
         text[disp_pos..disp_pos + 4].copy_from_slice(&disp32.to_le_bytes());
     }
     // Patch RIP-relative `.bss` relocations inside compiled functions
     for &(disp_pos, bss_off) in &compiled.reloc_bss {
         let p = stub_len + disp_pos;
-        let target_va = bss_vaddr + bss_off as u64;
-        let next_ip_va = text_vaddr + (p + 4) as u64;
+        let target_va = layout.bss_vaddr + bss_off as u64;
+        let next_ip_va = layout.text_vaddr + (p + 4) as u64;
         let disp32 = (target_va as i64 - next_ip_va as i64) as i32;
         text[p..p + 4].copy_from_slice(&disp32.to_le_bytes());
     }
@@ -90,57 +188,58 @@ pub fn emit_elf64_exec_with_stub(compiled: &CompiledModule, stub: &X86Asm) -> Re
             .get(ro_id as usize)
             .ok_or_else(|| format!("ELF64: out-of-range rodata_id {}", ro_id))?;
         let p = stub_len + disp_pos;
-        let target_va = rodata_vaddr + ro_off as u64;
-        let next_ip_va = text_vaddr + (p + 4) as u64;
+        let target_va = layout.rodata_vaddr + ro_off as u64;
+        let next_ip_va = layout.text_vaddr + (p + 4) as u64;
         let disp32 = (target_va as i64 - next_ip_va as i64) as i32;
         text[p..p + 4].copy_from_slice(&disp32.to_le_bytes());
     }
 
-    let total_file_size = bss_file_off as usize;
-    let mut elf = vec![0u8; total_file_size];
-
-    // ---- Elf64_Ehdr (64 bytes) ----
-    elf[0..4].copy_from_slice(b"\x7fELF");
-    elf[4] = 2; // ELFCLASS64
-    elf[5] = 1; // ELFDATA2LSB
-    elf[6] = 1; // EV_CURRENT
-    elf[7] = 0; // ELFOSABI_NONE
-    put_u16(&mut elf, 16, 2); // ET_EXEC
-    put_u16(&mut elf, 18, 62); // EM_X86_64
-    put_u32(&mut elf, 20, 1); // EV_CURRENT
-    put_u64(&mut elf, 24, text_vaddr); // e_entry
-    put_u64(&mut elf, 32, 64); // e_phoff
-    put_u64(&mut elf, 40, 0); // e_shoff
-    put_u32(&mut elf, 48, 0); // e_flags
-    put_u16(&mut elf, 52, 64); // e_ehsize
-    put_u16(&mut elf, 54, 56); // e_phentsize
-    put_u16(&mut elf, 56, 3); // e_phnum = 3 (.text RX, .rodata R, .bss RW)
-    put_u16(&mut elf, 58, 64); // e_shentsize
-    put_u16(&mut elf, 60, 0); // e_shnum
-    put_u16(&mut elf, 62, 0); // e_shstrndx
-
-    // ---- PT_LOAD #0: ELF header + .text (PF_R | PF_X = 5) ----
-    write_phdr(&mut elf, 64, 1, 5, 0, BASE_VADDR, text_file_end, text_file_end, PAGE_SIZE);
-    // ---- PT_LOAD #1: .rodata (PF_R = 4) ----
-    write_phdr(&mut elf, 64 + 56, 1, 4, rodata_file_off, rodata_vaddr, rodata_len, rodata_len, PAGE_SIZE);
-    // ---- PT_LOAD #2: .bss (PF_R | PF_W = 6, p_filesz = 0, p_memsz = 4096) ----
-    write_phdr(&mut elf, 64 + 112, 1, 6, bss_file_off, bss_vaddr, 0, BSS_SIZE, PAGE_SIZE);
-
-    elf[TEXT_FILE_OFF as usize..TEXT_FILE_OFF as usize + text.len()].copy_from_slice(&text);
-    elf[rodata_file_off as usize..rodata_file_off as usize + rodata_bytes.len()].copy_from_slice(&rodata_bytes);
-    Ok(elf)
+    emit_elf64_static_exec(
+        ElfArch::X86_64,
+        &layout,
+        &text,
+        &compiled.rodata,
+        note_bytes.as_deref(),
+        opts.emit_section_headers,
+    )
 }
 
 /// Emit a standard Linux x86-64 relocatable ELF64 object file (`ET_REL`, `.o`)
-/// with `.text`, optional `.rodata`/`.bss`, `.symtab` (LOCAL `STT_SECTION` before `STB_GLOBAL`),
-/// `.strtab`, `.shstrtab`, `.note.GNU-stack`, and (when any relocations exist) `.rela.text`
-/// (`R_X86_64_PLT32` addend `-4` for extern calls; `R_X86_64_PC32` for `.rodata`/`.bss`).
+/// preserving legacy section counts when `lang_note` is `None`.
 pub fn emit_elf64_obj(compiled: &CompiledModule) -> Vec<u8> {
+    emit_elf64_obj_inner(compiled, None).expect("emit_elf64_obj without note cannot fail")
+}
+
+/// Emit a standard Linux x86-64 relocatable ELF64 object file (`ET_REL`, `.o`)
+/// carrying a real `.note.zroid.lang` (`SHT_NOTE`, `SHF_ALLOC`) provenance section.
+pub fn emit_elf64_obj_with_note(
+    compiled: &CompiledModule,
+    lang_note: &str,
+) -> Result<Vec<u8>, String> {
+    emit_elf64_obj_inner(compiled, Some(lang_note))
+}
+
+fn emit_elf64_obj_inner(
+    compiled: &CompiledModule,
+    lang_note: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let has_rodata = !compiled.rodata.is_empty() || !compiled.reloc_rodata.is_empty();
     let has_bss = !compiled.reloc_bss.is_empty();
     let has_rela = !compiled.reloc_calls.is_empty()
         || !compiled.reloc_rodata.is_empty()
         || !compiled.reloc_bss.is_empty();
+    let note_bytes: Option<Vec<u8>> = match lang_note {
+        Some(tag) => Some(encode_zroid_lang_note(tag)?),
+        None => None,
+    };
+    let has_note = note_bytes.is_some();
+
+    let bss_offs: Vec<u32> = compiled.reloc_bss.iter().map(|&(_, o)| o).collect();
+    let bss_size = if has_bss {
+        compute_dynamic_bss_size(&bss_offs, 0, PAGE_ALIGN_16K) as usize
+    } else {
+        0
+    };
 
     let mut shstrtab = vec![0u8];
     let sh_text = push_cstr(&mut shstrtab, ".text");
@@ -150,9 +249,14 @@ pub fn emit_elf64_obj(compiled: &CompiledModule) -> Vec<u8> {
     let sh_strtab = push_cstr(&mut shstrtab, ".strtab");
     let sh_shstrtab = push_cstr(&mut shstrtab, ".shstrtab");
     let sh_gnustack = push_cstr(&mut shstrtab, ".note.GNU-stack");
+    let sh_note = if has_note {
+        push_cstr(&mut shstrtab, ZROID_LANG_NOTE_SECTION)
+    } else {
+        0
+    };
     let sh_relatext = if has_rela { push_cstr(&mut shstrtab, ".rela.text") } else { 0 };
 
-    // Assign section indices cleanly (preserves exact legacy indices when rodata/bss absent!)
+    // Assign section indices cleanly (preserves exact legacy indices when rodata/bss/note absent!)
     let mut next_sec = 1u16;
     let sec_text = next_sec; next_sec += 1;
     let sec_rodata = if has_rodata { let s = next_sec; next_sec += 1; Some(s) } else { None };
@@ -161,6 +265,7 @@ pub fn emit_elf64_obj(compiled: &CompiledModule) -> Vec<u8> {
     let sec_strtab = next_sec; next_sec += 1;
     let sec_shstrtab = next_sec; next_sec += 1;
     let sec_gnustack = next_sec; next_sec += 1;
+    let sec_note = if has_note { let s = next_sec; next_sec += 1; Some(s) } else { None };
     let sec_rela = if has_rela { let s = next_sec; next_sec += 1; Some(s) } else { None };
     let shnum = next_sec as usize;
 
@@ -207,7 +312,6 @@ pub fn emit_elf64_obj(compiled: &CompiledModule) -> Vec<u8> {
     let mut rela_text = Vec::<u8>::with_capacity(
         (compiled.reloc_calls.len() + compiled.reloc_rodata.len() + compiled.reloc_bss.len()) * 24,
     );
-    // External calls: R_X86_64_PLT32 (type = 4), addend = -4
     for (pos, ext_sym) in &compiled.reloc_calls {
         let sym_idx = *sym_idx_map.entry(ext_sym.clone()).or_insert_with(|| {
             let name_off = push_cstr(&mut strtab, ext_sym);
@@ -227,7 +331,6 @@ pub fn emit_elf64_obj(compiled: &CompiledModule) -> Vec<u8> {
         put_u64(&mut rela, 16, (-4i64) as u64);
         rela_text.extend_from_slice(&rela);
     }
-    // `.rodata` RIP-relative references: R_X86_64_PC32 (type = 2), addend = rodata_off - 4
     if let Some(rsym) = rodata_sym_idx {
         for &(pos, ro_id) in &compiled.reloc_rodata {
             let ro_off = compiled.rodata_offsets.get(ro_id as usize).copied().unwrap_or(0) as i64;
@@ -238,7 +341,6 @@ pub fn emit_elf64_obj(compiled: &CompiledModule) -> Vec<u8> {
             rela_text.extend_from_slice(&rela);
         }
     }
-    // `.bss` RIP-relative references: R_X86_64_PC32 (type = 2), addend = bss_off - 4
     if let Some(bsym) = bss_sym_idx {
         for &(pos, bss_off) in &compiled.reloc_bss {
             let mut rela = [0u8; 24];
@@ -261,6 +363,15 @@ pub fn emit_elf64_obj(compiled: &CompiledModule) -> Vec<u8> {
         let ro = out.len();
         out.extend_from_slice(&compiled.rodata);
         (ro, compiled.rodata.len())
+    } else {
+        (0, 0)
+    };
+
+    let (note_off, note_sz) = if let Some(ref nb) = note_bytes {
+        align_vec(&mut out, 4);
+        let no = out.len();
+        out.extend_from_slice(nb);
+        (no, nb.len())
     } else {
         (0, 0)
     };
@@ -296,12 +407,15 @@ pub fn emit_elf64_obj(compiled: &CompiledModule) -> Vec<u8> {
         write_shdr(&mut shdrs, s as usize, sh_rodata, 1 /* SHT_PROGBITS */, 2 /* SHF_ALLOC */, rodata_off, rodata_sz, 0, 0, 16, 0);
     }
     if let Some(s) = sec_bss {
-        write_shdr(&mut shdrs, s as usize, sh_bss, 8 /* SHT_NOBITS */, 3 /* ALLOC|WRITE */, shstr_off, 128, 0, 0, 8, 0);
+        write_shdr(&mut shdrs, s as usize, sh_bss, 8 /* SHT_NOBITS */, 3 /* ALLOC|WRITE */, shstr_off, bss_size, 0, 0, 16, 0);
     }
     write_shdr(&mut shdrs, sec_symtab as usize, sh_symtab, 2 /* SHT_SYMTAB */, 0, sym_off, sym_sz, sec_strtab as u32, first_global_sym, 8, 24);
     write_shdr(&mut shdrs, sec_strtab as usize, sh_strtab, 3 /* SHT_STRTAB */, 0, str_off, str_sz, 0, 0, 1, 0);
     write_shdr(&mut shdrs, sec_shstrtab as usize, sh_shstrtab, 3 /* SHT_STRTAB */, 0, shstr_off, shstr_sz, 0, 0, 1, 0);
     write_shdr(&mut shdrs, sec_gnustack as usize, sh_gnustack, 1 /* SHT_PROGBITS */, 0, shstr_off, 0, 0, 0, 1, 0);
+    if let Some(s) = sec_note {
+        write_shdr(&mut shdrs, s as usize, sh_note, SHT_NOTE, SHF_ALLOC, note_off, note_sz, 0, 0, 4, 0);
+    }
     if let Some(s) = sec_rela {
         write_shdr(&mut shdrs, s as usize, sh_relatext, 4 /* SHT_RELA */, 0x40 /* SHF_INFO_LINK */, rela_off, rela_sz, sec_symtab as u32, sec_text as u32, 8, 24);
     }
@@ -319,19 +433,7 @@ pub fn emit_elf64_obj(compiled: &CompiledModule) -> Vec<u8> {
     put_u16(&mut out, 60, shnum as u16);
     put_u16(&mut out, 62, sec_shstrtab);
 
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_phdr(buf: &mut [u8], off: usize, p_type: u32, p_flags: u32, p_offset: u64, p_vaddr: u64, p_filesz: u64, p_memsz: u64, p_align: u64) {
-    put_u32(buf, off, p_type);
-    put_u32(buf, off + 4, p_flags);
-    put_u64(buf, off + 8, p_offset);
-    put_u64(buf, off + 16, p_vaddr);
-    put_u64(buf, off + 24, p_vaddr);
-    put_u64(buf, off + 32, p_filesz);
-    put_u64(buf, off + 40, p_memsz);
-    put_u64(buf, off + 48, p_align);
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -360,10 +462,53 @@ fn align_vec(v: &mut Vec<u8>, a: usize) {
     while v.len() % a != 0 { v.push(0); }
 }
 
-fn align_up_u64(v: u64, a: u64) -> u64 {
-    (v + a - 1) & !(a - 1)
-}
-
 fn put_u16(b: &mut [u8], off: usize, v: u16) { b[off..off+2].copy_from_slice(&v.to_le_bytes()); }
 fn put_u32(b: &mut [u8], off: usize, v: u32) { b[off..off+4].copy_from_slice(&v.to_le_bytes()); }
 fn put_u64(b: &mut [u8], off: usize, v: u64) { b[off..off+8].copy_from_slice(&v.to_le_bytes()); }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asm_x86::CpuTarget;
+    use crate::lower_x86::compile_module_x86;
+    use raisin_core::compile_to_mir;
+    use raisin_elf64::inspect_elf64;
+    use raisin_prove_opt::{optimize_module, prove_module, OptLevel};
+
+    #[test]
+    fn emits_pt_note_zroid_lang_and_uncapped_bss() {
+        let src = r#"
+module note_test;
+fn main() -> u64 effect(pure) {
+    return 0u64;
+}
+"#;
+        let mut mir = compile_to_mir(src).unwrap();
+        prove_module(&mut mir).unwrap();
+        optimize_module(&mut mir, OptLevel::O3);
+        let compiled = compile_module_x86(&mir, CpuTarget::Avx2, OptLevel::O3).unwrap();
+
+        let elf_r = emit_elf64_exec_with_note(&compiled, "RAISIN_V04").unwrap();
+        let sum_r = inspect_elf64(&elf_r).unwrap();
+        assert_eq!(sum_r.ph_count, 4);
+        assert!(sum_r.has_pt_note);
+        assert_eq!(sum_r.lang_note.as_deref(), Some("RAISIN_V04"));
+        assert!(sum_r.section_names.iter().any(|s| s == ".note.zroid.lang"));
+        assert!(sum_r.bss_size >= 16384, "default .bss must exceed 4 KiB cap");
+
+        let elf_v = emit_elf64_exec_with_opts(
+            &compiled,
+            &ElfExecOpts::for_tag_and_bss("VURO_V16_BRIDGE", 131072),
+        )
+        .unwrap();
+        let sum_v = inspect_elf64(&elf_v).unwrap();
+        assert!(sum_v.has_pt_note);
+        assert_eq!(sum_v.lang_note.as_deref(), Some("VURO_V16_BRIDGE"));
+        assert_eq!(sum_v.bss_size, 131072);
+
+        let obj_n = emit_elf64_obj_with_note(&compiled, "RAISIN_V04").unwrap();
+        let sum_o = inspect_elf64(&obj_n).unwrap();
+        assert_eq!(sum_o.lang_note.as_deref(), Some("RAISIN_V04"));
+        assert!(sum_o.section_names.iter().any(|s| s == ".note.zroid.lang"));
+    }
+}

@@ -18,7 +18,13 @@ pub const EF_RISCV_FLOAT_ABI_DOUBLE: u32 = 0x0004;
 pub const PT_LOAD: u32 = 1;
 pub const PT_DYNAMIC: u32 = 2;
 pub const PT_INTERP: u32 = 3;
+pub const PT_NOTE: u32 = 4;
 pub const PT_PHDR: u32 = 6;
+
+pub const ZROID_LANG_NOTE_NAME: &str = "ZROID.LANG";
+pub const ZROID_LANG_NOTE_SECTION: &str = ".note.zroid.lang";
+pub const ZROID_LANG_NOTE_TYPE: u32 = 0x5A52_4F49;
+pub const DEFAULT_LANG_NOTE_TAG: &str = "RAISIN_V04";
 pub const PT_TLS: u32 = 7;
 pub const PT_GNU_STACK: u32 = 0x6474_e551;
 pub const PT_GNU_RELRO: u32 = 0x6474_e552;
@@ -34,6 +40,7 @@ pub const SHT_STRTAB: u32 = 3;
 pub const SHT_RELA: u32 = 4;
 pub const SHT_HASH: u32 = 5;
 pub const SHT_DYNAMIC: u32 = 6;
+pub const SHT_NOTE: u32 = 7;
 pub const SHT_NOBITS: u32 = 8;
 pub const SHT_DYNSYM: u32 = 11;
 pub const SHT_RELR: u32 = 19;
@@ -281,6 +288,7 @@ pub struct ElfImageInput {
     pub source_dir: String,
     pub source_files: Vec<String>,
     pub line_entries: Vec<LineEntry>,
+    pub lang_note: Option<String>,
 }
 
 impl ElfImageInput {
@@ -304,6 +312,7 @@ impl ElfImageInput {
             source_dir: ".".to_string(),
             source_files: vec!["module.rsn".to_string()],
             line_entries: Vec::new(),
+            lang_note: None,
         }
     }
 }
@@ -327,6 +336,8 @@ pub struct Elf64Summary {
     pub bss_size: u64,
     pub tls_memsz: u64,
     pub is_pie: bool,
+    pub has_pt_note: bool,
+    pub lang_note: Option<String>,
     pub section_names: Vec<String>,
 }
 

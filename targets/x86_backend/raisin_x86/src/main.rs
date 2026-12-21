@@ -2,6 +2,7 @@
 //! `raisin` CLI — Ring-0 Verified Systems Compiler + `RaisinTT` Better-Lean Proof Kernel.
 
 pub mod asm_x86;
+pub mod atomics_lower;
 pub mod bench_runner;
 pub mod crc_fold;
 mod disasm_oracle;
@@ -17,13 +18,18 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use asm_x86::CpuTarget;
-use elf64::{emit_elf64_exec, emit_elf64_obj};
-use lower_x86::compile_module_x86;
-use raisin_core::{
-    compile_file_to_mir_with_stdlib, eval_fn, lex, load_program_from_file, lower_module, parse,
-    EvalHeap, LoadedProgram, SourceMap,
+use elf64::{
+    emit_elf64_exec_with_note, emit_elf64_exec_with_opts, emit_elf64_obj_with_note, ElfExecOpts,
 };
-use raisin_prove_opt::{optimize_module, prove_module, sha256_hex, IncrementalCache, OptLevel};
+use lower_x86::compile_module_x86;
+use raisin_core::module_loader::{compile_file_to_mir_with_includes, has_module_imports};
+use raisin_core::{eval_fn, lex, lower_module, parse, EvalHeap, SourceMap};
+use raisin_elf64::{validate_lang_note_tag, DEFAULT_LANG_NOTE_TAG};
+use raisin_mod_cache::driver_wire::{
+    compute_driver_cache_key, hash_single_source, load_program_with_mod_cache, DriverLoadOutput,
+    DriverSlabStore,
+};
+use raisin_prove_opt::{optimize_module, prove_module, IncrementalCache, OptLevel};
 use raisin_tt::{
     batch::dedup_obligations, check_batch_parallel, export_to_lean4, generate_benchmark_suite,
     obligations_from_mir, ProofObligation,
@@ -34,6 +40,7 @@ pub struct CheckOpts {
     pub path: String,
     pub json: bool,
     pub stdlib: Option<PathBuf>,
+    pub include_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +52,9 @@ pub struct BuildOpts {
     pub emit_obj: bool,
     pub cache_dir: Option<PathBuf>,
     pub stdlib: Option<PathBuf>,
+    pub include_dirs: Vec<PathBuf>,
+    pub lang_note: String,
+    pub bss_size: Option<u64>,
     pub xray: bool,
 }
 
@@ -55,6 +65,7 @@ pub struct ProveOpts {
     pub threads: usize,
     pub export_path: Option<String>,
     pub stdlib: Option<PathBuf>,
+    pub include_dirs: Vec<PathBuf>,
 }
 
 fn split_flag<'a>(arg: &'a str) -> (&'a str, Option<&'a str>) {
@@ -108,9 +119,16 @@ pub fn parse_check_args(args: &[String]) -> Result<CheckOpts, String> {
     let mut path: Option<String> = None;
     let mut json = false;
     let mut stdlib: Option<PathBuf> = None;
+    let mut include_dirs: Vec<PathBuf> = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        let (flag, inline) = split_flag(&args[i]);
+        let raw = &args[i];
+        if raw.starts_with("-I") && raw.len() > 2 && !raw.starts_with("-I=") {
+            include_dirs.push(PathBuf::from(&raw[2..]));
+            i += 1;
+            continue;
+        }
+        let (flag, inline) = split_flag(raw);
         match flag {
             "--json" => {
                 if inline.is_some() { return Err("--json does not take a value".into()); }
@@ -119,6 +137,10 @@ pub fn parse_check_args(args: &[String]) -> Result<CheckOpts, String> {
             "--stdlib" => {
                 let v = take_val(args, &mut i, inline, flag)?;
                 stdlib = Some(PathBuf::from(v));
+            }
+            "-I" | "--include" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                include_dirs.push(PathBuf::from(v));
             }
             s if s.starts_with('-') => return Err(format!("unknown flag for `check`: {}", args[i])),
             s => {
@@ -131,7 +153,7 @@ pub fn parse_check_args(args: &[String]) -> Result<CheckOpts, String> {
         i += 1;
     }
     let path = path.ok_or_else(|| "missing input .rsn file or directory".to_string())?;
-    Ok(CheckOpts { path, json, stdlib })
+    Ok(CheckOpts { path, json, stdlib, include_dirs })
 }
 
 pub fn parse_build_args(args: &[String]) -> Result<BuildOpts, String> {
@@ -142,13 +164,22 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOpts, String> {
     let mut emit_obj = false;
     let mut cache_dir: Option<PathBuf> = None;
     let mut stdlib: Option<PathBuf> = None;
+    let mut include_dirs: Vec<PathBuf> = Vec::new();
+    let mut lang_note = DEFAULT_LANG_NOTE_TAG.to_string();
+    let mut bss_size: Option<u64> = None;
     let mut xray = false;
 
     let mut i = 0;
     while i < args.len() {
-        let (flag, inline) = split_flag(&args[i]);
+        let raw = &args[i];
+        if raw.starts_with("-I") && raw.len() > 2 && !raw.starts_with("-I=") {
+            include_dirs.push(PathBuf::from(&raw[2..]));
+            i += 1;
+            continue;
+        }
+        let (flag, inline) = split_flag(raw);
         match flag {
-            "-o" | "--output" => {
+            "-o" | "--output" | "--out" => {
                 let v = take_val(args, &mut i, inline, flag)?;
                 output = Some(v.to_string());
             }
@@ -172,6 +203,23 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOpts, String> {
                 let v = take_val(args, &mut i, inline, flag)?;
                 stdlib = Some(PathBuf::from(v));
             }
+            "-I" | "--include" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                include_dirs.push(PathBuf::from(v));
+            }
+            "--lang-note" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                validate_lang_note_tag(v)?;
+                lang_note = v.to_string();
+            }
+            "--bss-size" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                let sz: u64 = v.parse().map_err(|_| format!("invalid --bss-size integer `{}`", v))?;
+                if sz == 0 {
+                    return Err("--bss-size must be >= 1".into());
+                }
+                bss_size = Some(sz);
+            }
             "--xray" => {
                 if inline.is_some() {
                     return Err("--xray does not take a value".into());
@@ -189,7 +237,19 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOpts, String> {
         i += 1;
     }
     let input = input.ok_or_else(|| "missing input .rsn file".to_string())?;
-    Ok(BuildOpts { input, output, opt, cpu, emit_obj, cache_dir, stdlib, xray })
+    Ok(BuildOpts {
+        input,
+        output,
+        opt,
+        cpu,
+        emit_obj,
+        cache_dir,
+        stdlib,
+        include_dirs,
+        lang_note,
+        bss_size,
+        xray,
+    })
 }
 
 pub fn parse_prove_args(args: &[String]) -> Result<ProveOpts, String> {
@@ -198,10 +258,17 @@ pub fn parse_prove_args(args: &[String]) -> Result<ProveOpts, String> {
     let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let mut export_path: Option<String> = None;
     let mut stdlib: Option<PathBuf> = None;
+    let mut include_dirs: Vec<PathBuf> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
-        let (flag, inline) = split_flag(&args[i]);
+        let raw = &args[i];
+        if raw.starts_with("-I") && raw.len() > 2 && !raw.starts_with("-I=") {
+            include_dirs.push(PathBuf::from(&raw[2..]));
+            i += 1;
+            continue;
+        }
+        let (flag, inline) = split_flag(raw);
         match flag {
             "--bench" => {
                 let v = take_val(args, &mut i, inline, flag)?;
@@ -227,6 +294,10 @@ pub fn parse_prove_args(args: &[String]) -> Result<ProveOpts, String> {
                 let v = take_val(args, &mut i, inline, flag)?;
                 stdlib = Some(PathBuf::from(v));
             }
+            "-I" | "--include" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                include_dirs.push(PathBuf::from(v));
+            }
             s if s.starts_with('-') => return Err(format!("unknown flag for `prove`: {}", args[i])),
             s => {
                 if path.is_some() {
@@ -237,7 +308,7 @@ pub fn parse_prove_args(args: &[String]) -> Result<ProveOpts, String> {
         }
         i += 1;
     }
-    Ok(ProveOpts { path, bench_n, threads, export_path, stdlib })
+    Ok(ProveOpts { path, bench_n, threads, export_path, stdlib, include_dirs })
 }
 
 fn collect_rsn_files(p: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -267,7 +338,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage:\n  raisin check <file.rsn|dir> [--json] [--stdlib DIR]\n  raisin build <file.rsn> [-o <out>] [--opt O0|O2|O3] [--cpu avx512|avx2|scalar] [--emit elf|bin|obj] [--cache-dir DIR] [--stdlib DIR] [--xray]\n  raisin prove [<file.rsn|dir>] [--bench N] [--threads T] [--export-lean PATH] [--stdlib DIR]\n  raisin test [<file.rsn|dir>...] [--diff] [--cpu auto|scalar|avx2|avx512|all] [--stdlib DIR] [--seed N] [--rand-count N] [--json] [--json-out PATH]\n  raisin bench [--repo-root DIR] [--cpu auto|avx512|avx2|scalar] [--suite all|b1|exec|b7] [--tag TAG] [--out-json PATH] [--xray-md PATH]\n  raisin table [--input Label=PATH]... [--peer Tag=PATH]... [--rattle-antt PATH] [--formal-json PATH] [--lint-file PATH] [--verify] [--out PATH]\n  raisin xray <file.rsn> [--opt O0|O2|O3] [--cpu avx512|avx2|scalar] [--stdlib DIR]\n  raisin run <file.rsn> [--opt O0|O2|O3] [--cpu avx512|avx2|scalar] [--stdlib DIR] [--ref]"
+            "Usage:\n  raisin check <file.rsn|dir> [--json] [--stdlib DIR] [-I DIR]...\n  raisin build <file.rsn> [-o <out>] [--opt O0|O2|O3] [--cpu avx512|avx2|scalar] [--emit elf|bin|obj] [--lang-note TAG] [--bss-size BYTES] [--cache-dir DIR] [--stdlib DIR] [-I DIR]... [--xray]\n  raisin prove [<file.rsn|dir>] [--bench N] [--threads T] [--export-lean PATH] [--stdlib DIR] [-I DIR]...\n  raisin test [<file.rsn|dir>...] [--diff] [--cpu auto|scalar|avx2|avx512|all] [--stdlib DIR] [--seed N] [--rand-count N] [--json] [--json-out PATH]\n  raisin bench [--repo-root DIR] [--cpu auto|avx512|avx2|scalar] [--suite all|b1|exec|b7] [--tag TAG] [--out-json PATH] [--xray-md PATH]\n  raisin table [--input Label=PATH]... [--peer Tag=PATH]... [--rattle-antt PATH] [--formal-json PATH] [--lint-file PATH] [--verify] [--out PATH]\n  raisin xray <file.rsn> [--opt O0|O2|O3] [--cpu avx512|avx2|scalar] [--stdlib DIR] [-I DIR]...\n  raisin run <file.rsn> [--opt O0|O2|O3] [--cpu avx512|avx2|scalar] [--stdlib DIR] [-I DIR]... [--lang-note TAG] [--ref]\n  raisin atomics-emit -o <out> [--emit elf|obj] [--lang-note TAG]"
         );
         std::process::exit(2);
     }
@@ -281,6 +352,7 @@ fn main() {
         "table" => grand_table::cmd_table(&args[2..]),
         "xray" => cmd_xray(&args[2..]),
         "run" => cmd_run(&args[2..]),
+        "atomics-emit" => cmd_atomics_emit(&args[2..]),
         other => {
             eprintln!("Unknown subcommand: {}", other);
             std::process::exit(2);
@@ -304,7 +376,7 @@ fn cmd_check(args: &[String]) {
     let mut total_static = 0usize;
     let mut total_aligned = 0usize;
     for f in &files {
-        let (mut mir, sm) = match compile_file_to_mir_with_stdlib(f, opts.stdlib.as_deref()) {
+        let (mut mir, sm) = match compile_file_to_mir_with_includes(f, opts.stdlib.as_deref(), &opts.include_dirs) {
             Ok(v) => v,
             Err((es, sm)) => exit_diags_with_map(&es, Some(&sm), opts.json),
         };
@@ -342,53 +414,85 @@ fn cmd_build(args: &[String]) {
         std::process::exit(1);
     });
 
-    let has_imports = src.contains("import ");
+    let use_mod_loader = has_module_imports(&src) || !opts.include_dirs.is_empty();
     let t_total = Instant::now();
-    // v0.3: Authenticated incremental cache salted with semantic compiler version, target, opt, emit mode.
-    // Single-file fast path hashes `src` directly (preserving sub-millisecond B1 speed); multi-file imports
-    // load the transitive DAG first and hash every resolved file so edits to imported modules never return stale cache.
-    let mut preloaded_imports: Option<(LoadedProgram, u128)> = None;
-    let cache_key = if !has_imports {
-        sha256_hex(
-            format!("raisin-v0.4|{:?}|{:?}|{}|{}", opts.opt, opts.cpu, opts.emit_obj, src).as_bytes(),
-        )
+    // RSN-Z-015: Authenticated content-addressed `raisin_mod_cache` (`RSNCV34` mmap slab + `.rmeta` +
+    // module-qualified symbol mangling) salted with opt, cpu, emit mode, `--lang-note`, and `--bss-size`.
+    let mut preloaded_driver: Option<(DriverLoadOutput, u128)> = None;
+    let source_digest = if !use_mod_loader {
+        hash_single_source(&src)
     } else {
         let tl = Instant::now();
-        let loaded = match load_program_from_file(Path::new(&opts.input), opts.stdlib.as_deref()) {
+        let drv = match load_program_with_mod_cache(
+            Path::new(&opts.input),
+            opts.stdlib.as_deref(),
+            &opts.include_dirs,
+        ) {
             Ok(v) => v,
             Err((es, sm)) => exit_diags_with_map(&es, Some(&sm), opts.xray),
         };
         let load_us = tl.elapsed().as_micros();
-        let mut combined = format!("raisin-v0.4|{:?}|{:?}|{}|", opts.opt, opts.cpu, opts.emit_obj);
-        for sf in &loaded.source_map.files {
-            combined.push_str(&sf.path);
-            combined.push('\0');
-            combined.push_str(&sf.source);
-            combined.push('\0');
-        }
-        let k = sha256_hex(combined.as_bytes());
-        preloaded_imports = Some((loaded, load_us));
-        k
+        let dig = drv.source_digest;
+        preloaded_driver = Some((drv, load_us));
+        dig
     };
+    let build_key = compute_driver_cache_key(
+        &source_digest,
+        &format!("{:?}", opts.opt),
+        &format!("{:?}", opts.cpu),
+        opts.emit_obj,
+        &opts.lang_note,
+        opts.bss_size.unwrap_or(0),
+    );
+
+    let mut slab_store: Option<DriverSlabStore> = None;
     if let Some(ref cdir) = opts.cache_dir {
-        let cache = IncrementalCache::open(cdir);
-        if let Some(cached_bytes) = cache.get(&cache_key) {
-            write_output(&out_path, &cached_bytes, !opts.emit_obj);
-            let total_us = t_total.elapsed().as_micros();
-            if opts.xray {
-                println!("{{\"cache_hit\":true,\"total_us\":{},\"out_bytes\":{}}}", total_us, cached_bytes.len());
+        match DriverSlabStore::open(cdir) {
+            Ok(store) => {
+                if let Ok(Some(cached_bytes)) = store.get_artifact(&build_key.digest) {
+                    write_output(&out_path, &cached_bytes, !opts.emit_obj);
+                    let total_us = t_total.elapsed().as_micros();
+                    if opts.xray {
+                        println!(
+                            "{{\"cache_hit\":true,\"cache_backend\":\"rsncv34_slab\",\"total_us\":{},\"out_bytes\":{},\"lang_note\":\"{}\"}}",
+                            total_us, cached_bytes.len(), opts.lang_note
+                        );
+                    }
+                    return;
+                }
+                slab_store = Some(store);
             }
-            return;
+            Err(_) => {
+                let cache = IncrementalCache::open(cdir);
+                if let Some(cached_bytes) = cache.get(&build_key.hex) {
+                    write_output(&out_path, &cached_bytes, !opts.emit_obj);
+                    let total_us = t_total.elapsed().as_micros();
+                    if opts.xray {
+                        println!(
+                            "{{\"cache_hit\":true,\"total_us\":{},\"out_bytes\":{}}}",
+                            total_us, cached_bytes.len()
+                        );
+                    }
+                    return;
+                }
+            }
         }
     }
 
-    let (lex_us, parse_us, mir_us, mut mir, sm) = if let Some((loaded, load_us)) = preloaded_imports {
+    let mut modules_loaded = 1usize;
+    let mut unique_mangled_symbols = 0usize;
+    let mut rmeta_to_store = Vec::new();
+
+    let (lex_us, parse_us, mir_us, mut mir, sm) = if let Some((drv, load_us)) = preloaded_driver {
+        modules_loaded = drv.loaded.topo_files.len();
+        unique_mangled_symbols = drv.unique_mangled_symbols;
+        rmeta_to_store = drv.rmeta_units;
         let t2 = Instant::now();
-        let m = match lower_module(&loaded.ast) {
+        let m = match lower_module(&drv.loaded.ast) {
             Ok(m) => m,
-            Err(es) => exit_diags_with_map(&es, Some(&loaded.source_map), opts.xray),
+            Err(es) => exit_diags_with_map(&es, Some(&drv.loaded.source_map), opts.xray),
         };
-        (0u128, load_us, t2.elapsed().as_micros(), m, loaded.source_map)
+        (0u128, load_us, t2.elapsed().as_micros(), m, drv.loaded.source_map)
     } else {
         let mut sm = SourceMap::new();
         sm.add_file(opts.input.clone(), src.clone());
@@ -407,6 +511,8 @@ fn cmd_build(args: &[String]) {
 
     let t3 = Instant::now();
     let proof_sum = match prove_module(&mut mir) { Ok(s) => s, Err(es) => exit_diags_with_map(&es, Some(&sm), opts.xray) };
+    let _ = atomics_lower::verify_realtime_contracts_if_any(&mir, &[])
+        .unwrap_or_else(|es| exit_diags_with_map(&es, Some(&sm), opts.xray));
     let prove_us = t3.elapsed().as_micros();
 
     let t4 = Instant::now();
@@ -422,17 +528,26 @@ fn cmd_build(args: &[String]) {
 
     let t6 = Instant::now();
     let out_bytes = if opts.emit_obj {
-        emit_elf64_obj(&compiled)
+        emit_elf64_obj_with_note(&compiled, &opts.lang_note).unwrap_or_else(|e| {
+            eprintln!("elf64 error: {}", e);
+            std::process::exit(1);
+        })
     } else {
-        emit_elf64_exec(&compiled).unwrap_or_else(|e| {
+        let exec_opts = ElfExecOpts::for_tag_and_bss(&opts.lang_note, opts.bss_size.unwrap_or(0));
+        emit_elf64_exec_with_opts(&compiled, &exec_opts).unwrap_or_else(|e| {
             eprintln!("elf64 error: {}", e);
             std::process::exit(1);
         })
     };
     write_output(&out_path, &out_bytes, !opts.emit_obj);
-    if let Some(ref cdir) = opts.cache_dir {
+    if let Some(ref mut store) = slab_store {
+        if !rmeta_to_store.is_empty() {
+            let _ = store.put_rmeta_units(&rmeta_to_store);
+        }
+        let _ = store.put_artifact(&build_key.digest, &out_bytes);
+    } else if let Some(ref cdir) = opts.cache_dir {
         let cache = IncrementalCache::open(cdir);
-        cache.put(&cache_key, &out_bytes);
+        cache.put(&build_key.hex, &out_bytes);
     }
     let elf_us = t6.elapsed().as_micros();
     let total_us = t_total.elapsed().as_micros();
@@ -440,10 +555,10 @@ fn cmd_build(args: &[String]) {
     let vec_loops: usize = compiled.funcs.iter().map(|f| f.vectorized_loops).sum();
     if opts.xray {
         println!(
-            "{{\"cache_hit\":false,\"lex_us\":{},\"parse_us\":{},\"mir_us\":{},\"prove_us\":{},\"opt_us\":{},\"codegen_us\":{},\"elf_us\":{},\"total_us\":{},\"code_bytes\":{},\"out_bytes\":{},\"static_proven_ops\":{},\"total_mem_ops\":{},\"strength_reduced\":{},\"vectorized_loops\":{}}}",
+            "{{\"cache_hit\":false,\"lex_us\":{},\"parse_us\":{},\"mir_us\":{},\"prove_us\":{},\"opt_us\":{},\"codegen_us\":{},\"elf_us\":{},\"total_us\":{},\"code_bytes\":{},\"out_bytes\":{},\"static_proven_ops\":{},\"total_mem_ops\":{},\"strength_reduced\":{},\"vectorized_loops\":{},\"lang_note\":\"{}\",\"modules_loaded\":{},\"unique_mangled_symbols\":{}}}",
             lex_us, parse_us, mir_us, prove_us, opt_us, codegen_us, elf_us, total_us,
             compiled.code.len(), out_bytes.len(), proof_sum.static_proven_ops, proof_sum.total_mem_ops,
-            opt_stats.strength_reduced, vec_loops
+            opt_stats.strength_reduced, vec_loops, opts.lang_note, modules_loaded, unique_mangled_symbols
         );
     }
 }
@@ -461,7 +576,7 @@ fn cmd_prove(args: &[String]) {
         });
         let mut all = Vec::new();
         for f in &files {
-            let (mir, _sm) = match compile_file_to_mir_with_stdlib(f, opts.stdlib.as_deref()) {
+            let (mir, _sm) = match compile_file_to_mir_with_includes(f, opts.stdlib.as_deref(), &opts.include_dirs) {
                 Ok(v) => v,
                 Err((es, sm)) => exit_diags_with_map(&es, Some(&sm), true),
             };
@@ -508,10 +623,18 @@ fn cmd_run(args: &[String]) {
     let mut opt = OptLevel::O3;
     let mut cpu = CpuTarget::Avx512;
     let mut stdlib: Option<PathBuf> = None;
+    let mut include_dirs: Vec<PathBuf> = Vec::new();
+    let mut lang_note = DEFAULT_LANG_NOTE_TAG.to_string();
     let mut use_ref = false;
     let mut i = 0;
     while i < args.len() {
-        let (flag, inline) = split_flag(&args[i]);
+        let raw = &args[i];
+        if raw.starts_with("-I") && raw.len() > 2 && !raw.starts_with("-I=") {
+            include_dirs.push(PathBuf::from(&raw[2..]));
+            i += 1;
+            continue;
+        }
+        let (flag, inline) = split_flag(raw);
         match flag {
             "--opt" => {
                 let v = take_val(args, &mut i, inline, flag).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
@@ -524,6 +647,15 @@ fn cmd_run(args: &[String]) {
             "--stdlib" => {
                 let v = take_val(args, &mut i, inline, flag).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
                 stdlib = Some(PathBuf::from(v));
+            }
+            "-I" | "--include" => {
+                let v = take_val(args, &mut i, inline, flag).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+                include_dirs.push(PathBuf::from(v));
+            }
+            "--lang-note" => {
+                let v = take_val(args, &mut i, inline, flag).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+                validate_lang_note_tag(v).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+                lang_note = v.to_string();
             }
             "--ref" => {
                 if inline.is_some() { eprintln!("--ref takes no value"); std::process::exit(2); }
@@ -538,7 +670,7 @@ fn cmd_run(args: &[String]) {
         i += 1;
     }
     let file = input.unwrap_or_else(|| { eprintln!("missing input .rsn file"); std::process::exit(2); });
-    let (mut mir, sm) = match compile_file_to_mir_with_stdlib(Path::new(&file), stdlib.as_deref()) {
+    let (mut mir, sm) = match compile_file_to_mir_with_includes(Path::new(&file), stdlib.as_deref(), &include_dirs) {
         Ok(v) => v,
         Err((es, sm)) => exit_diags_with_map(&es, Some(&sm), false),
     };
@@ -553,12 +685,60 @@ fn cmd_run(args: &[String]) {
         return;
     }
     let compiled = compile_module_x86(&mir, cpu, opt).unwrap_or_else(|e| { eprintln!("codegen error: {}", e); std::process::exit(1); });
-    let elf = emit_elf64_exec(&compiled).unwrap_or_else(|e| { eprintln!("elf64 error: {}", e); std::process::exit(1); });
+    let elf = emit_elf64_exec_with_note(&compiled, &lang_note).unwrap_or_else(|e| { eprintln!("elf64 error: {}", e); std::process::exit(1); });
     let bin = std::env::temp_dir().join(format!("raisin_run_{}", std::process::id()));
     write_output(&bin.to_string_lossy(), &elf, true);
     let st = std::process::Command::new(&bin).status().unwrap_or_else(|e| { eprintln!("exec failed: {}", e); std::process::exit(1); });
     let _ = fs::remove_file(&bin);
     std::process::exit(st.code().unwrap_or(1));
+}
+
+
+fn cmd_atomics_emit(args: &[String]) {
+    let mut output: Option<String> = None;
+    let mut emit_obj = false;
+    let mut lang_note = DEFAULT_LANG_NOTE_TAG.to_string();
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "-o" | "--output" | "--out" => {
+                let v = take_val(args, &mut i, inline, flag).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+                output = Some(v.to_string());
+            }
+            "--emit" => {
+                let v = take_val(args, &mut i, inline, flag).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+                emit_obj = parse_emit_val(v).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+            }
+            "--lang-note" => {
+                let v = take_val(args, &mut i, inline, flag).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+                validate_lang_note_tag(v).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+                lang_note = v.to_string();
+            }
+            _ => {
+                eprintln!("unknown flag for `atomics-emit`: {}", args[i]);
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    let out_path = output.unwrap_or_else(|| if emit_obj { "atomics.o".into() } else { "atomics.elf".into() });
+    let compiled = atomics_lower::build_atomic_selftest_module().unwrap_or_else(|e| {
+        eprintln!("atomics_lower error: {}", e);
+        std::process::exit(1);
+    });
+    let bytes = if emit_obj {
+        emit_elf64_obj_with_note(&compiled, &lang_note).unwrap_or_else(|e| {
+            eprintln!("elf64 error: {}", e);
+            std::process::exit(1);
+        })
+    } else {
+        emit_elf64_exec_with_note(&compiled, &lang_note).unwrap_or_else(|e| {
+            eprintln!("elf64 error: {}", e);
+            std::process::exit(1);
+        })
+    };
+    write_output(&out_path, &bytes, !emit_obj);
 }
 
 fn write_output(path: &str, bytes: &[u8], make_exec: bool) {
@@ -586,6 +766,7 @@ fn exit_diags_with_map(diags: &[raisin_core::Diagnostic], sm: Option<&SourceMap>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::elf64::{emit_elf64_exec, emit_elf64_obj};
 
     #[test]
     fn emits_valid_elf64_exec_and_obj_with_avx512() {
@@ -1081,5 +1262,37 @@ fn mix_nm(a: inout Arena, ext: MutSlice<f32>, n: u64) -> void
             assert!(d_b5.contains("vfmadd") && d_b5.contains("vfmsub"),
                 "X86-005 B5 ({:?}) must emit vfmadd + vfmsub:\n{}", cpu, d_b5);
         }
+    }
+
+    #[test]
+    fn rsn_z_014_015_cli_parses_lang_note_bss_size_and_repeatable_includes() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| x.to_string()).collect() };
+        let b = parse_build_args(&s(&[
+            "-I", "/std/a",
+            "-I/std/b",
+            "--include=/std/c",
+            "main.rsn",
+            "-o", "out.elf",
+            "--lang-note", "VURO_V16_BRIDGE",
+            "--bss-size", "65536",
+        ]))
+        .unwrap();
+        assert_eq!(b.include_dirs.len(), 3);
+        assert_eq!(b.include_dirs[0], PathBuf::from("/std/a"));
+        assert_eq!(b.include_dirs[1], PathBuf::from("/std/b"));
+        assert_eq!(b.include_dirs[2], PathBuf::from("/std/c"));
+        assert_eq!(b.lang_note, "VURO_V16_BRIDGE");
+        assert_eq!(b.bss_size, Some(65536));
+
+        let b_def = parse_build_args(&s(&["main.rsn"])).unwrap();
+        assert_eq!(b_def.lang_note, "RAISIN_V04");
+        assert!(b_def.include_dirs.is_empty());
+
+        assert!(parse_build_args(&s(&["main.rsn", "--lang-note="])).is_err());
+        assert!(parse_build_args(&s(&["main.rsn", "--bss-size=0"])).is_err());
+        assert!(parse_build_args(&s(&["main.rsn", "-I"])).is_err());
+
+        let c = parse_check_args(&s(&["-I", "/a", "-I/b", "main.rsn"])).unwrap();
+        assert_eq!(c.include_dirs.len(), 2);
     }
 }

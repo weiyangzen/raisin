@@ -6,14 +6,21 @@
 
 pub mod dwarf5;
 pub mod emit_dyn;
+pub mod emit_exec;
 pub mod emit_rel;
+pub mod note;
 pub mod reloc_apply;
 pub mod relr;
 pub mod types;
 
 pub use dwarf5::encode_dwarf5_debug_line;
 pub use emit_dyn::emit_elf64_dyn;
+pub use emit_exec::{emit_elf64_static_exec, StaticExecLayout};
 pub use emit_rel::emit_elf64_rel;
+pub use note::{
+    compute_dynamic_bss_size, decode_zroid_lang_note, encode_elf64_note, encode_zroid_lang_note,
+    validate_lang_note_tag,
+};
 pub use relr::{decode_relr, encode_relr, relr_words_to_bytes};
 pub use types::*;
 
@@ -65,6 +72,8 @@ pub fn inspect_elf64(bytes: &[u8]) -> Result<Elf64Summary, String> {
     let mut tls_memsz = 0u64;
     let mut has_relr = false;
     let mut is_pie = false;
+    let mut has_pt_note = false;
+    let mut lang_note: Option<String> = None;
 
     for i in 0..e_phnum as usize {
         let off = e_phoff + i * e_phentsize;
@@ -86,6 +95,16 @@ pub fn inspect_elf64(bytes: &[u8]) -> Result<Elf64Summary, String> {
             PT_TLS => {
                 has_tls = true;
                 tls_memsz = p_memsz;
+            }
+            PT_NOTE => {
+                has_pt_note = true;
+                let n_off = p_offset as usize;
+                let n_end = n_off.saturating_add(p_filesz as usize);
+                if n_end <= bytes.len() {
+                    if let Ok(Some(tag)) = decode_zroid_lang_note(&bytes[n_off..n_end]) {
+                        lang_note = Some(tag);
+                    }
+                }
             }
             PT_DYNAMIC => {
                 let d_off = p_offset as usize;
@@ -149,6 +168,14 @@ pub fn inspect_elf64(bytes: &[u8]) -> Result<Elf64Summary, String> {
         if name == ".bss" {
             bss_size = sh_size;
         }
+        if sh_type == SHT_NOTE && lang_note.is_none() {
+            let n_end = sh_offset.saturating_add(sh_size as usize);
+            if n_end <= bytes.len() {
+                if let Ok(Some(tag)) = decode_zroid_lang_note(&bytes[sh_offset..n_end]) {
+                    lang_note = Some(tag);
+                }
+            }
+        }
         if sh_type == SHT_RELR {
             has_relr = true;
             if sh_offset + (sh_size as usize) <= bytes.len() {
@@ -182,6 +209,8 @@ pub fn inspect_elf64(bytes: &[u8]) -> Result<Elf64Summary, String> {
         bss_size,
         tls_memsz,
         is_pie,
+        has_pt_note,
+        lang_note,
         section_names,
     })
 }
@@ -306,5 +335,57 @@ mod tests {
             assert!(rel_sum.has_debug_line);
             assert_eq!(rel_sum.bss_size, 16384);
         }
+    }
+
+    #[test]
+    fn zroid_lang_note_pt_note_and_dynamic_bss_roundtrip() {
+        let note_r = encode_zroid_lang_note("RAISIN_V04").unwrap();
+        assert_eq!(decode_zroid_lang_note(&note_r).unwrap().as_deref(), Some("RAISIN_V04"));
+        let note_v = encode_zroid_lang_note("VURO_V16_BRIDGE").unwrap();
+        assert_eq!(decode_zroid_lang_note(&note_v).unwrap().as_deref(), Some("VURO_V16_BRIDGE"));
+        assert!(encode_zroid_lang_note("BAD\0TAG").is_err());
+
+        // Dynamic BSS scales beyond 4 KiB without cap
+        assert_eq!(compute_dynamic_bss_size(&[], 0, PAGE_ALIGN_16K), 16384);
+        assert_eq!(compute_dynamic_bss_size(&[65536], 0, PAGE_ALIGN_16K), 81920);
+        assert_eq!(compute_dynamic_bss_size(&[], 131072, PAGE_ALIGN_16K), 131072);
+
+        // Static ET_EXEC with PT_NOTE + .note.zroid.lang + 64 KiB .bss
+        let code = [0xB8u8, 0x3C, 0x00, 0x00, 0x00, 0x31, 0xFF, 0x0F, 0x05];
+        let layout = StaticExecLayout::plan(
+            code.len(),
+            16,
+            note_v.len(),
+            65536,
+            0x40_0000,
+            0x1000,
+            PAGE_ALIGN_16K,
+        ).unwrap();
+        let elf = emit_elf64_static_exec(
+            ElfArch::X86_64,
+            &layout,
+            &code,
+            b"zroid_rodata_ok ",
+            Some(&note_v),
+            true,
+        ).unwrap();
+        let sum = inspect_elf64(&elf).unwrap();
+        assert_eq!(sum.e_type, ET_EXEC);
+        assert_eq!(sum.ph_count, 4);
+        assert!(sum.has_pt_note);
+        assert_eq!(sum.lang_note.as_deref(), Some("VURO_V16_BRIDGE"));
+        assert_eq!(sum.bss_size, 65536);
+        assert!(sum.section_names.iter().any(|n| n == ".note.zroid.lang"));
+
+        // Also check ET_DYN PIE with lang_note
+        let mut pie_img = ElfImageInput::new(ElfArch::X86_64, ElfKind::PieExec);
+        pie_img.text = code.to_vec();
+        pie_img.bss_size = 32768;
+        pie_img.lang_note = Some("RAISIN_V04".to_string());
+        let pie = emit_elf64(&pie_img).unwrap();
+        let pie_sum = inspect_elf64(&pie).unwrap();
+        assert!(pie_sum.has_pt_note);
+        assert_eq!(pie_sum.lang_note.as_deref(), Some("RAISIN_V04"));
+        assert!(pie_sum.section_names.iter().any(|n| n == ".note.zroid.lang"));
     }
 }

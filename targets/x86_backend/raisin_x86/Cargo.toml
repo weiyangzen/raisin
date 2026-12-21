@@ -10,6 +10,9 @@ path = "src/main.rs"
 
 [dependencies]
 raisin_core = { path = "../../../platform/raisin_core" }
+raisin_elf64 = { path = "../../../platform/raisin_elf64" }
+raisin_mod_cache = { path = "../../../platform/raisin_mod_cache" }
 raisin_prove_opt = { path = "../../../platform/raisin_prove_opt" }
+raisin_regalloc_simd = { path = "../../../platform/raisin_regalloc_simd" }
 raisin_tt = { path = "../../../platform/raisin_tt" }
 # Ring-0: strictly ZERO external crates.io dependencies.

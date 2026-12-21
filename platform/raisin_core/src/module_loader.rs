@@ -120,7 +120,148 @@ pub fn find_stdlib_dir(start_dir: &Path) -> Option<PathBuf> {
 /// - Detects circular imports and emits `E_IMPORT_CYCLE`.
 /// - Isolates module-private `const`/`fn`/`struct`/`enum` names across unrelated modules (Issue #4).
 /// - Preserves accurate `Span.file_id` across every imported AST node for cross-file caret diagnostics.
+/// Line-preserving top-level preprocessor converting `use <mod_path>[ as <alias>];`
+/// into `import <mod_path>[ as <alias>];` at brace depth 0 (outside comments/strings).
+/// Preserves exact 1:1 line numbers so `SourceMap` caret diagnostics remain exact.
+pub fn normalize_use_imports(src: &str) -> String {
+    let mut out = String::with_capacity(src.len() + 32);
+    let mut depth: i32 = 0;
+    let mut in_block_comment = false;
+
+    for chunk in src.split_inclusive('\n') {
+        let (line, nl) = match chunk.strip_suffix('\n') {
+            Some(l) => (l, "\n"),
+            None => (chunk, ""),
+        };
+        let rewritten = if depth == 0 && !in_block_comment {
+            let trimmed = line.trim_start();
+            let ws_len = line.len() - trimmed.len();
+            if let Some(rest) = trimmed.strip_prefix("use") {
+                if rest.starts_with(' ') || rest.starts_with('\t') {
+                    let mut l2 = String::with_capacity(line.len() + 3);
+                    l2.push_str(&line[..ws_len]);
+                    l2.push_str("import");
+                    l2.push_str(rest);
+                    Some(l2)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let active_line = rewritten.as_deref().unwrap_or(line);
+        out.push_str(active_line);
+        out.push_str(nl);
+
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        let mut in_str = false;
+        let mut in_chr = false;
+        while i < bytes.len() {
+            if in_block_comment {
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if in_str {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_chr {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    in_chr = false;
+                }
+                i += 1;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            match bytes[i] {
+                b'"' => in_str = true,
+                b'\'' => in_chr = true,
+                b'{' => depth += 1,
+                b'}' => depth = (depth - 1).max(0),
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Returns true iff `src` contains a top-level `import` or `use` module directive.
+pub fn has_module_imports(src: &str) -> bool {
+    if src.contains("import ") {
+        return true;
+    }
+    for line in src.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("use") {
+            if rest.starts_with(' ') || rest.starts_with('\t') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Deterministic Itanium-style module-qualified symbol mangling (`_ZN<len><seg>...<len><name>E`),
+/// matching `raisin_mod_cache::mangle_symbol` byte-for-byte so identical helper names across
+/// separate modules never collide.
+pub fn mangle_module_symbol(mod_segs: &[String], local_name: &str) -> String {
+    let mut out = String::from("_ZN");
+    for seg in mod_segs {
+        let clean: String = seg
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+            .collect();
+        if !clean.is_empty() {
+            out.push_str(&clean.len().to_string());
+            out.push_str(&clean);
+        }
+    }
+    out.push_str(&local_name.len().to_string());
+    out.push_str(local_name);
+    out.push('E');
+    out
+}
+
 pub fn load_program_from_file(entry: &Path, stdlib_override: Option<&Path>) -> Result<LoadedProgram, (Vec<Diagnostic>, SourceMap)> {
+    load_program_from_file_with_includes(entry, stdlib_override, &[])
+}
+
+/// Multi-root `-I <dir>` topological DAG multi-file `import`/`use` loader with deterministic
+/// module-qualified symbol mangling (RSN-Z-015).
+pub fn load_program_from_file_with_includes(
+    entry: &Path,
+    stdlib_override: Option<&Path>,
+    include_dirs: &[PathBuf],
+) -> Result<LoadedProgram, (Vec<Diagnostic>, SourceMap)> {
     let mut sm = SourceMap::new();
     let canon_entry = std::fs::canonicalize(entry).map_err(|e| {
         (vec![Diagnostic::err("E_IMPORT_NOT_FOUND", format!("cannot open '{}': {}", entry.display(), e), Span::default())], sm.clone())
@@ -130,8 +271,24 @@ pub fn load_program_from_file(entry: &Path, stdlib_override: Option<&Path>) -> R
         Err(diag) => return Err((vec![diag], sm)),
     };
 
+    let mut canon_includes = Vec::with_capacity(include_dirs.len());
+    for inc in include_dirs {
+        if !inc.is_dir() {
+            return Err((
+                vec![Diagnostic::err(
+                    "E_INCLUDE_NOT_FOUND",
+                    format!("-I include directory '{}' does not exist or is not a directory", inc.display()),
+                    Span::default(),
+                )],
+                sm,
+            ));
+        }
+        canon_includes.push(std::fs::canonicalize(inc).unwrap_or_else(|_| inc.clone()));
+    }
+
     let mut state = LoaderState {
         stdlib_dir,
+        include_dirs: canon_includes,
         source_map: sm,
         parsed: HashMap::new(),
         direct_imports: HashMap::new(),
@@ -153,6 +310,19 @@ pub fn load_program_from_file(entry: &Path, stdlib_override: Option<&Path>) -> R
         source_map: sm,
         topo_files: state.topo,
     })
+}
+
+/// Compile a `.rsn` entry file + transitive imports across `-I <dir>` search roots to `MirModule`.
+pub fn compile_file_to_mir_with_includes(
+    path: &Path,
+    stdlib_override: Option<&Path>,
+    include_dirs: &[PathBuf],
+) -> Result<(crate::mir::MirModule, SourceMap), (Vec<Diagnostic>, SourceMap)> {
+    let loaded = load_program_from_file_with_includes(path, stdlib_override, include_dirs)?;
+    match crate::mir::lower_module(&loaded.ast) {
+        Ok(m) => Ok((m, loaded.source_map)),
+        Err(es) => Err((es, loaded.source_map)),
+    }
 }
 
 /// Virtual in-memory graph loader for deterministic unit tests (e.g., diamond dedup, hygiene & cycle tests).
@@ -221,11 +391,12 @@ pub fn load_program_virtual(
             return;
         };
         let fid = sm.add_file(key.to_string(), src.clone());
-        let toks = match lex_with_file(src, fid) {
+        let norm_src = normalize_use_imports(src);
+        let toks = match lex_with_file(&norm_src, fid) {
             Ok(t) => t,
             Err(mut e) => { errs.append(&mut e); return; }
         };
-        let arena = match parse_with_file(src, &toks, fid) {
+        let arena = match parse_with_file(&norm_src, &toks, fid) {
             Ok(a) => a,
             Err(mut e) => { errs.append(&mut e); return; }
         };
@@ -238,6 +409,9 @@ pub fn load_program_virtual(
             let mut quals = Vec::new();
             if let Some(al) = &imp.alias {
                 quals.push(al.clone());
+            }
+            if !imp.is_relative && imp.path.len() >= 2 {
+                quals.push(imp.path.join("::"));
             }
             if let Some(last) = imp.path.last() {
                 quals.push(last.clone());
@@ -271,6 +445,7 @@ pub fn load_program_virtual(
 
 struct LoaderState {
     stdlib_dir: Option<PathBuf>,
+    include_dirs: Vec<PathBuf>,
     source_map: SourceMap,
     parsed: HashMap<PathBuf, (u32, AstArena)>,
     direct_imports: HashMap<PathBuf, Vec<(Vec<String>, PathBuf)>>,
@@ -280,40 +455,76 @@ struct LoaderState {
     errs: Vec<Diagnostic>,
 }
 
+fn try_resolve_under_root(root: &Path, segs: &[String]) -> Option<PathBuf> {
+    if segs.is_empty() {
+        return None;
+    }
+    let mut p = root.to_path_buf();
+    for seg in segs {
+        match seg.as_str() {
+            "." => {}
+            ".." => { p.pop(); }
+            other => p.push(other),
+        }
+    }
+    let mut file_cand = p.clone();
+    if file_cand.extension().is_none() {
+        file_cand.set_extension("rsn");
+    }
+    if let Ok(c) = std::fs::canonicalize(&file_cand) {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    let mod_cand = p.join("mod.rsn");
+    if let Ok(c) = std::fs::canonicalize(&mod_cand) {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    None
+}
+
 impl LoaderState {
     fn resolve_import(&self, cur_file: &Path, imp: &ImportDecl) -> Option<PathBuf> {
         let cur_dir = cur_file.parent().unwrap_or_else(|| Path::new("."));
         if !imp.is_relative && imp.path.first().map(String::as_str) == Some("stdlib") {
-            let std_root = self.stdlib_dir.as_ref()?;
-            let mut p = std_root.clone();
-            for seg in imp.path.iter().skip(1) {
-                p.push(seg);
+            let tail = &imp.path[1..];
+            if let Some(std_root) = &self.stdlib_dir {
+                if let Some(c) = try_resolve_under_root(std_root, tail) {
+                    return Some(c);
+                }
             }
-            if p.extension().is_none() {
-                p.set_extension("rsn");
+            for inc in &self.include_dirs {
+                if let Some(c) = try_resolve_under_root(inc, &imp.path) {
+                    return Some(c);
+                }
+                if inc.file_name().and_then(|s| s.to_str()) == Some("stdlib") {
+                    if let Some(c) = try_resolve_under_root(inc, tail) {
+                        return Some(c);
+                    }
+                }
             }
-            return std::fs::canonicalize(&p).ok();
+            return None;
         }
-        let mut p = cur_dir.to_path_buf();
-        for seg in &imp.path {
-            match seg.as_str() {
-                "." => {}
-                ".." => { p.pop(); }
-                other => p.push(other),
-            }
-        }
-        if p.extension().is_none() {
-            p.set_extension("rsn");
-        }
-        if let Ok(c) = std::fs::canonicalize(&p) {
+        if let Some(c) = try_resolve_under_root(cur_dir, &imp.path) {
             return Some(c);
         }
         if !imp.is_relative {
+            for inc in &self.include_dirs {
+                if let Some(c) = try_resolve_under_root(inc, &imp.path) {
+                    return Some(c);
+                }
+                if imp.path.len() >= 2
+                    && inc.file_name().and_then(|s| s.to_str()) == Some(imp.path[0].as_str())
+                {
+                    if let Some(c) = try_resolve_under_root(inc, &imp.path[1..]) {
+                        return Some(c);
+                    }
+                }
+            }
             if let Some(std_root) = &self.stdlib_dir {
-                let mut sp = std_root.clone();
-                for seg in &imp.path { sp.push(seg); }
-                if sp.extension().is_none() { sp.set_extension("rsn"); }
-                if let Ok(c) = std::fs::canonicalize(&sp) {
+                if let Some(c) = try_resolve_under_root(std_root, &imp.path) {
                     return Some(c);
                 }
             }
@@ -345,11 +556,12 @@ impl LoaderState {
             }
         };
         let fid = self.source_map.add_file(canon.display().to_string(), src.clone());
-        let toks = match lex_with_file(&src, fid) {
+        let norm_src = normalize_use_imports(&src);
+        let toks = match lex_with_file(&norm_src, fid) {
             Ok(t) => t,
             Err(mut e) => { self.errs.append(&mut e); return; }
         };
-        let arena = match parse_with_file(&src, &toks, fid) {
+        let arena = match parse_with_file(&norm_src, &toks, fid) {
             Ok(a) => a,
             Err(mut e) => { self.errs.append(&mut e); return; }
         };
@@ -363,6 +575,9 @@ impl LoaderState {
                     let mut quals = Vec::new();
                     if let Some(al) = &imp.alias {
                         quals.push(al.clone());
+                    }
+                    if !imp.is_relative && imp.path.len() >= 2 {
+                        quals.push(imp.path.join("::"));
                     }
                     if let Some(last) = imp.path.last() {
                         quals.push(last.clone());
@@ -387,6 +602,7 @@ impl LoaderState {
 }
 
 struct ModExports {
+    full_mod_name: String,
     mod_tail: String,
     file_stem: String,
     consts: HashMap<String, String>,
@@ -479,16 +695,39 @@ fn merge_modules(
         out.module_attrs = entry_ast.module_attrs.clone();
     }
 
-    // Step 1: Assign canonical internal names for every module in topological order.
+    // Step 1: Assign deterministic module-qualified mangled names (`_ZN<mod><sym>E`, matching
+    // `raisin_mod_cache::mangle_symbol`) for every non-entry module in topological order.
     let mut exports_by_path: HashMap<PathBuf, ModExports> = HashMap::with_capacity(topo.len());
+    let mut seen_mod_prefixes: HashMap<Vec<String>, usize> = HashMap::new();
     for (mi, path) in topo.iter().enumerate() {
         let Some((_, ast)) = parsed.get(path) else { continue; };
         let is_entry = path == entry_path;
-        let mangle = |name: &str| -> String {
-            if is_entry { name.to_string() } else { format!("__m{}__{}", mi, name) }
-        };
-        let mod_tail = ast.module_name.rsplit("::").next().unwrap_or(&ast.module_name).to_string();
         let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        let mut mod_segs: Vec<String> = ast
+            .module_name
+            .split("::")
+            .filter(|seg| !seg.is_empty())
+            .map(|seg| seg.to_string())
+            .collect();
+        if mod_segs.is_empty() || (mod_segs.len() == 1 && mod_segs[0] == "main" && !is_entry && !file_stem.is_empty()) {
+            mod_segs = vec![if file_stem.is_empty() { format!("m{}", mi) } else { file_stem.clone() }];
+        }
+        if !is_entry {
+            let count = seen_mod_prefixes.entry(mod_segs.clone()).or_insert(0);
+            if *count > 0 {
+                mod_segs.push(format!("m{}", mi));
+            }
+            *count += 1;
+        }
+        let mangle = |name: &str| -> String {
+            if is_entry {
+                name.to_string()
+            } else {
+                mangle_module_symbol(&mod_segs, name)
+            }
+        };
+        let full_mod_name = ast.module_name.clone();
+        let mod_tail = ast.module_name.rsplit("::").next().unwrap_or(&ast.module_name).to_string();
         let mut consts = HashMap::new();
         for c in &ast.consts {
             consts.entry(c.name.clone()).or_insert_with(|| mangle(&c.name));
@@ -504,7 +743,10 @@ fn merge_modules(
         for e in &ast.enums {
             types.entry(e.name.clone()).or_insert_with(|| mangle(&e.name));
         }
-        exports_by_path.insert(path.clone(), ModExports { mod_tail, file_stem, consts, funcs, types });
+        exports_by_path.insert(
+            path.clone(),
+            ModExports { full_mod_name, mod_tail, file_stem, consts, funcs, types },
+        );
     }
 
     // Step 2: Emit each module rewritten under its own hygienic resolution environment.
@@ -531,19 +773,50 @@ fn merge_modules(
             for (k, v) in &target.types { env.qual_type.insert(format!("{}::{}", q, k), v.clone()); }
         };
 
-        // Direct imports populate qualified maps (explicit alias + path tail + target module tail + file stem)
+        // Direct imports populate qualified maps (full module name + explicit alias + full import path
+        // + unambiguous tail / file stem)
         if let Some(edges) = direct_imports.get(path) {
+            let mut qual_owners: HashMap<String, HashSet<PathBuf>> = HashMap::new();
             for (quals, target_path) in edges {
                 if let Some(texp) = exports_by_path.get(target_path) {
-                    register_qual(&texp.mod_tail, texp);
-                    register_qual(&texp.file_stem, texp);
+                    for cand in [
+                        texp.full_mod_name.as_str(),
+                        texp.mod_tail.as_str(),
+                        texp.file_stem.as_str(),
+                    ] {
+                        if !cand.is_empty() {
+                            qual_owners.entry(cand.to_string()).or_default().insert(target_path.clone());
+                        }
+                    }
                     for q in quals {
-                        register_qual(q, texp);
+                        if !q.is_empty() {
+                            qual_owners.entry(q.clone()).or_default().insert(target_path.clone());
+                        }
+                    }
+                }
+            }
+            for (quals, target_path) in edges {
+                if let Some(texp) = exports_by_path.get(target_path) {
+                    let mut cands: Vec<&str> = vec![
+                        texp.full_mod_name.as_str(),
+                        texp.mod_tail.as_str(),
+                        texp.file_stem.as_str(),
+                    ];
+                    for q in quals {
+                        cands.push(q.as_str());
+                    }
+                    for cand in cands {
+                        if !cand.is_empty()
+                            && qual_owners.get(cand).map(|set| set.len() == 1).unwrap_or(false)
+                        {
+                            register_qual(cand, texp);
+                        }
                     }
                 }
             }
         }
-        // Self-qualification (`mod_tail::item`) also resolves to self
+        // Self-qualification (`full_mod_name::item` and `mod_tail::item`) also resolves to self
+        register_qual(&self_exp.full_mod_name, self_exp);
         register_qual(&self_exp.mod_tail, self_exp);
 
         // Unique unqualified fallback from reachable imports (strictly overridden by local definitions below!)
@@ -839,6 +1112,33 @@ fn is_builtin_callee(name: &str) -> bool {
             | "os::sleep_ms"
             | "os::stdin_read_timeout"
             | "os::stdin_raw"
+            | "os::clock_ns"
+            | "os::syscall0"
+            | "os::syscall1"
+            | "os::syscall2"
+            | "os::syscall3"
+            | "os::syscall4"
+            | "os::syscall5"
+            | "os::syscall6"
+            | "os::slice_ptr"
+            | "os::mut_slice_ptr"
+            | "os::slice_len"
+            | "os::mmap_fd"
+            | "os::munmap_raw"
+            | "os::munmap_slice"
+            | "os::mem_load_u8"
+            | "os::mem_load_u16"
+            | "os::mem_load_u32"
+            | "os::mem_load_u64"
+            | "os::mem_store_u8"
+            | "os::mem_store_u16"
+            | "os::mem_store_u32"
+            | "os::mem_store_u64"
+            | "os::atomic_load_i64"
+            | "os::atomic_store_i64"
+            | "os::atomic_add_i64"
+            | "os::atomic_cas_i64"
+            | "os::atomic_fence"
             | "simd::broadcast"
             | "simd::load"
             | "simd::store"
@@ -996,4 +1296,72 @@ fn rebase_stmt(node: &StmtNode, e_off: u32, s_off: u32, env: &ModResolveEnv) -> 
         StmtKind::ExprStmt { expr } => StmtKind::ExprStmt { expr: expr + e_off },
     };
     StmtNode { kind, span: node.span }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rsn_z_015_multi_root_include_use_and_module_qualified_mangling() {
+        let base = std::env::temp_dir().join(format!("rsn_z_015_loader_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let inc_a = base.join("root_a");
+        let inc_b = base.join("root_b");
+        let app_dir = base.join("app");
+        std::fs::create_dir_all(inc_a.join("alpha")).unwrap();
+        std::fs::create_dir_all(inc_b.join("beta")).unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+
+        std::fs::write(
+            inc_a.join("alpha/util.rsn"),
+            "module alpha::util;\nfn helper(x: u64) -> u64 effect(pure) { return x +% 10u64; }\nfn compute(x: u64) -> u64 effect(pure) { return helper(x) *% 2u64; }\n",
+        ).unwrap();
+        std::fs::write(
+            inc_b.join("beta/util.rsn"),
+            "module beta::util;\nfn helper(x: u64) -> u64 effect(pure) { return x +% 100u64; }\nfn compute(x: u64) -> u64 effect(pure) { return helper(x) *% 3u64; }\n",
+        ).unwrap();
+        std::fs::write(
+            inc_b.join("gamma.rsn"),
+            "module gamma;\nfn helper(x: u64) -> u64 effect(pure) { return x +% 7u64; }\n",
+        ).unwrap();
+
+        let entry = app_dir.join("main.rsn");
+        std::fs::write(
+            &entry,
+            r#"module app;
+import alpha::util;
+import beta::util;
+use gamma;
+
+fn helper(x: u64) -> u64 effect(pure) {
+    return x +% 1u64;
+}
+
+fn main() -> u64 effect(pure) {
+    let a: u64 = alpha::util::compute(5u64);
+    let b: u64 = beta::util::compute(5u64);
+    let g: u64 = gamma::helper(5u64);
+    let loc: u64 = helper(5u64);
+    return a +% b +% g +% loc;
+}
+"#,
+        ).unwrap();
+
+        let loaded = load_program_from_file_with_includes(&entry, None, &[inc_a.clone(), inc_b.clone()])
+            .expect("multi-root -I load with duplicate helper names must succeed");
+        let fn_names: Vec<&str> = loaded.ast.funcs.iter().map(|f| f.name.as_str()).collect();
+        assert!(fn_names.contains(&"_ZN5alpha4util6helperE"), "missing mangled alpha helper: {:?}", fn_names);
+        assert!(fn_names.contains(&"_ZN4beta4util6helperE"), "missing mangled beta helper: {:?}", fn_names);
+        assert!(fn_names.contains(&"_ZN5gamma6helperE"), "missing mangled gamma helper: {:?}", fn_names);
+        assert!(fn_names.contains(&"helper"), "entry module helper keeps local name");
+
+        let mir = crate::mir::lower_module(&loaded.ast).expect("lower merged multi-root AST");
+        let mut heap = crate::ref_eval::EvalHeap::default();
+        let res = crate::ref_eval::eval_fn(&mir, "main", &[], &mut heap).expect("eval main");
+        // a = (5+10)*2 = 30, b = (5+100)*3 = 315, g = 5+7 = 12, loc = 5+1 = 6 -> sum = 363
+        assert_eq!(res, crate::ref_eval::Val::Int(363));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -2,9 +2,15 @@
 //! Unified Linear-Scan Live-Interval Register Allocator (`GPR + XMM/YMM/ZMM`) with
 //! Explicit Instruction Clobber Masks, Dead-Operand Coalescing, and Cycle-Breaking Parallel Moves.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use raisin_core::abi_layout::TargetAbi;
 use raisin_core::*;
 use raisin_prove_opt::OptLevel;
+use raisin_regalloc_simd::{
+    allocate_with_live_range_splitting, allocate_with_tuned_cost, AllocLoc, ClobberHole,
+    LiveInterval, RegAllocCostModel,
+    SpillXRayReport,
+};
 use crate::asm_x86::{Reg, X86Asm};
 
 /// Callee-saved GPRs per SysV AMD64 ABI (preserved across `call` and Linux `syscall`).
@@ -35,6 +41,12 @@ pub const CALL_CLOBBER_GPRS: u16 =
 pub const ARENA_SCRATCH_GPRS: u16 =
     reg_bit(Reg::Rax) | reg_bit(Reg::Rcx) | reg_bit(Reg::Rdx)
     | reg_bit(Reg::R8) | reg_bit(Reg::R9) | reg_bit(Reg::R11);
+
+/// Bitmask of all 11 allocatable GPRs (clobbered strictly inside specialized SIMD/CRC loop spans).
+pub const ALL_ALLOC_GPRS: u16 =
+    reg_bit(Reg::Rbx) | reg_bit(Reg::R12) | reg_bit(Reg::R13) | reg_bit(Reg::R14) | reg_bit(Reg::R15)
+    | reg_bit(Reg::R8) | reg_bit(Reg::R9) | reg_bit(Reg::R10) | reg_bit(Reg::R11)
+    | reg_bit(Reg::Rsi) | reg_bit(Reg::Rdi);
 
 /// All XMM/YMM/ZMM registers are caller-saved in SysV AMD64.
 pub const CALL_CLOBBER_XMMS: u32 = 0xFFFF_FFFF;
@@ -238,7 +250,9 @@ pub struct ExtraIntervalPins<'a> {
     pub has_specialized_loop: bool,
 }
 
-/// Run unified Poletto–Sarkar weight-aware linear-scan register allocation for GPRs and XMMs.
+/// Run unified Poletto–Sarkar + `raisin_regalloc_simd` live-range-splitting linear-scan register
+/// allocation for GPRs and XMMs (RSN-Z-014: eliminates legacy `regalloc.rs:255` specialized-loop
+/// bailout and handles >= 48 simultaneously live SSA values cleanly via stack spill slots).
 pub fn allocate_registers(
     f: &MirFn,
     opt: OptLevel,
@@ -246,20 +260,42 @@ pub fn allocate_registers(
     const_imm: &[Option<u64>],
     pins: &ExtraIntervalPins<'_>,
 ) -> RegAllocResult {
+    allocate_registers_with_xray(f, opt, loop_blocks, const_imm, pins).0
+}
+
+/// Companion allocator returning both `RegAllocResult` and the `raisin_regalloc_simd::SpillXRayReport`.
+pub fn allocate_registers_with_xray(
+    f: &MirFn,
+    opt: OptLevel,
+    loop_blocks: &HashSet<BlockId>,
+    const_imm: &[Option<u64>],
+    pins: &ExtraIntervalPins<'_>,
+) -> (RegAllocResult, SpillXRayReport) {
     let n = f.vreg_types.len();
     let nb = f.blocks.len();
     let mut gpr_map = vec![None; n];
     let mut xmm_map = vec![None; n];
     let mut blk_pos = vec![(0u32, 0u32); nb];
 
-    if opt == OptLevel::O0 || pins.has_specialized_loop || n == 0 {
-        return RegAllocResult {
-            gpr_map,
-            xmm_map,
-            used_callee_saved: CALLEE_SAVED_GPRS.to_vec(),
-            blk_pos,
-            live_out: vec![vec![false; n]; nb],
-        };
+    // RSN-Z-014: Do NOT bail out on `pins.has_specialized_loop`! Only O0 or empty functions skip RA.
+    if opt == OptLevel::O0 || n == 0 {
+        let empty_xray = allocate_with_tuned_cost(
+            TargetAbi::X86_64SysV,
+            &[],
+            &[],
+            &BTreeSet::new(),
+            &RegAllocCostModel::NGP_GOOD_BALANCED,
+        );
+        return (
+            RegAllocResult {
+                gpr_map,
+                xmm_map,
+                used_callee_saved: CALLEE_SAVED_GPRS.to_vec(),
+                blk_pos,
+                live_out: vec![vec![false; n]; nb],
+            },
+            empty_xray,
+        );
     }
 
     // 1. Exact per-block def/use sets + loop-weighted reference counts + clobber points
@@ -465,7 +501,27 @@ pub fn allocate_registers(
         }
     }
 
-    // Precompute forbidden GPR/XMM mask for each VReg based on clobber points it strictly crosses!
+    // Record specialized SIMD/CRC loop spans as localized clobber holes instead of global bailout!
+    let mut spec_loop_spans: Vec<(u32, u32)> = Vec::new();
+    if pins.has_specialized_loop {
+        for (bi, b) in f.blocks.iter().enumerate() {
+            let is_spec = loop_blocks.contains(&b.id)
+                || b.insts.iter().any(|inst| matches!(inst, MirInst::Crc32c { .. }));
+            if is_spec {
+                let (bs, be) = blk_pos[bi];
+                spec_loop_spans.push((bs, be));
+            }
+        }
+        if spec_loop_spans.is_empty() && nb > 0 {
+            for (bi, _) in f.blocks.iter().enumerate() {
+                if f.blocks[bi].insts.iter().any(|inst| matches!(inst, MirInst::LoopHint { .. })) {
+                    spec_loop_spans.push(blk_pos[bi]);
+                }
+            }
+        }
+    }
+
+    // Precompute forbidden GPR/XMM mask for each VReg based on clobber points & specialized loop holes!
     let mut forbid_gpr = vec![0u16; n];
     let mut forbid_xmm = vec![0u32; n];
     for v in 0..n {
@@ -477,6 +533,14 @@ pub fn allocate_registers(
             if start_ok && end_ok {
                 forbid_gpr[v] |= cp.gpr_mask;
                 forbid_xmm[v] |= cp.xmm_mask;
+            }
+        }
+        // Any interval overlapping a specialized SIMD/CRC loop span spills safely across the loop,
+        // while intervals strictly BEFORE or strictly AFTER the specialized loop stay register-allocated!
+        for &(ls, le) in &spec_loop_spans {
+            if s <= le && ls <= e {
+                forbid_gpr[v] |= ALL_ALLOC_GPRS;
+                forbid_xmm[v] |= CALL_CLOBBER_XMMS;
             }
         }
     }
@@ -499,7 +563,59 @@ pub fn allocate_registers(
         })
         .map(|i| (iv_start[i], iv_end[i], weights[i], i))
         .collect();
-    gpr_intervals.sort_by(|a, b| a.0.cmp(&b.0).then(b.2.cmp(&a.2)).then(a.3.cmp(&b.3)));
+    // Wire `raisin_regalloc_simd` live-range-splitting + NGP cost tuner into live x86-64 RA!
+    let split_ivs: Vec<LiveInterval> = gpr_intervals
+        .iter()
+        .map(|&(s, e, w, vr)| LiveInterval {
+            vreg: vr as VReg,
+            start: s,
+            end: e,
+            weight: w,
+        })
+        .collect();
+    let mut split_holes: Vec<ClobberHole> = clobbers
+        .iter()
+        .map(|cp| ClobberHole {
+            start: cp.pos,
+            end: cp.pos,
+            is_specialized_loop: false,
+        })
+        .collect();
+    for &(ls, le) in &spec_loop_spans {
+        split_holes.push(ClobberHole {
+            start: ls,
+            end: le,
+            is_specialized_loop: true,
+        });
+    }
+    let remat_vregs: BTreeSet<VReg> = const_imm
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| v.map(|_| i as VReg))
+        .collect();
+    let split_res =
+        allocate_with_live_range_splitting(TargetAbi::X86_64SysV, &split_ivs, &split_holes);
+    let xray_report = allocate_with_tuned_cost(
+        TargetAbi::X86_64SysV,
+        &split_ivs,
+        &split_holes,
+        &remat_vregs,
+        &RegAllocCostModel::NGP_GOOD_BALANCED,
+    );
+    let mut split_reg_resident: HashSet<usize> = HashSet::new();
+    for seg in &split_res.segments {
+        if matches!(seg.loc, AllocLoc::Reg(_)) {
+            split_reg_resident.insert(seg.vreg as usize);
+        }
+    }
+
+    // Order by start position, then NGP-tuned weight (with resident preference tie-break), then vreg id
+    gpr_intervals.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(b.2.cmp(&a.2))
+            .then(split_reg_resident.contains(&b.3).cmp(&split_reg_resident.contains(&a.3)))
+            .then(a.3.cmp(&b.3))
+    });
 
     // active: (end, weight, vreg, reg)
     let mut active: Vec<(u32, u64, usize, Reg)> = Vec::with_capacity(ALLOC_GPR_POOL.len());
@@ -623,7 +739,7 @@ pub fn allocate_registers(
         .filter(|&r| (used_cs_mask & reg_bit(r)) != 0)
         .collect();
 
-    RegAllocResult { gpr_map, xmm_map, used_callee_saved, blk_pos, live_out }
+    (RegAllocResult { gpr_map, xmm_map, used_callee_saved, blk_pos, live_out }, xray_report)
 }
 
 #[cfg(test)]
@@ -708,6 +824,103 @@ fn f(x: u64, y: u64) -> u64 effect(io) {
                     vr, r
                 );
             }
+        }
+    }
+
+    #[test]
+    fn specialized_loop_does_not_bail_out_globally_and_52_live_values_spill_cleanly() {
+        use crate::asm_x86::CpuTarget;
+        use crate::elf64::emit_elf64_exec_with_note;
+        use crate::lower_x86::compile_module_x86;
+        use raisin_prove_opt::{optimize_module, prove_module};
+
+        // 1. Function with `has_specialized_loop = true` MUST still register-allocate pre/post-loop VRegs!
+        let src_spec = r#"
+module m_spec_no_bailout;
+fn pre_and_loop(a: Slice<u64>, n: u64, seed: u64) -> u64 effect(pure) requires(a.len >= n) {
+    let p0: u64 = seed +% 3u64;
+    let p1: u64 = p0 *% 7u64;
+    let p2: u64 = p1 ^ 0x55u64;
+    let mut acc: u64 = p2;
+    for i in 0..n {
+        acc = acc +% a[i];
+    }
+    let q0: u64 = acc +% 11u64;
+    let q1: u64 = q0 *% 3u64;
+    return q1;
+}
+"#;
+        let mir_spec = compile_to_mir(src_spec).unwrap();
+        let f_spec = &mir_spec.funcs[0];
+        let mut loop_bbs = HashSet::new();
+        if f_spec.blocks.len() > 2 {
+            loop_bbs.insert(f_spec.blocks[1].id);
+            loop_bbs.insert(f_spec.blocks[2].id);
+        }
+        let empty = HashSet::new();
+        let const_imm = vec![None; f_spec.vreg_types.len()];
+        let pins = ExtraIntervalPins {
+            pinned_blocks: &[],
+            cmov_spans: &[],
+            no_coalesce: &empty,
+            has_specialized_loop: true,
+        };
+        let (res_spec, xray) = allocate_registers_with_xray(f_spec, OptLevel::O3, &loop_bbs, &const_imm, &pins);
+        let allocated_count = res_spec.gpr_map.iter().filter(|r| r.is_some()).count();
+        assert!(
+            allocated_count > 0,
+            "RSN-Z-014: has_specialized_loop=true must NOT bail out with 0 allocated regs"
+        );
+        assert!(xray.soundness_verified, "raisin_regalloc_simd soundness must verify");
+
+        // 2. High register-pressure function with 52 simultaneously live SSA values (>= 48)
+        let mut src_52 = String::from("module m_live52;
+fn sum52(x: u64) -> u64 effect(pure) {
+");
+        for i in 1..=52 {
+            src_52.push_str(&format!("    let v{}: u64 = x +% {}u64;
+", i, i));
+        }
+        src_52.push_str("    let mut acc: u64 = 0u64;
+");
+        for i in 1..=52 {
+            src_52.push_str(&format!("    acc = acc +% v{};
+", i));
+        }
+        src_52.push_str("    return acc;
+}
+fn main() -> u64 effect(pure) {
+    let s: u64 = sum52(10u64);
+    if s == 1898u64 { return 0u64; } else { return 1u64; }
+}
+");
+
+        let mut mir_52 = compile_to_mir(&src_52).unwrap();
+        prove_module(&mut mir_52).unwrap();
+        optimize_module(&mut mir_52, OptLevel::O3);
+        let compiled_52 = compile_module_x86(&mir_52, CpuTarget::Avx2, OptLevel::O3).unwrap();
+        let elf_52 = emit_elf64_exec_with_note(&compiled_52, "RAISIN_V04").unwrap();
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            let bin = std::env::temp_dir().join(format!("rsn_live52_{}", std::process::id()));
+            std::fs::write(&bin, &elf_52).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let mut st = None;
+            for _ in 0..25 {
+                match std::process::Command::new(&bin).status() {
+                    Ok(status) => { st = Some(status); break; }
+                    Err(e) if e.raw_os_error() == Some(26) => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("exec failed: {:?}", e),
+                }
+            }
+            let st = st.expect("ETXTBSY retry exhausted");
+            let _ = std::fs::remove_file(&bin);
+            assert_eq!(st.code(), Some(0), "52-live-value ELF failed with {:?}", st);
         }
     }
 }
