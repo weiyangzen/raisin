@@ -1001,6 +1001,9 @@ fn emit_inst_a64(
             }
         }
         MachInst::OsCall { dst, op, args } => {
+            if raisin_core::os_sys::is_sys_lower_op(*op) {
+                return crate::sys_lower::emit_a64_sys_os_call(asm, ra, save_bytes, *op, args, *dst);
+            }
             for (i, &av) in args.iter().take(6).enumerate() {
                 let r = load_gpr(asm, ra, save_bytes, av, X16);
                 asm.mov_rr(i as u8, r);
@@ -1025,6 +1028,7 @@ fn emit_inst_a64(
                 OsOp::WriteFile => SYS_A64_CLOSE,
                 OsOp::StdinReadTimeout | OsOp::StdinRaw => SYS_A64_READ,
                 OsOp::ArgCount | OsOp::ArgLen | OsOp::ArgCopy => SYS_A64_MUNMAP,
+                other => return Err(format!("lower_a64: unhandled OsOp {:?}", other)),
             };
             asm.mov_imm64(X8, nr);
             asm.svc(0);

@@ -1044,6 +1044,9 @@ fn emit_inst_rv64(
             }
         }
         MirInst::OsCall { dst, op, args, .. } => {
+            if raisin_core::os_sys::is_sys_lower_op(*op) {
+                return crate::sys_lower::emit_rv64_sys_os_call(asm, ra, spill_base, *op, args, *dst);
+            }
             for (i, &av) in args.iter().take(6).enumerate() {
                 let r = load_gpr(asm, ra, spill_base, av, T0);
                 asm.mv(A0 + i as u8, r);
@@ -1068,6 +1071,7 @@ fn emit_inst_rv64(
                 OsOp::WriteFile => SYS_RV64_CLOSE,
                 OsOp::StdinReadTimeout | OsOp::StdinRaw => SYS_RV64_READ,
                 OsOp::ArgCount | OsOp::ArgLen | OsOp::ArgCopy => SYS_RV64_MUNMAP,
+                other => return Err(format!("lower_rv64: unhandled OsOp {:?}", other)),
             };
             asm.li64(A7, nr);
             asm.ecall();

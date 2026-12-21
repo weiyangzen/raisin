@@ -9,6 +9,7 @@ pub mod lower_a64;
 pub mod mach_ir;
 pub mod pair_coalesce;
 pub mod regalloc_a64;
+pub mod sys_lower;
 
 pub use asm_a64::{A64Asm, Cond};
 pub use lower_a64::{build_isa_coverage_pie, compile_mir_to_aarch64, CompiledA64Fn, CompiledA64Module};

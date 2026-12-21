@@ -54,7 +54,10 @@ impl Interval {
 
 pub fn prim_bounds(ty: PrimType) -> Option<(i128, i128)> {
     match ty {
+        PrimType::I8 => Some((i8::MIN as i128, i8::MAX as i128)),
         PrimType::U8 => Some((0, u8::MAX as i128)),
+        PrimType::I16 => Some((i16::MIN as i128, i16::MAX as i128)),
+        PrimType::U16 => Some((0, u16::MAX as i128)),
         PrimType::I32 => Some((i32::MIN as i128, i32::MAX as i128)),
         PrimType::U32 => Some((0, u32::MAX as i128)),
         PrimType::I64 => Some((i64::MIN as i128, i64::MAX as i128)),
@@ -66,7 +69,16 @@ pub fn prim_bounds(ty: PrimType) -> Option<(i128, i128)> {
 /// Exact modular wrap for wrapping operators (`+%`, `-%`, `*%`, `F05.a`) on exact constants.
 fn wrap_exact_prim(v: i128, ty: PrimType) -> Option<i128> {
     match ty {
+        PrimType::I8 => {
+            let m = v.rem_euclid(256);
+            Some(if m >= 128 { m - 256 } else { m })
+        }
         PrimType::U8 => Some(v.rem_euclid(256)),
+        PrimType::I16 => {
+            let m = v.rem_euclid(65536);
+            Some(if m >= 32768 { m - 65536 } else { m })
+        }
+        PrimType::U16 => Some(v.rem_euclid(65536)),
         PrimType::U32 => Some(v.rem_euclid(1i128 << 32)),
         PrimType::U64 => Some(v.rem_euclid(1i128 << 64)),
         PrimType::I32 => {
@@ -1431,21 +1443,24 @@ fn prove_fn(
                         ));
                     }
                 }
-                MirInst::OsCall { dst, args, span, .. } => {
-                    if effect_rank(EffectKind::Io) > effect_rank(f.effect) {
+                MirInst::OsCall { dst, op, args, span } => {
+                    let req = op.required_effect();
+                    if effect_rank(req) > effect_rank(f.effect) {
                         errs.push(Diagnostic::err(
                             "E_EFFECT_VIOLATION",
-                            format!("function '{}' ({:?}) cannot invoke os syscall requiring effect(io)", f.name, f.effect),
+                            format!("function '{}' ({:?}) cannot invoke os intrinsic {:?} requiring {:?}", f.name, f.effect, op, req),
                             *span,
                         ));
                     }
-                    for &a in args.iter() {
-                        if let Some(rn) = env.is_handle_reset(a) {
-                            errs.push(Diagnostic::err(
-                                "E_ARENA_USE_AFTER_RESET",
-                                format!("stale @{} handle passed to os syscall after arena.reset()", rn),
-                                *span,
-                            ));
+                    if *op != OsOp::ArenaDrop {
+                        for &a in args.iter() {
+                            if let Some(rn) = env.is_handle_reset(a) {
+                                errs.push(Diagnostic::err(
+                                    "E_ARENA_USE_AFTER_RESET",
+                                    format!("stale @{} handle passed to os syscall after arena.reset()", rn),
+                                    *span,
+                                ));
+                            }
                         }
                     }
                     if let Some(d) = dst {
@@ -2023,7 +2038,10 @@ fn transfer_single_inst_non_diag(
         MirInst::ConstInt { dst, val, ty } => {
             env.kill_vreg(*dst);
             let v = match ty {
+                PrimType::I8 => (*val as i8) as i128,
                 PrimType::U8 => (*val & 0xFF) as i128,
+                PrimType::I16 => (*val as i16) as i128,
+                PrimType::U16 => (*val & 0xFFFF) as i128,
                 PrimType::U32 => (*val & 0xFFFF_FFFF) as i128,
                 PrimType::I32 => (*val as i32) as i128,
                 PrimType::I64 => (*val as i64) as i128,

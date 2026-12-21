@@ -114,7 +114,7 @@ impl<'a> Parser<'a> {
                     if let Some(c) = self.parse_const() { self.arena.consts.push(c); }
                 }
                 TokenKind::KwStruct => {
-                    if let Some(s) = self.parse_struct() { self.arena.structs.push(s); }
+                    if let Some(s) = self.parse_struct(attrs) { self.arena.structs.push(s); }
                 }
                 TokenKind::KwEnum => {
                     if let Some(e) = self.parse_enum() { self.arena.enums.push(e); }
@@ -246,6 +246,53 @@ impl<'a> Parser<'a> {
                     let _ = self.expect(TokenKind::RParen);
                     out.push(Attr::SimdWidth(n, st));
                 }
+                "repr" => {
+                    let _ = self.expect(TokenKind::LParen);
+                    let mut repr = crate::types_sys::ReprKind::C;
+                    while self.kind() != TokenKind::RParen && self.kind() != TokenKind::Eof {
+                        if let Some((arg, _)) = self.expect_ident() {
+                            match arg.as_str() {
+                                "C" => {
+                                    if !matches!(repr, crate::types_sys::ReprKind::CAlign(_) | crate::types_sys::ReprKind::Packed(_)) {
+                                        repr = crate::types_sys::ReprKind::C;
+                                    }
+                                }
+                                "packed" => {
+                                    let mut n = 1u32;
+                                    if self.kind() == TokenKind::LParen {
+                                        self.bump();
+                                        if self.kind() == TokenKind::IntLit {
+                                            let t = self.bump();
+                                            n = parse_u64_lit(self.text(t)).unwrap_or(1) as u32;
+                                        }
+                                        let _ = self.expect(TokenKind::RParen);
+                                    }
+                                    repr = crate::types_sys::ReprKind::Packed(n);
+                                }
+                                "align" => {
+                                    let mut n = 8u32;
+                                    if self.kind() == TokenKind::LParen {
+                                        self.bump();
+                                        if self.kind() == TokenKind::IntLit {
+                                            let t = self.bump();
+                                            n = parse_u64_lit(self.text(t)).unwrap_or(8) as u32;
+                                        }
+                                        let _ = self.expect(TokenKind::RParen);
+                                    }
+                                    repr = crate::types_sys::ReprKind::CAlign(n);
+                                }
+                                "transparent" => repr = crate::types_sys::ReprKind::Transparent,
+                                "epoll_packed" => repr = crate::types_sys::ReprKind::TargetPackedX86,
+                                _ => {}
+                            }
+                        } else {
+                            self.bump();
+                        }
+                        if self.kind() == TokenKind::Comma { self.bump(); } else { break; }
+                    }
+                    let _ = self.expect(TokenKind::RParen);
+                    out.push(Attr::Repr(repr, st));
+                }
                 "test" => out.push(Attr::Test(st)),
                 "expect_trap" => out.push(Attr::ExpectTrap(st)),
                 "expect_err" => {
@@ -285,7 +332,7 @@ impl<'a> Parser<'a> {
         out
     }
 
-    fn parse_struct(&mut self) -> Option<StructDef> {
+    fn parse_struct(&mut self, attrs: Vec<Attr>) -> Option<StructDef> {
         let st_tok = self.bump();
         let st = self.sp(st_tok);
         let (name, _) = self.expect_ident()?;
@@ -300,7 +347,7 @@ impl<'a> Parser<'a> {
             if self.kind() == TokenKind::Comma { self.bump(); } else { break; }
         }
         self.expect(TokenKind::RBrace)?;
-        Some(StructDef { name, type_params, fields, span: st })
+        Some(StructDef { attrs, name, type_params, fields, span: st })
     }
 
     fn parse_enum(&mut self) -> Option<EnumDef> {
@@ -597,6 +644,21 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Option<TypeExpr> {
+        if self.kind() == TokenKind::LBracket {
+            let lb = self.bump();
+            let span = self.sp(lb);
+            let elem = self.parse_type()?;
+            self.expect(TokenKind::Semi)?;
+            let len_te = if self.kind() == TokenKind::IntLit {
+                let t = self.bump();
+                TypeExpr { name: self.text(t).to_string(), args: vec![], region: None, span: self.sp(t) }
+            } else {
+                let (id, isp) = self.expect_ident()?;
+                TypeExpr { name: id, args: vec![], region: None, span: isp }
+            };
+            self.expect(TokenKind::RBracket)?;
+            return Some(TypeExpr { name: "__array".to_string(), args: vec![elem, len_te], region: None, span });
+        }
         let (mut name, span) = self.expect_ident()?;
         while self.kind() == TokenKind::ColonColon {
             self.bump();
@@ -1128,7 +1190,7 @@ fn parse_u64_lit(s: &str) -> Option<u64> {
 }
 
 fn parse_int_and_suffix(s: &str) -> Option<(u64, Option<String>)> {
-    for suf in ["u64", "i64", "u32", "i32", "u8"] {
+    for suf in ["usize", "isize", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8"] {
         if let Some(num) = s.strip_suffix(suf) {
             return parse_u64_lit(num).map(|v| (v, Some(suf.to_string())));
         }

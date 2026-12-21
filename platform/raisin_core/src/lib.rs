@@ -12,6 +12,7 @@ pub mod parser;
 pub mod abi_layout;
 pub mod arena_drop;
 pub mod atomics_rt;
+pub mod os_sys;
 pub mod ref_eval;
 pub mod types_sys;
 

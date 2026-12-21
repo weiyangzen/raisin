@@ -30,6 +30,7 @@ pub enum Attr {
     Test(Span),
     ExpectTrap(Span),
     ExpectErr { code: String, line: Option<u32>, col: Option<u32>, span: Span },
+    Repr(crate::types_sys::ReprKind, Span),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +105,7 @@ pub struct FieldDef {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructDef {
+    pub attrs: Vec<Attr>,
     pub name: String,
     pub type_params: Vec<String>,
     pub fields: Vec<FieldDef>,

@@ -234,7 +234,8 @@ fn optimize_fn(
                 MirInst::ConstInt { dst, ty, val } => {
                     let di = dst as usize;
                     let norm_val = match ty {
-                        PrimType::U8 => val & 0xFF,
+                        PrimType::I8 | PrimType::U8 => val & 0xFF,
+                        PrimType::I16 | PrimType::U16 => val & 0xFFFF,
                         PrimType::I32 | PrimType::U32 => val & 0xFFFF_FFFF,
                         _ => val,
                     };
@@ -438,8 +439,18 @@ fn opt_inst_dst(inst: &MirInst) -> Option<VReg> {
 
 fn fold_int_bin(op: BinOp, a: u64, b: u64, ty: PrimType) -> Option<u64> {
     if !ty.is_int() { return None; }
-    let mask = match ty { PrimType::U8 => 0xFF, PrimType::I32 | PrimType::U32 => 0xFFFF_FFFF, _ => u64::MAX };
-    let sm = match ty { PrimType::U8 => 7, PrimType::I32 | PrimType::U32 => 31, _ => 63 };
+    let mask = match ty {
+        PrimType::I8 | PrimType::U8 => 0xFF,
+        PrimType::I16 | PrimType::U16 => 0xFFFF,
+        PrimType::I32 | PrimType::U32 => 0xFFFF_FFFF,
+        _ => u64::MAX,
+    };
+    let sm = match ty {
+        PrimType::I8 | PrimType::U8 => 7,
+        PrimType::I16 | PrimType::U16 => 15,
+        PrimType::I32 | PrimType::U32 => 31,
+        _ => 63,
+    };
     let (a, b) = (a & mask, b & mask);
     let r = match op {
         BinOp::Add | BinOp::AddWrap => a.wrapping_add(b),
@@ -450,6 +461,8 @@ fn fold_int_bin(op: BinOp, a: u64, b: u64, ty: PrimType) -> Option<u64> {
         BinOp::BitXor => a ^ b,
         BinOp::Shl => a.wrapping_shl((b & sm) as u32),
         BinOp::Shr => match ty {
+            PrimType::I8 => ((a as i8).wrapping_shr((b & 7) as u32)) as u8 as u64,
+            PrimType::I16 => ((a as i16).wrapping_shr((b & 15) as u32)) as u16 as u64,
             PrimType::I32 => ((a as i32).wrapping_shr((b & 31) as u32)) as u32 as u64,
             PrimType::I64 => ((a as i64).wrapping_shr((b & 63) as u32)) as u64,
             _ => a.wrapping_shr((b & sm) as u32),

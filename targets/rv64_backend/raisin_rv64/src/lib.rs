@@ -4,6 +4,7 @@
 pub mod asm_rv64;
 pub mod lower_rv64;
 pub mod regalloc_rv64;
+pub mod sys_lower;
 
 pub use asm_rv64::Rv64Asm;
 pub use lower_rv64::{build_rv64_isa_coverage_pie, compile_mir_to_rv64, CompiledRv64Fn, CompiledRv64Module};

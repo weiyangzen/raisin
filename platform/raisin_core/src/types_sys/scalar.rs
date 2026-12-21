@@ -73,7 +73,10 @@ impl SysScalar {
 
     pub fn from_core_prim(p: PrimType) -> Self {
         match p {
+            PrimType::I8 => Self::I8,
             PrimType::U8 => Self::U8,
+            PrimType::I16 => Self::I16,
+            PrimType::U16 => Self::U16,
             PrimType::I32 => Self::I32,
             PrimType::U32 => Self::U32,
             PrimType::I64 => Self::I64,
@@ -87,7 +90,10 @@ impl SysScalar {
 
     pub fn to_core_prim(self) -> Option<PrimType> {
         match self {
+            Self::I8 => Some(PrimType::I8),
             Self::U8 => Some(PrimType::U8),
+            Self::I16 => Some(PrimType::I16),
+            Self::U16 => Some(PrimType::U16),
             Self::I32 => Some(PrimType::I32),
             Self::U32 => Some(PrimType::U32),
             Self::I64 | Self::ISize => Some(PrimType::I64),
@@ -96,7 +102,7 @@ impl SysScalar {
             Self::F64 => Some(PrimType::F64),
             Self::Bool => Some(PrimType::Bool),
             Self::Void => Some(PrimType::Void),
-            Self::I8 | Self::I16 | Self::U16 | Self::I128 | Self::U128 => None,
+            Self::I128 | Self::U128 => None,
         }
     }
 
