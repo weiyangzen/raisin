@@ -1,0 +1,626 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin v0.3 Self-Hosted Compiler — Module 2/6: Recursive-Descent AST Parser (`bootstrap/raisin_self/parser.rsn`)
+module parser;
+
+import ./lexer;
+
+// Every function strictly <= 6 GPR arg slots!
+@verify(checked)
+fn tok_kind(mem64: Slice<u64>, p: u64) -> u64 effect(pure) {
+    return mem64[TOK_BASE +% p *% 4u64];
+}
+
+@verify(checked)
+fn tok_val(mem64: Slice<u64>, p: u64) -> u64 effect(pure) {
+    return mem64[TOK_BASE +% p *% 4u64 +% 1u64];
+}
+
+@verify(checked)
+fn tok_len(mem64: Slice<u64>, p: u64) -> u64 effect(pure) {
+    return mem64[TOK_BASE +% p *% 4u64 +% 2u64];
+}
+
+@verify(checked)
+fn tok_line(mem64: Slice<u64>, p: u64) -> u64 effect(pure) {
+    return mem64[TOK_BASE +% p *% 4u64 +% 3u64];
+}
+
+@verify(checked)
+fn peek_k(mem64: Slice<u64>) -> u64 effect(pure) {
+    return tok_kind(mem64, mem64[HDR_POS]);
+}
+
+@verify(checked)
+fn peek_k_at(mem64: Slice<u64>, delta: u64) -> u64 effect(pure) {
+    return tok_kind(mem64, mem64[HDR_POS] +% delta);
+}
+
+@verify(checked)
+fn adv(mem64: inout MutSlice<u64>) -> u64 effect(pure) {
+    let p: u64 = mem64[HDR_POS];
+    if tok_kind(mem64, p) != TK_EOF {
+        mem64[HDR_POS] = p +% 1u64;
+    }
+    return p;
+}
+
+@verify(checked)
+fn expect_tk(mem64: inout MutSlice<u64>, k: u64) -> u64 effect(pure) {
+    let p: u64 = mem64[HDR_POS];
+    if tok_kind(mem64, p) != k {
+        if mem64[HDR_ERR_CODE] == 0u64 {
+            mem64[HDR_ERR_CODE] = 2000u64 +% k;
+            mem64[HDR_ERR_LINE] = tok_line(mem64, p);
+        }
+        return p;
+    }
+    mem64[HDR_POS] = p +% 1u64;
+    return p;
+}
+
+@verify(checked)
+fn alloc_node(mem64: inout MutSlice<u64>, tag: u64) -> u64 effect(pure) {
+    let id: u64 = mem64[HDR_NODE_CNT] +% 1u64; // 1-based so 0 means null!
+    mem64[HDR_NODE_CNT] = id;
+    let b: u64 = NODE_BASE +% id *% 8u64;
+    mem64[b] = tag;
+    mem64[b +% 1u64] = 0u64;
+    mem64[b +% 2u64] = 0u64;
+    mem64[b +% 3u64] = 0u64;
+    mem64[b +% 4u64] = 0u64;
+    mem64[b +% 5u64] = 0u64;
+    mem64[b +% 6u64] = 0u64;
+    mem64[b +% 7u64] = 0u64;
+    return id;
+}
+
+@verify(checked)
+fn node_set(mem64: inout MutSlice<u64>, id: u64, fld: u64, v: u64) -> void effect(pure) {
+    mem64[NODE_BASE +% id *% 8u64 +% fld] = v;
+}
+
+@verify(checked)
+fn node_get(mem64: Slice<u64>, id: u64, fld: u64) -> u64 effect(pure) {
+    return mem64[NODE_BASE +% id *% 8u64 +% fld];
+}
+
+@verify(checked)
+fn parse_type(mem8: Slice<u8>, mem64: inout MutSlice<u64>) -> u64 effect(pure) {
+    let p: u64 = adv(mem64);
+    let off: u64 = tok_val(mem64, p);
+    let len: u64 = tok_len(mem64, p);
+    if str_eq_lit(mem8, off, len, "void") { return TY_VOID; }
+    if str_eq_lit(mem8, off, len, "u64") { return TY_U64; }
+    if str_eq_lit(mem8, off, len, "u32") { return TY_U64; }
+    if str_eq_lit(mem8, off, len, "i64") { return TY_I64; }
+    if str_eq_lit(mem8, off, len, "i32") { return TY_I64; }
+    if str_eq_lit(mem8, off, len, "u8") { return TY_U8; }
+    if str_eq_lit(mem8, off, len, "bool") { return TY_BOOL; }
+    if str_eq_lit(mem8, off, len, "Arena") { return TY_ARENA; }
+    if str_eq_lit(mem8, off, len, "Slice") || str_eq_lit(mem8, off, len, "MutSlice") {
+        let is_mut: bool = str_eq_lit(mem8, off, len, "MutSlice");
+        let _lt: u64 = expect_tk(mem64, TK_LT);
+        let ety: u64 = parse_type(mem8, mem64);
+        let _gt: u64 = expect_tk(mem64, TK_GT);
+        if ety == TY_U8 {
+            if is_mut { return TY_MSLICE_U8; }
+            return TY_SLICE_U8;
+        }
+        if is_mut { return TY_MSLICE_U64; }
+        return TY_SLICE_U64;
+    }
+    return TY_U64;
+}
+
+@verify(checked)
+fn parse_primary(mem8: Slice<u8>, mem64: inout MutSlice<u64>) -> u64 effect(pure) {
+    let k: u64 = peek_k(mem64);
+    if k == TK_INT {
+        let p: u64 = adv(mem64);
+        let n: u64 = alloc_node(mem64, ND_EXPR_INT);
+        node_set(mem64, n, 1u64, tok_val(mem64, p));
+        node_set(mem64, n, 2u64, tok_len(mem64, p));
+        return n;
+    }
+    if k == TK_KW_TRUE {
+        let _p: u64 = adv(mem64);
+        let n: u64 = alloc_node(mem64, ND_EXPR_INT);
+        node_set(mem64, n, 1u64, 1u64);
+        return n;
+    }
+    if k == TK_KW_FALSE {
+        let _p: u64 = adv(mem64);
+        let n: u64 = alloc_node(mem64, ND_EXPR_INT);
+        node_set(mem64, n, 1u64, 0u64);
+        return n;
+    }
+    if k == TK_STR {
+        let p: u64 = adv(mem64);
+        let n: u64 = alloc_node(mem64, ND_EXPR_STR);
+        node_set(mem64, n, 1u64, tok_val(mem64, p));
+        node_set(mem64, n, 2u64, tok_len(mem64, p));
+        return n;
+    }
+    if k == TK_LPAREN {
+        let _lp: u64 = adv(mem64);
+        let e: u64 = parse_expr(mem8, mem64);
+        let _rp: u64 = expect_tk(mem64, TK_RPAREN);
+        return e;
+    }
+    if k == TK_IDENT {
+        let p: u64 = adv(mem64);
+        let off1: u64 = tok_val(mem64, p);
+        let len1: u64 = tok_len(mem64, p);
+        // Check `mod::fn(...)` or `mod::CONST`
+        if peek_k(mem64) == TK_DCOLON {
+            let _dc: u64 = adv(mem64);
+            let p2: u64 = expect_tk(mem64, TK_IDENT);
+            let off2: u64 = tok_val(mem64, p2);
+            let len2: u64 = tok_len(mem64, p2);
+            if peek_k(mem64) == TK_LPAREN {
+                let cid: u64 = alloc_node(mem64, ND_EXPR_CALL);
+                node_set(mem64, cid, 1u64, off1);
+                node_set(mem64, cid, 2u64, len1);
+                node_set(mem64, cid, 3u64, off2);
+                node_set(mem64, cid, 4u64, len2);
+                return parse_call_args_tail(mem8, mem64, cid);
+            }
+            let n: u64 = alloc_node(mem64, ND_EXPR_VAR);
+            node_set(mem64, n, 1u64, off2);
+            node_set(mem64, n, 2u64, len2);
+            return n;
+        }
+        // Check `fn(...)`
+        if peek_k(mem64) == TK_LPAREN {
+            let cid: u64 = alloc_node(mem64, ND_EXPR_CALL);
+            node_set(mem64, cid, 3u64, off1);
+            node_set(mem64, cid, 4u64, len1);
+            return parse_call_args_tail(mem8, mem64, cid);
+        }
+        // Check `a.alloc_slice::<T>(count)`
+        if peek_k(mem64) == TK_DOT && peek_k_at(mem64, 1u64) == TK_IDENT {
+            let mtok: u64 = mem64[HDR_POS] +% 1u64;
+            if str_eq_lit(mem8, tok_val(mem64, mtok), tok_len(mem64, mtok), "alloc_slice") {
+                let _d: u64 = adv(mem64);
+                let _m: u64 = adv(mem64);
+                let _dc: u64 = expect_tk(mem64, TK_DCOLON);
+                let _lt: u64 = expect_tk(mem64, TK_LT);
+                let ety: u64 = parse_type(mem8, mem64);
+                let _gt: u64 = expect_tk(mem64, TK_GT);
+                let _lp: u64 = expect_tk(mem64, TK_LPAREN);
+                let cnt: u64 = parse_expr(mem8, mem64);
+                let _rp: u64 = expect_tk(mem64, TK_RPAREN);
+                let n: u64 = alloc_node(mem64, ND_EXPR_ALLOC);
+                node_set(mem64, n, 1u64, off1);
+                node_set(mem64, n, 2u64, len1);
+                node_set(mem64, n, 3u64, ety);
+                node_set(mem64, n, 4u64, cnt);
+                return n;
+            }
+        }
+        let n: u64 = alloc_node(mem64, ND_EXPR_VAR);
+        node_set(mem64, n, 1u64, off1);
+        node_set(mem64, n, 2u64, len1);
+        return n;
+    }
+    if mem64[HDR_ERR_CODE] == 0u64 {
+        mem64[HDR_ERR_CODE] = 2100u64 +% k;
+        mem64[HDR_ERR_LINE] = tok_line(mem64, mem64[HDR_POS]);
+    }
+    let _skip: u64 = adv(mem64);
+    return alloc_node(mem64, ND_EXPR_INT);
+}
+
+@verify(checked)
+fn parse_call_args_tail(mem8: Slice<u8>, mem64: inout MutSlice<u64>, call_id: u64) -> u64 effect(pure) {
+    let _lp: u64 = expect_tk(mem64, TK_LPAREN);
+    let mut head: u64 = 0u64;
+    let mut tail: u64 = 0u64;
+    let mut cnt: u64 = 0u64;
+    while peek_k(mem64) != TK_RPAREN && peek_k(mem64) != TK_EOF {
+        let ae: u64 = parse_expr(mem8, mem64);
+        let an: u64 = alloc_node(mem64, ND_EXPR_ARG);
+        node_set(mem64, an, 1u64, ae);
+        if head == 0u64 { head = an; tail = an; } else { node_set(mem64, tail, 7u64, an); tail = an; }
+        cnt = cnt +% 1u64;
+        if peek_k(mem64) == TK_COMMA { let _c: u64 = adv(mem64); } else { break; }
+    }
+    let _rp: u64 = expect_tk(mem64, TK_RPAREN);
+    node_set(mem64, call_id, 5u64, head);
+    node_set(mem64, call_id, 6u64, cnt);
+    return call_id;
+}
+
+@verify(checked)
+fn parse_postfix(mem8: Slice<u8>, mem64: inout MutSlice<u64>) -> u64 effect(pure) {
+    let mut cur: u64 = parse_primary(mem8, mem64);
+    while true {
+        let k: u64 = peek_k(mem64);
+        if k == TK_LBRACK {
+            let _lb: u64 = adv(mem64);
+            let e1: u64 = parse_expr(mem8, mem64);
+            if peek_k(mem64) == TK_DOTDOT {
+                let _dd: u64 = adv(mem64);
+                let e2: u64 = parse_expr(mem8, mem64);
+                let _rb: u64 = expect_tk(mem64, TK_RBRACK);
+                let n: u64 = alloc_node(mem64, ND_EXPR_SUBSL);
+                node_set(mem64, n, 1u64, cur);
+                node_set(mem64, n, 2u64, e1);
+                node_set(mem64, n, 3u64, e2);
+                cur = n;
+            } else {
+                let _rb: u64 = expect_tk(mem64, TK_RBRACK);
+                let n: u64 = alloc_node(mem64, ND_EXPR_INDEX);
+                node_set(mem64, n, 1u64, cur);
+                node_set(mem64, n, 2u64, e1);
+                cur = n;
+            }
+            continue;
+        }
+        if k == TK_DOT {
+            let _d: u64 = adv(mem64);
+            let _f: u64 = expect_tk(mem64, TK_IDENT); // `.len`
+            let n: u64 = alloc_node(mem64, ND_EXPR_LEN);
+            node_set(mem64, n, 1u64, cur);
+            cur = n;
+            continue;
+        }
+        if k == TK_KW_AS {
+            let _a: u64 = adv(mem64);
+            let ty: u64 = parse_type(mem8, mem64);
+            let n: u64 = alloc_node(mem64, ND_EXPR_CAST);
+            node_set(mem64, n, 1u64, cur);
+            node_set(mem64, n, 2u64, ty);
+            cur = n;
+            continue;
+        }
+        break;
+    }
+    return cur;
+}
+
+@verify(checked)
+fn parse_unary(mem8: Slice<u8>, mem64: inout MutSlice<u64>) -> u64 effect(pure) {
+    let k: u64 = peek_k(mem64);
+    if k == TK_BANG || k == TK_MINUS || k == TK_TILDE {
+        let _op: u64 = adv(mem64);
+        let sub: u64 = parse_unary(mem8, mem64);
+        let n: u64 = alloc_node(mem64, ND_EXPR_UNARY);
+        node_set(mem64, n, 1u64, k);
+        node_set(mem64, n, 2u64, sub);
+        return n;
+    }
+    return parse_postfix(mem8, mem64);
+}
+
+@verify(checked)
+fn bin_prec(k: u64) -> u64 effect(pure) {
+    if k == TK_OROR { return 1u64; }
+    if k == TK_ANDAND { return 2u64; }
+    if k == TK_PIPE { return 3u64; }
+    if k == TK_CARET { return 4u64; }
+    if k == TK_AMP { return 5u64; }
+    if k == TK_EQEQ || k == TK_NE { return 6u64; }
+    if k == TK_LT || k == TK_LE || k == TK_GT || k == TK_GE { return 7u64; }
+    if k == TK_SHL || k == TK_SHR { return 8u64; }
+    if k == TK_PLUS || k == TK_MINUS { return 9u64; }
+    if k == TK_STAR || k == TK_SLASH || k == TK_PCT { return 10u64; }
+    return 0u64;
+}
+
+@verify(checked)
+fn parse_bin_prec(mem8: Slice<u8>, mem64: inout MutSlice<u64>, min_p: u64) -> u64 effect(pure) {
+    let mut lhs: u64 = parse_unary(mem8, mem64);
+    while true {
+        let op: u64 = peek_k(mem64);
+        let pr: u64 = bin_prec(op);
+        if pr == 0u64 || pr < min_p { break; }
+        let _t: u64 = adv(mem64);
+        let rhs: u64 = parse_bin_prec(mem8, mem64, pr +% 1u64);
+        let n: u64 = alloc_node(mem64, ND_EXPR_BIN);
+        node_set(mem64, n, 1u64, op);
+        node_set(mem64, n, 2u64, lhs);
+        node_set(mem64, n, 3u64, rhs);
+        lhs = n;
+    }
+    return lhs;
+}
+
+@verify(checked)
+fn parse_expr(mem8: Slice<u8>, mem64: inout MutSlice<u64>) -> u64 effect(pure) {
+    return parse_bin_prec(mem8, mem64, 1u64);
+}
+
+@verify(checked)
+fn parse_block(mem8: Slice<u8>, mem64: inout MutSlice<u64>) -> u64 effect(pure) {
+    let _lb: u64 = expect_tk(mem64, TK_LBRACE);
+    let mut head: u64 = 0u64;
+    let mut tail: u64 = 0u64;
+    while peek_k(mem64) != TK_RBRACE && peek_k(mem64) != TK_EOF {
+        let s: u64 = parse_stmt(mem8, mem64);
+        if head == 0u64 { head = s; tail = s; } else { node_set(mem64, tail, 7u64, s); tail = s; }
+    }
+    let _rb: u64 = expect_tk(mem64, TK_RBRACE);
+    return head;
+}
+
+@verify(checked)
+fn parse_stmt(mem8: Slice<u8>, mem64: inout MutSlice<u64>) -> u64 effect(pure) {
+    let k: u64 = peek_k(mem64);
+    if k == TK_KW_LET {
+        let _kw: u64 = adv(mem64);
+        let mut is_mut: u64 = 0u64;
+        if peek_k(mem64) == TK_KW_MUT { let _m: u64 = adv(mem64); is_mut = 1u64; }
+        let nt: u64 = expect_tk(mem64, TK_IDENT);
+        let mut ty: u64 = TY_U64;
+        if peek_k(mem64) == TK_COLON {
+            let _c: u64 = adv(mem64);
+            ty = parse_type(mem8, mem64);
+        }
+        let _eq: u64 = expect_tk(mem64, TK_EQ);
+        let init: u64 = parse_expr(mem8, mem64);
+        let _sc: u64 = expect_tk(mem64, TK_SEMI);
+        let n: u64 = alloc_node(mem64, ND_STMT_LET);
+        node_set(mem64, n, 1u64, tok_val(mem64, nt));
+        node_set(mem64, n, 2u64, tok_len(mem64, nt));
+        node_set(mem64, n, 3u64, ty);
+        node_set(mem64, n, 4u64, is_mut);
+        node_set(mem64, n, 5u64, init);
+        return n;
+    }
+    if k == TK_KW_IF {
+        let _kw: u64 = adv(mem64);
+        let cond: u64 = parse_expr(mem8, mem64);
+        let th: u64 = parse_block(mem8, mem64);
+        let mut el: u64 = 0u64;
+        if peek_k(mem64) == TK_KW_ELSE {
+            let _ek: u64 = adv(mem64);
+            if peek_k(mem64) == TK_KW_IF {
+                el = parse_stmt(mem8, mem64);
+            } else {
+                el = parse_block(mem8, mem64);
+            }
+        }
+        let n: u64 = alloc_node(mem64, ND_STMT_IF);
+        node_set(mem64, n, 1u64, cond);
+        node_set(mem64, n, 2u64, th);
+        node_set(mem64, n, 3u64, el);
+        return n;
+    }
+    if k == TK_KW_WHILE {
+        let _kw: u64 = adv(mem64);
+        let cond: u64 = parse_expr(mem8, mem64);
+        let body: u64 = parse_block(mem8, mem64);
+        let n: u64 = alloc_node(mem64, ND_STMT_WHILE);
+        node_set(mem64, n, 1u64, cond);
+        node_set(mem64, n, 2u64, body);
+        return n;
+    }
+    if k == TK_KW_FOR {
+        let _kw: u64 = adv(mem64);
+        let vt: u64 = expect_tk(mem64, TK_IDENT);
+        let _in: u64 = expect_tk(mem64, TK_KW_IN);
+        let lo: u64 = parse_expr(mem8, mem64);
+        let _dd: u64 = expect_tk(mem64, TK_DOTDOT);
+        let hi: u64 = parse_expr(mem8, mem64);
+        let body: u64 = parse_block(mem8, mem64);
+        let n: u64 = alloc_node(mem64, ND_STMT_FOR);
+        node_set(mem64, n, 1u64, tok_val(mem64, vt));
+        node_set(mem64, n, 2u64, tok_len(mem64, vt));
+        node_set(mem64, n, 3u64, lo);
+        node_set(mem64, n, 4u64, hi);
+        node_set(mem64, n, 5u64, body);
+        return n;
+    }
+    if k == TK_KW_ARENA {
+        let _kw: u64 = adv(mem64);
+        let nt: u64 = expect_tk(mem64, TK_IDENT);
+        let _lp: u64 = expect_tk(mem64, TK_LPAREN);
+        let cap: u64 = parse_expr(mem8, mem64);
+        let _rp: u64 = expect_tk(mem64, TK_RPAREN);
+        let body: u64 = parse_block(mem8, mem64);
+        let n: u64 = alloc_node(mem64, ND_STMT_ARENA);
+        node_set(mem64, n, 1u64, tok_val(mem64, nt));
+        node_set(mem64, n, 2u64, tok_len(mem64, nt));
+        node_set(mem64, n, 3u64, cap);
+        node_set(mem64, n, 4u64, body);
+        return n;
+    }
+    if k == TK_KW_BREAK {
+        let _kw: u64 = adv(mem64);
+        let _sc: u64 = expect_tk(mem64, TK_SEMI);
+        return alloc_node(mem64, ND_STMT_BREAK);
+    }
+    if k == TK_KW_CONTINUE {
+        let _kw: u64 = adv(mem64);
+        let _sc: u64 = expect_tk(mem64, TK_SEMI);
+        return alloc_node(mem64, ND_STMT_CONT);
+    }
+    if k == TK_KW_RETURN {
+        let _kw: u64 = adv(mem64);
+        let mut rv: u64 = 0u64;
+        if peek_k(mem64) != TK_SEMI {
+            rv = parse_expr(mem8, mem64);
+        }
+        let _sc: u64 = expect_tk(mem64, TK_SEMI);
+        let n: u64 = alloc_node(mem64, ND_STMT_RET);
+        node_set(mem64, n, 1u64, rv);
+        return n;
+    }
+    // Assignment `ident = expr;` or indexed store `ident[idx] = expr;` or expr stmt
+    if k == TK_IDENT && peek_k_at(mem64, 1u64) == TK_EQ {
+        let nt: u64 = adv(mem64);
+        let _eq: u64 = adv(mem64);
+        let ve: u64 = parse_expr(mem8, mem64);
+        let _sc: u64 = expect_tk(mem64, TK_SEMI);
+        let n: u64 = alloc_node(mem64, ND_STMT_ASSIGN);
+        node_set(mem64, n, 1u64, tok_val(mem64, nt));
+        node_set(mem64, n, 2u64, tok_len(mem64, nt));
+        node_set(mem64, n, 3u64, ve);
+        return n;
+    }
+    if k == TK_IDENT && peek_k_at(mem64, 1u64) == TK_LBRACK {
+        let saved: u64 = mem64[HDR_POS];
+        let nt: u64 = adv(mem64);
+        let _lb: u64 = adv(mem64);
+        let idx: u64 = parse_expr(mem8, mem64);
+        if peek_k(mem64) == TK_RBRACK && peek_k_at(mem64, 1u64) == TK_EQ {
+            let _rb: u64 = adv(mem64);
+            let _eq: u64 = adv(mem64);
+            let ve: u64 = parse_expr(mem8, mem64);
+            let _sc: u64 = expect_tk(mem64, TK_SEMI);
+            let n: u64 = alloc_node(mem64, ND_STMT_STORE);
+            node_set(mem64, n, 1u64, tok_val(mem64, nt));
+            node_set(mem64, n, 2u64, tok_len(mem64, nt));
+            node_set(mem64, n, 3u64, idx);
+            node_set(mem64, n, 4u64, ve);
+            return n;
+        }
+        mem64[HDR_POS] = saved;
+    }
+    let e: u64 = parse_expr(mem8, mem64);
+    let _sc: u64 = expect_tk(mem64, TK_SEMI);
+    let n: u64 = alloc_node(mem64, ND_STMT_EXPR);
+    node_set(mem64, n, 1u64, e);
+    return n;
+}
+
+@verify(checked)
+fn skip_balanced_parens(mem64: inout MutSlice<u64>) -> void effect(pure) {
+    if peek_k(mem64) != TK_LPAREN { return; }
+    let _lp: u64 = adv(mem64);
+    let mut depth: u64 = 1u64;
+    while depth > 0u64 && peek_k(mem64) != TK_EOF {
+        let k: u64 = peek_k(mem64);
+        if k == TK_LPAREN { depth = depth +% 1u64; }
+        else if k == TK_RPAREN { depth = depth -% 1u64; }
+        let _x: u64 = adv(mem64);
+    }
+}
+
+@verify(checked)
+fn parse_fn_decl(mem8: Slice<u8>, mem64: inout MutSlice<u64>) -> void effect(pure) {
+    let _kw: u64 = expect_tk(mem64, TK_KW_FN);
+    let nt: u64 = expect_tk(mem64, TK_IDENT);
+    let _lp: u64 = expect_tk(mem64, TK_LPAREN);
+    let mut phead: u64 = 0u64;
+    let mut ptail: u64 = 0u64;
+    let mut pcnt: u64 = 0u64;
+    while peek_k(mem64) != TK_RPAREN && peek_k(mem64) != TK_EOF {
+        let pt: u64 = expect_tk(mem64, TK_IDENT);
+        let _col: u64 = expect_tk(mem64, TK_COLON);
+        let mut is_io: u64 = 0u64;
+        if peek_k(mem64) == TK_KW_INOUT { let _io: u64 = adv(mem64); is_io = 1u64; }
+        let pty: u64 = parse_type(mem8, mem64);
+        let pn: u64 = alloc_node(mem64, ND_PARAM);
+        node_set(mem64, pn, 1u64, tok_val(mem64, pt));
+        node_set(mem64, pn, 2u64, tok_len(mem64, pt));
+        node_set(mem64, pn, 3u64, pty);
+        node_set(mem64, pn, 4u64, is_io);
+        if phead == 0u64 { phead = pn; ptail = pn; } else { node_set(mem64, ptail, 7u64, pn); ptail = pn; }
+        pcnt = pcnt +% 1u64;
+        if peek_k(mem64) == TK_COMMA { let _cm: u64 = adv(mem64); } else { break; }
+    }
+    let _rp: u64 = expect_tk(mem64, TK_RPAREN);
+    let mut ret_ty: u64 = TY_VOID;
+    if peek_k(mem64) == TK_ARROW {
+        let _ar: u64 = adv(mem64);
+        ret_ty = parse_type(mem8, mem64);
+    }
+    let mut eff: u64 = EFF_PURE;
+    if peek_k(mem64) == TK_KW_EFFECT {
+        let _ek: u64 = adv(mem64);
+        let _el: u64 = expect_tk(mem64, TK_LPAREN);
+        let et: u64 = expect_tk(mem64, TK_IDENT);
+        if str_eq_lit(mem8, tok_val(mem64, et), tok_len(mem64, et), "io") { eff = EFF_IO; }
+        else if str_eq_lit(mem8, tok_val(mem64, et), tok_len(mem64, et), "mem") { eff = EFF_MEM; }
+        let _er: u64 = expect_tk(mem64, TK_RPAREN);
+    }
+    while peek_k(mem64) == TK_KW_REQUIRES {
+        let _rk: u64 = adv(mem64);
+        skip_balanced_parens(mem64);
+    }
+    let body: u64 = parse_block(mem8, mem64);
+
+    let fi: u64 = mem64[HDR_FN_CNT];
+    let fb: u64 = FN_BASE +% fi *% 8u64;
+    mem64[fb] = tok_val(mem64, nt);
+    mem64[fb +% 1u64] = tok_len(mem64, nt);
+    mem64[fb +% 2u64] = phead;
+    mem64[fb +% 3u64] = ret_ty;
+    mem64[fb +% 4u64] = eff;
+    mem64[fb +% 5u64] = body;
+    mem64[fb +% 6u64] = 0u64;
+    mem64[fb +% 7u64] = pcnt;
+    mem64[HDR_FN_CNT] = fi +% 1u64;
+}
+
+@verify(checked)
+fn parse_all(mem8: Slice<u8>, mem64: inout MutSlice<u64>) -> u64 effect(pure) {
+    mem64[HDR_POS] = 0u64;
+    mem64[HDR_NODE_CNT] = 0u64;
+    mem64[HDR_FN_CNT] = 0u64;
+    mem64[HDR_CONST_CNT] = 0u64;
+
+    while peek_k(mem64) != TK_EOF && mem64[HDR_ERR_CODE] == 0u64 {
+        let k: u64 = peek_k(mem64);
+        if k == TK_KW_MODULE {
+            let _mk: u64 = adv(mem64);
+            while peek_k(mem64) != TK_SEMI && peek_k(mem64) != TK_EOF { let _x: u64 = adv(mem64); }
+            let _sc: u64 = expect_tk(mem64, TK_SEMI);
+            continue;
+        }
+        if k == TK_KW_IMPORT {
+            let _ik: u64 = adv(mem64);
+            while peek_k(mem64) != TK_SEMI && peek_k(mem64) != TK_EOF { let _x: u64 = adv(mem64); }
+            let _sc: u64 = expect_tk(mem64, TK_SEMI);
+            continue;
+        }
+        if k == TK_KW_THEOREM {
+            let _tk: u64 = adv(mem64);
+            while peek_k(mem64) != TK_SEMI && peek_k(mem64) != TK_EOF { let _x: u64 = adv(mem64); }
+            let _sc: u64 = expect_tk(mem64, TK_SEMI);
+            continue;
+        }
+        if k == TK_AT {
+            let _at: u64 = adv(mem64);
+            let _id: u64 = expect_tk(mem64, TK_IDENT);
+            skip_balanced_parens(mem64);
+            continue;
+        }
+        if k == TK_KW_CONST {
+            let _ck: u64 = adv(mem64);
+            let nt: u64 = expect_tk(mem64, TK_IDENT);
+            let _col: u64 = expect_tk(mem64, TK_COLON);
+            let _ty: u64 = parse_type(mem8, mem64);
+            let _eq: u64 = expect_tk(mem64, TK_EQ);
+            let mut neg: bool = false;
+            if peek_k(mem64) == TK_MINUS { let _m: u64 = adv(mem64); neg = true; }
+            let vt: u64 = adv(mem64);
+            let mut val: u64 = tok_val(mem64, vt);
+            let mut ro_len: u64 = 0u64;
+            if tok_kind(mem64, vt) == TK_STR {
+                ro_len = tok_len(mem64, vt) +% 1u64; // +1 marker so empty string still marks slice const!
+            } else if neg {
+                val = 0u64 -% val;
+            }
+            let _sc: u64 = expect_tk(mem64, TK_SEMI);
+            let ci: u64 = mem64[HDR_CONST_CNT];
+            let cb: u64 = CONST_BASE +% ci *% 4u64;
+            mem64[cb] = tok_val(mem64, nt);
+            mem64[cb +% 1u64] = tok_len(mem64, nt);
+            mem64[cb +% 2u64] = val;
+            mem64[cb +% 3u64] = ro_len;
+            mem64[HDR_CONST_CNT] = ci +% 1u64;
+            continue;
+        }
+        if k == TK_KW_FN {
+            parse_fn_decl(mem8, mem64);
+            continue;
+        }
+        mem64[HDR_ERR_CODE] = 2200u64 +% k;
+        mem64[HDR_ERR_LINE] = tok_line(mem64, mem64[HDR_POS]);
+        break;
+    }
+    return mem64[HDR_ERR_CODE];
+}

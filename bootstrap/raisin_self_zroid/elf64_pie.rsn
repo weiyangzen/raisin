@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin v0.4 Multi-Arch Self-Hosted Compiler: Deterministic ELF64 ET_EXEC & 16 KiB ET_DYN PIE Writer
+module elf64_pie;
+
+import ./lexer;
+
+@verify(checked)
+fn elf_w8(mem8: inout MutSlice<u8>, off: u64, v: u8) -> void effect(pure) {
+    mem8[ELF_BASE +% off] = v;
+}
+
+@verify(checked)
+fn elf_w16(mem8: inout MutSlice<u8>, off: u64, v: u64) -> void effect(pure) {
+    mem8[ELF_BASE +% off] = (v & 255u64) as u8;
+    mem8[ELF_BASE +% off +% 1u64] = ((v >> 8u64) & 255u64) as u8;
+}
+
+@verify(checked)
+fn elf_w32(mem8: inout MutSlice<u8>, off: u64, v: u64) -> void effect(pure) {
+    mem8[ELF_BASE +% off] = (v & 255u64) as u8;
+    mem8[ELF_BASE +% off +% 1u64] = ((v >> 8u64) & 255u64) as u8;
+    mem8[ELF_BASE +% off +% 2u64] = ((v >> 16u64) & 255u64) as u8;
+    mem8[ELF_BASE +% off +% 3u64] = ((v >> 24u64) & 255u64) as u8;
+}
+
+@verify(checked)
+fn elf_w64(mem8: inout MutSlice<u8>, off: u64, v: u64) -> void effect(pure) {
+    elf_w32(mem8, off, v & 0xFFFFFFFFu64);
+    elf_w32(mem8, off +% 4u64, v >> 32u64);
+}
+
+@verify(checked)
+fn elf_wstr(mem8: inout MutSlice<u8>, off: u64, s: Slice<u8>) -> u64 effect(pure) {
+    let mut i: u64 = 0u64;
+    while i < s.len {
+        elf_w8(mem8, off +% i, s[i]);
+        i = i +% 1u64;
+    }
+    elf_w8(mem8, off +% s.len, 0u8);
+    return off +% s.len +% 1u64;
+}
+
+@verify(checked)
+fn elf_phdr_lo(mem8: inout MutSlice<u8>, off: u64, ptype: u64, flags: u64) -> void effect(pure) {
+    elf_w32(mem8, off, ptype);
+    elf_w32(mem8, off +% 4u64, flags);
+}
+
+@verify(checked)
+fn elf_phdr_mid(mem8: inout MutSlice<u8>, off: u64, poff: u64, vaddr: u64) -> void effect(pure) {
+    elf_w64(mem8, off +% 8u64, poff);
+    elf_w64(mem8, off +% 16u64, vaddr);
+    elf_w64(mem8, off +% 24u64, vaddr);
+}
+
+@verify(checked)
+fn elf_phdr_hi(mem8: inout MutSlice<u8>, off: u64, fsz: u64, msz: u64) -> void effect(pure) {
+    elf_w64(mem8, off +% 32u64, fsz);
+    elf_w64(mem8, off +% 40u64, msz);
+}
+
+@verify(checked)
+fn elf_shdr_a(mem8: inout MutSlice<u8>, off: u64, name: u64, sht: u64) -> void effect(pure) {
+    elf_w32(mem8, off, name);
+    elf_w32(mem8, off +% 4u64, sht);
+}
+
+@verify(checked)
+fn elf_shdr_b(mem8: inout MutSlice<u8>, off: u64, flg: u64, addr: u64) -> void effect(pure) {
+    elf_w64(mem8, off +% 8u64, flg);
+    elf_w64(mem8, off +% 16u64, addr);
+}
+
+@verify(checked)
+fn elf_shdr_c(mem8: inout MutSlice<u8>, off: u64, foff: u64, sz: u64) -> void effect(pure) {
+    elf_w64(mem8, off +% 24u64, foff);
+    elf_w64(mem8, off +% 32u64, sz);
+}
+
+@verify(checked)
+fn elf_shdr_d(mem8: inout MutSlice<u8>, off: u64, lnk: u64, align: u64) -> void effect(pure) {
+    elf_w32(mem8, off +% 40u64, lnk);
+    elf_w64(mem8, off +% 48u64, align);
+}
+
+@verify(checked)
+fn elf_dyn_entry(mem8: inout MutSlice<u8>, off: u64, tag: u64, val: u64) -> void effect(pure) {
+    elf_w64(mem8, off, tag);
+    elf_w64(mem8, off +% 8u64, val);
+}
+
+// Freestanding Linux x86-64 ET_EXEC for live Stage-1 -> Stage-2 -> Stage-3 execution
+@verify(checked)
+fn emit_elf64_exec_x86(mem8: inout MutSlice<u8>, mem64: inout MutSlice<u64>) -> u64 effect(pure) {
+    let code_len: u64 = mem64[HDR_CODE_LEN];
+    let ro_len: u64 = mem64[HDR_RO_LEN];
+    let main_fn: u64 = mem64[HDR_MAIN_FN];
+    let main_off: u64 = mem64[FN_BASE +% main_fn *% 8u64 +% 6u64];
+
+    let stub_sz: u64 = 48u64;
+    let text_end: u64 = 4096u64 +% stub_sz +% code_len;
+    let ro_file_off: u64 = (text_end +% 4095u64) & 0xFFFFFFFFFFFFF000u64;
+    let mut ro_sz: u64 = ro_len;
+    if ro_sz < 16u64 { ro_sz = 16u64; }
+    let total_file: u64 = ro_file_off +% ro_sz;
+    let bss_file_off: u64 = (total_file +% 4095u64) & 0xFFFFFFFFFFFFF000u64;
+
+    let ro_vaddr: u64 = 4194304u64 +% ro_file_off;
+    let bss_vaddr: u64 = 4194304u64 +% bss_file_off;
+    let code_vaddr_base: u64 = 4198400u64 +% stub_sz;
+
+    let mut z: u64 = 0u64;
+    while z < total_file {
+        mem8[ELF_BASE +% z] = 0u8;
+        z = z +% 1u64;
+    }
+
+    elf_w8(mem8, 0u64, 127u8); elf_w8(mem8, 1u64, b'E'); elf_w8(mem8, 2u64, b'L'); elf_w8(mem8, 3u64, b'F');
+    elf_w8(mem8, 4u64, 2u8); elf_w8(mem8, 5u64, 1u8); elf_w8(mem8, 6u64, 1u8);
+    elf_w16(mem8, 16u64, 2u64);        // ET_EXEC
+    elf_w16(mem8, 18u64, 62u64);       // EM_X86_64
+    elf_w32(mem8, 20u64, 1u64);
+    elf_w64(mem8, 24u64, 4198400u64);  // e_entry = 0x401000
+    elf_w64(mem8, 32u64, 64u64);
+    elf_w16(mem8, 52u64, 64u64);
+    elf_w16(mem8, 54u64, 56u64);
+    elf_w16(mem8, 56u64, 3u64);
+
+    elf_phdr_lo(mem8, 64u64, 1u64, 5u64);  elf_phdr_mid(mem8, 64u64, 0u64, 4194304u64);   elf_phdr_hi(mem8, 64u64, text_end, text_end); elf_w64(mem8, 112u64, 4096u64);
+    elf_phdr_lo(mem8, 120u64, 1u64, 4u64); elf_phdr_mid(mem8, 120u64, ro_file_off, ro_vaddr); elf_phdr_hi(mem8, 120u64, ro_sz, ro_sz); elf_w64(mem8, 168u64, 4096u64);
+    elf_phdr_lo(mem8, 176u64, 1u64, 6u64); elf_phdr_mid(mem8, 176u64, bss_file_off, bss_vaddr); elf_phdr_hi(mem8, 176u64, 0u64, 16384u64); elf_w64(mem8, 224u64, 4096u64);
+
+    let s: u64 = 4096u64;
+    elf_w8(mem8, s +% 0u64, 72u8); elf_w8(mem8, s +% 1u64, 139u8); elf_w8(mem8, s +% 2u64, 4u8); elf_w8(mem8, s +% 3u64, 36u8);
+    elf_w8(mem8, s +% 4u64, 72u8); elf_w8(mem8, s +% 5u64, 137u8); elf_w8(mem8, s +% 6u64, 5u8);
+    elf_w32(mem8, s +% 7u64, bss_vaddr -% 4198411u64);
+    elf_w8(mem8, s +% 11u64, 72u8); elf_w8(mem8, s +% 12u64, 141u8); elf_w8(mem8, s +% 13u64, 68u8); elf_w8(mem8, s +% 14u64, 36u8); elf_w8(mem8, s +% 15u64, 8u8);
+    elf_w8(mem8, s +% 16u64, 72u8); elf_w8(mem8, s +% 17u64, 137u8); elf_w8(mem8, s +% 18u64, 5u8);
+    elf_w32(mem8, s +% 19u64, (bss_vaddr +% 8u64) -% 4198423u64);
+    elf_w8(mem8, s +% 23u64, 232u8);
+    elf_w32(mem8, s +% 24u64, (code_vaddr_base +% main_off) -% 4198428u64);
+    elf_w8(mem8, s +% 28u64, 72u8); elf_w8(mem8, s +% 29u64, 137u8); elf_w8(mem8, s +% 30u64, 199u8);
+    elf_w8(mem8, s +% 31u64, 184u8); elf_w32(mem8, s +% 32u64, 231u64);
+    elf_w8(mem8, s +% 36u64, 15u8); elf_w8(mem8, s +% 37u64, 5u8);
+    let mut p: u64 = 38u64;
+    while p < 48u64 { elf_w8(mem8, s +% p, 144u8); p = p +% 1u64; }
+
+    let mut i: u64 = 0u64;
+    while i < code_len { mem8[ELF_BASE +% 4096u64 +% stub_sz +% i] = mem8[CODE_BASE +% i]; i = i +% 1u64; }
+    let mut r: u64 = 0u64;
+    while r < ro_len { mem8[ELF_BASE +% ro_file_off +% r] = mem8[RO_BASE +% r]; r = r +% 1u64; }
+
+    let fix_cnt: u64 = mem64[HDR_FIXUP_CNT];
+    let mut fi: u64 = 0u64;
+    while fi < fix_cnt {
+        let fb: u64 = FIX_BASE +% fi *% 4u64;
+        let kind: u64 = mem64[fb];
+        let coff: u64 = mem64[fb +% 1u64];
+        let tgt: u64 = mem64[fb +% 2u64];
+        if kind == FIX_RODATA {
+            let disp: u64 = (ro_vaddr +% tgt) -% (code_vaddr_base +% coff +% 4u64);
+            elf_w32(mem8, 4096u64 +% stub_sz +% coff, disp);
+        } else if kind == FIX_BSS {
+            let disp: u64 = (bss_vaddr +% tgt) -% (code_vaddr_base +% coff +% 4u64);
+            elf_w32(mem8, 4096u64 +% stub_sz +% coff, disp);
+        }
+        fi = fi +% 1u64;
+    }
+    mem64[HDR_ELF_LEN] = total_file;
+    return 0u64;
+}
+
+// Multi-arch 16 KiB-aligned ET_DYN PIE builder (`p_align = 0x4000`, PT_GNU_RELRO, DT_RELR, 16 KiB .bss)
+@verify(checked)
+fn emit_elf64_pie_multiarch(mem8: inout MutSlice<u8>, mem64: inout MutSlice<u64>) -> u64 effect(pure) {
+    let arch: u64 = mem64[HDR_TARGET_ARCH];
+    let code_len: u64 = mem64[HDR_CODE_LEN];
+    let ro_len: u64 = mem64[HDR_RO_LEN];
+    let main_fn: u64 = mem64[HDR_MAIN_FN];
+    let main_off: u64 = mem64[FN_BASE +% main_fn *% 8u64 +% 6u64];
+
+    let mut stub_sz: u64 = 48u64;
+    let mut e_mach: u64 = 62u64;
+    let mut e_flags: u64 = 0u64;
+    if arch == ARCH_AARCH64 { stub_sz = 28u64; e_mach = 183u64; }
+    else if arch == ARCH_RISCV64 { stub_sz = 24u64; e_mach = 243u64; e_flags = 5u64; }
+
+    let mut ro_sz: u64 = ro_len;
+    if ro_sz < 16u64 { ro_sz = 16u64; }
+    let seg0_end: u64 = 0x220u64 +% ro_sz;
+    let text_off: u64 = (seg0_end +% 0x3FFFu64) & 0xFFFFFFFFFFFFC000u64;
+    let text_sz: u64 = stub_sz +% code_len;
+    let rw_off: u64 = (text_off +% text_sz +% 0x3FFFu64) & 0xFFFFFFFFFFFFC000u64;
+    let got_off: u64 = rw_off +% 160u64;
+    let relro_end: u64 = rw_off +% 0x4000u64;
+    let shstr_off: u64 = relro_end;
+    let shoff: u64 = (shstr_off +% 128u64 +% 7u64) & 0xFFFFFFFFFFFFFFF8u64;
+    let total_file: u64 = shoff +% 10u64 *% 64u64;
+
+    let mut z: u64 = 0u64;
+    while z < total_file {
+        mem8[ELF_BASE +% z] = 0u8;
+        z = z +% 1u64;
+    }
+
+    // ELF64 Header (ET_DYN, 7 PHDRs, 10 SHDRs)
+    elf_w8(mem8, 0u64, 127u8); elf_w8(mem8, 1u64, b'E'); elf_w8(mem8, 2u64, b'L'); elf_w8(mem8, 3u64, b'F');
+    elf_w8(mem8, 4u64, 2u8); elf_w8(mem8, 5u64, 1u8); elf_w8(mem8, 6u64, 1u8);
+    elf_w16(mem8, 16u64, 3u64);        // ET_DYN
+    elf_w16(mem8, 18u64, e_mach);
+    elf_w32(mem8, 20u64, 1u64);
+    elf_w64(mem8, 24u64, text_off);    // e_entry
+    elf_w64(mem8, 32u64, 64u64);       // e_phoff
+    elf_w64(mem8, 40u64, shoff);       // e_shoff
+    elf_w32(mem8, 48u64, e_flags);
+    elf_w16(mem8, 52u64, 64u64);
+    elf_w16(mem8, 54u64, 56u64);
+    elf_w16(mem8, 56u64, 7u64);        // e_phnum
+    elf_w16(mem8, 58u64, 64u64);
+    elf_w16(mem8, 60u64, 10u64);       // e_shnum
+    elf_w16(mem8, 62u64, 9u64);        // e_shstrndx
+
+    // 7 Program Headers (all PT_LOAD aligned to 0x4000 = 16 KiB!)
+    elf_phdr_lo(mem8, 64u64, 6u64, 4u64);  elf_phdr_mid(mem8, 64u64, 64u64, 64u64); elf_phdr_hi(mem8, 64u64, 392u64, 392u64); elf_w64(mem8, 112u64, 8u64);
+    elf_phdr_lo(mem8, 120u64, 1u64, 4u64); elf_phdr_mid(mem8, 120u64, 0u64, 0u64); elf_phdr_hi(mem8, 120u64, seg0_end, seg0_end); elf_w64(mem8, 168u64, 0x4000u64);
+    elf_phdr_lo(mem8, 176u64, 1u64, 5u64); elf_phdr_mid(mem8, 176u64, text_off, text_off); elf_phdr_hi(mem8, 176u64, text_sz, text_sz); elf_w64(mem8, 224u64, 0x4000u64);
+    elf_phdr_lo(mem8, 232u64, 1u64, 6u64); elf_phdr_mid(mem8, 232u64, rw_off, rw_off); elf_phdr_hi(mem8, 232u64, 0x4000u64, 0x8000u64); elf_w64(mem8, 280u64, 0x4000u64);
+    elf_phdr_lo(mem8, 288u64, 2u64, 6u64); elf_phdr_mid(mem8, 288u64, rw_off, rw_off); elf_phdr_hi(mem8, 288u64, 160u64, 160u64); elf_w64(mem8, 336u64, 8u64);
+    elf_phdr_lo(mem8, 344u64, 0x6474E552u64, 4u64); elf_phdr_mid(mem8, 344u64, rw_off, rw_off); elf_phdr_hi(mem8, 344u64, 0x4000u64, 0x4000u64); elf_w64(mem8, 392u64, 1u64);
+    elf_phdr_lo(mem8, 400u64, 0x6474E551u64, 6u64); elf_phdr_mid(mem8, 400u64, 0u64, 0u64); elf_phdr_hi(mem8, 400u64, 0u64, 0u64); elf_w64(mem8, 448u64, 16u64);
+
+    // .dynstr at 0x1D0, .dynsym at 0x1D8, .relr.dyn at 0x208, .rodata at 0x220
+    let _e1: u64 = elf_wstr(mem8, 0x1D1u64, "_start");
+    elf_w32(mem8, 0x1F0u64, 1u64); // st_name = "_start"
+    elf_w8(mem8, 0x1F4u64, 0x12u8); // STB_GLOBAL | STT_FUNC
+    elf_w16(mem8, 0x1F6u64, 5u64); // shndx = .text
+    elf_w64(mem8, 0x1F8u64, text_off);
+    elf_w64(mem8, 0x200u64, text_sz);
+    elf_w64(mem8, 0x208u64, got_off); // DT_RELR entry pointing to .got[0]
+
+    let mut r: u64 = 0u64;
+    while r < ro_len { mem8[ELF_BASE +% 0x220u64 +% r] = mem8[RO_BASE +% r]; r = r +% 1u64; }
+
+    // Architecture-native _start stub at text_off
+    if arch == ARCH_AARCH64 {
+        elf_w32(mem8, text_off +% 0u64, 0xD503245Fu64); // bti c
+        elf_w32(mem8, text_off +% 4u64, 0xF94003E0u64); // ldr x0, [sp]
+        elf_w32(mem8, text_off +% 8u64, 0x910023E1u64); // add x1, sp, #8
+        let bl_delta: u64 = (stub_sz +% main_off) -% 12u64;
+        elf_w32(mem8, text_off +% 12u64, 0x94000000u64 | ((bl_delta >> 2u64) & 0x03FFFFFFu64)); // bl main
+        elf_w32(mem8, text_off +% 16u64, 0xD2800BC8u64); // mov x8, #94 (SYS_exit_group)
+        elf_w32(mem8, text_off +% 20u64, 0xD4000001u64); // svc #0
+        elf_w32(mem8, text_off +% 24u64, 0xD4200000u64); // brk #0
+    } else if arch == ARCH_RISCV64 {
+        elf_w32(mem8, text_off +% 0u64, 0x00013503u64);  // ld a0, 0(sp)
+        elf_w32(mem8, text_off +% 4u64, 0x00810593u64);  // addi a1, sp, 8
+        let d: u64 = (stub_sz +% main_off) -% 8u64;
+        let jimm: u64 = (((d >> 20u64) & 1u64) << 31u64) | (((d >> 1u64) & 0x3FFu64) << 21u64) | (((d >> 11u64) & 1u64) << 20u64) | (((d >> 12u64) & 0xFFu64) << 12u64);
+        elf_w32(mem8, text_off +% 8u64, jimm | 0xEFu64); // jal ra, main
+        elf_w32(mem8, text_off +% 12u64, 0x05E00893u64); // li a7, 94
+        elf_w32(mem8, text_off +% 16u64, 0x00000073u64); // ecall
+        elf_w32(mem8, text_off +% 20u64, 0x00100073u64); // ebreak
+    } else {
+        // x86-64 PIE _start
+        let s: u64 = text_off;
+        elf_w8(mem8, s +% 0u64, 72u8); elf_w8(mem8, s +% 1u64, 139u8); elf_w8(mem8, s +% 2u64, 4u8); elf_w8(mem8, s +% 3u64, 36u8);
+        elf_w8(mem8, s +% 4u64, 72u8); elf_w8(mem8, s +% 5u64, 137u8); elf_w8(mem8, s +% 6u64, 5u8);
+        elf_w32(mem8, s +% 7u64, relro_end -% (text_off +% 11u64));
+        elf_w8(mem8, s +% 11u64, 72u8); elf_w8(mem8, s +% 12u64, 141u8); elf_w8(mem8, s +% 13u64, 68u8); elf_w8(mem8, s +% 14u64, 36u8); elf_w8(mem8, s +% 15u64, 8u8);
+        elf_w8(mem8, s +% 16u64, 72u8); elf_w8(mem8, s +% 17u64, 137u8); elf_w8(mem8, s +% 18u64, 5u8);
+        elf_w32(mem8, s +% 19u64, (relro_end +% 8u64) -% (text_off +% 23u64));
+        elf_w8(mem8, s +% 23u64, 232u8);
+        elf_w32(mem8, s +% 24u64, (stub_sz +% main_off) -% 28u64);
+        elf_w8(mem8, s +% 28u64, 72u8); elf_w8(mem8, s +% 29u64, 137u8); elf_w8(mem8, s +% 30u64, 199u8);
+        elf_w8(mem8, s +% 31u64, 184u8); elf_w32(mem8, s +% 32u64, 231u64);
+        elf_w8(mem8, s +% 36u64, 15u8); elf_w8(mem8, s +% 37u64, 5u8);
+        let mut p: u64 = 38u64;
+        while p < 48u64 { elf_w8(mem8, s +% p, 144u8); p = p +% 1u64; }
+    }
+
+    let mut i: u64 = 0u64;
+    while i < code_len { mem8[ELF_BASE +% text_off +% stub_sz +% i] = mem8[CODE_BASE +% i]; i = i +% 1u64; }
+
+    // Patch FIX_RODATA / FIX_BSS inside PIE .text
+    let fix_cnt: u64 = mem64[HDR_FIXUP_CNT];
+    let mut fi: u64 = 0u64;
+    while fi < fix_cnt {
+        let fb: u64 = FIX_BASE +% fi *% 4u64;
+        let kind: u64 = mem64[fb];
+        let coff: u64 = mem64[fb +% 1u64];
+        let tgt: u64 = mem64[fb +% 2u64];
+        if arch == ARCH_X86_64 {
+            if kind == FIX_RODATA {
+                elf_w32(mem8, text_off +% stub_sz +% coff, (0x220u64 +% tgt) -% (text_off +% stub_sz +% coff +% 4u64));
+            } else if kind == FIX_BSS {
+                elf_w32(mem8, text_off +% stub_sz +% coff, (relro_end +% tgt) -% (text_off +% stub_sz +% coff +% 4u64));
+            }
+        } else if arch == ARCH_AARCH64 && kind == FIX_RODATA {
+            let tva: u64 = 0x220u64 +% tgt;
+            let pc: u64 = text_off +% stub_sz +% coff;
+            let imm21: u64 = ((tva & 0xFFFFFFFFFFFFF000u64) -% (pc & 0xFFFFFFFFFFFFF000u64)) >> 12u64;
+            let adrp_w: u64 = 0x90000000u64 | ((imm21 & 3u64) << 29u64) | (((imm21 >> 2u64) & 0x7FFFFu64) << 5u64);
+            elf_w32(mem8, pc, adrp_w);
+            elf_w32(mem8, pc +% 4u64, 0x91000000u64 | ((tva & 0xFFFu64) << 10u64));
+        } else if arch == ARCH_RISCV64 && kind == FIX_RODATA {
+            let tva: u64 = 0x220u64 +% tgt;
+            let pc: u64 = text_off +% stub_sz +% coff;
+            let d: u64 = tva -% pc;
+            let hi20: u64 = ((d +% 0x800u64) >> 12u64) & 0xFFFFFu64;
+            let lo12: u64 = d & 0xFFFu64;
+            elf_w32(mem8, pc, (hi20 << 12u64) | (10u64 << 7u64) | 0x17u64);
+            elf_w32(mem8, pc +% 4u64, (lo12 << 20u64) | (10u64 << 15u64) | (10u64 << 7u64) | 0x13u64);
+        }
+        fi = fi +% 1u64;
+    }
+
+    // .dynamic (10 entries at rw_off) + .got (at got_off)
+    elf_dyn_entry(mem8, rw_off +% 0u64, 5u64, 0x1D0u64);   // DT_STRTAB
+    elf_dyn_entry(mem8, rw_off +% 16u64, 10u64, 8u64);     // DT_STRSZ
+    elf_dyn_entry(mem8, rw_off +% 32u64, 6u64, 0x1D8u64);  // DT_SYMTAB
+    elf_dyn_entry(mem8, rw_off +% 48u64, 11u64, 24u64);    // DT_SYMENT
+    elf_dyn_entry(mem8, rw_off +% 64u64, 36u64, 0x208u64); // DT_RELR
+    elf_dyn_entry(mem8, rw_off +% 80u64, 35u64, 8u64);     // DT_RELRSZ
+    elf_dyn_entry(mem8, rw_off +% 96u64, 37u64, 8u64);     // DT_RELRENT
+    elf_dyn_entry(mem8, rw_off +% 112u64, 30u64, 8u64);    // DT_FLAGS = BIND_NOW
+    elf_dyn_entry(mem8, rw_off +% 128u64, 0x6FFFFFFBu64, 0x08000001u64); // DT_FLAGS_1 = NOW|PIE
+    elf_dyn_entry(mem8, rw_off +% 144u64, 0u64, 0u64);     // DT_NULL
+    elf_w64(mem8, got_off, text_off);
+
+    // .shstrtab
+    let n1: u64 = 1u64;
+    let n2: u64 = elf_wstr(mem8, shstr_off +% n1, ".dynstr") -% shstr_off;
+    let n3: u64 = elf_wstr(mem8, shstr_off +% n2, ".dynsym") -% shstr_off;
+    let n4: u64 = elf_wstr(mem8, shstr_off +% n3, ".relr.dyn") -% shstr_off;
+    let n5: u64 = elf_wstr(mem8, shstr_off +% n4, ".rodata") -% shstr_off;
+    let n6: u64 = elf_wstr(mem8, shstr_off +% n5, ".text") -% shstr_off;
+    let n7: u64 = elf_wstr(mem8, shstr_off +% n6, ".dynamic") -% shstr_off;
+    let n8: u64 = elf_wstr(mem8, shstr_off +% n7, ".got") -% shstr_off;
+    let n9: u64 = elf_wstr(mem8, shstr_off +% n8, ".bss") -% shstr_off;
+    let n_end: u64 = elf_wstr(mem8, shstr_off +% n9, ".shstrtab") -% shstr_off;
+
+    // 10 Section Headers (0=NULL, 1=.dynstr, 2=.dynsym, 3=.relr.dyn, 4=.rodata, 5=.text, 6=.dynamic, 7=.got, 8=.bss, 9=.shstrtab)
+    elf_shdr_a(mem8, shoff +% 64u64, n1, 3u64);  elf_shdr_b(mem8, shoff +% 64u64, 2u64, 0x1D0u64);   elf_shdr_c(mem8, shoff +% 64u64, 0x1D0u64, 8u64);   elf_shdr_d(mem8, shoff +% 64u64, 0u64, 1u64);
+    elf_shdr_a(mem8, shoff +% 128u64, n2, 11u64); elf_shdr_b(mem8, shoff +% 128u64, 2u64, 0x1D8u64);  elf_shdr_c(mem8, shoff +% 128u64, 0x1D8u64, 48u64); elf_shdr_d(mem8, shoff +% 128u64, 1u64, 8u64); elf_w32(mem8, shoff +% 172u64, 1u64); elf_w64(mem8, shoff +% 184u64, 24u64);
+    elf_shdr_a(mem8, shoff +% 192u64, n3, 19u64); elf_shdr_b(mem8, shoff +% 192u64, 2u64, 0x208u64);  elf_shdr_c(mem8, shoff +% 192u64, 0x208u64, 8u64);  elf_shdr_d(mem8, shoff +% 192u64, 0u64, 8u64); elf_w64(mem8, shoff +% 248u64, 8u64);
+    elf_shdr_a(mem8, shoff +% 256u64, n4, 1u64);  elf_shdr_b(mem8, shoff +% 256u64, 2u64, 0x220u64);  elf_shdr_c(mem8, shoff +% 256u64, 0x220u64, ro_sz); elf_shdr_d(mem8, shoff +% 256u64, 0u64, 16u64);
+    elf_shdr_a(mem8, shoff +% 320u64, n5, 1u64);  elf_shdr_b(mem8, shoff +% 320u64, 6u64, text_off);  elf_shdr_c(mem8, shoff +% 320u64, text_off, text_sz); elf_shdr_d(mem8, shoff +% 320u64, 0u64, 16u64);
+    elf_shdr_a(mem8, shoff +% 384u64, n6, 6u64);  elf_shdr_b(mem8, shoff +% 384u64, 3u64, rw_off);    elf_shdr_c(mem8, shoff +% 384u64, rw_off, 160u64);  elf_shdr_d(mem8, shoff +% 384u64, 1u64, 8u64); elf_w64(mem8, shoff +% 440u64, 16u64);
+    elf_shdr_a(mem8, shoff +% 448u64, n7, 1u64);  elf_shdr_b(mem8, shoff +% 448u64, 3u64, got_off);   elf_shdr_c(mem8, shoff +% 448u64, got_off, 8u64);   elf_shdr_d(mem8, shoff +% 448u64, 0u64, 8u64); elf_w64(mem8, shoff +% 504u64, 8u64);
+    elf_shdr_a(mem8, shoff +% 512u64, n8, 8u64);  elf_shdr_b(mem8, shoff +% 512u64, 3u64, relro_end); elf_shdr_c(mem8, shoff +% 512u64, relro_end, 0x4000u64); elf_shdr_d(mem8, shoff +% 512u64, 0u64, 16u64);
+    elf_shdr_a(mem8, shoff +% 576u64, n9, 3u64);  elf_shdr_b(mem8, shoff +% 576u64, 0u64, 0u64);      elf_shdr_c(mem8, shoff +% 576u64, shstr_off, n_end); elf_shdr_d(mem8, shoff +% 576u64, 0u64, 1u64);
+
+    mem64[HDR_ELF_LEN] = total_file;
+    return 0u64;
+}
+
+@verify(checked)
+fn emit_elf64_dispatch(mem8: inout MutSlice<u8>, mem64: inout MutSlice<u64>) -> u64 effect(pure) {
+    if mem64[HDR_EMIT_PIE] != 0u64 || mem64[HDR_TARGET_ARCH] != ARCH_X86_64 {
+        return emit_elf64_pie_multiarch(mem8, mem64);
+    }
+    return emit_elf64_exec_x86(mem8, mem64);
+}
