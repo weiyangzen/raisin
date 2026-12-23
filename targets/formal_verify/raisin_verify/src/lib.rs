@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn regression_84_of_84_exact_code_and_positive_twins() {
         let res = run_mutation_kill_suite();
-        assert!(res.len() >= 96, "expected >=96 regression cases, got {}", res.len());
+        assert!(res.len() >= 124, "expected >=124 regression cases, got {}", res.len());
         for r in &res {
             assert!(r.killed, "REGRESSION FAILED: M{:02} {} ({})", r.id, r.name, r.detail);
         }
@@ -301,7 +301,7 @@ mod tests {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let repo_root = manifest_dir.join("../../..");
         let rep = mutate::run_pass_mutation_suite(&repo_root).expect("mutate suite");
-        assert!(rep.total_mutants >= 48, "expected >=48 pass mutants, got {}", rep.total_mutants);
+        assert!(rep.total_mutants >= 62, "expected >=62 pass mutants, got {}", rep.total_mutants);
         for m in &rep.results {
             assert!(m.killed, "MUTANT SURVIVED: {} [{}] {} ({})", m.id, m.stage, m.name, m.killer);
         }

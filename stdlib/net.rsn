@@ -1,0 +1,697 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::net;
+
+// Verified v0.5 networking & cryptographic primitives (`@verify(strict)`, `effect(pure)`):
+// - IPv4 & peer (ip << 32 | port) pack/unpack helpers
+// - 256-entry CRC-16/CCITT-FALSE LUT + HSRP 64B header CRC-16 (`[6..8]` zeroed)
+// - Standard RFC SipHash-2-4 + branchless `normalize_nonzero_mac`
+// - Standard RFC BLAKE3-256 (single-chunk <= 1024B & multi-chunk Merkle up to >= 16 KiB)
+//   + `blake3_derive_key` / `blake3_derive_key_16` / `hsrp_derive_siphash_key`
+
+const IPV4_ANY: u32 = 0u32;
+const IPV4_LOOPBACK: u32 = 0x7F000001u32;
+
+const CRC16_CCITT_POLY: u32 = 0x1021u32;
+const CRC16_CCITT_INIT: u32 = 0xFFFFu32;
+
+const BLAKE3_IV0: u32 = 0x6A09E667u32;
+const BLAKE3_IV1: u32 = 0xBB67AE85u32;
+const BLAKE3_IV2: u32 = 0x3C6EF372u32;
+const BLAKE3_IV3: u32 = 0xA54FF53Au32;
+const BLAKE3_IV4: u32 = 0x510E527Fu32;
+const BLAKE3_IV5: u32 = 0x9B05688Cu32;
+const BLAKE3_IV6: u32 = 0x1F83D9ABu32;
+const BLAKE3_IV7: u32 = 0x5BE0CD19u32;
+
+const BLAKE3_FLAG_CHUNK_START: u32 = 1u32;
+const BLAKE3_FLAG_CHUNK_END: u32 = 2u32;
+const BLAKE3_FLAG_PARENT: u32 = 4u32;
+const BLAKE3_FLAG_ROOT: u32 = 8u32;
+const BLAKE3_FLAG_DERIVE_KEY_CONTEXT: u32 = 32u32;
+const BLAKE3_FLAG_DERIVE_KEY_MATERIAL: u32 = 64u32;
+
+const HSRP_SIPHASH_KDF_CTX: Slice<u8> = "harness-fabric hsrp-v1 capability siphash-2-4 key";
+
+theorem net_crc16_lut_size : (16 * 16 + 0) == 256 := by refl;
+theorem net_blake3_chunk_bytes : (16 * 64 + 0) == 1024 := by refl;
+theorem net_blake3_16kib_chunks : (16 * 1024 + 0) == 16384 := by refl;
+theorem net_xor_cancel_u64(a: u64, b: u64) : ((a ^ b) ^ b) == a := by bv_norm;
+theorem net_add_comm_u32(a: u32, b: u32) : (a +% b) == (b +% a) := by bv_norm;
+theorem net_byte_load_dbm : dbm([(0, 1, -8), (1, 2, 0)] |- (0, 2, -8)) := by dbm_decide;
+
+struct SipHashKey128 {
+    k0: u64,
+    k1: u64,
+}
+
+// ========================================================================= //
+// IPv4 & Peer Packing (`peer = ((ipv4_host as u64) << 32) | (port & 0xFFFF)`)
+// ========================================================================= //
+
+fn ipv4_pack(a: u32, b: u32, c: u32, d: u32) -> u32 effect(pure) {
+    return ((a & 0xFFu32) << 24u32)
+        | ((b & 0xFFu32) << 16u32)
+        | ((c & 0xFFu32) << 8u32)
+        | (d & 0xFFu32);
+}
+
+fn peer_pack(ip: u32, port: u32) -> u64 effect(pure) {
+    return ((ip as u64) << 32u64) | ((port as u64) & 0xFFFFu64);
+}
+
+fn peer_ip(p: u64) -> u32 effect(pure) {
+    return (p >> 32u64) as u32;
+}
+
+fn peer_port(p: u64) -> u32 effect(pure) {
+    return (p & 0xFFFFu64) as u32;
+}
+
+// ========================================================================= //
+// 256-Entry `@verify(strict)` CRC-16/CCITT-FALSE LUT
+// ========================================================================= //
+
+fn crc16_init_table(tbl: inout MutSlice<u32>) -> void
+    effect(pure)
+    requires(tbl.len >= 256)
+{
+    for i in 0..256u64 {
+        let mut crc: u32 = ((i as u32) & 0xFFu32) << 8u32;
+        for _bit in 0..8u64 {
+            if (crc & 0x8000u32) != 0u32 {
+                crc = ((crc << 1u32) ^ CRC16_CCITT_POLY) & 0xFFFFu32;
+            } else {
+                crc = (crc << 1u32) & 0xFFFFu32;
+            }
+        }
+        tbl[i] = crc;
+    }
+}
+
+fn crc16_ccitt_false_update(tbl: Slice<u32>, init: u32, data: Slice<u8>, len: u64) -> u32
+    effect(pure)
+    requires(tbl.len >= 256)
+    requires(data.len >= len)
+{
+    let mut crc: u32 = init & 0xFFFFu32;
+    for i in 0..len {
+        let idx: u64 = (((crc >> 8u32) ^ (data[i] as u32)) as u64) & 255u64;
+        crc = (((crc << 8u32) & 0xFFFFu32) ^ tbl[idx]) & 0xFFFFu32;
+    }
+    return crc;
+}
+
+fn crc16_ccitt_false(tbl: Slice<u32>, data: Slice<u8>, len: u64) -> u32
+    effect(pure)
+    requires(tbl.len >= 256)
+    requires(data.len >= len)
+{
+    return crc16_ccitt_false_update(tbl, CRC16_CCITT_INIT, data, len);
+}
+
+fn crc16_hsrp_header(tbl: Slice<u32>, hdr: Slice<u8>) -> u32
+    effect(pure)
+    requires(tbl.len >= 256)
+    requires(hdr.len >= 64)
+{
+    let mut crc: u32 = CRC16_CCITT_INIT;
+    for i in 0..6u64 {
+        let idx: u64 = (((crc >> 8u32) ^ (hdr[i] as u32)) as u64) & 255u64;
+        crc = (((crc << 8u32) & 0xFFFFu32) ^ tbl[idx]) & 0xFFFFu32;
+    }
+    let idx6: u64 = ((crc >> 8u32) as u64) & 255u64;
+    crc = (((crc << 8u32) & 0xFFFFu32) ^ tbl[idx6]) & 0xFFFFu32;
+    let idx7: u64 = ((crc >> 8u32) as u64) & 255u64;
+    crc = (((crc << 8u32) & 0xFFFFu32) ^ tbl[idx7]) & 0xFFFFu32;
+    for j in 8..64u64 {
+        let idx: u64 = (((crc >> 8u32) ^ (hdr[j] as u32)) as u64) & 255u64;
+        crc = (((crc << 8u32) & 0xFFFFu32) ^ tbl[idx]) & 0xFFFFu32;
+    }
+    return crc;
+}
+
+// ========================================================================= //
+// Standard RFC SipHash-2-4 & Branchless Nonzero MAC Normalization
+// ========================================================================= //
+
+fn normalize_nonzero_mac(raw: u64) -> u64 effect(pure) {
+    let neg: u64 = 0u64 -% raw;
+    let is_zero: u64 = ((raw | neg) >> 63u64) ^ 1u64;
+    return raw | is_zero;
+}
+
+fn sipround(v0: inout u64, v1: inout u64, v2: inout u64, v3: inout u64) -> void effect(pure) {
+    v0 = v0 +% v1;
+    v1 = bit::rotl64(v1, 13u64);
+    v1 = v1 ^ v0;
+    v0 = bit::rotl64(v0, 32u64);
+    v2 = v2 +% v3;
+    v3 = bit::rotl64(v3, 16u64);
+    v3 = v3 ^ v2;
+    v0 = v0 +% v3;
+    v3 = bit::rotl64(v3, 21u64);
+    v3 = v3 ^ v0;
+    v2 = v2 +% v1;
+    v1 = bit::rotl64(v1, 17u64);
+    v1 = v1 ^ v2;
+    v2 = bit::rotl64(v2, 32u64);
+}
+
+fn siphash24(k0: u64, k1: u64, data: Slice<u8>, len: u64) -> u64
+    effect(pure)
+    requires(data.len >= len)
+{
+    let mut v0: u64 = 0x736F6D6570736575u64 ^ k0;
+    let mut v1: u64 = 0x646F72616E646F6Du64 ^ k1;
+    let mut v2: u64 = 0x6C7967656E657261u64 ^ k0;
+    let mut v3: u64 = 0x7465646279746573u64 ^ k1;
+
+    let mut off: u64 = 0u64;
+    if len >= 8u64 {
+        let limit: u64 = len - 8u64;
+        while off <= limit {
+            let m: u64 = mem::load_u64_le(data, off);
+            v3 = v3 ^ m;
+            sipround(v0, v1, v2, v3);
+            sipround(v0, v1, v2, v3);
+            v0 = v0 ^ m;
+            off = off +% 8u64;
+        }
+    }
+
+    let mut last: u64 = (len & 0xFFu64) << 56u64;
+    let mut shift: u64 = 0u64;
+    while off < len {
+        last = last | ((data[off] as u64) << shift);
+        shift = shift +% 8u64;
+        off = off +% 1u64;
+    }
+
+    v3 = v3 ^ last;
+    sipround(v0, v1, v2, v3);
+    sipround(v0, v1, v2, v3);
+    v0 = v0 ^ last;
+
+    v2 = v2 ^ 0xFFu64;
+    sipround(v0, v1, v2, v3);
+    sipround(v0, v1, v2, v3);
+    sipround(v0, v1, v2, v3);
+    sipround(v0, v1, v2, v3);
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
+// ========================================================================= //
+// Standard RFC BLAKE3-256 (Single-Chunk & Multi-Chunk Merkle) + KDF
+// ========================================================================= //
+
+fn blake3_g(a: inout u32, b: inout u32, c: inout u32, d: inout u32, mx: u32, my: u32) -> void effect(pure) {
+    a = (a +% b) +% mx;
+    d = bit::rotr32(d ^ a, 16u32);
+    c = c +% d;
+    b = bit::rotr32(b ^ c, 12u32);
+    a = (a +% b) +% my;
+    d = bit::rotr32(d ^ a, 8u32);
+    c = c +% d;
+    b = bit::rotr32(b ^ c, 7u32);
+}
+
+fn blake3_compress(
+    cv: Slice<u32>,
+    bw: Slice<u32>,
+    ctr: u64,
+    block_len: u32,
+    flags: u32,
+    out16: inout MutSlice<u32>,
+) -> void
+    effect(pure)
+    requires(cv.len >= 8)
+    requires(bw.len >= 16)
+    requires(out16.len >= 16)
+{
+    let mut s0: u32 = cv[0u64];
+    let mut s1: u32 = cv[1u64];
+    let mut s2: u32 = cv[2u64];
+    let mut s3: u32 = cv[3u64];
+    let mut s4: u32 = cv[4u64];
+    let mut s5: u32 = cv[5u64];
+    let mut s6: u32 = cv[6u64];
+    let mut s7: u32 = cv[7u64];
+    let mut s8: u32 = BLAKE3_IV0;
+    let mut s9: u32 = BLAKE3_IV1;
+    let mut s10: u32 = BLAKE3_IV2;
+    let mut s11: u32 = BLAKE3_IV3;
+    let mut s12: u32 = ctr as u32;
+    let mut s13: u32 = (ctr >> 32u64) as u32;
+    let mut s14: u32 = block_len;
+    let mut s15: u32 = flags;
+
+    let mut m0: u32 = bw[0u64];
+    let mut m1: u32 = bw[1u64];
+    let mut m2: u32 = bw[2u64];
+    let mut m3: u32 = bw[3u64];
+    let mut m4: u32 = bw[4u64];
+    let mut m5: u32 = bw[5u64];
+    let mut m6: u32 = bw[6u64];
+    let mut m7: u32 = bw[7u64];
+    let mut m8: u32 = bw[8u64];
+    let mut m9: u32 = bw[9u64];
+    let mut m10: u32 = bw[10u64];
+    let mut m11: u32 = bw[11u64];
+    let mut m12: u32 = bw[12u64];
+    let mut m13: u32 = bw[13u64];
+    let mut m14: u32 = bw[14u64];
+    let mut m15: u32 = bw[15u64];
+
+    for r in 0..7u64 {
+        blake3_g(s0, s4, s8, s12, m0, m1);
+        blake3_g(s1, s5, s9, s13, m2, m3);
+        blake3_g(s2, s6, s10, s14, m4, m5);
+        blake3_g(s3, s7, s11, s15, m6, m7);
+        blake3_g(s0, s5, s10, s15, m8, m9);
+        blake3_g(s1, s6, s11, s12, m10, m11);
+        blake3_g(s2, s7, s8, s13, m12, m13);
+        blake3_g(s3, s4, s9, s14, m14, m15);
+
+        if r < 6u64 {
+            let n0: u32 = m2;   let n1: u32 = m6;   let n2: u32 = m3;   let n3: u32 = m10;
+            let n4: u32 = m7;   let n5: u32 = m0;   let n6: u32 = m4;   let n7: u32 = m13;
+            let n8: u32 = m1;   let n9: u32 = m11;  let n10: u32 = m12; let n11: u32 = m5;
+            let n12: u32 = m9;  let n13: u32 = m14; let n14: u32 = m15; let n15: u32 = m8;
+            m0 = n0;   m1 = n1;   m2 = n2;   m3 = n3;
+            m4 = n4;   m5 = n5;   m6 = n6;   m7 = n7;
+            m8 = n8;   m9 = n9;   m10 = n10; m11 = n11;
+            m12 = n12; m13 = n13; m14 = n14; m15 = n15;
+        }
+    }
+
+    out16[0u64] = s0 ^ s8;
+    out16[1u64] = s1 ^ s9;
+    out16[2u64] = s2 ^ s10;
+    out16[3u64] = s3 ^ s11;
+    out16[4u64] = s4 ^ s12;
+    out16[5u64] = s5 ^ s13;
+    out16[6u64] = s6 ^ s14;
+    out16[7u64] = s7 ^ s15;
+    out16[8u64] = s8 ^ cv[0u64];
+    out16[9u64] = s9 ^ cv[1u64];
+    out16[10u64] = s10 ^ cv[2u64];
+    out16[11u64] = s11 ^ cv[3u64];
+    out16[12u64] = s12 ^ cv[4u64];
+    out16[13u64] = s13 ^ cv[5u64];
+    out16[14u64] = s14 ^ cv[6u64];
+    out16[15u64] = s15 ^ cv[7u64];
+}
+
+fn blake3_load_block_words(
+    data: Slice<u8>,
+    total_len: u64,
+    start: u64,
+    take: u64,
+    blk_bytes: inout MutSlice<u8>,
+    bw: inout MutSlice<u32>,
+) -> void
+    effect(pure)
+    requires(data.len >= total_len)
+    requires(blk_bytes.len >= 64)
+    requires(bw.len >= 16)
+    requires(take <= 64)
+{
+    if take == 64u64 {
+        if total_len >= 64u64 {
+            let lim64: u64 = total_len - 64u64;
+            if start <= lim64 {
+                bw[0u64] = mem::load_u32_le(data, start);
+                bw[1u64] = mem::load_u32_le(data, start +% 4u64);
+                bw[2u64] = mem::load_u32_le(data, start +% 8u64);
+                bw[3u64] = mem::load_u32_le(data, start +% 12u64);
+                bw[4u64] = mem::load_u32_le(data, start +% 16u64);
+                bw[5u64] = mem::load_u32_le(data, start +% 20u64);
+                bw[6u64] = mem::load_u32_le(data, start +% 24u64);
+                bw[7u64] = mem::load_u32_le(data, start +% 28u64);
+                bw[8u64] = mem::load_u32_le(data, start +% 32u64);
+                bw[9u64] = mem::load_u32_le(data, start +% 36u64);
+                bw[10u64] = mem::load_u32_le(data, start +% 40u64);
+                bw[11u64] = mem::load_u32_le(data, start +% 44u64);
+                bw[12u64] = mem::load_u32_le(data, start +% 48u64);
+                bw[13u64] = mem::load_u32_le(data, start +% 52u64);
+                bw[14u64] = mem::load_u32_le(data, start +% 56u64);
+                bw[15u64] = mem::load_u32_le(data, start +% 60u64);
+                return;
+            }
+        }
+    }
+    for i in 0..64u64 {
+        blk_bytes[i] = 0u8;
+    }
+    for j in 0..take {
+        let pos: u64 = start +% j;
+        if pos < total_len {
+            blk_bytes[j] = data[pos];
+        }
+    }
+    bw[0u64] = mem::load_u32_le(blk_bytes, 0u64);
+    bw[1u64] = mem::load_u32_le(blk_bytes, 4u64);
+    bw[2u64] = mem::load_u32_le(blk_bytes, 8u64);
+    bw[3u64] = mem::load_u32_le(blk_bytes, 12u64);
+    bw[4u64] = mem::load_u32_le(blk_bytes, 16u64);
+    bw[5u64] = mem::load_u32_le(blk_bytes, 20u64);
+    bw[6u64] = mem::load_u32_le(blk_bytes, 24u64);
+    bw[7u64] = mem::load_u32_le(blk_bytes, 28u64);
+    bw[8u64] = mem::load_u32_le(blk_bytes, 32u64);
+    bw[9u64] = mem::load_u32_le(blk_bytes, 36u64);
+    bw[10u64] = mem::load_u32_le(blk_bytes, 40u64);
+    bw[11u64] = mem::load_u32_le(blk_bytes, 44u64);
+    bw[12u64] = mem::load_u32_le(blk_bytes, 48u64);
+    bw[13u64] = mem::load_u32_le(blk_bytes, 52u64);
+    bw[14u64] = mem::load_u32_le(blk_bytes, 56u64);
+    bw[15u64] = mem::load_u32_le(blk_bytes, 60u64);
+}
+
+fn blake3_store_out32(words: Slice<u32>, out32: inout MutSlice<u8>) -> void
+    effect(pure)
+    requires(words.len >= 8)
+    requires(out32.len >= 32)
+{
+    mem::store_u32_le(out32, 0u64, words[0u64]);
+    mem::store_u32_le(out32, 4u64, words[1u64]);
+    mem::store_u32_le(out32, 8u64, words[2u64]);
+    mem::store_u32_le(out32, 12u64, words[3u64]);
+    mem::store_u32_le(out32, 16u64, words[4u64]);
+    mem::store_u32_le(out32, 20u64, words[5u64]);
+    mem::store_u32_le(out32, 24u64, words[6u64]);
+    mem::store_u32_le(out32, 28u64, words[7u64]);
+}
+
+fn blake3_hash_with_key(
+    key_words: Slice<u32>,
+    base_flags: u32,
+    data: Slice<u8>,
+    len: u64,
+    out32: inout MutSlice<u8>,
+) -> void
+    effect(pure)
+    requires(key_words.len >= 8)
+    requires(data.len >= len)
+    requires(out32.len >= 32)
+{
+    arena ws(4096u64) {
+        let mut cv_stack: MutSlice<u32> = ws.alloc_slice::<u32>(256u64);
+        let mut cv: MutSlice<u32> = ws.alloc_slice::<u32>(8u64);
+        let mut bw: MutSlice<u32> = ws.alloc_slice::<u32>(16u64);
+        let mut blk_bytes: MutSlice<u8> = ws.alloc_slice::<u8>(64u64);
+        let mut comp_out: MutSlice<u32> = ws.alloc_slice::<u32>(16u64);
+        let mut parent_bw: MutSlice<u32> = ws.alloc_slice::<u32>(16u64);
+        disjoint_check(data, blk_bytes);
+        disjoint_check(data, bw);
+        disjoint_check(key_words, comp_out);
+        disjoint_check(key_words, parent_bw);
+
+        let mut cv_stack_len: u64 = 0u64;
+        let mut chunk_start: u64 = 0u64;
+        let mut chunk_counter: u64 = 0u64;
+
+        loop {
+            let rem: u64 = len -% chunk_start;
+            let is_last_chunk: bool = rem <= 1024u64;
+            let mut chunk_len: u64 = 1024u64;
+            if is_last_chunk {
+                chunk_len = rem;
+            }
+
+            for k in 0..8u64 {
+                cv[k] = key_words[k];
+            }
+
+            let mut b_off: u64 = 0u64;
+            let mut blocks_compressed: u64 = 0u64;
+            while chunk_len > (b_off +% 64u64) {
+                blake3_load_block_words(data, len, chunk_start +% b_off, 64u64, blk_bytes, bw);
+                let mut sflag: u32 = 0u32;
+                if blocks_compressed == 0u64 {
+                    sflag = BLAKE3_FLAG_CHUNK_START;
+                }
+                blake3_compress(cv, bw, chunk_counter, 64u32, base_flags | sflag, comp_out);
+                for k in 0..8u64 {
+                    cv[k] = comp_out[k];
+                }
+                b_off = b_off +% 64u64;
+                blocks_compressed = blocks_compressed +% 1u64;
+            }
+
+            let raw_last: u64 = chunk_len -% b_off;
+            let mut last_len: u64 = 64u64;
+            if raw_last <= 64u64 {
+                last_len = raw_last;
+            }
+            blake3_load_block_words(data, len, chunk_start +% b_off, last_len, blk_bytes, bw);
+            let mut sflag_last: u32 = 0u32;
+            if blocks_compressed == 0u64 {
+                sflag_last = BLAKE3_FLAG_CHUNK_START;
+            }
+            let last_flags: u32 = base_flags | sflag_last | BLAKE3_FLAG_CHUNK_END;
+
+            if is_last_chunk {
+                if cv_stack_len == 0u64 {
+                    blake3_compress(cv, bw, 0u64, last_len as u32, last_flags | BLAKE3_FLAG_ROOT, comp_out);
+                    blake3_store_out32(comp_out, out32);
+                    break;
+                }
+                blake3_compress(cv, bw, chunk_counter, last_len as u32, last_flags, comp_out);
+                for k in 0..8u64 {
+                    cv[k] = comp_out[k];
+                }
+                while cv_stack_len > 1u64 {
+                    cv_stack_len = cv_stack_len -% 1u64;
+                    let sbase: u64 = (cv_stack_len & 31u64) *% 8u64;
+                    for k in 0..8u64 {
+                        parent_bw[k] = cv_stack[sbase +% k];
+                        parent_bw[8u64 +% k] = cv[k];
+                    }
+                    blake3_compress(key_words, parent_bw, 0u64, 64u32, base_flags | BLAKE3_FLAG_PARENT, comp_out);
+                    for k in 0..8u64 {
+                        cv[k] = comp_out[k];
+                    }
+                }
+                for k in 0..8u64 {
+                    parent_bw[k] = cv_stack[k];
+                    parent_bw[8u64 +% k] = cv[k];
+                }
+                blake3_compress(key_words, parent_bw, 0u64, 64u32, base_flags | BLAKE3_FLAG_PARENT | BLAKE3_FLAG_ROOT, comp_out);
+                blake3_store_out32(comp_out, out32);
+                break;
+            }
+
+            blake3_compress(cv, bw, chunk_counter, last_len as u32, last_flags, comp_out);
+            for k in 0..8u64 {
+                cv[k] = comp_out[k];
+            }
+            chunk_counter = chunk_counter +% 1u64;
+            let mut tc: u64 = chunk_counter;
+            while (tc & 1u64) == 0u64 && cv_stack_len > 0u64 {
+                cv_stack_len = cv_stack_len -% 1u64;
+                let sbase: u64 = (cv_stack_len & 31u64) *% 8u64;
+                for k in 0..8u64 {
+                    parent_bw[k] = cv_stack[sbase +% k];
+                    parent_bw[8u64 +% k] = cv[k];
+                }
+                blake3_compress(key_words, parent_bw, 0u64, 64u32, base_flags | BLAKE3_FLAG_PARENT, comp_out);
+                for k in 0..8u64 {
+                    cv[k] = comp_out[k];
+                }
+                tc = tc >> 1u64;
+            }
+            let pbase: u64 = (cv_stack_len & 31u64) *% 8u64;
+            for k in 0..8u64 {
+                cv_stack[pbase +% k] = cv[k];
+            }
+            cv_stack_len = cv_stack_len +% 1u64;
+            chunk_start = chunk_start +% 1024u64;
+        }
+    }
+}
+
+fn blake3_hash(data: Slice<u8>, len: u64, out32: inout MutSlice<u8>) -> void
+    effect(pure)
+    requires(data.len >= len)
+    requires(out32.len >= 32)
+{
+    arena iv_ws(512u64) {
+        let mut iv: MutSlice<u32> = iv_ws.alloc_slice::<u32>(8u64);
+        iv[0u64] = BLAKE3_IV0;
+        iv[1u64] = BLAKE3_IV1;
+        iv[2u64] = BLAKE3_IV2;
+        iv[3u64] = BLAKE3_IV3;
+        iv[4u64] = BLAKE3_IV4;
+        iv[5u64] = BLAKE3_IV5;
+        iv[6u64] = BLAKE3_IV6;
+        iv[7u64] = BLAKE3_IV7;
+        blake3_hash_with_key(iv, 0u32, data, len, out32);
+    }
+}
+
+fn blake3_derive_key(
+    ctx: Slice<u8>,
+    ctx_len: u64,
+    material: Slice<u8>,
+    mat_len: u64,
+    out32: inout MutSlice<u8>,
+) -> void
+    effect(pure)
+    requires(ctx.len >= ctx_len)
+    requires(material.len >= mat_len)
+    requires(out32.len >= 32)
+{
+    arena kdf_ws(1024u64) {
+        let mut iv: MutSlice<u32> = kdf_ws.alloc_slice::<u32>(8u64);
+        iv[0u64] = BLAKE3_IV0;
+        iv[1u64] = BLAKE3_IV1;
+        iv[2u64] = BLAKE3_IV2;
+        iv[3u64] = BLAKE3_IV3;
+        iv[4u64] = BLAKE3_IV4;
+        iv[5u64] = BLAKE3_IV5;
+        iv[6u64] = BLAKE3_IV6;
+        iv[7u64] = BLAKE3_IV7;
+        let mut ctx_hash: MutSlice<u8> = kdf_ws.alloc_slice::<u8>(32u64);
+        disjoint_check(ctx, ctx_hash);
+        blake3_hash_with_key(iv, BLAKE3_FLAG_DERIVE_KEY_CONTEXT, ctx, ctx_len, ctx_hash);
+
+        let mut ctx_key: MutSlice<u32> = kdf_ws.alloc_slice::<u32>(8u64);
+        ctx_key[0u64] = mem::load_u32_le(ctx_hash, 0u64);
+        ctx_key[1u64] = mem::load_u32_le(ctx_hash, 4u64);
+        ctx_key[2u64] = mem::load_u32_le(ctx_hash, 8u64);
+        ctx_key[3u64] = mem::load_u32_le(ctx_hash, 12u64);
+        ctx_key[4u64] = mem::load_u32_le(ctx_hash, 16u64);
+        ctx_key[5u64] = mem::load_u32_le(ctx_hash, 20u64);
+        ctx_key[6u64] = mem::load_u32_le(ctx_hash, 24u64);
+        ctx_key[7u64] = mem::load_u32_le(ctx_hash, 28u64);
+        blake3_hash_with_key(ctx_key, BLAKE3_FLAG_DERIVE_KEY_MATERIAL, material, mat_len, out32);
+    }
+}
+
+fn blake3_derive_key_16(
+    ctx: Slice<u8>,
+    ctx_len: u64,
+    key_id: u32,
+    master_secret: Slice<u8>,
+    secret_len: u64,
+    out16: inout MutSlice<u8>,
+) -> void
+    effect(pure)
+    requires(ctx.len >= ctx_len)
+    requires(master_secret.len >= secret_len)
+    requires(secret_len <= 1022)
+    requires(out16.len >= 16)
+{
+    arena d_ws(2048u64) {
+        let mut mat: MutSlice<u8> = d_ws.alloc_slice::<u8>(1024u64);
+        let mut full32: MutSlice<u8> = d_ws.alloc_slice::<u8>(32u64);
+        mem::store_u16_le(mat, 0u64, key_id);
+        for i in 0..secret_len {
+            mat[i +% 2u64] = master_secret[i];
+        }
+        disjoint_check(ctx, full32);
+        blake3_derive_key(ctx, ctx_len, mat, secret_len +% 2u64, full32);
+        mem::store_u64_le(out16, 0u64, mem::load_u64_le(full32, 0u64));
+        mem::store_u64_le(out16, 8u64, mem::load_u64_le(full32, 8u64));
+    }
+}
+
+fn hsrp_derive_siphash_key(key_id: u32, master_secret: Slice<u8>, secret_len: u64) -> SipHashKey128
+    effect(pure)
+    requires(master_secret.len >= secret_len)
+    requires(secret_len <= 1022)
+{
+    arena k_ws(512u64) {
+        let mut out16: MutSlice<u8> = k_ws.alloc_slice::<u8>(16u64);
+        let ctx: Slice<u8> = HSRP_SIPHASH_KDF_CTX;
+        disjoint_check(master_secret, out16);
+        blake3_derive_key_16(ctx, ctx.len, key_id, master_secret, secret_len, out16);
+        let k0: u64 = mem::load_u64_le(out16, 0u64);
+        let k1: u64 = mem::load_u64_le(out16, 8u64);
+        return SipHashKey128 { k0: k0, k1: k1 };
+    }
+}
+
+@test
+fn test_net_ipv4_crc16_siphash_blake3_vectors() -> u64 effect(pure) {
+    // 1. IPv4 & peer helpers
+    let ip: u32 = ipv4_pack(127u32, 0u32, 0u32, 1u32);
+    if ip != IPV4_LOOPBACK { return 1u64; }
+    let peer: u64 = peer_pack(ip, 44321u32);
+    if peer_ip(peer) != IPV4_LOOPBACK || peer_port(peer) != 44321u32 { return 2u64; }
+
+    // 2. CRC-16/CCITT-FALSE ("123456789" == 0x29B1, "" == 0xFFFF, HSRP 64B header zeroing [6..8])
+    arena ws(65536u64) {
+        let mut tbl: MutSlice<u32> = ws.alloc_slice::<u32>(256u64);
+        crc16_init_table(tbl);
+        let v_std: u32 = crc16_ccitt_false(tbl, "123456789", 9u64);
+        if v_std != 0x29B1u32 { return 3u64; }
+        let v_empty: u32 = crc16_ccitt_false(tbl, "", 0u64);
+        if v_empty != 0xFFFFu32 { return 4u64; }
+
+        let mut hdr: MutSlice<u8> = ws.alloc_slice::<u8>(64u64);
+        let mut hdr_z: MutSlice<u8> = ws.alloc_slice::<u8>(64u64);
+        for i in 0..64u64 {
+            let b: u8 = (((i *% 13u64) +% 7u64) & 0xFFu64) as u8;
+            hdr[i] = b;
+            hdr_z[i] = b;
+        }
+        hdr_z[6u64] = 0u8;
+        hdr_z[7u64] = 0u8;
+        if crc16_hsrp_header(tbl, hdr) != crc16_ccitt_false(tbl, hdr_z, 64u64) { return 5u64; }
+
+        // 3. SipHash-2-4 official Aumasson-Bernstein vectors (key = 00..0f, msg[i] = i)
+        let k0: u64 = 0x0706050403020100u64;
+        let k1: u64 = 0x0F0E0D0C0B0A0908u64;
+        let mut msg: MutSlice<u8> = ws.alloc_slice::<u8>(96u64);
+        for i in 0..96u64 {
+            msg[i] = (i & 0xFFu64) as u8;
+        }
+        if siphash24(k0, k1, msg, 0u64) != 0x726FDB47DD0E0E31u64 { return 6u64; }
+        if siphash24(k0, k1, msg, 1u64) != 0x74F839C593DC67FDu64 { return 7u64; }
+        if siphash24(k0, k1, msg, 7u64) != 0xAB0200F58B01D137u64 { return 8u64; }
+        if siphash24(k0, k1, msg, 8u64) != 0x93F5F5799A932462u64 { return 9u64; }
+        if siphash24(k0, k1, msg, 15u64) != 0xA129CA6149BE45E5u64 { return 10u64; }
+        if siphash24(k0, k1, msg, 63u64) != 0x958A324CEB064572u64 { return 11u64; }
+        if siphash24(k0, k1, msg, 96u64) != 0x3B77B10D7CF82D19u64 { return 22u64; }
+        if normalize_nonzero_mac(0u64) != 1u64 { return 12u64; }
+        if normalize_nonzero_mac(42u64) != 42u64 { return 13u64; }
+
+        // 4. Official BLAKE3-256 vectors: "", "abc", 64B, 65B, 1024B, 1025B
+        let mut out: MutSlice<u8> = ws.alloc_slice::<u8>(32u64);
+        let mut b3_in: MutSlice<u8> = ws.alloc_slice::<u8>(1025u64);
+        for i in 0..1025u64 {
+            b3_in[i] = (i % 251u64) as u8;
+        }
+        // "": af1349b9...e41f3262
+        blake3_hash(b3_in, 0u64, out);
+        if mem::load_u32_le(out, 0u64) != 0xB94913AFu32 || mem::load_u32_le(out, 28u64) != 0x62321FE4u32 { return 14u64; }
+        // "abc": 6437b3ac...d5bd9d85
+        blake3_hash("abc", 3u64, out);
+        if mem::load_u32_le(out, 0u64) != 0xACB33764u32 || mem::load_u32_le(out, 28u64) != 0x859DBDD5u32 { return 15u64; }
+        // 64B: 4eed7141...f2511b98
+        blake3_hash(b3_in, 64u64, out);
+        if mem::load_u32_le(out, 0u64) != 0x4171ED4Eu32 || mem::load_u32_le(out, 28u64) != 0x981B51F2u32 { return 16u64; }
+        // 65B: de1e5fa0...6b263dee
+        blake3_hash(b3_in, 65u64, out);
+        if mem::load_u32_le(out, 0u64) != 0xA05F1EDEu32 || mem::load_u32_le(out, 28u64) != 0xEE3D266Bu32 { return 17u64; }
+        // 1024B: 42214739...1c855af7
+        blake3_hash(b3_in, 1024u64, out);
+        if mem::load_u32_le(out, 0u64) != 0x39472142u32 || mem::load_u32_le(out, 28u64) != 0xF75A851Cu32 { return 18u64; }
+        // 1025B: d00278ae...814b8444
+        blake3_hash(b3_in, 1025u64, out);
+        if mem::load_u32_le(out, 0u64) != 0xAE7802D0u32 || mem::load_u32_le(out, 28u64) != 0x44844B81u32 { return 19u64; }
+
+        // 5. BLAKE3 KDF official vector ("BLAKE3 2019-12-27 16:29:52 test vectors context", 64B): a5c4a705...126bf73e
+        let kctx: Slice<u8> = "BLAKE3 2019-12-27 16:29:52 test vectors context";
+        blake3_derive_key(kctx, kctx.len, b3_in, 64u64, out);
+        if mem::load_u32_le(out, 0u64) != 0x05A7C4A5u32 || mem::load_u32_le(out, 28u64) != 0x3EF76B12u32 { return 20u64; }
+
+        // 6. HSRP SipHash key derivation exact byte-for-byte parity with harness-fabric
+        let sk: SipHashKey128 = hsrp_derive_siphash_key(1u32, "harness-fabric-master-v1", 24u64);
+        if sk.k0 != 0x83341EE7BA6F5D7Fu64 || sk.k1 != 0x870E91D10B15B559u64 { return 21u64; }
+        let tag: u64 = siphash24(sk.k0, sk.k1, "HSRP-CAP-V1-canonical-transcript", 32u64);
+        if tag != 0x73BA90F6907FCFEFu64 { return 23u64; }
+    }
+    return 0u64;
+}

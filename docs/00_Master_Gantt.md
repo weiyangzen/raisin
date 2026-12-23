@@ -1,16 +1,16 @@
 # 00_Master — Read-Only Gantt Projection
 
-> **READ-ONLY PROJECTION** generated from `docs/00_Master_Blueprint.md` (`blueprint_id: top`, `sha256: ed150df333d67c58`).
+> **READ-ONLY PROJECTION** generated from `docs/00_Master_Blueprint.md` (`blueprint_id: top`, `sha256: 392f642e868f97b4`).
 > Do not edit manually or parse back as authority (b3ehive Law 1).
 
-- Items: **6** | Accepted `[x]`: **5** | Submitted `[_]`: **0** | Open `[ ]`: **1** | Total Est LOC: **8,820**
+- Items: **6** | Accepted `[x]`: **6** | Submitted `[_]`: **0** | Open `[ ]`: **0** | Total Est LOC: **8,820**
 
 | Layer | Mark | ID | Title | Est / Budget | Depends On | Oracle |
 |:---:|:---:|:---:|---|:---:|---|---|
 | `L0` | `[x]` | `M-001` | Freeze Unified `.rsn` Grammar & Zero-Python Toolchain Specification (`docs/LANGUAGE_SPEC.md`), Pin Engineering Canon (`canon/manifest.tsv`), Archive Joint Test-Completeness Grill Baseline (`docs/grills/grill_test_completeness_63a.md`), and Enforce Specification Gate | `540 / loc<1500` | `[]` | `verify/gates/M-001.sh` |
 | `L11` | `[x]` | `M-004` | Wave-3 Dual-Host SOTA Roofline (`B1`–`B10`), 3-Stage Self-Hosting Fixed-Point (`sha256(stage2) == sha256(stage3)` + ≥3 Unseen External `.rsn` Parity), Extended Lean 4.29 Certification & `MITNC-1.0` Public Release (`50.165` AVX-512 + `50.55` AVX2): Verify Full v0.3 `.rsn` Corpus Across `RefEval(O0/O2/O3)` == `Native(Scalar/AVX2/AVX-512)`, Record Dual-Host 3-Stage Bootstrap Receipts, Execute Fresh Dual-Host `raisin bench` (`B1`–`B10` + Live `AnTT` + `rustc -O3` + `gcc -O3` + `libdeflate` + `Lean 4.29`), Render & Lint `verify/GRAND_TABLE_V03.md` (Preserving Frozen `verify/GRAND_TABLE.md` for `M-003.sh`), Capture Extended Lean Coverage + Conformance + ≥48/48 Live Pass-Mutation Receipts, Update `README.md` & `docs/GUIDE.md`, Enforce `0` `.py` / `0` Crates / `0` `sorry`, and Certify `20/20` `b3ehive` + `b3elean` Stack | `2,850 / loc<3800` | `[M-003, x86#X86-006, ver#VER-005]` | `verify/gates/M-004.sh` |
 | `L14` | `[x]` | `M-005` | Wave-4 Issue Closure (`#1`–`#5`), Language Hygiene & Design-Pattern Coverage Release (`v0.4`, Dual-Host `50.165` AVX-512 + `50.55` AVX2): Verify Full `v0.4` `.rsn` Corpus Across `RefEval(O0/O2/O3)` == `Native(Scalar/AVX2/AVX-512)` (Including All 14 Classic & Systems Design Patterns in `examples/06_design_patterns_and_tui.rsn` + `stdlib/{option,result,ringbuf,os}.rsn`), Execute Live Linux Silicon Checks for Issues `#1`–`#5` (Real `clock_gettime`/`nanosleep`/`ppoll+read`/`ioctl`, Native `inout` Scalar/Enum/Field Write-Back, Nonzero `@test` Failure, Cross-Module `const`/`fn`/`struct`/`enum` Shadowing, Out-of-Repo `/tmp` `stdlib::` Resolution & `--stdlib`), Record Wave-4 Conformance & Formal Score Receipts, Refresh `README.md` (Passing `raisin table --lint-file`) & `docs/GUIDE.md`, Preserve `M-004.sh` 100% Green, and Certify `24/24` `b3ehive` + `b3elean` Stack | `1,650 / loc<2800` | `[M-004, x86#X86-007, ver#VER-006]` | `verify/gates/M-005.sh` |
-| `L17` | `[ ]` | `M-006` | Wave-5 `v0.5` Native Bare-Metal RPC & Networking Silicon Closure (`50.55` AVX2 + `50.165` Zen 4 AVX-512 + `50.249` Zen 5 AVX-512): Verify Full `v0.5` `.rsn` Corpus Across `RefEval` == Native x86-64 ELF64 (Including Real Kernel `sendmmsg`/`recvmmsg`/`SO_REUSEPORT`/`fork`/`wait4` Loopback & LAN Parity, Hardware `ROL`/`ROR` Disasm Audit, RFC CRC-16/SipHash-2-4/BLAKE3-256 Vector Parity), Record Multi-Host Silicon Receipts & `verify/GRAND_TABLE_V05.md` (`raisin table --lint-file`), Preserve `M-005.sh` 100% Untouched & Green (`0` `.py`, `0` Crates, `0` `sorry`), and Certify `28/28` `b3ehive` + `b3elean` Stack | `1,150 / loc<1800` | `[M-005, x86#X86-008, ver#VER-007]` | `verify/gates/M-006.sh` |
+| `L17` | `[x]` | `M-006` | Wave-5 `v0.5` Native Bare-Metal RPC & Networking Silicon Closure (`50.55` AVX2 + `50.165` Zen 4 AVX-512 + `50.249` Zen 5 AVX-512): Verify Full `v0.5` `.rsn` Corpus Across `RefEval` == Native x86-64 ELF64 (Including Real Kernel `sendmmsg`/`recvmmsg`/`SO_REUSEPORT`/`fork`/`wait4` Loopback & LAN Parity, Hardware `ROL`/`ROR` Disasm Audit, RFC CRC-16/SipHash-2-4/BLAKE3-256 Vector Parity), Record Multi-Host Silicon Receipts & `verify/GRAND_TABLE_V05.md` (`raisin table --lint-file`), Preserve `M-005.sh` 100% Untouched & Green (`0` `.py`, `0` Crates, `0` `sorry`), and Certify `28/28` `b3ehive` + `b3elean` Stack | `1,150 / loc<1800` | `[M-005, x86#X86-008, ver#VER-007]` | `verify/gates/M-006.sh` |
 | `L5` | `[x]` | `M-002` | Wave-1 Dual-Host Differential, Conformance & Zero-P0/P1 Closure (`50.165` AVX-512 + `50.55` AVX2): Execute Full `.rsn` Standard & Twin Corpus via `raisin test --diff` Across `O0`/`O2`/`O3` & `Scalar`/`AVX2`/`AVX-512` (Closing `P0-01`..`P0-04` and `P1-01`..`P1-08`), Verify `raisin-verify coverage --self-test` & `raisin-verify conformance` (142 Cells + DBM/BitVec/TT Parity), and Record Signed Dual-Host Differential Receipts | `1,150 / loc<2200` | `[x86#X86-003, ver#VER-003]` | `verify/gates/M-002.sh` |
 | `L7` | `[x]` | `M-003` | Wave-2 Zero-Python Silicon Roofline, Live Pass-Mutation Kill & Public Release Closure: Execute Fresh Dual-Host `.rsn` Workloads `B1`–`B7` + Live Anthropic `AnTT` via Native `raisin bench`, Verify 0 Surviving Mutants in `raisin-verify mutate`, Render Verified Single Unified Per-Column Medal (`🏅 🥈 🥉`) Grand Table via Native `raisin table --verify`, Enforce `0` `.py` Files & `0` External Crates Across Entire Repo, and Update `README.md` | `1,480 / loc<2600` | `[x86#X86-004, ver#VER-004]` | `verify/gates/M-003.sh` |
 
@@ -21,7 +21,7 @@ flowchart LR
     M_003["M-003 [x]"]
     M_004["M-004 [x]"]
     M_005["M-005 [x]"]
-    M_006["M-006 [ ]"]
+    M_006["M-006 [x]"]
     M_003 --> M_004
     M_004 --> M_005
     M_005 --> M_006

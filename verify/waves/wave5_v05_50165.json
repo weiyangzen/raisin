@@ -1,0 +1,66 @@
+{
+  "spdx": "SPDX-License-Identifier: LicenseRef-MITNC-1.0",
+  "host": "192.168.50.165",
+  "cpu": "AMD Ryzen 9 7945HX with Radeon Graphics",
+  "isa": "avx512",
+  "kernel": "7.0.0-44-generic",
+  "rustc_version": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "gcc_version": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+  "status": "PASS",
+  "x86_008_gate": "PASS",
+  "v05_diff_suite": {
+    "status": "PASS",
+    "files_scanned": 27,
+    "positive_modules": 16,
+    "negative_modules": 11,
+    "twin_pairs_verified": 11,
+    "ref_test_runs": 54,
+    "native_test_runs": 54,
+    "ref_trap_runs": 6,
+    "native_trap_runs": 6,
+    "failures": []
+  },
+  "bit_exact_checksums": {
+    "crc16_acc": "15812",
+    "siphash_acc": "14994542590520794259",
+    "blake3_acc": "5285950435651717601",
+    "udp64_acc": "184469686240000",
+    "all_4_engines_match": true
+  },
+  "benchmarks": {
+    "raisin_v05_o3": {
+      "crc16_m_hdr_s": 8.37,
+      "siphash24_96b_m_ops_s": 6.97,
+      "blake3_256b_m_ops_s": 0.18,
+      "udp_mmsg64_krps": 200.82,
+      "compile_ms": 28.41,
+      "static_bin_kib": 44.00
+    },
+    "raisin_v04_sw_o3": {
+      "crc16_m_hdr_s": 2.50,
+      "siphash24_96b_m_ops_s": 2.15,
+      "blake3_256b_m_ops_s": 0.14,
+      "udp_unbatched_krps": 174.30,
+      "compile_ms": 23.44,
+      "static_bin_kib": 36.00
+    },
+    "rustc_o3_std": {
+      "crc16_m_hdr_s": 10.50,
+      "siphash24_96b_m_ops_s": 32.75,
+      "blake3_256b_m_ops_s": 3.76,
+      "udp_std_krps": 172.02,
+      "compile_ms": 168.69,
+      "static_bin_kib": 374.57
+    },
+    "gcc_o3": {
+      "crc16_m_hdr_s": 8.53,
+      "siphash24_96b_m_ops_s": 35.83,
+      "blake3_256b_m_ops_s": 3.62,
+      "udp_mmsg64_krps": 201.20,
+      "compile_ms": 110.28,
+      "compile_static_ms": 131.91,
+      "static_bin_kib": 698.02,
+      "dynamic_bin_kib": 20.39
+    }
+  }
+}

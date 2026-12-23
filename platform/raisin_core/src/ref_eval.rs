@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 //! Bit-exact `FlatSSA-MIR` reference interpreter (`RefEval`) serving as ground-truth oracle.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use crate::ast::{BinOp, UnaryOp};
 use crate::mir::*;
 
@@ -24,6 +24,15 @@ pub enum Val {
     Agg(Vec<Val>),
 }
 
+#[derive(Debug, Clone)]
+pub struct VirtualUdpSocket {
+    pub ipv4_host: u32,
+    pub port: u16,
+    pub reuseport: bool,
+    pub sockbuf_bytes: u32,
+    pub rx_queue: VecDeque<(u64, Vec<u8>)>,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct OsHostState {
     pub args: Vec<Vec<u8>>,
@@ -39,6 +48,20 @@ pub struct OsHostState {
     pub stdin_pos: usize,
     /// v0.4 (Issue #1): virtual raw terminal mode state
     pub stdin_raw: bool,
+    /// v0.5: deterministic monotonic nanosecond clock (`+1000 ns` per call, starts > 0)
+    pub monotonic_ns: u64,
+    /// v0.5: virtual loopback UDP socket table keyed by fd (>= 100)
+    pub udp_sockets: BTreeMap<i64, VirtualUdpSocket>,
+    /// v0.5: next virtual fd counter (starts at 100)
+    pub next_fd: i64,
+    /// v0.5: next ephemeral UDP port (starts at 40000)
+    pub next_ephemeral_port: u16,
+    /// v0.5: deterministic round-robin cursor for `SO_REUSEPORT` delivery
+    pub reuseport_rr: BTreeMap<(u32, u16), usize>,
+    /// v0.5: virtual child process table (pid -> exit_status)
+    pub child_pids: BTreeMap<i64, i64>,
+    /// v0.5: next virtual child pid (starts at 10001)
+    pub next_pid: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -522,6 +545,67 @@ fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &mut [Val], heap: &mut
                         args[pi] = updated;
                     }
                 }
+                MirInst::ByteLoadLe { dst, base, byte_off, width, .. } => {
+                    let off = as_u64(&regs[*byte_off as usize]);
+                    let Val::Buf { id, len, .. } = regs[*base as usize] else { return Err("ByteLoadLe on non-buf".into()); };
+                    heap.check_buf_live(id)?;
+                    let w = *width as u64;
+                    if !matches!(*width, 2 | 4 | 8) {
+                        return Err(format!("invalid ByteLoadLe width {}", width));
+                    }
+                    let Some(end) = off.checked_add(w) else {
+                        return Err(format!("ByteLoadLe offset overflow off={} width={}", off, w));
+                    };
+                    if end > len {
+                        return Err(format!("OOB ByteLoadLe off={} width={} len={}", off, w, len));
+                    }
+                    let bytes = heap.buf_col_slice(id, 0)?;
+                    let s = bytes.get(off as usize..end as usize)
+                        .ok_or_else(|| format!("ByteLoadLe byte OOB {}..{} > {}", off, end, bytes.len()))?;
+                    let v = match *width {
+                        2 => u16::from_le_bytes([s[0], s[1]]) as u64,
+                        4 => u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as u64,
+                        _ => u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]),
+                    };
+                    regs[*dst as usize] = Val::Int(v);
+                }
+                MirInst::ByteStoreLe { base, byte_off, val, width, .. } => {
+                    let off = as_u64(&regs[*byte_off as usize]);
+                    let Val::Buf { id, len, .. } = regs[*base as usize] else { return Err("ByteStoreLe on non-buf".into()); };
+                    heap.check_buf_live(id)?;
+                    let w = *width as u64;
+                    if !matches!(*width, 2 | 4 | 8) {
+                        return Err(format!("invalid ByteStoreLe width {}", width));
+                    }
+                    let Some(end) = off.checked_add(w) else {
+                        return Err(format!("ByteStoreLe offset overflow off={} width={}", off, w));
+                    };
+                    if end > len {
+                        return Err(format!("OOB ByteStoreLe off={} width={} len={}", off, w, len));
+                    }
+                    let v = as_u64(&regs[*val as usize]);
+                    let bytes = heap.buf_col_slice_mut(id, 0)?;
+                    let blen = bytes.len();
+                    let dst_s = bytes.get_mut(off as usize..end as usize)
+                        .ok_or_else(|| format!("ByteStoreLe byte OOB {}..{} > {}", off, end, blen))?;
+                    match *width {
+                        2 => dst_s.copy_from_slice(&(v as u16).to_le_bytes()),
+                        4 => dst_s.copy_from_slice(&(v as u32).to_le_bytes()),
+                        _ => dst_s.copy_from_slice(&v.to_le_bytes()),
+                    }
+                }
+                MirInst::BitRot { dst, val, count, is_left, is_u64 } => {
+                    let v = as_u64(&regs[*val as usize]);
+                    let k = as_u64(&regs[*count as usize]);
+                    let out = if *is_u64 {
+                        if *is_left { v.rotate_left((k & 63) as u32) } else { v.rotate_right((k & 63) as u32) }
+                    } else {
+                        let v32 = v as u32;
+                        let r32 = if *is_left { v32.rotate_left((k & 31) as u32) } else { v32.rotate_right((k & 31) as u32) };
+                        r32 as u64
+                    };
+                    regs[*dst as usize] = Val::Int(out);
+                }
                 MirInst::Call { dst, callee, args: cargs, .. } => {
                     let mut call_args: Vec<Val> = cargs.iter().map(|r| regs[*r as usize].clone()).collect();
                     for a in &call_args {
@@ -997,5 +1081,340 @@ fn eval_os_call(op: OsOp, oargs: &[VReg], regs: &[Val], heap: &mut EvalHeap) -> 
             heap.os.stdin_raw = on;
             Ok(Val::Int(0))
         }
+        OsOp::MonotonicNs => {
+            if heap.os.monotonic_ns == 0 {
+                heap.os.monotonic_ns = 1_000_000;
+            }
+            heap.os.monotonic_ns = heap.os.monotonic_ns.saturating_add(1000);
+            Ok(Val::Int(heap.os.monotonic_ns))
+        }
+        OsOp::UdpBind => {
+            const EADDRINUSE: i64 = -98;
+            let ipv4_host = as_u64(&regs[oargs[0] as usize]) as u32;
+            let port_raw = as_u64(&regs[oargs[1] as usize]);
+            let sockbuf_bytes = as_u64(&regs[oargs[2] as usize]) as u32;
+            let reuseport = match regs[oargs[3] as usize] {
+                Val::Bool(b) => b,
+                Val::Int(v) => v != 0,
+                _ => false,
+            };
+            if port_raw > 65535 {
+                return Ok(Val::Int(EINVAL as u64));
+            }
+            let bound_port: u16 = if port_raw == 0 {
+                if heap.os.next_ephemeral_port < 40000 {
+                    heap.os.next_ephemeral_port = 40000;
+                }
+                let mut cand = heap.os.next_ephemeral_port;
+                let mut tries = 0u32;
+                while heap.os.udp_sockets.values().any(|s| s.port == cand) {
+                    cand = if cand == 65000 { 40000 } else { cand + 1 };
+                    tries += 1;
+                    if tries > 25000 {
+                        return Ok(Val::Int(EADDRINUSE as u64));
+                    }
+                }
+                heap.os.next_ephemeral_port = if cand == 65000 { 40000 } else { cand + 1 };
+                cand
+            } else {
+                let p = port_raw as u16;
+                let conflict = heap.os.udp_sockets.values().any(|s| {
+                    s.port == p
+                        && (s.ipv4_host == ipv4_host || s.ipv4_host == 0 || ipv4_host == 0)
+                        && !(reuseport && s.reuseport)
+                });
+                if conflict {
+                    return Ok(Val::Int(EADDRINUSE as u64));
+                }
+                p
+            };
+            if heap.os.next_fd < 100 {
+                heap.os.next_fd = 100;
+            }
+            let fd = heap.os.next_fd;
+            heap.os.next_fd += 1;
+            heap.os.udp_sockets.insert(
+                fd,
+                VirtualUdpSocket {
+                    ipv4_host,
+                    port: bound_port,
+                    reuseport,
+                    sockbuf_bytes,
+                    rx_queue: VecDeque::new(),
+                },
+            );
+            Ok(Val::Int(fd as u64))
+        }
+        OsOp::UdpLocalPort => {
+            const EBADF: i64 = -9;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            match heap.os.udp_sockets.get(&fd) {
+                Some(sock) => Ok(Val::Int(sock.port as u64)),
+                None => Ok(Val::Int(EBADF as u64)),
+            }
+        }
+        OsOp::UdpSendTo => {
+            const EBADF: i64 = -9;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let Val::Buf { id: bid, len: buf_len, .. } = regs[oargs[1] as usize] else {
+                return Err("udp_sendto expects Slice<u8>".into());
+            };
+            heap.check_buf_live(bid)?;
+            let send_len = as_u64(&regs[oargs[2] as usize]);
+            let peer_ip_port = as_u64(&regs[oargs[3] as usize]);
+            let Some(src_sock) = heap.os.udp_sockets.get(&fd) else {
+                return Ok(Val::Int(EBADF as u64));
+            };
+            let src_ip = if src_sock.ipv4_host == 0 { 0x7F00_0001u32 } else { src_sock.ipv4_host };
+            let src_peer = ((src_ip as u64) << 32) | (src_sock.port as u64);
+            let dst_ip = (peer_ip_port >> 32) as u32;
+            let dst_port = (peer_ip_port & 0xFFFF) as u16;
+            if send_len > buf_len || dst_port == 0 {
+                return Ok(Val::Int(EINVAL as u64));
+            }
+            let raw = heap.buf_col_slice(bid, 0)?;
+            let n = send_len as usize;
+            if n > raw.len() {
+                return Ok(Val::Int(EINVAL as u64));
+            }
+            let payload = raw[..n].to_vec();
+            deliver_virtual_udp(&mut heap.os, src_peer, dst_ip, dst_port, payload);
+            Ok(Val::Int(send_len))
+        }
+        OsOp::UdpRecvFrom => {
+            const EBADF: i64 = -9;
+            const EAGAIN: i64 = -11;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let Val::Buf { id: bid, len: buf_len, .. } = regs[oargs[1] as usize] else {
+                return Err("udp_recvfrom expects MutSlice<u8>".into());
+            };
+            heap.check_buf_live(bid)?;
+            let Val::Buf { id: pid, len: peer_len, .. } = regs[oargs[2] as usize] else {
+                return Err("udp_recvfrom expects MutSlice<u64>".into());
+            };
+            heap.check_buf_live(pid)?;
+            if peer_len < 1 {
+                return Ok(Val::Int(EINVAL as u64));
+            }
+            let Some(sock) = heap.os.udp_sockets.get_mut(&fd) else {
+                return Ok(Val::Int(EBADF as u64));
+            };
+            let Some((src_peer, payload)) = sock.rx_queue.pop_front() else {
+                return Ok(Val::Int(EAGAIN as u64));
+            };
+            let n = payload.len().min(buf_len as usize);
+            {
+                let dst = heap.buf_col_slice_mut(bid, 0)?;
+                if n > dst.len() {
+                    return Ok(Val::Int(EINVAL as u64));
+                }
+                dst[..n].copy_from_slice(&payload[..n]);
+            }
+            {
+                let pbuf = heap.buf_col_slice_mut(pid, 0)?;
+                write_u64(pbuf, 0, src_peer)?;
+            }
+            Ok(Val::Int(n as i64 as u64))
+        }
+        OsOp::UdpSendMmsg => {
+            const EBADF: i64 = -9;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let Val::Buf { id: aid, len: arena_len, .. } = regs[oargs[1] as usize] else {
+                return Err("udp_sendmmsg expects Slice<u8>".into());
+            };
+            heap.check_buf_live(aid)?;
+            let stride = as_u64(&regs[oargs[2] as usize]);
+            let Val::Buf { id: lid, len: lens_len, .. } = regs[oargs[3] as usize] else {
+                return Err("udp_sendmmsg expects Slice<u64>".into());
+            };
+            heap.check_buf_live(lid)?;
+            let Val::Buf { id: pid, len: peers_len, .. } = regs[oargs[4] as usize] else {
+                return Err("udp_sendmmsg expects Slice<u64>".into());
+            };
+            heap.check_buf_live(pid)?;
+            let count = as_u64(&regs[oargs[5] as usize]);
+            let Some(src_sock) = heap.os.udp_sockets.get(&fd) else {
+                return Ok(Val::Int(EBADF as u64));
+            };
+            let src_ip = if src_sock.ipv4_host == 0 { 0x7F00_0001u32 } else { src_sock.ipv4_host };
+            let src_peer = ((src_ip as u64) << 32) | (src_sock.port as u64);
+            // Carbon Grill fail-closed invariants:
+            if count > 64 || count > lens_len || count > peers_len {
+                return Ok(Val::Int(EINVAL as u64));
+            }
+            let Some(total_bytes) = stride.checked_mul(count) else {
+                return Ok(Val::Int(EINVAL as u64));
+            };
+            if total_bytes > arena_len {
+                return Ok(Val::Int(EINVAL as u64));
+            }
+            if count == 0 {
+                return Ok(Val::Int(0));
+            }
+            let cnt = count as usize;
+            let mut pkts: Vec<(u32, u16, Vec<u8>)> = Vec::with_capacity(cnt);
+            {
+                let arena_bytes = heap.buf_col_slice(aid, 0)?;
+                let lens_bytes = heap.buf_col_slice(lid, 0)?;
+                let peers_bytes = heap.buf_col_slice(pid, 0)?;
+                if (total_bytes as usize) > arena_bytes.len() {
+                    return Ok(Val::Int(EINVAL as u64));
+                }
+                for i in 0..cnt {
+                    let pkt_len = read_u64(lens_bytes, i)?;
+                    let pkt_peer = read_u64(peers_bytes, i)?;
+                    let dst_ip = (pkt_peer >> 32) as u32;
+                    let dst_port = (pkt_peer & 0xFFFF) as u16;
+                    if pkt_len > stride || dst_port == 0 {
+                        return Ok(Val::Int(EINVAL as u64));
+                    }
+                    let base = (i as u64).checked_mul(stride).ok_or("sendmmsg offset overflow")? as usize;
+                    let end = base.checked_add(pkt_len as usize).ok_or("sendmmsg end overflow")?;
+                    let slice = arena_bytes.get(base..end).ok_or("sendmmsg arena OOB")?;
+                    pkts.push((dst_ip, dst_port, slice.to_vec()));
+                }
+            }
+            for (dst_ip, dst_port, payload) in pkts {
+                deliver_virtual_udp(&mut heap.os, src_peer, dst_ip, dst_port, payload);
+            }
+            Ok(Val::Int(count))
+        }
+        OsOp::UdpRecvMmsg => {
+            const EBADF: i64 = -9;
+            const EAGAIN: i64 = -11;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let Val::Buf { id: aid, len: arena_len, .. } = regs[oargs[1] as usize] else {
+                return Err("udp_recvmmsg expects MutSlice<u8>".into());
+            };
+            heap.check_buf_live(aid)?;
+            let stride = as_u64(&regs[oargs[2] as usize]);
+            let Val::Buf { id: lid, len: out_lens_len, .. } = regs[oargs[3] as usize] else {
+                return Err("udp_recvmmsg expects MutSlice<u64>".into());
+            };
+            heap.check_buf_live(lid)?;
+            let Val::Buf { id: pid, len: out_peers_len, .. } = regs[oargs[4] as usize] else {
+                return Err("udp_recvmmsg expects MutSlice<u64>".into());
+            };
+            heap.check_buf_live(pid)?;
+            let max_count = as_u64(&regs[oargs[5] as usize]);
+            if !heap.os.udp_sockets.contains_key(&fd) {
+                return Ok(Val::Int(EBADF as u64));
+            }
+            // Carbon Grill fail-closed invariants:
+            if max_count > 64 || max_count > out_lens_len || max_count > out_peers_len {
+                return Ok(Val::Int(EINVAL as u64));
+            }
+            let Some(total_bytes) = stride.checked_mul(max_count) else {
+                return Ok(Val::Int(EINVAL as u64));
+            };
+            if total_bytes > arena_len {
+                return Ok(Val::Int(EINVAL as u64));
+            }
+            if max_count == 0 {
+                return Ok(Val::Int(0));
+            }
+            let mut popped: Vec<(u64, Vec<u8>)> = Vec::new();
+            if let Some(sock) = heap.os.udp_sockets.get_mut(&fd) {
+                for _ in 0..(max_count as usize) {
+                    if let Some(pkt) = sock.rx_queue.pop_front() {
+                        popped.push(pkt);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if popped.is_empty() {
+                return Ok(Val::Int(EAGAIN as u64));
+            }
+            let got = popped.len();
+            for (i, (src_peer, payload)) in popped.into_iter().enumerate() {
+                let n = payload.len().min(stride as usize);
+                let base = (i as u64).checked_mul(stride).ok_or("recvmmsg offset overflow")? as usize;
+                let end = base.checked_add(n).ok_or("recvmmsg end overflow")?;
+                {
+                    let dst = heap.buf_col_slice_mut(aid, 0)?;
+                    if end > dst.len() {
+                        return Ok(Val::Int(EINVAL as u64));
+                    }
+                    dst[base..end].copy_from_slice(&payload[..n]);
+                }
+                {
+                    let lbuf = heap.buf_col_slice_mut(lid, 0)?;
+                    write_u64(lbuf, i, n as u64)?;
+                }
+                {
+                    let pbuf = heap.buf_col_slice_mut(pid, 0)?;
+                    write_u64(pbuf, i, src_peer)?;
+                }
+            }
+            Ok(Val::Int(got as i64 as u64))
+        }
+        OsOp::UdpPoll => {
+            const EBADF: i64 = -9;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            let timeout_us = as_u64(&regs[oargs[1] as usize]);
+            let Some(sock) = heap.os.udp_sockets.get(&fd) else {
+                return Ok(Val::Int(EBADF as u64));
+            };
+            if !sock.rx_queue.is_empty() {
+                Ok(Val::Int(1))
+            } else {
+                if heap.os.monotonic_ns == 0 {
+                    heap.os.monotonic_ns = 1_000_000;
+                }
+                heap.os.monotonic_ns = heap.os.monotonic_ns.saturating_add(timeout_us.saturating_mul(1000));
+                Ok(Val::Int(0))
+            }
+        }
+        OsOp::FdClose => {
+            const EBADF: i64 = -9;
+            let fd = as_u64(&regs[oargs[0] as usize]) as i64;
+            if heap.os.udp_sockets.remove(&fd).is_some() {
+                Ok(Val::Int(0))
+            } else {
+                Ok(Val::Int(EBADF as u64))
+            }
+        }
+        OsOp::Fork => {
+            if heap.os.next_pid < 10001 {
+                heap.os.next_pid = 10001;
+            }
+            let pid = heap.os.next_pid;
+            heap.os.next_pid += 1;
+            heap.os.child_pids.insert(pid, 0);
+            Ok(Val::Int(pid as u64))
+        }
+        OsOp::WaitPid => {
+            const ECHILD: i64 = -10;
+            let pid = as_u64(&regs[oargs[0] as usize]) as i64;
+            if pid == -1 {
+                if let Some((&first_pid, _)) = heap.os.child_pids.iter().next() {
+                    let status = heap.os.child_pids.remove(&first_pid).unwrap_or(0);
+                    Ok(Val::Int(status as u64))
+                } else {
+                    Ok(Val::Int(ECHILD as u64))
+                }
+            } else if let Some(status) = heap.os.child_pids.remove(&pid) {
+                Ok(Val::Int(status as u64))
+            } else {
+                Ok(Val::Int(ECHILD as u64))
+            }
+        }
+    }
+}
+
+fn deliver_virtual_udp(os: &mut OsHostState, src_peer: u64, dst_ip: u32, dst_port: u16, payload: Vec<u8>) {
+    let targets: Vec<i64> = os.udp_sockets.iter()
+        .filter(|(_, s)| s.port == dst_port && (s.ipv4_host == dst_ip || s.ipv4_host == 0 || dst_ip == 0))
+        .map(|(&fd, _)| fd)
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let rr = os.reuseport_rr.entry((dst_ip, dst_port)).or_insert(0);
+    let chosen_fd = targets[*rr % targets.len()];
+    *rr = rr.wrapping_add(1);
+    if let Some(sock) = os.udp_sockets.get_mut(&chosen_fd) {
+        sock.rx_queue.push_back((src_peer, payload));
     }
 }

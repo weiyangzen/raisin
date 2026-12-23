@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v05_pos_udp_mmsg_loopback;
+
+import stdlib::os;
+import stdlib::net;
+
+@test
+fn test_v05_udp_mmsg_reuseport_failclosed_and_fork() -> u64 effect(io) {
+    // 1. Monotonic nanoseconds non-decreasing and > 0
+    let t0: u64 = os::monotonic_ns();
+    let t1: u64 = os::monotonic_ns();
+    if t0 == 0u64 || t1 < t0 { return 1u64; }
+
+    let lo: u32 = net::ipv4_pack(127u32, 0u32, 0u32, 1u32);
+
+    // 2. Bind server + client + reuseport pair (ephemeral port = 0)
+    let sfd: i64 = os::udp_bind(lo, 0u32, 131072u32, false);
+    if sfd < 0i64 { return 2u64; }
+    let sport: i64 = os::udp_local_port(sfd);
+    if sport <= 0i64 || sport > 65535i64 { return 3u64; }
+
+    // Non-reuseport conflict MUST return EADDRINUSE (-98)
+    if os::udp_bind(lo, sport as u32, 65536u32, false) != -98i64 { return 4u64; }
+
+    let cfd: i64 = os::udp_bind(lo, 0u32, 131072u32, false);
+    let cport: i64 = os::udp_local_port(cfd);
+    if cfd < 0i64 || cport <= 0i64 || cport > 65535i64 { return 5u64; }
+
+    // Two SO_REUSEPORT workers on same ephemeral port
+    let w1: i64 = os::udp_bind(lo, 0u32, 65536u32, true);
+    if w1 < 0i64 { return 6u64; }
+    let rport: i64 = os::udp_local_port(w1);
+    if rport <= 0i64 || rport > 65535i64 { return 6u64; }
+    let w2: i64 = os::udp_bind(lo, rport as u32, 65536u32, true);
+    if w2 < 0i64 { return 6u64; }
+
+    let srv_peer: u64 = net::peer_pack(lo, sport as u32);
+    let grp_peer: u64 = net::peer_pack(lo, rport as u32);
+
+    arena a(32768u64) {
+        let mut tx_arena: MutSlice<u8> = a.alloc_slice::<u8>(1024u64);
+        let mut rx_arena: MutSlice<u8> = a.alloc_slice::<u8>(1024u64);
+        let mut tx_lens: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+        let mut tx_peers: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+        let mut rx_lens: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+        let mut rx_peers: MutSlice<u64> = a.alloc_slice::<u64>(8u64);
+
+        // 3. Batch sendmmsg/recvmmsg of 8 packets with stride 128B
+        for i in 0..8u64 {
+            let base: u64 = i *% 128u64;
+            mem::store_u64_le(tx_arena, base, 0xCAFE0000u64 +% i);
+            mem::store_u32_le(tx_arena, base +% 8u64, (i as u32) +% 100u32);
+            tx_lens[i] = 12u64;
+            tx_peers[i] = srv_peer;
+        }
+
+        // Empty recv MUST return EAGAIN (-11)
+        if os::udp_recvmmsg(sfd, rx_arena, 128u64, rx_lens, rx_peers, 8u64) != -11i64 { return 7u64; }
+        if os::udp_poll(sfd, 0u64) != 0i64 { return 8u64; }
+
+        let sent_n: i64 = os::udp_sendmmsg(cfd, tx_arena, 128u64, tx_lens, tx_peers, 8u64);
+        if sent_n != 8i64 { return 9u64; }
+        if os::udp_poll(sfd, 50000u64) != 1i64 { return 10u64; }
+
+        let got_n: i64 = os::udp_recvmmsg(sfd, rx_arena, 128u64, rx_lens, rx_peers, 8u64);
+        if got_n != 8i64 { return 11u64; }
+
+        for i in 0..8u64 {
+            let base: u64 = i *% 128u64;
+            if rx_lens[i] != 12u64 { return 12u64; }
+            if net::peer_ip(rx_peers[i]) != lo || net::peer_port(rx_peers[i]) != (cport as u32) { return 13u64; }
+            if mem::load_u64_le(rx_arena, base) != (0xCAFE0000u64 +% i) { return 14u64; }
+            if mem::load_u32_le(rx_arena, base +% 8u64) != ((i as u32) +% 100u32) { return 15u64; }
+        }
+
+        // 4. Carbon Grill fail-closed EINVAL (-22) invariants on sendmmsg / recvmmsg
+        // (a) count > 64
+        if os::udp_sendmmsg(cfd, tx_arena, 16u64, tx_lens, tx_peers, 65u64) != -22i64 { return 16u64; }
+        if os::udp_recvmmsg(sfd, rx_arena, 16u64, rx_lens, rx_peers, 65u64) != -22i64 { return 17u64; }
+        // (b) count > lens.len
+        if os::udp_sendmmsg(cfd, tx_arena, 16u64, tx_lens, tx_peers, 9u64) != -22i64 { return 18u64; }
+        // (c) stride * count > arena_buf.len (256 * 8 = 2048 > 1024)
+        if os::udp_sendmmsg(cfd, tx_arena, 256u64, tx_lens, tx_peers, 8u64) != -22i64 { return 19u64; }
+        if os::udp_recvmmsg(sfd, rx_arena, 256u64, rx_lens, rx_peers, 8u64) != -22i64 { return 20u64; }
+        // (d) stride * count u64 overflow
+        if os::udp_sendmmsg(cfd, tx_arena, 0x4000000000000000u64, tx_lens, tx_peers, 4u64) != -22i64 { return 21u64; }
+        // (e) lens[i] > stride
+        tx_lens[3u64] = 129u64;
+        if os::udp_sendmmsg(cfd, tx_arena, 128u64, tx_lens, tx_peers, 8u64) != -22i64 { return 22u64; }
+
+        // 5. SO_REUSEPORT delivery to worker group (Linux hashes 4-tuple to w1 or w2; RefEval round-robins)
+        let mut pbuf: MutSlice<u8> = a.alloc_slice::<u8>(32u64);
+        let mut ppeer: MutSlice<u64> = a.alloc_slice::<u64>(1u64);
+        if os::udp_sendto(cfd, "msgA", 4u64, grp_peer) != 4i64 { return 23u64; }
+        if os::udp_sendto(cfd, "msgB", 4u64, grp_peer) != 4i64 { return 24u64; }
+        let r1: i64 = os::udp_recvfrom(w1, pbuf, ppeer);
+        let r2: i64 = os::udp_recvfrom(w2, pbuf, ppeer);
+        if r1 != 4i64 && r2 != 4i64 { return 25u64; }
+    }
+
+    // 6. Close fds & verify EBADF (-9), plus fork/waitpid
+    if os::fd_close(sfd) != 0i64 || os::fd_close(cfd) != 0i64 { return 26u64; }
+    if os::fd_close(w1) != 0i64 || os::fd_close(w2) != 0i64 { return 27u64; }
+    if os::fd_close(sfd) != -9i64 { return 28u64; }
+
+    let pid: i64 = os::fork();
+    if pid < 0i64 { return 29u64; }
+    if pid == 0i64 { os::exit(0i32); }
+    if os::waitpid(pid) != 0i64 { return 30u64; }
+    if os::waitpid(pid) != -10i64 { return 31u64; }
+    return 0u64;
+}

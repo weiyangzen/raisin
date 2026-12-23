@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v05_twin_fork_pure_effect_ok;
+
+@test
+fn test_ok() -> u64 effect(io) {
+    let pid: i64 = os::fork();
+    if pid < 0i64 { return 1u64; }
+    if pid == 0i64 { os::exit(0i32); }
+    if os::waitpid(pid) != 0i64 { return 2u64; }
+    return 0u64;
+}

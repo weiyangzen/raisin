@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_ARENA_USE_AFTER_RESET")
+module v05_twin_udp_sendmmsg_uaf_err;
+
+fn bad(a: inout Arena, fd: i64) -> i64 effect(io) {
+    let mut buf: MutSlice<u8> = a.alloc_slice::<u8>(256u64);
+    let mut lens: MutSlice<u64> = a.alloc_slice::<u64>(4u64);
+    let mut peers: MutSlice<u64> = a.alloc_slice::<u64>(4u64);
+    a.reset();
+    return os::udp_sendmmsg(fd, buf, 64u64, lens, peers, 1u64);
+}

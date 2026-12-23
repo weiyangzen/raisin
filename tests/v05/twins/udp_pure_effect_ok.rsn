@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v05_twin_udp_pure_effect_ok;
+
+fn good() -> i64 effect(io) {
+    let fd: i64 = os::udp_bind(0x7F000001u32, 0u32, 65536u32, false);
+    let _c: i64 = os::fd_close(fd);
+    return fd;
+}
+
+@test
+fn test_ok() -> u64 effect(io) {
+    if good() < 0i64 { return 1u64; }
+    return 0u64;
+}

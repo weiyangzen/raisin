@@ -154,9 +154,20 @@ fn optimize_fn(
                     MirInst::Load { index, .. } | MirInst::SimdLoad { index, .. } => {
                         prop(index, &copy_map, stats);
                     }
+                    MirInst::ByteLoadLe { byte_off, .. } => {
+                        prop(byte_off, &copy_map, stats);
+                    }
                     MirInst::Store { index, val, .. } | MirInst::SimdStore { index, val, .. } => {
                         prop(index, &copy_map, stats);
                         prop(val, &copy_map, stats);
+                    }
+                    MirInst::ByteStoreLe { byte_off, val, .. } => {
+                        prop(byte_off, &copy_map, stats);
+                        prop(val, &copy_map, stats);
+                    }
+                    MirInst::BitRot { val, count, .. } => {
+                        prop(val, &copy_map, stats);
+                        prop(count, &copy_map, stats);
                     }
                     MirInst::SimdFma { a, b, c, .. } => {
                         prop(a, &copy_map, stats);
@@ -348,6 +359,42 @@ fn optimize_fn(
                     }
                     out.push(MirInst::Binary { dst, op, lhs, rhs, ty, no_overflow_proven });
                 }
+                MirInst::BitRot { dst, val, count, is_left, is_u64 } => {
+                    let di = dst as usize;
+                    copy_map[di] = None;
+                    const_ints[di] = None;
+                    touched.push(di);
+                    let ty = if is_u64 { PrimType::U64 } else { PrimType::U32 };
+                    let vc = const_ints.get(val as usize).and_then(|&x| x);
+                    let kc = const_ints.get(count as usize).and_then(|&x| x);
+                    if cfg.const_fold {
+                        if let (Some((_, vv)), Some((_, kv))) = (vc, kc) {
+                            let folded = if is_u64 {
+                                if is_left { vv.rotate_left((kv & 63) as u32) } else { vv.rotate_right((kv & 63) as u32) }
+                            } else {
+                                let v32 = vv as u32;
+                                let r32 = if is_left { v32.rotate_left((kv & 31) as u32) } else { v32.rotate_right((kv & 31) as u32) };
+                                r32 as u64
+                            };
+                            const_ints[di] = Some((ty, folded));
+                            stats.const_folded += 1;
+                            out.push(MirInst::ConstInt { dst, ty, val: folded });
+                            continue;
+                        }
+                    }
+                    if cfg.strength_reduce {
+                        if let Some((_, kv)) = kc {
+                            let rmask = if is_u64 { 63 } else { 31 };
+                            if (kv & rmask) == 0 {
+                                stats.strength_reduced += 1;
+                                if cfg.copy_prop && !is_named[di] && !is_named[val as usize] { copy_map[di] = Some(val); }
+                                out.push(MirInst::Copy { dst, src: val, ty: MirType::Prim(ty) });
+                                continue;
+                            }
+                        }
+                    }
+                    out.push(MirInst::BitRot { dst, val, count, is_left, is_u64 });
+                }
                 MirInst::LoopHint { .. } => {
                     if cfg.vector_hints {
                         stats.vectorizable_loops += 1;
@@ -396,9 +443,11 @@ fn optimize_fn(
                     | MirInst::SimdFma { dst, .. }
                     | MirInst::SimdUnary { dst, .. }
                     | MirInst::SimdReduce { dst, .. }
-                    | MirInst::SimdSelect { dst, .. } => used[*dst as usize],
+                    | MirInst::SimdSelect { dst, .. }
+                    | MirInst::BitRot { dst, .. } => used[*dst as usize],
                     MirInst::SliceLen { .. } | MirInst::SubSlice { .. } | MirInst::OsCall { .. }
-                    | MirInst::InoutWriteBack { .. } => true, // Never DCE trapping SubSlice, SliceLen, OsCall, or InoutWriteBack!
+                    | MirInst::ByteLoadLe { .. } | MirInst::ByteStoreLe { .. }
+                    | MirInst::InoutWriteBack { .. } => true, // Never DCE trapping SubSlice, SliceLen, ByteLoadLe, ByteStoreLe, OsCall, or InoutWriteBack!
                     MirInst::RodataSlice { dst, len_dst, .. } => used[*dst as usize] || used[*len_dst as usize],
                     MirInst::AggregateMake { dst, .. } | MirInst::AggregateGet { dst, .. } => used[*dst as usize],
                     MirInst::Binary { dst, op, no_overflow_proven, .. } => {
@@ -428,6 +477,7 @@ fn opt_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::SimdBroadcast { dst, .. } | MirInst::SimdLoad { dst, .. } | MirInst::SimdBin { dst, .. }
         | MirInst::SimdFma { dst, .. } | MirInst::SimdUnary { dst, .. } | MirInst::SimdReduce { dst, .. }
         | MirInst::SimdSelect { dst, .. } | MirInst::Crc32c { dst, .. }
+        | MirInst::ByteLoadLe { dst, .. } | MirInst::BitRot { dst, .. }
         | MirInst::ArenaInit { dst, .. } | MirInst::ArenaAllocSlice { dst, .. } | MirInst::ArenaAllocTable { dst, .. }
         | MirInst::RodataSlice { dst, .. } | MirInst::SubSlice { dst, .. }
         | MirInst::AggregateMake { dst, .. } | MirInst::AggregateGet { dst, .. } => Some(*dst),
@@ -474,7 +524,10 @@ fn collect_used_vregs_flat(f: &MirFn, nregs: usize) -> Vec<bool> {
                 MirInst::Binary { lhs, rhs, .. } | MirInst::SimdBin { lhs, rhs, .. }
                 | MirInst::DisjointCheck { a: lhs, b: rhs, .. } => { mark(&mut u, *lhs); mark(&mut u, *rhs); }
                 MirInst::Load { base, index, .. } | MirInst::SimdLoad { base, index, .. } => { mark(&mut u, *base); mark(&mut u, *index); }
+                MirInst::ByteLoadLe { base, byte_off, .. } => { mark(&mut u, *base); mark(&mut u, *byte_off); }
                 MirInst::Store { base, index, val, .. } | MirInst::SimdStore { base, index, val, .. } => { mark(&mut u, *base); mark(&mut u, *index); mark(&mut u, *val); }
+                MirInst::ByteStoreLe { base, byte_off, val, .. } => { mark(&mut u, *base); mark(&mut u, *byte_off); mark(&mut u, *val); }
+                MirInst::BitRot { val, count, .. } => { mark(&mut u, *val); mark(&mut u, *count); }
                 MirInst::SimdFma { a, b, c, .. } => { mark(&mut u, *a); mark(&mut u, *b); mark(&mut u, *c); }
                 MirInst::SimdSelect { mask, a, b, .. } => { mark(&mut u, *mask); mark(&mut u, *a); mark(&mut u, *b); }
                 MirInst::Crc32c { acc, val, .. } => { mark(&mut u, *acc); mark(&mut u, *val); }
@@ -531,8 +584,17 @@ fn count_defs_and_uses_exhaustive(
                 MirInst::Load { dst, base, index, .. } | MirInst::SimdLoad { dst, base, index, .. } => {
                     inc(&mut defs, *dst); inc(&mut uses, *base); inc(&mut uses, *index);
                 }
+                MirInst::ByteLoadLe { dst, base, byte_off, .. } => {
+                    inc(&mut defs, *dst); inc(&mut uses, *base); inc(&mut uses, *byte_off);
+                }
                 MirInst::Store { base, index, val, .. } | MirInst::SimdStore { base, index, val, .. } => {
                     inc(&mut uses, *base); inc(&mut uses, *index); inc(&mut uses, *val);
+                }
+                MirInst::ByteStoreLe { base, byte_off, val, .. } => {
+                    inc(&mut uses, *base); inc(&mut uses, *byte_off); inc(&mut uses, *val);
+                }
+                MirInst::BitRot { dst, val, count, .. } => {
+                    inc(&mut defs, *dst); inc(&mut uses, *val); inc(&mut uses, *count);
                 }
                 MirInst::SimdFma { dst, a, b, c, .. } => {
                     inc(&mut defs, *dst); inc(&mut uses, *a); inc(&mut uses, *b); inc(&mut uses, *c);
@@ -674,6 +736,21 @@ fn coalesce_single_def_copies(
                         }
                         MirInst::Cast { dst, src, from, to } if *dst == t && *src != x => {
                             Some(MirInst::Cast { dst: x, src: *src, from: *from, to: *to })
+                        }
+                        MirInst::ByteLoadLe { dst, base, byte_off, width, bounds, span }
+                            if *dst == t && *base != x && *byte_off != x =>
+                        {
+                            Some(MirInst::ByteLoadLe {
+                                dst: x, base: *base, byte_off: *byte_off, width: *width,
+                                bounds: *bounds, span: *span,
+                            })
+                        }
+                        MirInst::BitRot { dst, val, count, is_left, is_u64 }
+                            if *dst == t && *val != x && *count != x =>
+                        {
+                            Some(MirInst::BitRot {
+                                dst: x, val: *val, count: *count, is_left: *is_left, is_u64: *is_u64,
+                            })
                         }
                         _ => None,
                     };

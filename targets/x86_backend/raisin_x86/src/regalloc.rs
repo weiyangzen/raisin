@@ -135,10 +135,13 @@ pub fn mir_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::ArenaAllocSlice { dst, .. }
         | MirInst::ArenaAllocTable { dst, .. }
         | MirInst::AggregateMake { dst, .. }
-        | MirInst::AggregateGet { dst, .. } => Some(*dst),
+        | MirInst::AggregateGet { dst, .. }
+        | MirInst::ByteLoadLe { dst, .. }
+        | MirInst::BitRot { dst, .. } => Some(*dst),
         MirInst::Call { dst, .. } | MirInst::OsCall { dst, .. } => *dst,
         MirInst::Store { .. }
         | MirInst::SimdStore { .. }
+        | MirInst::ByteStoreLe { .. }
         | MirInst::ArenaReset { .. }
         | MirInst::LeaseEnter { .. }
         | MirInst::LeaseExit { .. }
@@ -178,10 +181,23 @@ pub fn for_each_mir_use(inst: &MirInst, mut f: impl FnMut(VReg)) {
             f(*base);
             f(*index);
         }
+        MirInst::ByteLoadLe { base, byte_off, .. } => {
+            f(*base);
+            f(*byte_off);
+        }
         MirInst::Store { base, index, val, .. } | MirInst::SimdStore { base, index, val, .. } => {
             f(*base);
             f(*index);
             f(*val);
+        }
+        MirInst::ByteStoreLe { base, byte_off, val, .. } => {
+            f(*base);
+            f(*byte_off);
+            f(*val);
+        }
+        MirInst::BitRot { val, count, .. } => {
+            f(*val);
+            f(*count);
         }
         MirInst::SimdFma { a, b, c, .. } => {
             f(*a);
@@ -412,6 +428,19 @@ pub fn allocate_registers(
                 }
                 MirInst::Unary { dst, src, ty, .. } if ty.is_int() && !pins.no_coalesce.contains(src) => {
                     coalesce_cand.insert(*dst as usize, *src as usize);
+                }
+                MirInst::BitRot { dst, val, count, .. } => {
+                    if const_imm.get(*count as usize).copied().flatten().is_none() {
+                        clobbers.push(ClobberPoint {
+                            pos,
+                            gpr_mask: reg_bit(Reg::Rcx),
+                            xmm_mask: 0,
+                            inclusive_start: false,
+                            inclusive_end: false,
+                        });
+                    } else if val != count && !pins.no_coalesce.contains(val) {
+                        coalesce_cand.insert(*dst as usize, *val as usize);
+                    }
                 }
                 _ => {}
             }
@@ -708,6 +737,71 @@ fn f(x: u64, y: u64) -> u64 effect(io) {
                     vr, r
                 );
             }
+        }
+    }
+
+    #[test]
+    fn v05_bitrot_and_byte_mem_liveness_and_coalescing() {
+        let src = r#"
+module m_v05_ra;
+fn rot_and_mem(buf: inout MutSlice<u8>, k: u32) -> u64
+    effect(pure)
+    requires(buf.len >= 16)
+{
+    let a: u32 = mem::load_u16_le(buf, 0u64);
+    let b: u32 = bit::rotl32(a, 5u32);
+    let c: u32 = bit::rotr32(b, k);
+    mem::store_u32_le(buf, 4u64, c);
+    return mem::load_u64_le(buf, 8u64) +% (c as u64);
+}
+"#;
+        let mir = compile_to_mir(src).unwrap();
+        let f = &mir.funcs[0];
+        let mut saw_load = false;
+        let mut saw_store = false;
+        let mut saw_rot = false;
+        for blk in &f.blocks {
+            for inst in &blk.insts {
+                match inst {
+                    MirInst::ByteLoadLe { dst, base, byte_off, .. } => {
+                        saw_load = true;
+                        assert_eq!(mir_inst_dst(inst), Some(*dst));
+                        let mut uses = Vec::new();
+                        for_each_mir_use(inst, |u| uses.push(u));
+                        assert_eq!(uses, vec![*base, *byte_off]);
+                    }
+                    MirInst::ByteStoreLe { base, byte_off, val, .. } => {
+                        saw_store = true;
+                        assert_eq!(mir_inst_dst(inst), None);
+                        let mut uses = Vec::new();
+                        for_each_mir_use(inst, |u| uses.push(u));
+                        assert_eq!(uses, vec![*base, *byte_off, *val]);
+                    }
+                    MirInst::BitRot { dst, val, count, .. } => {
+                        saw_rot = true;
+                        assert_eq!(mir_inst_dst(inst), Some(*dst));
+                        let mut uses = Vec::new();
+                        for_each_mir_use(inst, |u| uses.push(u));
+                        assert_eq!(uses, vec![*val, *count]);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_load && saw_store && saw_rot);
+
+        let empty = HashSet::new();
+        let const_imm = vec![None; f.vreg_types.len()];
+        let pins = ExtraIntervalPins {
+            pinned_blocks: &[],
+            cmov_spans: &[],
+            no_coalesce: &empty,
+            has_specialized_loop: false,
+        };
+        let res = allocate_registers(f, OptLevel::O3, &empty, &const_imm, &pins);
+        // Runtime BitRot must never assign RCX to any live VReg
+        for r in res.gpr_map.iter().flatten() {
+            assert_ne!(*r, Reg::Rcx);
         }
     }
 }

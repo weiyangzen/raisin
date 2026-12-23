@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_EFFECT_VIOLATION")
+module v05_twin_fork_pure_effect_err;
+
+fn bad() -> i64 effect(pure) {
+    return os::fork();
+}

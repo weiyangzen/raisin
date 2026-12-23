@@ -28,7 +28,7 @@ pub use module_loader::{
     LoadedProgram,
 };
 pub use parser::{parse, parse_with_file};
-pub use ref_eval::{crc32c_sw_u64, crc32c_sw_u8, eval_fn, EvalHeap, OsHostState, Val};
+pub use ref_eval::{crc32c_sw_u64, crc32c_sw_u8, eval_fn, EvalHeap, OsHostState, Val, VirtualUdpSocket};
 
 pub fn compile_to_mir(src: &str) -> Result<MirModule, Vec<Diagnostic>> {
     let tokens = lex(src)?;
@@ -524,5 +524,90 @@ fn run() -> u64 effect(io) {
 
         // Issue #5: resolve_stdlib_dir rejects missing explicit override cleanly
         assert!(resolve_stdlib_dir(None, Some(std::path::Path::new("/nonexistent/raisin/stdlib/dir"))).is_err());
+    }
+
+    #[test]
+    fn v05_byte_mem_rot_and_virtual_udp_fork_refeval() {
+        // 1. Positive ByteLoadLe/ByteStoreLe + BitRot + wrap-safe OOB traps
+        let src = r#"
+module v05_core;
+fn roundtrip() -> u64 effect(pure) {
+    arena a(1024u64) {
+        let mut b: MutSlice<u8> = a.alloc_slice::<u8>(20u64);
+        mem::store_u16_le(b, 1u64, 0xBEEFu32);
+        mem::store_u32_le(b, 3u64, 0x12345678u32);
+        mem::store_u64_le(b, 7u64, 0x0123456789ABCDEFu64);
+        let x16: u32 = mem::load_u16_le(b, 1u64);
+        let x32: u32 = mem::load_u32_le(b, 3u64);
+        let x64: u64 = mem::load_u64_le(b, 7u64);
+        let r32: u32 = bit::rotr32(bit::rotl32(x32, 13u32), 13u32);
+        let r64: u64 = bit::rotr64(bit::rotl64(x64, 67u64), 3u64);
+        if x16 != 0xBEEFu32 || r32 != x32 || r64 != x64 { return 1u64; }
+    }
+    return 0u64;
+}
+fn oob_wrap() -> u32 effect(pure) {
+    arena a(256u64) {
+        let b: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        return mem::load_u32_le(b, 0xFFFFFFFFFFFFFFFEu64);
+    }
+}
+"#;
+        let mir = compile_to_mir(src).expect("compile v05_core");
+        let mut heap = EvalHeap::default();
+        assert_eq!(eval_fn(&mir, "roundtrip", &[], &mut heap).unwrap(), Val::Int(0));
+        assert!(eval_fn(&mir, "oob_wrap", &[], &mut heap).is_err(), "wrap-around off+width MUST trap in RefEval");
+
+        // 2. Reject immutable Slice<u8>/Slice<u64> writes with E_IMMUT_SLICE
+        for bad in [
+            "module m; fn f(b: Slice<u8>) -> void effect(pure) { mem::store_u16_le(b, 0u64, 1u32); }",
+            "module m; fn f(b: Slice<u8>) -> void effect(pure) { mem::store_u32_le(b, 0u64, 1u32); }",
+            "module m; fn f(b: Slice<u8>) -> void effect(pure) { mem::store_u64_le(b, 0u64, 1u64); }",
+            "module m; fn f(fd: i64, b: Slice<u8>, p: MutSlice<u64>) -> i64 effect(io) { return os::udp_recvfrom(fd, b, p); }",
+            "module m; fn f(fd: i64, b: MutSlice<u8>, p: Slice<u64>) -> i64 effect(io) { return os::udp_recvfrom(fd, b, p); }",
+            "module m; fn f(fd: i64, b: Slice<u8>, l: MutSlice<u64>, p: MutSlice<u64>) -> i64 effect(io) { return os::udp_recvmmsg(fd, b, 64u64, l, p, 1u64); }",
+            "module m; fn f(fd: i64, b: MutSlice<u8>, l: Slice<u64>, p: MutSlice<u64>) -> i64 effect(io) { return os::udp_recvmmsg(fd, b, 64u64, l, p, 1u64); }",
+            "module m; fn f(fd: i64, b: MutSlice<u8>, l: MutSlice<u64>, p: Slice<u64>) -> i64 effect(io) { return os::udp_recvmmsg(fd, b, 64u64, l, p, 1u64); }",
+        ] {
+            let errs = compile_to_mir(bad).expect_err(&format!("expected E_IMMUT_SLICE for: {}", bad));
+            assert!(errs.iter().any(|d| d.code == "E_IMMUT_SLICE"), "got {:?}", errs);
+        }
+
+        // 3. Virtual UDP loopback, fail-closed sendmmsg/recvmmsg, monotonic_ns, fork/waitpid
+        let net_src = r#"
+module v05_net_sim;
+fn run() -> u64 effect(io) {
+    let t0: u64 = os::monotonic_ns();
+    let t1: u64 = os::monotonic_ns();
+    if t0 == 0u64 || (t1 -% t0) != 1000u64 { return 1u64; }
+    let sfd: i64 = os::udp_bind(0x7F000001u32, 0u32, 65536u32, false);
+    let cfd: i64 = os::udp_bind(0x7F000001u32, 0u32, 65536u32, false);
+    let port: i64 = os::udp_local_port(sfd);
+    let peer: u64 = (0x7F000001u64 << 32u64) | ((port as u64) & 0xFFFFu64);
+    arena a(4096u64) {
+        let mut tx: MutSlice<u8> = a.alloc_slice::<u8>(256u64);
+        let mut rx: MutSlice<u8> = a.alloc_slice::<u8>(256u64);
+        let mut tl: MutSlice<u64> = a.alloc_slice::<u64>(2u64);
+        let mut tp: MutSlice<u64> = a.alloc_slice::<u64>(2u64);
+        let mut rl: MutSlice<u64> = a.alloc_slice::<u64>(2u64);
+        let mut rp: MutSlice<u64> = a.alloc_slice::<u64>(2u64);
+        mem::store_u32_le(tx, 0u64, 0xAABBCCDDu32);
+        mem::store_u32_le(tx, 64u64, 0x11223344u32);
+        tl[0u64] = 4u64; tl[1u64] = 4u64;
+        tp[0u64] = peer; tp[1u64] = peer;
+        if os::udp_sendmmsg(cfd, tx, 64u64, tl, tp, 2u64) != 2i64 { return 2u64; }
+        if os::udp_recvmmsg(sfd, rx, 64u64, rl, rp, 2u64) != 2i64 { return 3u64; }
+        if mem::load_u32_le(rx, 0u64) != 0xAABBCCDDu32 || mem::load_u32_le(rx, 64u64) != 0x11223344u32 { return 4u64; }
+        if os::udp_sendmmsg(cfd, tx, 64u64, tl, tp, 65u64) != -22i64 { return 5u64; }
+    }
+    if os::fd_close(sfd) != 0i64 || os::fd_close(cfd) != 0i64 { return 6u64; }
+    let pid: i64 = os::fork();
+    if pid != 10001i64 || os::waitpid(pid) != 0i64 || os::waitpid(pid) != -10i64 { return 7u64; }
+    return 0u64;
+}
+"#;
+        let nmir = compile_to_mir(net_src).expect("compile v05_net_sim");
+        let mut nheap = EvalHeap::default();
+        assert_eq!(eval_fn(&nmir, "run", &[], &mut nheap).unwrap(), Val::Int(0));
     }
 }

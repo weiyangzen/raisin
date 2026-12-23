@@ -4,6 +4,7 @@ import Specs.X86Refinement
 import Specs.TypedCoverage
 import Specs.V03Soundness
 import Specs.V04Soundness
+import Specs.V05Soundness
 
 /-!
 SPDX-License-Identifier: LicenseRef-MITNC-1.0
@@ -24,6 +25,7 @@ open RaisinFormal.LeanEquivSuperset
 open RaisinFormal.X86Refinement
 open RaisinFormal.V03Soundness
 open RaisinFormal.V04Soundness
+open RaisinFormal.V05Soundness
 
 private def parseIntStr (s : String) : Option Int :=
   s.trimAscii.toString.toInt?
@@ -389,6 +391,105 @@ private def runV04Case (fields : List String) : String :=
       | _, _ => "parse_err"
   | _ => "unknown_v04"
 
+private def runV05Case (fields : List String) : String :=
+  match fields with
+  | ["byte_rt", wS, offS, valS] =>
+      match parseNatStr wS, parseNatStr offS, parseNatStr valS with
+      | some 2, some off, some v =>
+          let m0 : Nat → BitVec 8 := fun _ => 0#8
+          let m1 := writeU16LEFromU32 m0 off (BitVec.ofNat 32 v)
+          toString (readU16LEAsU32 m1 off).toNat
+      | some 4, some off, some v =>
+          let m0 : Nat → BitVec 8 := fun _ => 0#8
+          let m1 := writeU32LE m0 off (BitVec.ofNat 32 v)
+          toString (readU32LE m1 off).toNat
+      | some 8, some off, some v =>
+          let m0 : Nat → BitVec 8 := fun _ => 0#8
+          let m1 := writeU64LE m0 off (BitVec.ofNat 64 v)
+          toString (readU64LE m1 off).toNat
+      | _, _, _ => "parse_err"
+  | ["byte_disj", w1S, off1S, v1S, w2S, off2S, v2S] =>
+      let parseBw : String → Option ByteWidth
+        | "2" => some .w2
+        | "4" => some .w4
+        | "8" => some .w8
+        | _   => none
+      match parseBw w1S, parseNatStr off1S, parseNatStr v1S,
+            parseBw w2S, parseNatStr off2S, parseNatStr v2S with
+      | some bw1, some o1, some v1, some bw2, some o2, some v2 =>
+          let m0 : Nat → BitVec 8 := fun _ => 0#8
+          let m1 := writeLEWidth bw1 m0 o1 (BitVec.ofNat 64 v1)
+          let m2 := writeLEWidth bw2 m1 o2 (BitVec.ofNat 64 v2)
+          let got := (readLEWidth bw1 m2 o1).toNat
+          let exp := (readLEWidth bw1 m1 o1).toNat
+          s!"preserved={got == exp}:val={got}"
+      | _, _, _, _, _, _ => "parse_err"
+  | ["byte_bounds", offS, lenS, widthS] =>
+      match parseNatStr offS, parseNatStr lenS, parseNatStr widthS with
+      | some off, some len, some width =>
+          let safe := v05CheckByteBounds off len width
+          let naive := v05NaiveWrapBoundsU64 off len width
+          s!"safe={safe}:naive={naive}"
+      | _, _, _ => "parse_err"
+  | ["bitrot", dirS, bitsS, valS, kS] =>
+      match parseNatStr bitsS, parseNatStr valS, parseNatStr kS with
+      | some 32, some v, some k =>
+          let x := BitVec.ofNat 32 v
+          if dirS == "l" then
+            let hw := rotl32 x k
+            let sw := swRotl32 x k
+            s!"{hw.toNat}:sw_match={hw == sw}"
+          else
+            let hw := rotr32 x k
+            let sw := swRotr32 x k
+            s!"{hw.toNat}:sw_match={hw == sw}"
+      | some 64, some v, some k =>
+          let x := BitVec.ofNat 64 v
+          if dirS == "l" then
+            let hw := rotl64 x k
+            let sw := swRotl64 x k
+            s!"{hw.toNat}:sw_match={hw == sw}"
+          else
+            let hw := rotr64 x k
+            let sw := swRotr64 x k
+            s!"{hw.toNat}:sw_match={hw == sw}"
+      | _, _, _ => "parse_err"
+  | ["mmsg_batch", bufS, strideS, cntS, lensLenS, peersLenS, pktsS] =>
+      match parseNatStr bufS, parseNatStr strideS, parseNatStr cntS,
+            parseNatStr lensLenS, parseNatStr peersLenS with
+      | some bufLen, some stride, some cnt, some lensLen, some peersLen =>
+          let pkts := if pktsS == "-" then [] else (pktsS.splitOn ",").filterMap parseNatStr
+          if v05CheckMmsgBatch bufLen stride cnt lensLen peersLen pkts then "ok" else "err_einval"
+      | _, _, _, _, _ => "parse_err"
+  | ["op_check", effS, opS, agS, bgS, mutS, bndS] =>
+      let parseOp : String → Option V05Op
+        | "byte_load_le"  => some .byteLoadLe
+        | "byte_store_le" => some .byteStoreLe
+        | "bit_rot"       => some .bitRot
+        | "monotonic_ns"  => some .monotonicNs
+        | "udp_bind"      => some .udpBind
+        | "udp_local_port"=> some .udpLocalPort
+        | "udp_sendto"    => some .udpSendTo
+        | "udp_recvfrom"  => some .udpRecvFrom
+        | "udp_sendmmsg"  => some .udpSendMmsg
+        | "udp_recvmmsg"  => some .udpRecvMmsg
+        | "udp_poll"      => some .udpPoll
+        | "fd_close"      => some .fdClose
+        | "fork"          => some .fork
+        | "waitpid"       => some .waitPid
+        | _               => none
+      match parseOp opS, parseNatStr agS, parseNatStr bgS with
+      | some op, some ag, some bg =>
+          let eff : V05Effect := if effS == "io" then .io else .pure
+          match v05CheckOp eff op ag bg (mutS == "1") (bndS == "1") with
+          | .ok => "ok"
+          | .errEffect => "err_effect"
+          | .errImmutSlice => "err_immut_slice"
+          | .errStaleBuf => "err_stale_buf"
+          | .errBounds => "err_bounds"
+      | _, _, _ => "parse_err"
+  | _ => "unknown_v05"
+
 private def processLine (line : String) : String :=
   let fs := line.splitOn "\t"
   match fs with
@@ -418,6 +519,8 @@ private def processLine (line : String) : String :=
       s!"RESULT\t{id}\t{runV03Case rest}"
   | "V04" :: id :: rest =>
       s!"RESULT\t{id}\t{runV04Case rest}"
+  | "V05" :: id :: rest =>
+      s!"RESULT\t{id}\t{runV05Case rest}"
   | _ => ""
 
 def main : IO Unit := do

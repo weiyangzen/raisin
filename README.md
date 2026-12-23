@@ -8,9 +8,9 @@
 [![Ring-0 Dependencies](https://img.shields.io/badge/Ring--0-0%20External%20Crates-2ea44f.svg)](#architecture)
 [![Zero Python](https://img.shields.io/badge/Toolchain-0%20Python%20Files-0969da.svg)](#quick-start)
 [![Self-Hosted](https://img.shields.io/badge/Bootstrap-3--Stage%20Bit--Exact%20(4.56%20ms)-ec4899.svg)](#self-hosting-3-stage-fixed-point-bootstrap)
-[![Lean 4.29](https://img.shields.io/badge/Lean%204.29-424%20Theorems%20%C2%B7%200%20sorry-8957e5.svg)](#formal-assurance--differential-testing)
-[![Silicon Verified](https://img.shields.io/badge/Silicon-Zen%204%20AVX--512%20%26%20EPYC%20AVX2-f97316.svg)](#unified-benchmark--assurance-grand-table)
-[![b3ehive Certified](https://img.shields.io/badge/b3ehive%20v3.3-24%2F24%20Certified-14b8a6.svg)](docs/00_Master_Blueprint.md)
+[![Lean 4.29](https://img.shields.io/badge/Lean%204.29-461%20Theorems%20%C2%B7%200%20sorry-8957e5.svg)](#formal-assurance--differential-testing)
+[![Silicon Verified](https://img.shields.io/badge/Silicon-Zen%205%20%26%20Zen%204%20AVX--512%20%C2%B7%20EPYC%20AVX2-f97316.svg)](#unified-benchmark--assurance-grand-table)
+[![b3ehive Certified](https://img.shields.io/badge/b3ehive%20v3.3-28%2F28%20Certified-14b8a6.svg)](docs/00_Master_Blueprint.md)
 
 [Why Raisin](#why-raisin) · [Unified `.rsn` Showcase](#unified-rsn-in-60-seconds) · [Self-Hosting](#self-hosting-3-stage-fixed-point-bootstrap) · [Developer Guide](docs/GUIDE.md) · [Grand Table](#unified-benchmark--assurance-grand-table) · [Architecture](#architecture) · [Quick Start](#quick-start) · [License (MITNC)](#license)
 
@@ -18,7 +18,7 @@
 
 ---
 
-**Raisin v0.4** is a **Ring-0** (`0` crates.io dependencies, `0` LLVM, `0` Python scripts) general-purpose & systems programming language, self-hosted compiler, and mechanized proof kernel where **systems kernels, interactive freestanding Linux CLI/TUI apps, zero-cost design patterns, mechanized theorems, and differential tests all live natively in `.rsn`**.
+**Raisin v0.5** is a **Ring-0** (`0` crates.io dependencies, `0` LLVM, `0` Python scripts) general-purpose & systems programming language, self-hosted compiler, and mechanized proof kernel where **systems kernels, bare-metal Linux UDP/RPC engines, interactive freestanding CLI/TUI apps, zero-cost design patterns, mechanized theorems, and differential tests all live natively in `.rsn`**.
 
 It compiles directly in memory from multi-file `.rsn` → Arena AST → Auto-SoA `FlatSSA-MIR` → `<3 ms` always-on `i128`-DBM/Region/Alias Prover → linear-scan register-allocated **x86-64 / VEX AVX2 / EVEX AVX-512 3-segment ELF64** machine code (`ET_EXEC` `.text`/`.rodata`/`.bss` & `ET_REL`) — driven exclusively by native Ring-0 binaries (`raisin`, `raisin-verify`, and the self-hosted `.rsn` compiler in `bootstrap/raisin_self/`).
 
@@ -38,7 +38,11 @@ It compiles directly in memory from multi-file `.rsn` → Arena AST → Auto-SoA
   - **B8 4 MiB JSON Scanner & B9 262K HashMap**: Pure general-purpose `.rsn` workloads compiled with zero C glue — `B8` **`3.38 ms`** (`1.24 GB/s` on Zen 4; **`8.61 ms`** on EPYC, beating `rustc -O3` `9.84 ms`); `B9` **`5.52 ms`** on Zen 4 (🥈 #2 overall, **beating `rustc -O3` `5.67 ms`** and within 2% of `gcc -O3` `5.41 ms`).
 - **🔬 Better Lean (`RaisinTT`) + End-to-End Lean 4.29 Certification**
   - **B7 1,000-Theorem Batch**: **`2.34 ms`** — **`9.12×`** faster than live **Anthropic `AnTT` Core** (`21.35 ms`), **`60.3×`** faster than live **Anthropic `AnTT` Surface** (`141.04 ms`), and **`812×`** faster than **`Lean 4.29`** (`1,900.39 ms`) on the exact 1:1 exported theorems.
-  - **Formal Kernel & Live Verification (`v0.4`)**: **`424`** public (**`528`** total) `Init`-only Lean 4.29 theorems (`0 sorry`, `{propext, Classical.choice, Quot.sound}` only), **`164`** typed Anti-Cartesian linear cells across **`10`** multi-hop state machines (`V03Soundness` + `V04Soundness` covering sub-slice provenance/odd-offset alignment, payload-enum & `|` or-pattern match totality, linear-scan regalloc + `syscall` `rcx/r11` clobbers, `List.Perm` bootstrap determinism, generalized `inout` write-back + caller-fact kill, hygienic module scoping, and interactive `os::*` `effect(io)`/UAF isolation), **`142/142`** shared-corpus Rust↔Lean trace conformance (`0` mismatches), **5-way `RefEval(O0/O2/O3)` == `Native(Scalar/AVX2/AVX-512)` differential execution** across **`154`** `.rsn` files, **`114/114`** selectable exact-code twin regressions + **`60/60`** disk `.rsn` twin pairs, and **`58/58`** live compiler-pass fault-injection mutants killed (`0` survivors, **`172`** total kills, **`100.00/100`** composite score).
+  - **Formal Kernel & Live Verification (`v0.5`)**: **`461`** public (**`578`** total) `Init`-only Lean 4.29 theorems (`0 sorry`, `{propext, Classical.choice, Quot.sound}` only; **`+37`** new `V05Soundness` theorems covering unaligned LE byte-memory non-interference & wrap-safe bounds checks, hardware `ROL`/`ROR` refinement, `sendmmsg`/`recvmmsg` stride safety, and `effect(io)`/mutability/UAF isolation), **`164`** typed Anti-Cartesian linear cells across **`10`** multi-hop state machines, **`166/166`** shared-corpus Rust↔Lean trace conformance (`0` mismatches), **5-way `RefEval(O0/O2/O3)` == `Native(Scalar/AVX2/AVX-512)` differential execution** across 3 Linux x86-64 hosts (`50.249` Zen 5, `50.165` Zen 4, `50.55` EPYC), **`128/128`** selectable exact-code twin regressions + **`71/71`** disk `.rsn` twin pairs, and **`66/66`** live compiler-pass fault-injection mutants killed (`0` survivors, **`194`** total kills, **`100.00/100`** composite score).
+- **🌐 `v0.5` Native Bare-Metal RPC, Zero-Parse LE Memory & Hardware Rotate ([`verify/GRAND_TABLE_V05.md`](verify/GRAND_TABLE_V05.md))**
+  - **Zero-Parse Unaligned LE Byte-Memory & Single-Instruction `ROL`/`ROR`**: Dedicated `mem::load_u16_le`/`u32_le`/`u64_le` (`MOVZX 0F B7` / `MOV`, DBM `[0, 65535]` seeding), `mem::store_u16_le`/`u32_le`/`u64_le` (`66 [REX] 89` with wrap-safe `@verify(checked)` guard), and `bit::rotl32`/`rotr32`/`rotl64`/`rotr64` (`C1`/`D3` imm8 & `CL`) deliver **`3.35×–12.63×`** CRC-16 speedup and **`2.94×–3.35×`** SipHash-2-4 speedup over v0.4 software shifts across Zen 5, Zen 4, and EPYC.
+  - **Freestanding Linux `sendmmsg`/`recvmmsg` + `SO_REUSEPORT` + `fork`/`wait4`**: 11 zero-libc syscalls (`os::monotonic_ns`, `os::udp_bind`/`local_port`/`sendto`/`recvfrom`/`sendmmsg`/`recvmmsg`/`poll`, `os::fd_close`, `os::fork`, `os::waitpid`) achieve **`508.14 kRPS`** (Zen 5) / **`200.82 kRPS`** (Zen 4) / **`59.38 kRPS`** (EPYC) on 64-packet loopback UDP RPCs — matching `gcc -O3` glibc `sendmmsg` (`510.09` / `201.20` / `59.44 kRPS`), beating `rustc -O3` `std::net::UdpSocket` (`+4.6%` / `+16.7%` / `+2.5%`), compiling **`6×–8×` faster** (`15.93 ms` on Zen 5), and producing **`44 KiB`** static freestanding binaries (**`8.2×`** smaller than stripped `rustc`, **`15.9×`** smaller than stripped `gcc -O3 -static`).
+  - **Verified `stdlib::net` RFC Crypto**: `@verify(strict)` 256-entry CRC-16/CCITT-FALSE LUT, Aumasson-Bernstein SipHash-2-4 + branchless `normalize_nonzero_mac`, and single/multi-chunk Merkle BLAKE3-256 + KDF (`hsrp_derive_siphash_key`), audited via 2-round Carbon Grill ([`carbon_grill_v05_rpc.md`](docs/grills/carbon_grill_v05_rpc.md)) and 3-host receipts ([`wave5_v05_50249.json`](verify/waves/wave5_v05_50249.json), [`wave5_v05_50165.json`](verify/waves/wave5_v05_50165.json), [`wave5_v05_5055.json`](verify/waves/wave5_v05_5055.json), [`wave5_conformance.json`](verify/waves/wave5_conformance.json)).
 
 ---
 
@@ -92,7 +96,7 @@ fn test_physics_arena_zero_alloc() -> u64 effect(pure) {
 
 New to `.rsn`? Read the **[10-Minute Language Usability & Developer Guide (`docs/GUIDE.md`)](docs/GUIDE.md)** and run the verified starter programs in [`examples/`](examples/):
 
-- **General-Purpose & Interactive App Ready (v0.4)**: Multi-file hygienic `import` (module-scoped `const`/`fn`/`struct`/`enum` shadowing + CWD-independent `stdlib::` discovery & `--stdlib <dir>`), `.rodata` string/byte literals, `const`, `loop`/`break`/`continue`, `|` or-patterns, zero-cost `impl` inherent methods & associated constructors (`Type::new(...)`), generic `enum`s (`Option<T>`, `Result<T, E>`), sub-slices `s[lo..hi]`, generalized `inout` (scalars, enums, structs, mutable fields), freestanding Linux CLI & interactive TUI `os::*` syscalls (`monotonic_ms`, `sleep_ms`, `stdin_read_timeout`, `stdin_raw`), and **16 standard library modules** (`stdlib::option`, `stdlib::result`, `stdlib::ringbuf`, `stdlib::os`, `stdlib::buf`, `stdlib::str`, `stdlib::hashmap`, `stdlib::json`, `stdlib::slice`, `stdlib::arena`, `stdlib::soa`, `stdlib::simd`, `stdlib::crc`, `stdlib::math`, `stdlib::crypto_hash`, `stdlib::algorithms`).
+- **General-Purpose, Bare-Metal Networking & Interactive App Ready (`v0.5`)**: Multi-file hygienic `import` (module-scoped `const`/`fn`/`struct`/`enum` shadowing + CWD-independent `stdlib::` discovery & `--stdlib <dir>`), `.rodata` string/byte literals, `const`, `loop`/`break`/`continue`, `|` or-patterns, zero-cost `impl` inherent methods & associated constructors (`Type::new(...)`), generic `enum`s (`Option<T>`, `Result<T, E>`), sub-slices `s[lo..hi]`, generalized `inout` (scalars, enums, structs, mutable fields), unaligned LE `mem::load_u*_le`/`store_u*_le`, hardware `bit::rot*`, freestanding Linux UDP/RPC (`sendmmsg`/`recvmmsg`/`SO_REUSEPORT`/`fork`/`wait4`) & interactive TUI `os::*` syscalls, and **17 standard library modules** (`stdlib::net`, `stdlib::option`, `stdlib::result`, `stdlib::ringbuf`, `stdlib::os`, `stdlib::buf`, `stdlib::str`, `stdlib::hashmap`, `stdlib::json`, `stdlib::slice`, `stdlib::arena`, `stdlib::soa`, `stdlib::simd`, `stdlib::crc`, `stdlib::math`, `stdlib::crypto_hash`, `stdlib::algorithms`).
 - **Runnable Starters**:
   - [`examples/01_basics_types_and_match.rsn`](examples/01_basics_types_and_match.rsn) — types, SROA structs, exhaustive `match`, `@verify(strict)` vs `@verify(checked)`, `main()`, `@test`
   - [`examples/02_arena_soa_and_simd.rsn`](examples/02_arena_soa_and_simd.rsn) — Auto-SoA `Table<T>`, portable `v8f32` SIMD, lexical `arena`, `lease`, `reset()`, C-ABI `@export`
@@ -160,9 +164,9 @@ All 18 comparable numeric metrics sit side-by-side in **one single unified table
 
 - **5-Way Native Differential Engine (`raisin test --diff`)**: Executes all **`154`** `.rsn` files (**`95`** positive, **`59`** negative, **`59`** twins) comparing `RefEval(O0/O2/O3)` == `Native(Scalar/AVX2/AVX-512)` on exact 64-bit return bits (with strict nonzero integer `@test` failure), `SIGILL`/`SIGFPE` traps, `30` seeded random `.rsn` programs, `945` overlapping-view SIMD cases, `279` CRC32C lengths, `36` SysV ABI callee-saved canaries, `180` `mprotect(PROT_NONE)` guard-page EVEX `{k1}` masked tails, and `4/4` SHA-256 cache tamper tests (`0` failures in **`828 ms`** on `50.165` and **`1,181 ms`** on `50.55`; [`wave4_diff_50165.json`](verify/waves/wave4_diff_50165.json), [`wave4_diff_5055.json`](verify/waves/wave4_diff_5055.json)).
 - **Lean 4.29 Formal Kernel & Rust↔Lean Conformance (`raisin-verify`)**:
-  - **`424`** public (**`528`** total) `Init`-only Lean 4.29 theorems (`0 sorry`, strictly `{propext, Classical.choice, Quot.sound}`), including `V03Soundness.lean` (sub-slice provenance/reset/overlap/odd-offset `aligned64` clearing, payload `enum` match totality, multi-step linear-scan register allocation refinement `linear_scan_interference_refines_mir`, and `List.Perm` 3-stage bootstrap determinism) and **`V04Soundness.lean`** (generalized `inout` write-back, duplicate-`inout` aliasing rejection, caller fact invalidation across `inout` calls, hygienic module-scoped symbol shadowing, `|` or-pattern match totality, static `impl` dispatch refinement, and interactive `os::*` `effect(io)` + stale-buffer isolation) — each paired with explicit negative sensitivity counterexamples.
-  - **`142/142`** shared TSV trace-conformance fixtures (`24` DBM + `48` BitVec32/64 + `12` `RaisinTT` + `18` StateMachines + `24` v0.3 + `16` v0.4 vectors) + **`164`** typed cells (`142` across 8 Wave-2 machines + `12` across `V03Ext` + `10` across `V04Ext`) with **`0` mismatches**.
-- **Live Compiler-Pass Fault Injection (`raisin-verify mutate`)**: Injects **`58` concrete live faults** across Frontend, Prover, SSA Optimizer, `RaisinTT`, v0.3 Lowering/Prover, and v0.4 `inout`/TUI/hygiene passes against the live `.rsn` corpus — **`58/58` killed, `0` survivors**, paired with **`114/114`** selectable exact-`(ErrorCode, Span)` twin regressions + **`60/60`** disk `.rsn` twin pairs (**`172`** total mutation kills, **`100.00/100`** composite oracle score).
+  - **`461`** public (**`578`** total) `Init`-only Lean 4.29 theorems (`0 sorry`, strictly `{propext, Classical.choice, Quot.sound}`), including `V03Soundness.lean`, `V04Soundness.lean`, and **`V05Soundness.lean`** (`+37` public theorems proving unaligned LE byte-memory round-trip & disjoint non-interference, wrap-safe byte-bounds soundness, hardware `ROL`/`ROR` refinement over software shifts, `sendmmsg`/`recvmmsg` stride non-overlap & overflow rejection, and `effect(io)`/mutability/UAF isolation — each paired with explicit negative sensitivity counterexamples).
+  - **`166/166`** shared TSV trace-conformance fixtures (`24` DBM + `48` BitVec32/64 + `12` `RaisinTT` + `18` StateMachines + `24` v0.3 + `16` v0.4 + `24` v0.5 vectors) + **`164`** typed cells with **`0` mismatches**.
+- **Live Compiler-Pass Fault Injection (`raisin-verify mutate`)**: Injects **`66` concrete live faults** across Frontend, Prover, SSA Optimizer, `RaisinTT`, v0.3, v0.4, and v0.5 ByteLoadLe/BitRot/UDP passes against the live `.rsn` corpus — **`66/66` killed, `0` survivors**, paired with **`128/128`** selectable exact-`(ErrorCode, Span)` twin regressions + **`71/71`** disk `.rsn` twin pairs (**`194`** total mutation kills, **`100.00/100`** composite oracle score).
 
 ---
 
@@ -175,16 +179,16 @@ flowchart LR
     CORE --> TT["raisin_tt<br/>Hash-Consed Dependent Kernel<br/>dbm_decide · bv_norm · Lean Export"]
     PROVE --> X86["raisin_x86 (raisin CLI)<br/>Linear-Scan RegAlloc · DAG FMA · AVX-512 CRC<br/>3-Seg ET_EXEC / ET_REL · 5-Way Diff & Bench"]
     X86 --> SELF["bootstrap/raisin_self/<br/>6-File Self-Hosted .rsn Compiler<br/>Stage-2 == Stage-3 (4.56 ms)"]
-    TT --> VER["raisin_verify (raisin-verify CLI)<br/>164-Cell Coverage · 142-Fixture Conformance<br/>114 Twins · 58 Live Pass Mutants"]
-    VER --> LEAN["formal/Specs/*.lean<br/>Lean 4.29 Init-Only Kernel<br/>424 Public Theorems · 0 sorry"]
+    TT --> VER["raisin_verify (raisin-verify CLI)<br/>164-Cell Coverage · 166-Fixture Conformance<br/>128 Twins · 66 Live Pass Mutants"]
+    VER --> LEAN["formal/Specs/*.lean<br/>Lean 4.29 Init-Only Kernel<br/>461 Public Theorems · 0 sorry"]
 ```
 
 ```text
 raisin/
 ├── bootstrap/raisin_self/          # 6-module self-hosted .rsn compiler (lexer, parser, prover, codegen_x86, elf64, main)
 ├── examples/                       # 6 runnable starters (basics, Arena+SoA+SIMD, proofs, CLI JSON, generics/enums, 14 design patterns + TUI)
-├── stdlib/                         # 16 verified .rsn stdlib modules (option, result, ringbuf, os, buf, str, hashmap, json, slice, arena, soa, simd, crc, math, algorithms, crypto_hash)
-├── tests/                          # 125+ .rsn tests (60 1-mutation twin pairs incl. v0.4 inout/hygiene/TUI/impl/generic-enum)
+├── stdlib/                         # 17 verified .rsn stdlib modules (net, option, result, ringbuf, os, buf, str, hashmap, json, slice, arena, soa, simd, crc, math, algorithms, crypto_hash)
+├── tests/                          # 150+ .rsn tests (71 1-mutation twin pairs incl. v0.4 inout/hygiene/TUI & v0.5 byte-mem/BitRot/UDP/crypto)
 ├── benchmarks/workloads/           # b2_physics.rsn .. b6_exprc.rsn, b8_json_scan.rsn, b9_hashmap.rsn
 ├── platform/                       # Shared Ring-0 core (0 external crates.io dependencies)
 │   ├── raisin_core/                # Hygienic module loader, --stdlib discovery, impl/generic-enum/or-pattern AST, Auto-SoA MIR, RefEval
@@ -196,9 +200,9 @@ raisin/
 │   │   └── bench_suite/            # P1-03 NaN/canary/ABBA driver.c (B2..B9 + B6-Rand) & fair rust_peers.rs (0 Python)
 │   └── formal_verify/
 │       └── raisin_verify/          # `raisin-verify` CLI (coverage / conformance / witness / regression / mutate / score)
-├── formal/                         # Lean 4.29 Init-only specs & proofs (10 modules incl. V03Soundness, V04Soundness & ConformanceRunner)
-├── docs/                           # GUIDE.md, LANGUAGE_SPEC.md, V04_SPEC_AND_PATTERNS.md, 4 b3ehive v3.3 blueprints
-└── verify/                         # 24 zero-Python shell gates, dual-host Wave-3/Wave-4 receipts, wave3_xray.md, GRAND_TABLE_V03.md
+├── formal/                         # Lean 4.29 Init-only specs & proofs (11 modules incl. V03/V04/V05Soundness & ConformanceRunner)
+├── docs/                           # GUIDE.md, LANGUAGE_SPEC.md, V04_SPEC_AND_PATTERNS.md, Carbon grills, 4 b3ehive v3.3 blueprints
+└── verify/                         # 28 zero-Python shell gates, 3-host Wave-3..5 receipts, wave3_xray.md, GRAND_TABLE_V03.md, GRAND_TABLE_V05.md
 ```
 
 ---
@@ -212,8 +216,8 @@ Zero Python. Zero crates.io downloads. Clean release build takes **~3 seconds** 
 cargo build --release --manifest-path targets/x86_backend/raisin_x86/Cargo.toml
 cargo build --release --manifest-path targets/formal_verify/raisin_verify/Cargo.toml
 
-# 2. Run the full 24-gate Wave-4 closure suite (0 .py, 0 crates, 0 sorry, 58/58 pass mutants, Grand Table v0.3 lint)
-bash verify/gates/M-005.sh
+# 2. Run the full 28-gate Wave-5 closure suite (0 .py, 0 crates, 0 sorry, 66/66 pass mutants, Grand Table v0.5 + README lint)
+bash verify/gates/M-006.sh
 
 # 3. Compile any .rsn file from anywhere (CWD-independent stdlib:: discovery, or override with --stdlib <dir>)
 ./targets/x86_backend/raisin_x86/target/release/raisin build \
@@ -227,9 +231,10 @@ bash verify/gates/X86-006.sh
 
 # 6. Run Zero-Python B1-B10 ABBA/BAAB silicon benchmarks (Linux x86-64) & lint Grand Table v0.3
 ./targets/x86_backend/raisin_x86/target/release/raisin bench --repo-root . --cpu auto --out-json verify/repro.json --tag repro
+./targets/x86_backend/raisin_x86/target/release/raisin table --lint-file verify/GRAND_TABLE_V05.md
 ./targets/x86_backend/raisin_x86/target/release/raisin table --lint-file verify/GRAND_TABLE_V03.md
 
-# 7. Run Lean 4.29 coverage, 142-fixture conformance, 114 twin regressions & 58 live pass-mutant harness
+# 7. Run Lean 4.29 coverage, 166-fixture conformance, 128 twin regressions & 66 live pass-mutant harness
 ./targets/formal_verify/raisin_verify/target/release/raisin-verify coverage --self-test
 ./targets/formal_verify/raisin_verify/target/release/raisin-verify conformance
 ./targets/formal_verify/raisin_verify/target/release/raisin-verify regression --tests-dir tests

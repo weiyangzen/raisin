@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_BOUNDS_UNPROVEN")
+module v05_twin_byte_store_oob_strict_err;
+
+fn bad(buf: MutSlice<u8>) -> void
+    effect(pure)
+    requires(buf.len >= 7)
+{
+    mem::store_u64_le(buf, 0u64, 1u64);
+}

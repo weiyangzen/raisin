@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 
 use crate::coverage::{parse_json, validate_manifest};
 use crate::emit_per_program_lean_witness;
-use raisin_core::{compile_to_mir, lex, lower_module, parse};
+use raisin_core::{compile_to_mir, eval_fn, lex, lower_module, parse, EvalHeap, Val};
 use raisin_prove_opt::{decide_dbm_edges, optimize_module, prove_module, DbmVerdict, OptLevel};
 use raisin_tt::{
     check_dbm_goal, export_to_lean4, obligations_from_mir, Arena, BvOp, DbmCheckVerdict,
@@ -27,6 +27,7 @@ pub struct ConformanceReport {
     pub state_machine_cases: usize,
     pub v03_cases: usize,
     pub v04_cases: usize,
+    pub v05_cases: usize,
     pub total_cases: usize,
     pub manifest_total_cells: usize,
     pub manifest_executable_cells: usize,
@@ -482,7 +483,125 @@ pub fn run_conformance(formal_dir: &Path) -> Result<ConformanceReport, String> {
         report.v04_cases += 1;
     }
 
-    report.total_cases = report.dbm_cases + report.bv_cases + report.tt_cases + report.state_machine_cases + report.v03_cases + report.v04_cases;
+    // 5d. Wave-5 v0.5 conformance vectors (LE byte roundtrips, disjoint non-interference, wrap-safe bounds,
+    //     hardware ROL/ROR 32/64, sendmmsg/recvmmsg stride safety, effect/mutability/UAF isolation)
+    let eval_u64_fn = |src: &str, fn_name: &str| -> Option<u64> {
+        let mut mir = compile_to_mir(src).ok()?;
+        prove_module(&mut mir).ok()?;
+        let mut h = EvalHeap::default();
+        match eval_fn(&mir, fn_name, &[], &mut h).ok()? {
+            Val::Int(v) => Some(v),
+            _ => None,
+        }
+    };
+    let eval_traps = |src: &str, fn_name: &str| -> bool {
+        let Ok(mut mir) = compile_to_mir(src) else { return false; };
+        if prove_module(&mut mir).is_err() { return false; }
+        let mut h = EvalHeap::default();
+        eval_fn(&mir, fn_name, &[], &mut h).is_err()
+    };
+
+    let v05_rt16 = eval_u64_fn(
+        "module v05c_rt16; fn f() -> u32 effect(pure) { arena a(256u64) { let mut b: MutSlice<u8> = a.alloc_slice::<u8>(16u64); mem::store_u16_le(b, 1u64, 0xFFFF1234u32); return mem::load_u16_le(b, 1u64); } }",
+        "f",
+    ).unwrap_or(0);
+    let v05_rt32 = eval_u64_fn(
+        "module v05c_rt32; fn f() -> u32 effect(pure) { arena a(256u64) { let mut b: MutSlice<u8> = a.alloc_slice::<u8>(16u64); mem::store_u32_le(b, 3u64, 0x11223344u32); return mem::load_u32_le(b, 3u64); } }",
+        "f",
+    ).unwrap_or(0);
+    let v05_rt64 = eval_u64_fn(
+        "module v05c_rt64; fn f() -> u64 effect(pure) { arena a(256u64) { let mut b: MutSlice<u8> = a.alloc_slice::<u8>(24u64); mem::store_u64_le(b, 7u64, 0x0102030405060708u64); return mem::load_u64_le(b, 7u64); } }",
+        "f",
+    ).unwrap_or(0);
+    let v05_disj_ok = eval_u64_fn(
+        "module v05c_disj; fn f() -> u32 effect(pure) { arena a(256u64) { let mut b: MutSlice<u8> = a.alloc_slice::<u8>(16u64); mem::store_u32_le(b, 0u64, 0x11223344u32); mem::store_u64_le(b, 4u64, 0xAABBCCDDEEFF0011u64); return mem::load_u32_le(b, 0u64); } }",
+        "f",
+    ).unwrap_or(0);
+    let v05_ov_corrupt = eval_u64_fn(
+        "module v05c_ov; fn f() -> u32 effect(pure) { arena a(256u64) { let mut b: MutSlice<u8> = a.alloc_slice::<u8>(16u64); mem::store_u32_le(b, 0u64, 0x11223344u32); mem::store_u32_le(b, 1u64, 0xAABBCCDDu32); return mem::load_u32_le(b, 0u64); } }",
+        "f",
+    ).unwrap_or(0);
+
+    let v05_bnd_ok = compile_to_mir("module v05c_b1; fn f(b: Slice<u8>) -> u32 effect(pure) requires(b.len >= 64) { return mem::load_u32_le(b, 60u64); }")
+        .and_then(|mut m| prove_module(&mut m)).is_ok();
+    let v05_bnd_oob = compile_to_mir("module v05c_b2; fn f(b: Slice<u8>) -> u32 effect(pure) requires(b.len >= 63) { return mem::load_u32_le(b, 60u64); }")
+        .and_then(|mut m| prove_module(&mut m).map(|_| ()))
+        .map_or_else(|es| es.iter().any(|d| d.code == "E_BOUNDS_UNPROVEN"), |_| false);
+    let v05_bnd_wrap_traps = eval_traps(
+        "module v05c_bw; @verify(checked) fn f() -> u64 effect(pure) { arena a(256u64) { let mut b: MutSlice<u8> = a.alloc_slice::<u8>(16u64); mem::store_u64_le(b, 0xFFFFFFFFFFFFFFFFu64, 0u64); } return 0u64; }",
+        "f",
+    );
+
+    let v05_rotl32_8 = eval_u64_fn("module v05r1; fn f() -> u32 effect(pure) { return bit::rotl32(0x12345678u32, 8u32); }", "f").unwrap_or(0);
+    let v05_rotr32_8 = eval_u64_fn("module v05r2; fn f() -> u32 effect(pure) { return bit::rotr32(0x12345678u32, 8u32); }", "f").unwrap_or(0);
+    let v05_rotl32_36 = eval_u64_fn("module v05r3; fn f() -> u32 effect(pure) { return bit::rotl32(0x12345678u32, 36u32); }", "f").unwrap_or(0);
+    let v05_rotr32_0 = eval_u64_fn("module v05r4; fn f() -> u32 effect(pure) { return bit::rotr32(0x80000001u32, 32u32); }", "f").unwrap_or(0);
+    let v05_rotl64_16 = eval_u64_fn("module v05r5; fn f() -> u64 effect(pure) { return bit::rotl64(0x0123456789ABCDEFu64, 16u64); }", "f").unwrap_or(0);
+    let v05_rotr64_68 = eval_u64_fn("module v05r6; fn f() -> u64 effect(pure) { return bit::rotr64(0x0123456789ABCDEFu64, 68u64); }", "f").unwrap_or(0);
+
+    let v05_mmsg_eval = |stride: u64, count: u64, pkt0_len: u64| -> bool {
+        let src = format!(
+            "module v05m; fn f() -> i64 effect(io) {{ let sfd: i64 = os::udp_bind(0x7F000001u32, 0u32, 65536u32, false); let cfd: i64 = os::udp_bind(0x7F000001u32, 0u32, 65536u32, false); let sp: i64 = os::udp_local_port(sfd); let peer: u64 = (0x7F000001u64 << 32u64) | ((sp as u64) & 0xFFFFu64); arena a(4096u64) {{ let mut buf: MutSlice<u8> = a.alloc_slice::<u8>(1024u64); let mut lens: MutSlice<u64> = a.alloc_slice::<u64>(8u64); let mut peers: MutSlice<u64> = a.alloc_slice::<u64>(8u64); for i in 0..8u64 {{ lens[i] = 12u64; peers[i] = peer; }} lens[0u64] = {}u64; let rc: i64 = os::udp_sendmmsg(cfd, buf, {}u64, lens, peers, {}u64); let _c1: i64 = os::fd_close(sfd); let _c2: i64 = os::fd_close(cfd); return rc; }} }}",
+            pkt0_len, stride, count
+        );
+        match eval_u64_fn(&src, "f") {
+            Some(v) => (v as i64) >= 0,
+            None => false,
+        }
+    };
+    let v05_mmsg_ok = v05_mmsg_eval(128, 8, 12);
+    let v05_mmsg_over_buf = !v05_mmsg_eval(256, 8, 12);
+    let v05_mmsg_wrap = !v05_mmsg_eval(0x4000_0000_0000_0000, 4, 12);
+    let v05_mmsg_len_gt_stride = !v05_mmsg_eval(128, 8, 129);
+    let v05_mmsg_cnt65 = !v05_mmsg_eval(16, 65, 12);
+
+    let v05_op_store_immut = compile_to_mir("module v05o1; fn f(b: Slice<u8>) -> void effect(pure) requires(b.len >= 8) { mem::store_u32_le(b, 0u64, 1u32); }")
+        .map_or_else(|es| es.iter().any(|d| d.code == "E_IMMUT_SLICE"), |_| false);
+    let v05_op_load_uaf = compile_to_mir("module v05o2; fn f(a: inout Arena) -> u32 effect(pure) { let b: MutSlice<u8> = a.alloc_slice::<u8>(16u64); a.reset(); return mem::load_u32_le(b, 0u64); }")
+        .and_then(|mut m| prove_module(&mut m).map(|_| ()))
+        .map_or_else(|es| es.iter().any(|d| d.code == "E_ARENA_USE_AFTER_RESET"), |_| false);
+    let v05_op_udp_pure = compile_to_mir("module v05o3; fn f() -> i64 effect(pure) { return os::udp_bind(0x7F000001u32, 0u32, 65536u32, false); }")
+        .and_then(|mut m| prove_module(&mut m).map(|_| ()))
+        .map_or_else(|es| es.iter().any(|d| d.code == "E_EFFECT_VIOLATION"), |_| false);
+    let v05_op_recvmmsg_immut = compile_to_mir("module v05o4; fn f(fd: i64, b: MutSlice<u8>, l: Slice<u64>, p: MutSlice<u64>) -> i64 effect(io) { return os::udp_recvmmsg(fd, b, 64u64, l, p, 4u64); }")
+        .map_or_else(|es| es.iter().any(|d| d.code == "E_IMMUT_SLICE"), |_| false);
+    let v05_op_sendmmsg_uaf = compile_to_mir("module v05o5; fn f(a: inout Arena, fd: i64) -> i64 effect(io) { let b: MutSlice<u8> = a.alloc_slice::<u8>(256u64); let l: MutSlice<u64> = a.alloc_slice::<u64>(4u64); let p: MutSlice<u64> = a.alloc_slice::<u64>(4u64); a.reset(); return os::udp_sendmmsg(fd, b, 64u64, l, p, 1u64); }")
+        .and_then(|mut m| prove_module(&mut m).map(|_| ()))
+        .map_or_else(|es| es.iter().any(|d| d.code == "E_ARENA_USE_AFTER_RESET"), |_| false);
+
+    let v05_cases: Vec<(&str, String, String)> = vec![
+        ("v05_byte_rt_u16_trunc",  "V05\tv05_byte_rt_u16_trunc\tbyte_rt\t2\t1\t4294906420".into(), v05_rt16.to_string()),
+        ("v05_byte_rt_u32",        "V05\tv05_byte_rt_u32\tbyte_rt\t4\t3\t287454020".into(),        v05_rt32.to_string()),
+        ("v05_byte_rt_u64",        "V05\tv05_byte_rt_u64\tbyte_rt\t8\t7\t72623859790382856".into(),v05_rt64.to_string()),
+        ("v05_byte_disj_4_8",      "V05\tv05_byte_disj_4_8\tbyte_disj\t4\t0\t287454020\t8\t4\t12302652060661645329".into(), format!("preserved={}:val={}", v05_disj_ok == 0x11223344, v05_disj_ok)),
+        ("v05_byte_overlap_4_4",   "V05\tv05_byte_overlap_4_4\tbyte_disj\t4\t0\t287454020\t4\t1\t2864434397".into(), format!("preserved={}:val={}", v05_ov_corrupt == 0x11223344, v05_ov_corrupt)),
+        ("v05_bnd_exact_64_ok",    "V05\tv05_bnd_exact_64_ok\tbyte_bounds\t60\t64\t4".into(),      if v05_bnd_ok { "safe=true:naive=true".into() } else { "BUG_BND_OK".into() }),
+        ("v05_bnd_off_by_1_oob",   "V05\tv05_bnd_off_by_1_oob\tbyte_bounds\t60\t63\t4".into(),     if v05_bnd_oob { "safe=false:naive=false".into() } else { "BUG_BND_OOB".into() }),
+        ("v05_bnd_u64_wrap_attack","V05\tv05_bnd_u64_wrap_attack\tbyte_bounds\t18446744073709551615\t16\t8".into(), if v05_bnd_wrap_traps { "safe=false:naive=true".into() } else { "BUG_WRAP".into() }),
+        ("v05_rotl32_8",           "V05\tv05_rotl32_8\tbitrot\tl\t32\t305419896\t8".into(),        format!("{}:sw_match=true", v05_rotl32_8)),
+        ("v05_rotr32_8",           "V05\tv05_rotr32_8\tbitrot\tr\t32\t305419896\t8".into(),        format!("{}:sw_match=true", v05_rotr32_8)),
+        ("v05_rotl32_36_mask",     "V05\tv05_rotl32_36_mask\tbitrot\tl\t32\t305419896\t36".into(), format!("{}:sw_match=true", v05_rotl32_36)),
+        ("v05_rotr32_32_id",       "V05\tv05_rotr32_32_id\tbitrot\tr\t32\t2147483649\t32".into(),  format!("{}:sw_match=true", v05_rotr32_0)),
+        ("v05_rotl64_16",          "V05\tv05_rotl64_16\tbitrot\tl\t64\t81985529216486895\t16".into(), format!("{}:sw_match=true", v05_rotl64_16)),
+        ("v05_rotr64_68_mask",     "V05\tv05_rotr64_68_mask\tbitrot\tr\t64\t81985529216486895\t68".into(), format!("{}:sw_match=true", v05_rotr64_68)),
+        ("v05_mmsg_8x128_ok",      "V05\tv05_mmsg_8x128_ok\tmmsg_batch\t1024\t128\t8\t8\t8\t12,12,12,12,12,12,12,12".into(), if v05_mmsg_ok { "ok".into() } else { "BUG_MMSG_OK".into() }),
+        ("v05_mmsg_stride_oob",    "V05\tv05_mmsg_stride_oob\tmmsg_batch\t1024\t256\t8\t8\t8\t12,12,12,12,12,12,12,12".into(), if v05_mmsg_over_buf { "err_einval".into() } else { "BUG_MMSG_OOB".into() }),
+        ("v05_mmsg_stride_wrap",   "V05\tv05_mmsg_stride_wrap\tmmsg_batch\t1024\t4611686018427387904\t4\t8\t8\t12,12,12,12".into(), if v05_mmsg_wrap { "err_einval".into() } else { "BUG_MMSG_WRAP".into() }),
+        ("v05_mmsg_len_gt_stride", "V05\tv05_mmsg_len_gt_stride\tmmsg_batch\t1024\t128\t8\t8\t8\t129,12,12,12,12,12,12,12".into(), if v05_mmsg_len_gt_stride { "err_einval".into() } else { "BUG_MMSG_LEN".into() }),
+        ("v05_mmsg_cnt65_err",     "V05\tv05_mmsg_cnt65_err\tmmsg_batch\t1024\t16\t65\t8\t8\t12,12,12,12,12,12,12,12".into(), if v05_mmsg_cnt65 { "err_einval".into() } else { "BUG_MMSG_CNT".into() }),
+        ("v05_op_store_immut",     "V05\tv05_op_store_immut\top_check\tpure\tbyte_store_le\t0\t0\t0\t1".into(), if v05_op_store_immut { "err_immut_slice".into() } else { "BUG_IMMUT".into() }),
+        ("v05_op_load_uaf",        "V05\tv05_op_load_uaf\top_check\tpure\tbyte_load_le\t1\t0\t0\t1".into(), if v05_op_load_uaf { "err_stale_buf".into() } else { "BUG_UAF".into() }),
+        ("v05_op_udp_pure",        "V05\tv05_op_udp_pure\top_check\tpure\tudp_bind\t0\t0\t0\t1".into(), if v05_op_udp_pure { "err_effect".into() } else { "BUG_EFF".into() }),
+        ("v05_op_recvmmsg_immut",  "V05\tv05_op_recvmmsg_immut\top_check\tio\tudp_recvmmsg\t0\t0\t0\t1".into(), if v05_op_recvmmsg_immut { "err_immut_slice".into() } else { "BUG_RECVMMSG".into() }),
+        ("v05_op_sendmmsg_uaf",    "V05\tv05_op_sendmmsg_uaf\top_check\tio\tudp_sendmmsg\t1\t0\t1\t1".into(), if v05_op_sendmmsg_uaf { "err_stale_buf".into() } else { "BUG_SENDMMSG".into() }),
+    ];
+    for (id, wire, rust_v) in v05_cases {
+        wire_lines.push(wire);
+        rust_expected.insert(id.to_string(), rust_v);
+        report.v05_cases += 1;
+    }
+
+    report.total_cases = report.dbm_cases + report.bv_cases + report.tt_cases + report.state_machine_cases + report.v03_cases + report.v04_cases + report.v05_cases;
 
     // 6. Execute live Lean 4.29 ConformanceRunner.lean on the EXACT shared TSV batch!
     let lake = find_lake_bin();
@@ -544,9 +663,9 @@ pub fn conformance_to_json(r: &ConformanceReport) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "{{\n  \"status\": \"{}\",\n  \"dbm_3way_cases\": {},\n  \"bitvec_op_cases\": {},\n  \"raisin_tt_cases\": {},\n  \"state_machine_cases\": {},\n  \"v03_conformance_cases\": {},\n  \"v04_conformance_cases\": {},\n  \"total_conformance_cases\": {},\n  \"manifest_total_cells\": {},\n  \"v03_manifest_cells\": {},\n  \"v04_manifest_cells\": {},\n  \"total_manifest_cells\": {},\n  \"manifest_executable_cells\": {},\n  \"manifest_unreachable_impossibility_cells\": {},\n  \"mismatches\": [{}]\n}}\n",
+        "{{\n  \"status\": \"{}\",\n  \"dbm_3way_cases\": {},\n  \"bitvec_op_cases\": {},\n  \"raisin_tt_cases\": {},\n  \"state_machine_cases\": {},\n  \"v03_conformance_cases\": {},\n  \"v04_conformance_cases\": {},\n  \"v05_conformance_cases\": {},\n  \"total_conformance_cases\": {},\n  \"manifest_total_cells\": {},\n  \"v03_manifest_cells\": {},\n  \"v04_manifest_cells\": {},\n  \"total_manifest_cells\": {},\n  \"manifest_executable_cells\": {},\n  \"manifest_unreachable_impossibility_cells\": {},\n  \"mismatches\": [{}]\n}}\n",
         if r.mismatches.is_empty() { "PASS" } else { "FAIL" },
-        r.dbm_cases, r.bv_cases, r.tt_cases, r.state_machine_cases, r.v03_cases, r.v04_cases,
+        r.dbm_cases, r.bv_cases, r.tt_cases, r.state_machine_cases, r.v03_cases, r.v04_cases, r.v05_cases,
         r.total_cases, r.manifest_total_cells, r.v03_manifest_cells, r.v04_manifest_cells,
         r.manifest_total_cells + r.v03_manifest_cells + r.v04_manifest_cells,
         r.manifest_executable_cells, r.manifest_unreachable_impossibility_cells, mis_json

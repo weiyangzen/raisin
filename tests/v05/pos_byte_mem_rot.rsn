@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v05_pos_byte_mem_rot;
+
+theorem byte_mem_offset_dbm : dbm([(0, 1, -2), (1, 2, -6)] |- (0, 2, -8)) := by dbm_decide;
+
+fn read_from_immut(buf: Slice<u8>) -> u64
+    effect(pure)
+    requires(buf.len >= 16)
+{
+    // Verify mem::load_u16_le seeds DBM [0, 65535] so non-wrapping `u16 + 1` proves in @verify(strict)!
+    let v16: u32 = mem::load_u16_le(buf, 1u64);
+    let safe_add: u32 = v16 + 1u32;
+    let v32: u32 = mem::load_u32_le(buf, 3u64);
+    let v64: u64 = mem::load_u64_le(buf, 7u64);
+    return (safe_add as u64) +% (v32 as u64) +% v64;
+}
+
+@test
+fn test_byte_mem_unaligned_and_bit_rot() -> u64 effect(pure) {
+    arena a(4096u64) {
+        let mut buf: MutSlice<u8> = a.alloc_slice::<u8>(24u64);
+        // Unaligned little-endian roundtrips on MutSlice<u8> & Slice<u8>
+        mem::store_u16_le(buf, 1u64, 0xABCDu32);
+        if buf[1u64] != 0xCDu8 || buf[2u64] != 0xABu8 { return 1u64; }
+        if mem::load_u16_le(buf, 1u64) != 0xABCDu32 { return 2u64; }
+
+        mem::store_u32_le(buf, 3u64, 0x11223344u32);
+        if buf[3u64] != 0x44u8 || buf[6u64] != 0x11u8 { return 3u64; }
+        if mem::load_u32_le(buf, 3u64) != 0x11223344u32 { return 4u64; }
+
+        mem::store_u64_le(buf, 7u64, 0x0102030405060708u64);
+        if buf[7u64] != 0x08u8 || buf[14u64] != 0x01u8 { return 5u64; }
+        if mem::load_u64_le(buf, 7u64) != 0x0102030405060708u64 { return 6u64; }
+
+        // Read through immutable Slice<u8>
+        let sum: u64 = read_from_immut(buf);
+        let expected: u64 = (0xABCDu64 +% 1u64) +% 0x11223344u64 +% 0x0102030405060708u64;
+        if sum != expected { return 7u64; }
+
+        // Store u16 truncates upper 16 bits cleanly
+        mem::store_u16_le(buf, 16u64, 0xFFFF1234u32);
+        if mem::load_u16_le(buf, 16u64) != 0x1234u32 { return 8u64; }
+    }
+
+    // Constant-foldable & runtime-count bit::rot{l,r}{32,64} including mod-width masking & k=0
+    let c_l32: u32 = bit::rotl32(0x12345678u32, 8u32);
+    if c_l32 != 0x34567812u32 { return 9u64; }
+    let c_r32: u32 = bit::rotr32(0x12345678u32, 8u32);
+    if c_r32 != 0x78123456u32 { return 10u64; }
+    let c_l64: u64 = bit::rotl64(0x0123456789ABCDEFu64, 16u64);
+    if c_l64 != 0x456789ABCDEF0123u64 { return 11u64; }
+    let c_r64: u64 = bit::rotr64(0x0123456789ABCDEFu64, 16u64);
+    if c_r64 != 0xCDEF0123456789ABu64 { return 12u64; }
+
+    // Shift-count masking: 0, 32, 36 (mod 32 == 4), 64, 68 (mod 64 == 4)
+    let mut k32: u32 = 36u32;
+    let mut k64: u64 = 68u64;
+    if bit::rotl32(0x80000001u32, 0u32) != 0x80000001u32 { return 13u64; }
+    if bit::rotr32(0x80000001u32, 32u32) != 0x80000001u32 { return 14u64; }
+    if bit::rotl32(0x12345678u32, k32) != 0x23456781u32 { return 15u64; }
+    if bit::rotr64(0x0123456789ABCDEFu64, 64u64) != 0x0123456789ABCDEFu64 { return 16u64; }
+    if bit::rotl64(0x0123456789ABCDEFu64, k64) != 0x123456789ABCDEF0u64 { return 17u64; }
+    return 0u64;
+}
+
+@test
+@expect_trap
+@verify(checked)
+fn test_checked_byte_load_oob_traps() -> u64 effect(pure) {
+    arena a(256u64) {
+        let buf: MutSlice<u8> = a.alloc_slice::<u8>(8u64);
+        // off=5 + width=4 = 9 > 8 -> MUST trap at runtime!
+        let _x: u32 = mem::load_u32_le(buf, 5u64);
+    }
+    return 0u64;
+}
+
+@test
+@expect_trap
+@verify(checked)
+fn test_checked_byte_store_wrap_overflow_traps() -> u64 effect(pure) {
+    arena a(256u64) {
+        let mut buf: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        // Wrap-around attack: 0xFFFFFFFFFFFFFFFC + 8 wraps past u64::MAX -> MUST trap!
+        mem::store_u64_le(buf, 0xFFFFFFFFFFFFFFFCu64, 0u64);
+    }
+    return 0u64;
+}

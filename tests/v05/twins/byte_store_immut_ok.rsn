@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v05_twin_byte_store_immut_ok;
+
+fn good(buf: MutSlice<u8>) -> void
+    effect(pure)
+    requires(buf.len >= 8)
+{
+    mem::store_u32_le(buf, 0u64, 0x12345678u32);
+}
+
+@test
+fn test_ok() -> u64 effect(pure) {
+    arena a(256u64) {
+        let mut b: MutSlice<u8> = a.alloc_slice::<u8>(8u64);
+        good(b);
+        if mem::load_u32_le(b, 0u64) != 0x12345678u32 { return 1u64; }
+    }
+    return 0u64;
+}

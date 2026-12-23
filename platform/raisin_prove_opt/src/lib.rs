@@ -448,4 +448,94 @@ fn run() -> u64 effect(pure) {
             assert_eq!(v3, Val::Int(0), "O3 {}::{} returned {:?}", rel, fn_name, v3);
         }
     }
+
+    #[test]
+    fn v05_prover_dbm_byte_mem_opt_bitrot_and_net_crypto_vectors() {
+        // 1. Carbon Trap: function containing ONLY ByteLoadLe MUST enter needs_full_prover and reject OOB in @verify(strict)!
+        let oob_only = r#"
+module m_byte_oob;
+fn bad(b: Slice<u8>) -> u32 effect(pure) requires(b.len >= 3) {
+    return mem::load_u32_le(b, 0u64);
+}
+"#;
+        let mut m_oob = compile_to_mir(oob_only).unwrap();
+        let errs = prove_module(&mut m_oob).expect_err("ByteLoadLe-only fn MUST run full prover and reject len=3 for width=4");
+        assert!(errs.iter().any(|d| d.code == "E_BOUNDS_UNPROVEN"), "got {:?}", errs);
+
+        // 2. mem::load_u16_le seeds DBM [0, 65535] -> non-wrapping `v + 1u32` proves in @verify(strict)!
+        let u16_seed = r#"
+module m_u16_seed;
+fn ok(b: Slice<u8>) -> u32 effect(pure) requires(b.len >= 2) {
+    let v: u32 = mem::load_u16_le(b, 0u64);
+    return v + 1u32;
+}
+"#;
+        let mut m_u16 = compile_to_mir(u16_seed).unwrap();
+        let sum = prove_module(&mut m_u16).expect("u16 [0,65535] + 1 must prove");
+        assert_eq!(sum.static_proven_ops, 1);
+        assert_eq!(sum.unproven_ops, 0);
+
+        // 3. opt.rs: BitRot const-folding + strength-reduction + ByteStoreLe NEVER DCE'd!
+        let opt_src = r#"
+module m_v05_opt;
+fn calc(buf: inout MutSlice<u8>, x: u32) -> u32
+    effect(pure)
+    requires(buf.len >= 8)
+{
+    let dead_rot: u32 = bit::rotl32(x, 7u32);
+    let folded: u32 = bit::rotl32(0x12345678u32, 8u32);
+    let noop_rot: u32 = bit::rotr32(x, 32u32);
+    mem::store_u32_le(buf, 0u64, folded);
+    let back: u32 = mem::load_u32_le(buf, 0u64);
+    return back ^ noop_rot;
+}
+"#;
+        let mut base = compile_to_mir(opt_src).unwrap();
+        prove_module(&mut base).unwrap();
+        let mut opt_m = base.clone();
+        let st = optimize_module(&mut opt_m, OptLevel::O3);
+        assert!(st.const_folded >= 1, "expected BitRot const-fold, got {:?}", st);
+        assert!(st.strength_reduced >= 1, "expected BitRot(k=32) strength-reduce, got {:?}", st);
+        assert!(st.dce_removed >= 1, "expected dead BitRot DCE, got {:?}", st);
+        let has_store = opt_m.funcs[0].blocks.iter().flat_map(|b| &b.insts)
+            .any(|i| matches!(i, MirInst::ByteStoreLe { .. }));
+        assert!(has_store, "ByteStoreLe MUST NEVER be DCE'd!");
+        let mut h0 = EvalHeap::default();
+        let mut h3 = EvalHeap::default();
+        let b0 = h0.alloc_slice(PrimType::U8, 8);
+        let b3 = h3.alloc_slice(PrimType::U8, 8);
+        assert_eq!(
+            eval_fn(&base, "calc", &[b0, Val::Int(0xABCD)], &mut h0).unwrap(),
+            eval_fn(&opt_m, "calc", &[b3, Val::Int(0xABCD)], &mut h3).unwrap(),
+        );
+
+        // 4. End-to-end compile + prove + O0/O2/O3 RefEval on stdlib/os.rsn, stdlib/net.rsn, and tests/v05/!
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let pos_checks = [
+            ("stdlib/os.rsn", "test_os_v05_udp_and_process_wrappers"),
+            ("stdlib/net.rsn", "test_net_ipv4_crc16_siphash_blake3_vectors"),
+            ("tests/v05/pos_byte_mem_rot.rsn", "test_byte_mem_unaligned_and_bit_rot"),
+            ("tests/v05/pos_net_crypto_vectors.rsn", "test_v05_full_rfc_crypto_vectors"),
+            ("tests/v05/pos_udp_mmsg_loopback.rsn", "test_v05_udp_mmsg_reuseport_failclosed_and_fork"),
+        ];
+        for (rel, fn_name) in pos_checks {
+            let path = root.join(rel);
+            let (mut m, sm) = compile_file_to_mir(&path).unwrap_or_else(|(es, sm)| {
+                panic!("compile {} failed:\n{}", rel, es.iter().map(|d| d.format_with_source(&sm)).collect::<Vec<_>>().join("\n"));
+            });
+            prove_module(&mut m).unwrap_or_else(|es| {
+                panic!("prove {} failed:\n{}", rel, es.iter().map(|d| d.format_with_source(&sm)).collect::<Vec<_>>().join("\n"));
+            });
+            let mut m2 = m.clone();
+            optimize_module(&mut m2, OptLevel::O2);
+            let mut m3 = m.clone();
+            optimize_module(&mut m3, OptLevel::O3);
+            for (lvl, cand) in [("O0", &m), ("O2", &m2), ("O3", &m3)] {
+                let mut h = EvalHeap::default();
+                let v = eval_fn(cand, fn_name, &[], &mut h)
+                    .unwrap_or_else(|e| panic!("eval {} {}::{}: {}", lvl, rel, fn_name, e));
+                assert_eq!(v, Val::Int(0), "{} {}::{} returned {:?}", lvl, rel, fn_name, v);
+            }
+        }
+    }
 }

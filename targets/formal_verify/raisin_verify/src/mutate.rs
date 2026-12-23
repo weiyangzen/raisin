@@ -14,8 +14,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use raisin_core::{
-    compile_file_to_mir, eval_fn, is_value_inout_ty, lex, lower_module, parse, BinOp, BoundsProof,
-    EvalHeap, MirInst, MirModule, MirTerm, OsOp, PrimType, UnaryOp,
+    compile_file_to_mir, compile_to_mir, eval_fn, is_value_inout_ty, lex, lower_module, parse,
+    BinOp, BoundsProof, EvalHeap, MirInst, MirModule, MirTerm, OsOp, PrimType, UnaryOp,
 };
 use raisin_prove_opt::{optimize_module, prove_module, OptLevel};
 use raisin_tt::{
@@ -695,7 +695,7 @@ pub fn run_pass_mutation_suite(repo_root: &Path) -> Result<MutateReport, String>
                 .filter(|d| d.code != suppressed_code)
                 .collect();
             if remaining.is_empty() {
-                return Some(format!("{} (suppressed {} allowed unsound v0.4 .rsn)", cf.rel, suppressed_code));
+                return Some(format!("{} (suppressed {} allowed unsound .rsn)", cf.rel, suppressed_code));
             }
         }
         None
@@ -789,6 +789,129 @@ pub fn run_pass_mutation_suite(repo_root: &Path) -> Result<MutateReport, String>
          kill_diag_suppression_in_dir(&corpus, "tests/v04/", "E_EFFECT_VIOLATION"));
     push(&mut results, "MUT-58", "v04_prover", "v04_prover_skip_os_stdin_timeout_uaf",
          kill_diag_suppression_in_dir(&corpus, "tests/v04/", "E_ARENA_USE_AFTER_RESET"));
+
+    // ========================================================================
+    // Stage 7 (VER-007): 8 Targeted Wave-5 v0.5 Live Compiler-Pass Mutants (MUT-59..MUT-66)
+    // ========================================================================
+    fn mut_v05_bitrot_flip_direction(m: &mut MirModule) -> bool {
+        let mut touched = false;
+        for f in &mut m.funcs {
+            for bb in &mut f.blocks {
+                for inst in &mut bb.insts {
+                    if let MirInst::BitRot { is_left, .. } = inst {
+                        *is_left = !*is_left;
+                        touched = true;
+                    }
+                }
+            }
+        }
+        touched
+    }
+    fn mut_v05_opt_dce_drop_byte_store_le(m: &mut MirModule) -> bool {
+        let mut touched = false;
+        for f in &mut m.funcs {
+            for bb in &mut f.blocks {
+                let before = bb.insts.len();
+                bb.insts.retain(|i| !matches!(i, MirInst::ByteStoreLe { .. }));
+                if bb.insts.len() < before {
+                    touched = true;
+                }
+            }
+        }
+        touched
+    }
+    fn mut_v05_byte_load_le_corrupt_width(m: &mut MirModule) -> bool {
+        let mut touched = false;
+        for f in &mut m.funcs {
+            for bb in &mut f.blocks {
+                for inst in &mut bb.insts {
+                    if let MirInst::ByteLoadLe { width, .. } = inst {
+                        if *width == 4 { *width = 2; touched = true; }
+                        else if *width == 8 { *width = 4; touched = true; }
+                    }
+                }
+            }
+        }
+        touched
+    }
+    fn mut_v05_opt_drop_checked_byte_mem_trap(m: &mut MirModule) -> bool {
+        let mut touched = false;
+        for f in &mut m.funcs {
+            for bb in &mut f.blocks {
+                let mut out = Vec::with_capacity(bb.insts.len());
+                for inst in bb.insts.drain(..) {
+                    match inst {
+                        MirInst::ByteLoadLe { dst, width, bounds: BoundsProof::RuntimeChecked, .. } => {
+                            let ty = if width == 8 { PrimType::U64 } else { PrimType::U32 };
+                            out.push(MirInst::ConstInt { dst, val: 0, ty });
+                            touched = true;
+                        }
+                        MirInst::ByteStoreLe { bounds: BoundsProof::RuntimeChecked, .. } => {
+                            touched = true;
+                        }
+                        other => out.push(other),
+                    }
+                }
+                bb.insts = out;
+            }
+        }
+        touched
+    }
+
+    // MUT-59: Mutant skipping ByteLoadLe/ByteStoreLe in `needs_full_prover` (verified against BOTH
+    // a bare ByteLoadLe-only fn with empty requires/ensures AND on-disk tests/v05/ OOB twins!)
+    let k59 = {
+        let bare_oob = "module mut59_bare; fn bad(b: Slice<u8>) -> u32 effect(pure) { return mem::load_u32_le(b, 0u64); }";
+        let bare_caught = compile_to_mir(bare_oob)
+            .and_then(|mut m| prove_module(&mut m).map(|_| ()))
+            .map_or_else(|es| es.iter().any(|d| d.code == "E_BOUNDS_UNPROVEN"), |_| false);
+        let twin_k = kill_diag_suppression_in_dir(&corpus, "tests/v05/", "E_BOUNDS_UNPROVEN");
+        if bare_caught {
+            twin_k.map(|t| format!("bare_ByteLoadLe_only_fn + {}", t))
+        } else {
+            None
+        }
+    };
+    push(&mut results, "MUT-59", "v05_prover", "v05_skip_byte_mem_in_needs_full_prover", k59);
+
+    // MUT-60: Mutant dropping E_IMMUT_SLICE on ByteStoreLe / UdpRecvFrom / UdpRecvMmsg
+    push(&mut results, "MUT-60", "v05_frontend", "v05_drop_immut_slice_on_byte_store_and_recv",
+         kill_diag_suppression_in_dir(&corpus, "tests/v05/", "E_IMMUT_SLICE"));
+
+    // MUT-61: Mutant dropping E_ARENA_USE_AFTER_RESET on ByteLoadLe / UdpSendMmsg
+    push(&mut results, "MUT-61", "v05_prover", "v05_drop_uaf_check_on_byte_load_and_mmsg",
+         kill_diag_suppression_in_dir(&corpus, "tests/v05/", "E_ARENA_USE_AFTER_RESET"));
+
+    // MUT-62: Mutant dropping effect(io) on UdpSendMmsg / UdpBind / MonotonicNs / Fork
+    let k62 = {
+        let sendmmsg_pure = "module mut62_sm; fn bad(fd: i64, b: Slice<u8>, l: Slice<u64>, p: Slice<u64>) -> i64 effect(pure) { return os::udp_sendmmsg(fd, b, 64u64, l, p, 1u64); }";
+        let sm_caught = compile_to_mir(sendmmsg_pure)
+            .and_then(|mut m| prove_module(&mut m).map(|_| ()))
+            .map_or_else(|es| es.iter().any(|d| d.code == "E_EFFECT_VIOLATION"), |_| false);
+        let twin_k = kill_diag_suppression_in_dir(&corpus, "tests/v05/", "E_EFFECT_VIOLATION");
+        if sm_caught {
+            twin_k.map(|t| format!("UdpSendMmsg_effect_io + {}", t))
+        } else {
+            None
+        }
+    };
+    push(&mut results, "MUT-62", "v05_prover", "v05_drop_io_effect_on_udp_sendmmsg", k62);
+
+    // MUT-63: Mutant flipping BitRot rotation direction (`ROL` <-> `ROR`) across live .rsn corpus
+    push(&mut results, "MUT-63", "v05_lowering", "v05_bitrot_flip_direction",
+         kill_mir_mutant(&corpus, mut_v05_bitrot_flip_direction, true));
+
+    // MUT-64: Mutant allowing unsafe DCE of ByteStoreLe post-optimization across live .rsn corpus
+    push(&mut results, "MUT-64", "v05_optimizer", "v05_opt_unsafe_dce_drop_byte_store_le",
+         kill_mir_mutant(&corpus, mut_v05_opt_dce_drop_byte_store_le, false));
+
+    // MUT-65: Mutant shrinking ByteLoadLe width (u32 -> u16, u64 -> u32) across live .rsn corpus
+    push(&mut results, "MUT-65", "v05_lowering", "v05_byte_load_le_corrupt_width",
+         kill_mir_mutant(&corpus, mut_v05_byte_load_le_corrupt_width, true));
+
+    // MUT-66: Mutant eliding RuntimeChecked ByteLoadLe/ByteStoreLe bounds trap (@expect_trap tests)
+    push(&mut results, "MUT-66", "v05_optimizer", "v05_opt_drop_checked_byte_mem_trap",
+         kill_mir_mutant(&corpus, mut_v05_opt_drop_checked_byte_mem_trap, false));
 
     let total_mutants = results.len();
     let killed = results.iter().filter(|r| r.killed).count();
@@ -945,6 +1068,16 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         "or_pattern_missing_variant_unhandled",
         "os_tui_requires_io_and_live_buf",
         "os_tui_buggy_skip_uaf_reads_freed",
+        "readU16LE_writeU16LE_same",
+        "readU32LE_writeU32LE_same",
+        "readLEWidth_writeLEWidth_disjoint",
+        "byteBounds_naive_u64_wrap_unsound",
+        "sw_to_hw_rot_total_32_64",
+        "rot_unmasked_shift_fails_witness",
+        "mmsg_batch_slot_disjoint",
+        "mmsg_len_exceeds_stride_overlaps_next_slot",
+        "v05_io_ops_require_effect_io",
+        "v05_mut_ops_require_mut_slice",
     ];
     let found_fid = fidelity_markers.iter().filter(|m| has_thm(m)).count();
 
@@ -1003,7 +1136,7 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
     let total_kills = reg_passed + mut_rep.killed;
 
     Ok(format!(
-        "{{\n  \"oracle_version\": \"raisin_v0_4_native\",\n  \"oracle_passed\": {},\n  \"composite_score\": {:.2},\n  \"axis1_soundness_and_pass_mutations\": {:.2},\n  \"axis2_linear_coverage\": {:.2},\n  \"axis3_multihop_depth\": {:.2},\n  \"axis4_spec_fidelity\": {:.2},\n  \"regression_passed\": {},\n  \"regression_total\": {},\n  \"disk_twins_passed\": {},\n  \"disk_twins_total\": {},\n  \"live_pass_mutants_killed\": {},\n  \"live_pass_mutants_total\": {},\n  \"mutation_kill\": {},\n  \"lean_theorems\": {},\n  \"lean_public_theorem_count\": {},\n  \"lean_total_theorem_count\": {},\n  \"typed_cells\": {},\n  \"multihop_machines\": {},\n  \"unreachable_cells\": {},\n  \"axioms_clean\": {},\n  \"multihop_markers_found\": {},\n  \"multihop_markers_total\": {},\n  \"fidelity_markers_found\": {},\n  \"fidelity_markers_total\": {}\n}}\n",
+        "{{\n  \"oracle_version\": \"raisin_v0_5_native\",\n  \"oracle_passed\": {},\n  \"composite_score\": {:.2},\n  \"axis1_soundness_and_pass_mutations\": {:.2},\n  \"axis2_linear_coverage\": {:.2},\n  \"axis3_multihop_depth\": {:.2},\n  \"axis4_spec_fidelity\": {:.2},\n  \"regression_passed\": {},\n  \"regression_total\": {},\n  \"disk_twins_passed\": {},\n  \"disk_twins_total\": {},\n  \"live_pass_mutants_killed\": {},\n  \"live_pass_mutants_total\": {},\n  \"mutation_kill\": {},\n  \"lean_theorems\": {},\n  \"lean_public_theorem_count\": {},\n  \"lean_total_theorem_count\": {},\n  \"typed_cells\": {},\n  \"multihop_machines\": {},\n  \"unreachable_cells\": {},\n  \"axioms_clean\": {},\n  \"multihop_markers_found\": {},\n  \"multihop_markers_total\": {},\n  \"fidelity_markers_found\": {},\n  \"fidelity_markers_total\": {}\n}}\n",
         all_ok,
         composite,
         axis1,

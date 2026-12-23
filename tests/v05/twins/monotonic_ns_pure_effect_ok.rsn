@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v05_twin_monotonic_ns_pure_effect_ok;
+
+@test
+fn test_ok() -> u64 effect(io) {
+    let t0: u64 = os::monotonic_ns();
+    let t1: u64 = os::monotonic_ns();
+    if t0 == 0u64 || t1 < t0 { return 1u64; }
+    return 0u64;
+}

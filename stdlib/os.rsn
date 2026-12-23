@@ -3,8 +3,12 @@ module stdlib::os;
 
 const EXIT_OK: i32 = 0i32;
 const EXIT_ERR: i32 = 1i32;
+const ERR_EBADF: i64 = -9i64;
+const ERR_ECHILD: i64 = -10i64;
+const ERR_EAGAIN: i64 = -11i64;
 const ERR_EINVAL: i64 = -22i64;
 const ERR_ENOTTY: i64 = -25i64;
+const ERR_EADDRINUSE: i64 = -98i64;
 
 theorem os_exit_code_refl : (0 + 1) == 1 := by refl;
 theorem os_ms_monotonic_dbm : dbm([(0, 1, 0), (1, 2, 0)] |- (0, 2, 0)) := by dbm_decide;
@@ -44,6 +48,64 @@ fn os_stdin_raw(on: bool) -> i64 effect(io) {
     return os::stdin_raw(on);
 }
 
+fn os_monotonic_ns() -> u64 effect(io) {
+    return os::monotonic_ns();
+}
+
+fn os_udp_bind(ipv4_host: u32, port: u32, sockbuf_bytes: u32, reuseport: bool) -> i64 effect(io) {
+    return os::udp_bind(ipv4_host, port, sockbuf_bytes, reuseport);
+}
+
+fn os_udp_local_port(fd: i64) -> i64 effect(io) {
+    return os::udp_local_port(fd);
+}
+
+fn os_udp_sendto(fd: i64, buf: Slice<u8>, len: u64, peer_ip_port: u64) -> i64 effect(io) {
+    return os::udp_sendto(fd, buf, len, peer_ip_port);
+}
+
+fn os_udp_recvfrom(fd: i64, buf: inout MutSlice<u8>, out_peer: inout MutSlice<u64>) -> i64 effect(io) {
+    return os::udp_recvfrom(fd, buf, out_peer);
+}
+
+fn os_udp_sendmmsg(
+    fd: i64,
+    arena_buf: Slice<u8>,
+    stride: u64,
+    lens: Slice<u64>,
+    peers: Slice<u64>,
+    count: u64,
+) -> i64 effect(io) {
+    return os::udp_sendmmsg(fd, arena_buf, stride, lens, peers, count);
+}
+
+fn os_udp_recvmmsg(
+    fd: i64,
+    arena_buf: inout MutSlice<u8>,
+    stride: u64,
+    out_lens: inout MutSlice<u64>,
+    out_peers: inout MutSlice<u64>,
+    max_count: u64,
+) -> i64 effect(io) {
+    return os::udp_recvmmsg(fd, arena_buf, stride, out_lens, out_peers, max_count);
+}
+
+fn os_udp_poll(fd: i64, timeout_us: u64) -> i64 effect(io) {
+    return os::udp_poll(fd, timeout_us);
+}
+
+fn os_fd_close(fd: i64) -> i64 effect(io) {
+    return os::fd_close(fd);
+}
+
+fn os_fork() -> i64 effect(io) {
+    return os::fork();
+}
+
+fn os_waitpid(pid: i64) -> i64 effect(io) {
+    return os::waitpid(pid);
+}
+
 @test
 fn test_os_virtual_roundtrip() -> u64 effect(io) {
     arena a(4096u64) {
@@ -76,6 +138,43 @@ fn test_os_monotonic_sleep_and_timed_stdin() -> u64 effect(io) {
         // Disabling raw mode when not enabled is a safe no-op returning 0
         let raw_off: i64 = os_stdin_raw(false);
         if raw_off != 0i64 { return 4u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_os_v05_udp_and_process_wrappers() -> u64 effect(io) {
+    let ns0: u64 = os_monotonic_ns();
+    let ns1: u64 = os_monotonic_ns();
+    if ns0 == 0u64 || ns1 <= ns0 { return 1u64; }
+
+    let sfd: i64 = os_udp_bind(0x7F000001u32, 0u32, 65536u32, false);
+    let cfd: i64 = os_udp_bind(0x7F000001u32, 0u32, 65536u32, false);
+    if sfd < 0i64 || cfd < 0i64 { return 2u64; }
+    let sport: i64 = os_udp_local_port(sfd);
+    if sport <= 0i64 || sport > 65535i64 { return 3u64; }
+
+    let peer: u64 = (0x7F000001u64 << 32u64) | ((sport as u64) & 0xFFFFu64);
+    arena a(4096u64) {
+        let mut rx: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+        let mut rpeer: MutSlice<u64> = a.alloc_slice::<u64>(1u64);
+        if os_udp_poll(sfd, 0u64) != 0i64 { return 4u64; }
+        let sent: i64 = os_udp_sendto(cfd, "ping", 4u64, peer);
+        if sent != 4i64 { return 5u64; }
+        if os_udp_poll(sfd, 0u64) != 1i64 { return 6u64; }
+        let recvd: i64 = os_udp_recvfrom(sfd, rx, rpeer);
+        if recvd != 4i64 { return 7u64; }
+        if rx[0] != b'p' || rx[3] != b'g' { return 8u64; }
+    }
+    if os_fd_close(sfd) != 0i64 { return 9u64; }
+    if os_fd_close(cfd) != 0i64 { return 10u64; }
+    if os_udp_local_port(sfd) != ERR_EBADF { return 11u64; }
+
+    let pid: i64 = os_fork();
+    if pid > 0i64 {
+        let st: i64 = os_waitpid(pid);
+        if st != 0i64 { return 12u64; }
+        if os_waitpid(pid) != ERR_ECHILD { return 13u64; }
     }
     return 0u64;
 }

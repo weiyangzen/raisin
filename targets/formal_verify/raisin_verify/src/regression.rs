@@ -1445,6 +1445,315 @@ fn m114() -> MutationResult {
     MutationResult { id: 114, name: "v04_module_hygiene_and_stdlib_override", killed, detail }
 }
 
+// ============================================================================
+// Wave-5 v0.5 Exact-Code Twin & Crypto/Networking Regression Cases (M115..M128)
+// ============================================================================
+
+fn m115() -> MutationResult {
+    let r16 = check_twin_rejects(
+        115, "byte_store_u16_immut",
+        "module m115a_ok; fn ok(b: MutSlice<u8>) -> void effect(pure) requires(b.len >= 4) { mem::store_u16_le(b, 0u64, 0x1234u32); }",
+        "module m115a; fn bad(b: Slice<u8>) -> void effect(pure) requires(b.len >= 4) { mem::store_u16_le(b, 0u64, 0x1234u32); }",
+        "E_IMMUT_SLICE",
+    );
+    let r32 = check_twin_rejects(
+        115, "byte_store_u32_immut",
+        "module m115b_ok; fn ok(b: MutSlice<u8>) -> void effect(pure) requires(b.len >= 8) { mem::store_u32_le(b, 0u64, 0x12345678u32); }",
+        "module m115b; fn bad(b: Slice<u8>) -> void effect(pure) requires(b.len >= 8) { mem::store_u32_le(b, 0u64, 0x12345678u32); }",
+        "E_IMMUT_SLICE",
+    );
+    let r64 = check_twin_rejects(
+        115, "byte_store_u64_immut",
+        "module m115c_ok; fn ok(b: MutSlice<u8>) -> void effect(pure) requires(b.len >= 8) { mem::store_u64_le(b, 0u64, 1u64); }",
+        "module m115c; fn bad(b: Slice<u8>) -> void effect(pure) requires(b.len >= 8) { mem::store_u64_le(b, 0u64, 1u64); }",
+        "E_IMMUT_SLICE",
+    );
+    MutationResult {
+        id: 115,
+        name: "v05_byte_store_le_immut_slice_rejected",
+        killed: r16.killed && r32.killed && r64.killed,
+        detail: format!("u16=({}) u32=({}) u64=({})", r16.detail, r32.detail, r64.detail),
+    }
+}
+fn m116() -> MutationResult {
+    // Tests both boundary OOB (`len >= 63` for off=60, width=4) AND `ByteLoadLe`-only fn with NO `requires`!
+    let r_edge = check_twin_rejects(
+        116, "byte_load_oob_edge",
+        "module m116a_ok; fn ok(b: Slice<u8>) -> u32 effect(pure) requires(b.len >= 64) { return mem::load_u32_le(b, 60u64); }",
+        "module m116a; fn bad(b: Slice<u8>) -> u32 effect(pure) requires(b.len >= 63) { return mem::load_u32_le(b, 60u64); }",
+        "E_BOUNDS_UNPROVEN",
+    );
+    let r_bare = check_twin_rejects(
+        116, "byte_load_only_no_requires",
+        "module m116b_ok; fn ok(b: Slice<u8>) -> u32 effect(pure) { if b.len >= 4u64 { return mem::load_u32_le(b, 0u64); } return 0u32; }",
+        "module m116b; fn bad(b: Slice<u8>) -> u32 effect(pure) { return mem::load_u32_le(b, 0u64); }",
+        "E_BOUNDS_UNPROVEN",
+    );
+    MutationResult {
+        id: 116,
+        name: "v05_byte_load_le_oob_strict_and_bare_fn",
+        killed: r_edge.killed && r_bare.killed,
+        detail: format!("edge=({}) bare=({})", r_edge.detail, r_bare.detail),
+    }
+}
+fn m117() -> MutationResult {
+    let r_edge = check_twin_rejects(
+        117, "byte_store_oob_edge",
+        "module m117a_ok; fn ok(b: MutSlice<u8>) -> void effect(pure) requires(b.len >= 8) { mem::store_u64_le(b, 0u64, 1u64); }",
+        "module m117a; fn bad(b: MutSlice<u8>) -> void effect(pure) requires(b.len >= 7) { mem::store_u64_le(b, 0u64, 1u64); }",
+        "E_BOUNDS_UNPROVEN",
+    );
+    let r_bare = check_twin_rejects(
+        117, "byte_store_only_no_requires",
+        "module m117b_ok; fn ok(b: MutSlice<u8>) -> void effect(pure) { if b.len >= 2u64 { mem::store_u16_le(b, 0u64, 7u32); } }",
+        "module m117b; fn bad(b: MutSlice<u8>) -> void effect(pure) { mem::store_u16_le(b, 0u64, 7u32); }",
+        "E_BOUNDS_UNPROVEN",
+    );
+    MutationResult {
+        id: 117,
+        name: "v05_byte_store_le_oob_strict_and_bare_fn",
+        killed: r_edge.killed && r_bare.killed,
+        detail: format!("edge=({}) bare=({})", r_edge.detail, r_bare.detail),
+    }
+}
+fn m118() -> MutationResult {
+    check_twin_rejects(
+        118, "v05_byte_load_le_uaf_after_reset",
+        "module m118_ok; fn ok(a: inout Arena) -> u32 effect(pure) { let mut b: MutSlice<u8> = a.alloc_slice::<u8>(16u64); mem::store_u32_le(b, 0u64, 42u32); let v: u32 = mem::load_u32_le(b, 0u64); a.reset(); return v; }",
+        "module m118; fn bad(a: inout Arena) -> u32 effect(pure) { let mut b: MutSlice<u8> = a.alloc_slice::<u8>(16u64); mem::store_u32_le(b, 0u64, 42u32); a.reset(); return mem::load_u32_le(b, 0u64); }",
+        "E_ARENA_USE_AFTER_RESET",
+    )
+}
+fn m119() -> MutationResult {
+    check_twin_rejects(
+        119, "v05_byte_store_le_uaf_after_reset",
+        "module m119_ok; fn ok(a: inout Arena) -> void effect(pure) { let mut b: MutSlice<u8> = a.alloc_slice::<u8>(16u64); mem::store_u64_le(b, 0u64, 99u64); a.reset(); }",
+        "module m119; fn bad(a: inout Arena) -> void effect(pure) { let mut b: MutSlice<u8> = a.alloc_slice::<u8>(16u64); a.reset(); mem::store_u64_le(b, 0u64, 99u64); }",
+        "E_ARENA_USE_AFTER_RESET",
+    )
+}
+fn m120() -> MutationResult {
+    let r_bind = check_twin_rejects(
+        120, "udp_bind_pure",
+        "module m120a_ok; fn ok() -> i64 effect(io) { return os::udp_bind(0x7F000001u32, 0u32, 65536u32, false); }",
+        "module m120a; fn bad() -> i64 effect(pure) { return os::udp_bind(0x7F000001u32, 0u32, 65536u32, false); }",
+        "E_EFFECT_VIOLATION",
+    );
+    let r_mmsg = check_twin_rejects(
+        120, "udp_sendmmsg_pure",
+        "module m120b_ok; fn ok(fd: i64, b: Slice<u8>, l: Slice<u64>, p: Slice<u64>) -> i64 effect(io) { return os::udp_sendmmsg(fd, b, 64u64, l, p, 1u64); }",
+        "module m120b; fn bad(fd: i64, b: Slice<u8>, l: Slice<u64>, p: Slice<u64>) -> i64 effect(pure) { return os::udp_sendmmsg(fd, b, 64u64, l, p, 1u64); }",
+        "E_EFFECT_VIOLATION",
+    );
+    let r_poll = check_twin_rejects(
+        120, "udp_poll_pure",
+        "module m120c_ok; fn ok(fd: i64) -> i64 effect(io) { return os::udp_poll(fd, 0u64); }",
+        "module m120c; fn bad(fd: i64) -> i64 effect(pure) { return os::udp_poll(fd, 0u64); }",
+        "E_EFFECT_VIOLATION",
+    );
+    MutationResult {
+        id: 120,
+        name: "v05_os_udp_ops_require_effect_io",
+        killed: r_bind.killed && r_mmsg.killed && r_poll.killed,
+        detail: format!("bind=({}) sendmmsg=({}) poll=({})", r_bind.detail, r_mmsg.detail, r_poll.detail),
+    }
+}
+fn m121() -> MutationResult {
+    let r_ns = check_twin_rejects(
+        121, "monotonic_ns_pure",
+        "module m121a_ok; fn ok() -> u64 effect(io) { return os::monotonic_ns(); }",
+        "module m121a; fn bad() -> u64 effect(pure) { return os::monotonic_ns(); }",
+        "E_EFFECT_VIOLATION",
+    );
+    let r_fork = check_twin_rejects(
+        121, "fork_pure",
+        "module m121b_ok; fn ok() -> i64 effect(io) { return os::fork(); }",
+        "module m121b; fn bad() -> i64 effect(pure) { return os::fork(); }",
+        "E_EFFECT_VIOLATION",
+    );
+    let r_wait = check_twin_rejects(
+        121, "waitpid_pure",
+        "module m121c_ok; fn ok(pid: i64) -> i64 effect(io) { return os::waitpid(pid); }",
+        "module m121c; fn bad(pid: i64) -> i64 effect(pure) { return os::waitpid(pid); }",
+        "E_EFFECT_VIOLATION",
+    );
+    MutationResult {
+        id: 121,
+        name: "v05_monotonic_ns_fork_waitpid_require_effect_io",
+        killed: r_ns.killed && r_fork.killed && r_wait.killed,
+        detail: format!("ns=({}) fork=({}) wait=({})", r_ns.detail, r_fork.detail, r_wait.detail),
+    }
+}
+fn m122() -> MutationResult {
+    let r_buf = check_twin_rejects(
+        122, "udp_recvfrom_immut_buf",
+        "module m122a_ok; fn ok(fd: i64, buf: MutSlice<u8>, peer: MutSlice<u64>) -> i64 effect(io) { return os::udp_recvfrom(fd, buf, peer); }",
+        "module m122a; fn bad(fd: i64, buf: Slice<u8>, peer: MutSlice<u64>) -> i64 effect(io) { return os::udp_recvfrom(fd, buf, peer); }",
+        "E_IMMUT_SLICE",
+    );
+    let r_peer = check_twin_rejects(
+        122, "udp_recvfrom_immut_peer",
+        "module m122b_ok; fn ok(fd: i64, buf: MutSlice<u8>, peer: MutSlice<u64>) -> i64 effect(io) { return os::udp_recvfrom(fd, buf, peer); }",
+        "module m122b; fn bad(fd: i64, buf: MutSlice<u8>, peer: Slice<u64>) -> i64 effect(io) { return os::udp_recvfrom(fd, buf, peer); }",
+        "E_IMMUT_SLICE",
+    );
+    MutationResult {
+        id: 122,
+        name: "v05_udp_recvfrom_immut_buf_and_peer_rejected",
+        killed: r_buf.killed && r_peer.killed,
+        detail: format!("buf=({}) peer=({})", r_buf.detail, r_peer.detail),
+    }
+}
+fn m123() -> MutationResult {
+    let r_buf = check_twin_rejects(
+        123, "udp_recvmmsg_immut_buf",
+        "module m123a_ok; fn ok(fd: i64, b: MutSlice<u8>, l: MutSlice<u64>, p: MutSlice<u64>) -> i64 effect(io) { return os::udp_recvmmsg(fd, b, 64u64, l, p, 4u64); }",
+        "module m123a; fn bad(fd: i64, b: Slice<u8>, l: MutSlice<u64>, p: MutSlice<u64>) -> i64 effect(io) { return os::udp_recvmmsg(fd, b, 64u64, l, p, 4u64); }",
+        "E_IMMUT_SLICE",
+    );
+    let r_len = check_twin_rejects(
+        123, "udp_recvmmsg_immut_lens",
+        "module m123b_ok; fn ok(fd: i64, b: MutSlice<u8>, l: MutSlice<u64>, p: MutSlice<u64>) -> i64 effect(io) { return os::udp_recvmmsg(fd, b, 64u64, l, p, 4u64); }",
+        "module m123b; fn bad(fd: i64, b: MutSlice<u8>, l: Slice<u64>, p: MutSlice<u64>) -> i64 effect(io) { return os::udp_recvmmsg(fd, b, 64u64, l, p, 4u64); }",
+        "E_IMMUT_SLICE",
+    );
+    let r_peer = check_twin_rejects(
+        123, "udp_recvmmsg_immut_peers",
+        "module m123c_ok; fn ok(fd: i64, b: MutSlice<u8>, l: MutSlice<u64>, p: MutSlice<u64>) -> i64 effect(io) { return os::udp_recvmmsg(fd, b, 64u64, l, p, 4u64); }",
+        "module m123c; fn bad(fd: i64, b: MutSlice<u8>, l: MutSlice<u64>, p: Slice<u64>) -> i64 effect(io) { return os::udp_recvmmsg(fd, b, 64u64, l, p, 4u64); }",
+        "E_IMMUT_SLICE",
+    );
+    MutationResult {
+        id: 123,
+        name: "v05_udp_recvmmsg_immut_outputs_rejected",
+        killed: r_buf.killed && r_len.killed && r_peer.killed,
+        detail: format!("buf=({}) lens=({}) peers=({})", r_buf.detail, r_len.detail, r_peer.detail),
+    }
+}
+fn m124() -> MutationResult {
+    check_twin_rejects(
+        124, "v05_udp_sendmmsg_uaf_after_reset",
+        "module m124_ok; fn ok(a: inout Arena, fd: i64) -> i64 effect(io) { let mut b: MutSlice<u8> = a.alloc_slice::<u8>(256u64); let mut l: MutSlice<u64> = a.alloc_slice::<u64>(4u64); let mut p: MutSlice<u64> = a.alloc_slice::<u64>(4u64); let n: i64 = os::udp_sendmmsg(fd, b, 64u64, l, p, 1u64); a.reset(); return n; }",
+        "module m124; fn bad(a: inout Arena, fd: i64) -> i64 effect(io) { let mut b: MutSlice<u8> = a.alloc_slice::<u8>(256u64); let mut l: MutSlice<u64> = a.alloc_slice::<u64>(4u64); let mut p: MutSlice<u64> = a.alloc_slice::<u64>(4u64); a.reset(); return os::udp_sendmmsg(fd, b, 64u64, l, p, 1u64); }",
+        "E_ARENA_USE_AFTER_RESET",
+    )
+}
+fn m125() -> MutationResult {
+    // 1. load_u16_le seeds [0, 65535] so non-wrapping `+ 1u32` proves in @verify(strict)
+    let seed_src = "module m125_seed; fn f(b: Slice<u8>) -> u32 effect(pure) requires(b.len >= 2) { let v: u32 = mem::load_u16_le(b, 0u64); return v + 1u32; }";
+    let seed_ok = compile_to_mir(seed_src)
+        .and_then(|mut m| prove_module(&mut m))
+        .map(|s| s.static_proven_ops == 1 && s.unproven_ops == 0)
+        .unwrap_or(false);
+    // 2. @verify(checked) wrap-around store (`0xFFFFFFFFFFFFFFFC + 8`) traps in ref_eval!
+    let wrap_src = "module m125_wrap; @verify(checked) fn f() -> u64 effect(pure) { arena a(256u64) { let mut b: MutSlice<u8> = a.alloc_slice::<u8>(16u64); mem::store_u64_le(b, 0xFFFFFFFFFFFFFFFCu64, 0u64); } return 0u64; }";
+    let mut wrap_mir = compile_to_mir(wrap_src).unwrap();
+    prove_module(&mut wrap_mir).unwrap();
+    let mut h = EvalHeap::default();
+    let wrap_traps = eval_fn(&wrap_mir, "f", &[], &mut h).is_err();
+    MutationResult {
+        id: 125,
+        name: "v05_byte_load_u16_range_seed_and_wrap_trap",
+        killed: seed_ok && wrap_traps,
+        detail: format!("u16_seed_ok={} wrap_traps={}", seed_ok, wrap_traps),
+    }
+}
+fn m126() -> MutationResult {
+    let src = r#"
+module m126_bitrot;
+fn calc(buf: inout MutSlice<u8>, x: u32, y: u64) -> u64
+    effect(pure)
+    requires(buf.len >= 8)
+{
+    let a: u32 = bit::rotl32(0x12345678u32, 8u32);
+    let b: u32 = bit::rotr32(x, 32u32);
+    let _dead: u32 = bit::rotl32(x, 7u32);
+    let c: u64 = bit::rotl64(y, 68u64);
+    let d: u64 = bit::rotr64(c, 4u64);
+    mem::store_u32_le(buf, 0u64, a ^ b);
+    mem::store_u32_le(buf, 4u64, bit::rotr32(0x12345678u32, 8u32));
+    return ((a ^ b) as u64) +% d;
+}
+"#;
+    let mut base = compile_to_mir(src).unwrap();
+    prove_module(&mut base).unwrap();
+    let mut opt = base.clone();
+    let st = optimize_module(&mut opt, OptLevel::O3);
+    let store_count = opt.funcs[0].blocks.iter()
+        .flat_map(|bb| bb.insts.iter())
+        .filter(|i| matches!(i, MirInst::ByteStoreLe { .. }))
+        .count();
+    let mut h0 = EvalHeap::default();
+    let mut h3 = EvalHeap::default();
+    let b0 = h0.alloc_slice(PrimType::U8, 8);
+    let b3 = h3.alloc_slice(PrimType::U8, 8);
+    let r0 = eval_fn(&base, "calc", &[b0, Val::Int(0xCAFE_BABEu64), Val::Int(0x0123_4567_89AB_CDEFu64)], &mut h0);
+    let r3 = eval_fn(&opt, "calc", &[b3, Val::Int(0xCAFE_BABEu64), Val::Int(0x0123_4567_89AB_CDEFu64)], &mut h3);
+    let expected = ((0x3456_7812u32 ^ 0xCAFE_BABEu32) as u64).wrapping_add(0x0123_4567_89AB_CDEFu64);
+    let killed = st.const_folded >= 1
+        && st.strength_reduced >= 1
+        && st.dce_removed >= 1
+        && store_count == 2
+        && r0 == Ok(Val::Int(expected))
+        && r3 == r0;
+    MutationResult {
+        id: 126,
+        name: "v05_bitrot_o0_o3_const_fold_identity_and_store_no_dce",
+        killed,
+        detail: format!("cf={} sr={} dce={} stores={} r0={:?} r3={:?}", st.const_folded, st.strength_reduced, st.dce_removed, store_count, r0, r3),
+    }
+}
+fn m127() -> MutationResult {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cand1 = manifest_dir.join("../../../stdlib/net.rsn");
+    let net_path = if cand1.exists() { cand1 } else { PathBuf::from("stdlib/net.rsn") };
+    let detail: String;
+    let mut killed = false;
+    match compile_file_to_mir(&net_path) {
+        Ok((mut mir_o0, _)) => match prove_module(&mut mir_o0) {
+            Ok(_) => {
+                let mut mir_o3 = mir_o0.clone();
+                optimize_module(&mut mir_o3, OptLevel::O3);
+                let mut h0 = EvalHeap::default();
+                let mut h3 = EvalHeap::default();
+                let r0 = eval_fn(&mir_o0, "test_net_ipv4_crc16_siphash_blake3_vectors", &[], &mut h0);
+                let r3 = eval_fn(&mir_o3, "test_net_ipv4_crc16_siphash_blake3_vectors", &[], &mut h3);
+                killed = r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0));
+                detail = format!("o0={:?} o3={:?}", r0, r3);
+            }
+            Err(es) => detail = format!("prove net.rsn failed: {:?}", es),
+        },
+        Err((es, _)) => detail = format!("compile {} failed: {:?}", net_path.display(), es),
+    }
+    MutationResult { id: 127, name: "v05_net_rsn_rfc_crypto_vectors_o0_o3", killed, detail }
+}
+fn m128() -> MutationResult {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cand1 = manifest_dir.join("../../../tests/v05/pos_udp_mmsg_loopback.rsn");
+    let udp_path = if cand1.exists() { cand1 } else { PathBuf::from("tests/v05/pos_udp_mmsg_loopback.rsn") };
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let std_opt = if std_dir.is_dir() { Some(std_dir.as_path()) } else { None };
+    let detail: String;
+    let mut killed = false;
+    match compile_file_to_mir_with_stdlib(&udp_path, std_opt) {
+        Ok((mut mir_o0, _)) => match prove_module(&mut mir_o0) {
+            Ok(_) => {
+                let mut mir_o3 = mir_o0.clone();
+                optimize_module(&mut mir_o3, OptLevel::O3);
+                let mut h0 = EvalHeap::default();
+                let mut h3 = EvalHeap::default();
+                let r0 = eval_fn(&mir_o0, "test_v05_udp_mmsg_reuseport_failclosed_and_fork", &[], &mut h0);
+                let r3 = eval_fn(&mir_o3, "test_v05_udp_mmsg_reuseport_failclosed_and_fork", &[], &mut h3);
+                killed = r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0));
+                detail = format!("o0={:?} o3={:?}", r0, r3);
+            }
+            Err(es) => detail = format!("prove udp loopback failed: {:?}", es),
+        },
+        Err((es, _)) => detail = format!("compile {} failed: {:?}", udp_path.display(), es),
+    }
+    MutationResult { id: 128, name: "v05_udp_mmsg_stride_failclosed_and_fork_o0_o3", killed, detail }
+}
+
 pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 1, name: "unproven_oob_load", run: m01 },
     RegressionCase { id: 2, name: "off_by_one_inclusive_loop", run: m02 },
@@ -1560,6 +1869,20 @@ pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 112, name: "v04_generic_enum_or_pattern_non_exhaustive", run: m112 },
     RegressionCase { id: 113, name: "v04_impl_inout_self_immut_binding_rejected", run: m113 },
     RegressionCase { id: 114, name: "v04_module_hygiene_and_stdlib_override", run: m114 },
+    RegressionCase { id: 115, name: "v05_byte_store_le_immut_slice_rejected", run: m115 },
+    RegressionCase { id: 116, name: "v05_byte_load_le_oob_strict_and_bare_fn", run: m116 },
+    RegressionCase { id: 117, name: "v05_byte_store_le_oob_strict_and_bare_fn", run: m117 },
+    RegressionCase { id: 118, name: "v05_byte_load_le_uaf_after_reset", run: m118 },
+    RegressionCase { id: 119, name: "v05_byte_store_le_uaf_after_reset", run: m119 },
+    RegressionCase { id: 120, name: "v05_os_udp_ops_require_effect_io", run: m120 },
+    RegressionCase { id: 121, name: "v05_monotonic_ns_fork_waitpid_require_effect_io", run: m121 },
+    RegressionCase { id: 122, name: "v05_udp_recvfrom_immut_buf_and_peer_rejected", run: m122 },
+    RegressionCase { id: 123, name: "v05_udp_recvmmsg_immut_outputs_rejected", run: m123 },
+    RegressionCase { id: 124, name: "v05_udp_sendmmsg_uaf_after_reset", run: m124 },
+    RegressionCase { id: 125, name: "v05_byte_load_u16_range_seed_and_wrap_trap", run: m125 },
+    RegressionCase { id: 126, name: "v05_bitrot_o0_o3_const_fold_identity_and_store_no_dce", run: m126 },
+    RegressionCase { id: 127, name: "v05_net_rsn_rfc_crypto_vectors_o0_o3", run: m127 },
+    RegressionCase { id: 128, name: "v05_udp_mmsg_stride_failclosed_and_fork_o0_o3", run: m128 },
 ];
 
 pub fn parse_expect_err_header(src: &str) -> Option<(String, Option<usize>, Option<usize>)> {
@@ -1727,7 +2050,7 @@ pub fn run_regression(id_filter: Option<&str>, tests_dir: Option<&Path>) -> Resu
             .filter(|c| num_opt == Some(c.id) || c.name == norm)
             .collect();
         if matches.is_empty() {
-            return Err(format!("unknown regression id `{}` (expected M01..M102 or case name)", raw));
+            return Err(format!("unknown regression id `{}` (expected M01..M128 or case name)", raw));
         }
         matches
     } else {

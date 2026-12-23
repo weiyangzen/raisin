@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v05_twin_udp_recvfrom_immut_peer_ok;
+
+fn good(fd: i64, buf: MutSlice<u8>, peer: MutSlice<u64>) -> i64 effect(io) {
+    return os::udp_recvfrom(fd, buf, peer);
+}
+
+@test
+fn test_ok() -> u64 effect(io) {
+    let fd: i64 = os::udp_bind(0x7F000001u32, 0u32, 65536u32, false);
+    arena a(512u64) {
+        let mut b: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        let mut p: MutSlice<u64> = a.alloc_slice::<u64>(1u64);
+        if good(fd, b, p) != -11i64 { return 1u64; }
+    }
+    let _c: i64 = os::fd_close(fd);
+    return 0u64;
+}

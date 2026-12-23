@@ -660,6 +660,7 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
         let needs_full_prover = !f.requires.is_empty() || !f.ensures.is_empty() || f.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(
             i,
             MirInst::Load { .. } | MirInst::Store { .. } | MirInst::SimdLoad { .. } | MirInst::SimdStore { .. }
+            | MirInst::ByteLoadLe { .. } | MirInst::ByteStoreLe { .. } | MirInst::BitRot { .. }
             | MirInst::Call { .. } | MirInst::ArenaInit { .. } | MirInst::ArenaAllocSlice { .. }
             | MirInst::ArenaAllocTable { .. } | MirInst::ArenaReset { .. } | MirInst::LeaseEnter { .. }
             | MirInst::LeaseExit { .. } | MirInst::SliceLen { .. } | MirInst::DisjointCheck { .. }
@@ -700,7 +701,7 @@ fn refine_edge_guard(env: &mut ProofEnv, cmp: CmpDef, truth: bool) {
         BinOp::Lt => {
             env.set_diff(cmp.lhs, cmp.rhs, -1);
             if let Some(r) = ri {
-                if r.lo == r.hi {
+                if r.hi < Interval::TOP.hi {
                     let cur = env.intervals.get(&cmp.lhs).copied().unwrap_or(Interval::TOP);
                     if let Some(hi) = r.hi.checked_sub(1) {
                         env.intervals.insert(cmp.lhs, Interval { lo: cur.lo, hi: cur.hi.min(hi) });
@@ -711,7 +712,7 @@ fn refine_edge_guard(env: &mut ProofEnv, cmp: CmpDef, truth: bool) {
         BinOp::Le => {
             env.set_diff(cmp.lhs, cmp.rhs, 0);
             if let Some(r) = ri {
-                if r.lo == r.hi {
+                if r.hi < Interval::TOP.hi {
                     let cur = env.intervals.get(&cmp.lhs).copied().unwrap_or(Interval::TOP);
                     env.intervals.insert(cmp.lhs, Interval { lo: cur.lo, hi: cur.hi.min(r.hi) });
                 }
@@ -720,7 +721,7 @@ fn refine_edge_guard(env: &mut ProofEnv, cmp: CmpDef, truth: bool) {
         BinOp::Gt => {
             env.set_diff(cmp.rhs, cmp.lhs, -1);
             if let Some(r) = ri {
-                if r.lo == r.hi {
+                if r.lo > Interval::TOP.lo {
                     let cur = env.intervals.get(&cmp.lhs).copied().unwrap_or(Interval::TOP);
                     if let Some(lo) = r.lo.checked_add(1) {
                         env.intervals.insert(cmp.lhs, Interval { lo: cur.lo.max(lo), hi: cur.hi });
@@ -731,7 +732,7 @@ fn refine_edge_guard(env: &mut ProofEnv, cmp: CmpDef, truth: bool) {
         BinOp::Ge => {
             env.set_diff(cmp.rhs, cmp.lhs, 0);
             if let Some(r) = ri {
-                if r.lo == r.hi {
+                if r.lo > Interval::TOP.lo {
                     let cur = env.intervals.get(&cmp.lhs).copied().unwrap_or(Interval::TOP);
                     let tightened = Interval { lo: cur.lo.max(r.lo), hi: cur.hi };
                     env.intervals.insert(cmp.lhs, tightened);
@@ -809,6 +810,12 @@ fn apply_binary_transfer(
                     if lo > 0 || hi < 0 { env.nonzero.insert(dst); }
                     if ri.lo == ri.hi {
                         let c = ri.lo;
+                        if lhs != dst {
+                            env.set_diff(dst, lhs, c);
+                            if let Some(nc) = c.checked_neg() {
+                                env.set_diff(lhs, dst, nc);
+                            }
+                        }
                         for (k, d) in lhs_diffs {
                             if let Some(d2) = d.checked_add(c) { env.set_diff(dst, k, d2); }
                         }
@@ -839,8 +846,14 @@ fn apply_binary_transfer(
                 if fits {
                     env.intervals.insert(dst, Interval { lo, hi });
                     if lo > 0 || hi < 0 { env.nonzero.insert(dst); }
-                    if ri.lo == ri.hi && ri.lo >= 0 && lhs != dst {
-                        env.set_diff(dst, lhs, -ri.lo);
+                    if ri.lo == ri.hi && ri.lo >= 0 {
+                        if lhs != dst {
+                            env.set_diff(dst, lhs, -ri.lo);
+                            env.set_diff(lhs, dst, ri.lo);
+                        }
+                        for (k, d) in lhs_diffs {
+                            if let Some(d2) = d.checked_sub(ri.lo) { env.set_diff(dst, k, d2); }
+                        }
                     }
                     return (Some(Interval { lo, hi }), true);
                 } else {
@@ -1431,6 +1444,65 @@ fn prove_fn(
                         ));
                     }
                 }
+                MirInst::ByteLoadLe { dst, base, byte_off, width, bounds, span } => {
+                    summary.total_mem_ops += 1;
+                    if let Some(rn) = env.is_handle_reset(*base) {
+                        errs.push(Diagnostic::err(
+                            "E_ARENA_USE_AFTER_RESET",
+                            format!("byte load from @{} handle after arena.reset()", rn),
+                            *span,
+                        ));
+                    }
+                    if env.proves_in_bounds(*byte_off, *base, *width as i128) {
+                        *bounds = BoundsProof::StaticProven;
+                        summary.static_proven_ops += 1;
+                        summary.dbm_witnesses += 1;
+                    } else if f.verify_mode == VerifyMode::Checked {
+                        *bounds = BoundsProof::RuntimeChecked;
+                        summary.runtime_checked_ops += 1;
+                    } else {
+                        *bounds = BoundsProof::Unproven;
+                        summary.unproven_ops += 1;
+                        errs.push(Diagnostic::err(
+                            "E_BOUNDS_UNPROVEN",
+                            format!("byte load of width {} not statically proven in bounds [0, len - {}] in @verify(strict)", width, width),
+                            *span,
+                        ).with_hint("Prove `off + width <= buf.len` via `requires(...)` or a loop/if guard (or use `@verify(checked)`)."));
+                    }
+                    env.kill_vreg(*dst);
+                    let hi = match *width {
+                        2 => 65535i128,
+                        4 => u32::MAX as i128,
+                        _ => u64::MAX as i128,
+                    };
+                    env.intervals.insert(*dst, Interval { lo: 0, hi });
+                }
+                MirInst::ByteStoreLe { base, byte_off, width, bounds, span, .. } => {
+                    summary.total_mem_ops += 1;
+                    if let Some(rn) = env.is_handle_reset(*base) {
+                        errs.push(Diagnostic::err(
+                            "E_ARENA_USE_AFTER_RESET",
+                            format!("byte store to @{} handle after arena.reset()", rn),
+                            *span,
+                        ));
+                    }
+                    if env.proves_in_bounds(*byte_off, *base, *width as i128) {
+                        *bounds = BoundsProof::StaticProven;
+                        summary.static_proven_ops += 1;
+                        summary.dbm_witnesses += 1;
+                    } else if f.verify_mode == VerifyMode::Checked {
+                        *bounds = BoundsProof::RuntimeChecked;
+                        summary.runtime_checked_ops += 1;
+                    } else {
+                        *bounds = BoundsProof::Unproven;
+                        summary.unproven_ops += 1;
+                        errs.push(Diagnostic::err(
+                            "E_BOUNDS_UNPROVEN",
+                            format!("byte store of width {} not statically proven in bounds [0, len - {}] in @verify(strict)", width, width),
+                            *span,
+                        ).with_hint("Prove `off + width <= buf.len` via `requires(...)` or a loop/if guard (or use `@verify(checked)`)."));
+                    }
+                }
                 MirInst::OsCall { dst, args, span, .. } => {
                     if effect_rank(EffectKind::Io) > effect_rank(f.effect) {
                         errs.push(Diagnostic::err(
@@ -1886,6 +1958,16 @@ fn transfer_block_readonly(
             MirInst::SimdLoad { dst, .. } => {
                 env.kill_vreg(*dst);
             }
+            MirInst::ByteLoadLe { dst, width, .. } => {
+                env.kill_vreg(*dst);
+                let hi = match *width {
+                    2 => 65535i128,
+                    4 => u32::MAX as i128,
+                    _ => u64::MAX as i128,
+                };
+                env.intervals.insert(*dst, Interval { lo: 0, hi });
+            }
+            MirInst::ByteStoreLe { .. } => {}
             MirInst::SubSlice { dst, len_dst, base, lo, hi, elem, .. } => {
                 apply_subslice_transfer(env, *dst, *len_dst, *base, *lo, *hi, *elem);
             }
@@ -2033,12 +2115,33 @@ fn transfer_single_inst_non_diag(
             if v != 0 { env.nonzero.insert(*dst); }
         }
         MirInst::ConstFloat { dst, .. } | MirInst::ConstBool { dst, .. }
-        | MirInst::Unary { dst, .. } | MirInst::Cast { dst, .. }
+        | MirInst::Unary { dst, .. }
         | MirInst::SimdBroadcast { dst, .. } | MirInst::SimdBin { dst, .. }
         | MirInst::SimdFma { dst, .. } | MirInst::SimdUnary { dst, .. }
         | MirInst::SimdReduce { dst, .. } | MirInst::SimdSelect { dst, .. }
         | MirInst::Crc32c { dst, .. } => {
             env.kill_vreg(*dst);
+        }
+        MirInst::Cast { dst, src, from, to } => {
+            let src_iv = env.intervals.get(src).copied();
+            env.kill_vreg(*dst);
+            if from.is_int() && to.is_int() {
+                if let Some((plo, phi)) = prim_bounds(*to) {
+                    if let Some(siv) = src_iv {
+                        if siv.lo >= plo && siv.hi <= phi {
+                            env.intervals.insert(*dst, siv);
+                            if siv.lo > 0 || siv.hi < 0 { env.nonzero.insert(*dst); }
+                            return;
+                        }
+                    }
+                    env.intervals.insert(*dst, Interval { lo: plo, hi: phi });
+                }
+            }
+        }
+        MirInst::BitRot { dst, is_u64, .. } => {
+            env.kill_vreg(*dst);
+            let hi = if *is_u64 { u64::MAX as i128 } else { u32::MAX as i128 };
+            env.intervals.insert(*dst, Interval { lo: 0, hi });
         }
         MirInst::Copy { dst, src, .. } => {
             if *dst == *src { return; }
@@ -2195,10 +2298,52 @@ fn ingest_contract(
             let lv = resolve_contract_vreg(l, vars, lens);
             let rv = resolve_contract_vreg(r, vars, lens);
             match (op, lv, rv, l.as_ref(), r.as_ref()) {
-                (BinOp::Ge, Some(a), Some(b), _, _) => env.set_diff(b, a, 0),
-                (BinOp::Gt, Some(a), Some(b), _, _) => env.set_diff(b, a, -1),
-                (BinOp::Le, Some(a), Some(b), _, _) => env.set_diff(a, b, 0),
-                (BinOp::Lt, Some(a), Some(b), _, _) => env.set_diff(a, b, -1),
+                (BinOp::Ge, Some(a), Some(b), _, _) => {
+                    env.set_diff(b, a, 0);
+                    if let Some(ia) = env.intervals.get(&a).copied() {
+                        if ia.hi < Interval::TOP.hi {
+                            let cur = env.intervals.get(&b).copied().unwrap_or(Interval::TOP);
+                            env.intervals.insert(b, Interval { lo: cur.lo, hi: cur.hi.min(ia.hi) });
+                        }
+                    }
+                    if let Some(ib) = env.intervals.get(&b).copied() {
+                        if ib.lo > Interval::TOP.lo {
+                            let cur = env.intervals.get(&a).copied().unwrap_or(Interval::TOP);
+                            env.intervals.insert(a, Interval { lo: cur.lo.max(ib.lo), hi: cur.hi });
+                        }
+                    }
+                }
+                (BinOp::Gt, Some(a), Some(b), _, _) => {
+                    env.set_diff(b, a, -1);
+                    if let Some(ia) = env.intervals.get(&a).copied() {
+                        if ia.hi < Interval::TOP.hi {
+                            let cur = env.intervals.get(&b).copied().unwrap_or(Interval::TOP);
+                            if let Some(hi) = ia.hi.checked_sub(1) {
+                                env.intervals.insert(b, Interval { lo: cur.lo, hi: cur.hi.min(hi) });
+                            }
+                        }
+                    }
+                }
+                (BinOp::Le, Some(a), Some(b), _, _) => {
+                    env.set_diff(a, b, 0);
+                    if let Some(ib) = env.intervals.get(&b).copied() {
+                        if ib.hi < Interval::TOP.hi {
+                            let cur = env.intervals.get(&a).copied().unwrap_or(Interval::TOP);
+                            env.intervals.insert(a, Interval { lo: cur.lo, hi: cur.hi.min(ib.hi) });
+                        }
+                    }
+                }
+                (BinOp::Lt, Some(a), Some(b), _, _) => {
+                    env.set_diff(a, b, -1);
+                    if let Some(ib) = env.intervals.get(&b).copied() {
+                        if ib.hi < Interval::TOP.hi {
+                            let cur = env.intervals.get(&a).copied().unwrap_or(Interval::TOP);
+                            if let Some(hi) = ib.hi.checked_sub(1) {
+                                env.intervals.insert(a, Interval { lo: cur.lo, hi: cur.hi.min(hi) });
+                            }
+                        }
+                    }
+                }
                 (BinOp::Eq, Some(a), Some(b), _, _) => {
                     env.set_diff(a, b, 0);
                     env.set_diff(b, a, 0);

@@ -222,17 +222,53 @@ fn process(src: Slice<u32>, dst: inout MutSlice<u32>, scratch: inout Arena) -> u
 
 ---
 
-## 5. General-Purpose Standard Library & v0.4 Architecture
+## 5. General-Purpose Standard Library & v0.5 Bare-Metal Networking Architecture
 
-### Built-In `stdlib/` Modules (`16` Modules)
+### Built-In `stdlib/` Modules (`17` Modules)
+- **`stdlib::net`** — `@verify(strict)` `effect(pure)` networking & RFC cryptography:
+  - IPv4/peer packing: `net::ipv4_pack(a, b, c, d)`, `net::peer_pack(ip, port)`, `net::peer_ip(peer)`, `net::peer_port(peer)`.
+  - 256-entry CRC-16/CCITT-FALSE LUT: `net::crc16_init_table(tbl)`, `net::crc16_ccitt_false(tbl, data, len)`, `net::crc16_ccitt_false_update(...)`, `net::crc16_hsrp_header(tbl, hdr)` (zeroes header bytes `[6..8]`).
+  - RFC SipHash-2-4 & MAC normalization: `net::siphash24(k0, k1, data, len)` (Aumasson-Bernstein vectors) and branchless `net::normalize_nonzero_mac(raw)`.
+  - RFC BLAKE3-256 & KDF: `net::blake3_hash(data, len, out32)` (single-chunk & multi-chunk Merkle tree), `net::blake3_derive_key(...)`, `net::blake3_derive_key_16(...)`, and `net::hsrp_derive_siphash_key(key_id, master_secret, secret_len) -> SipHashKey128`.
 - **`stdlib::option`** (`Option<T>`) & **`stdlib::result`** (`Result<T, E>`) — zero-cost monomorphized generic error/absence ADTs with `impl` methods (`is_some`, `is_none`, `unwrap_or`, `is_ok`, `is_err`, `unwrap_err_or`).
 - **`stdlib::ringbuf`** (`RingBuf<T>`) — fixed-capacity arena-backed circular queue (`new`, `push`, `pop`, `is_empty`, `is_full`, `len`) for event/command queues and streaming I/O.
-- **`stdlib::os`** — freestanding Linux CLI, file I/O, monotonic timing & interactive terminal syscalls (`os::arg_count`, `os::arg_len`, `os::arg_copy`, `os::read_file`, `os::write_file`, `os::stdout_write`, `os::stderr_write`, `os::exit`, **`os::monotonic_ms`** via `clock_gettime(CLOCK_MONOTONIC)`, **`os::sleep_ms`** via `nanosleep`+`EINTR`, **`os::stdin_read_timeout`** via `ppoll`+`read`+`EINTR`, and **`os::stdin_raw`** via `ioctl(TCGETS/TCSETS)` with `.bss` termios save/restore — all `effect(io)`-gated and UAF-checked!).
+- **`stdlib::os`** — freestanding Linux CLI, file I/O, monotonic timing, interactive terminal, UDP/RPC & process syscalls (`os::arg_count`, `os::arg_len`, `os::arg_copy`, `os::read_file`, `os::write_file`, `os::stdout_write`, `os::stderr_write`, `os::exit`, `os::monotonic_ms`, `os::monotonic_ns`, `os::sleep_ms`, `os::stdin_read_timeout`, `os::stdin_raw`, `os::udp_bind`, `os::udp_local_port`, `os::udp_sendto`, `os::udp_recvfrom`, `os::udp_sendmmsg`, `os::udp_recvmmsg`, `os::udp_poll`, `os::fd_close`, `os::fork`, `os::waitpid` — all `effect(io)`-gated and UAF-checked!).
 - **`stdlib::buf`** (`ArenaBuf<T>`) — bounded-slab copy-on-grow generic dynamic buffer (`buf_new`, `buf_push`, `buf_get`, `buf_set`, `buf_view`).
 - **`stdlib::str`** — zero-copy byte/UTF-8 scanning & formatting (`str_eq`, `str_starts_with`, `str_find_byte`, `str_trim_ws`, `str_parse_u64`, `str_fmt_u64`, `str_copy`).
 - **`stdlib::hashmap`** (`HashMap64`) — open-addressed linear-probing `u64 -> u64` FNV-1a table with power-of-two masking.
 - **`stdlib::json`** (`JsonStats`) — zero-copy single-pass JSON structural scanner.
 - Plus Wave-1/2 systems modules: `stdlib::slice`, `stdlib::arena`, `stdlib::soa`, `stdlib::simd`, `stdlib::crc`, `stdlib::math`, `stdlib::crypto_hash`, `stdlib::algorithms`.
+
+### v0.5 Zero-Parse LE Byte-Memory, Hardware Rotate & Freestanding UDP/RPC Reference
+
+1. **Unaligned Little-Endian Byte-Memory (`mem::load_u*_le`, `mem::store_u*_le`)**:
+   ```rust
+   // Reads accept Slice<u8> or MutSlice<u8>; writes require MutSlice<u8> (`E_IMMUT_SLICE` on Slice<u8>)
+   let hdr_len: u32 = mem::load_u16_le(pkt, 2u64);      // zero-extended u32, DBM-seeded [0, 65535]
+   let seq: u32     = mem::load_u32_le(pkt, 8u64);
+   let tag: u64     = mem::load_u64_le(pkt, 16u64);
+   mem::store_u16_le(out, 6u64, crc16_val);             // truncates to low 16 bits (`66 [REX] 89`)
+   mem::store_u32_le(out, 8u64, seq);
+   mem::store_u64_le(out, 16u64, tag);
+   ```
+   - Under `@verify(strict)`, the DBM prover proves `off + width <= buf.len` statically (`E_BOUNDS_UNPROVEN` otherwise). Under `@verify(checked)`, wrap-safe checks (`cmp off, len; ja trap; sub; cmp width; jb trap`) catch both OOB and `u64` wraparound attacks with `SIGILL`.
+
+2. **Hardware Bit-Rotates (`bit::rot*`)**:
+   ```rust
+   let r32: u32 = bit::rotr32(x32, 16u32);  // single `ROR r32, imm8` (or `CL` for dynamic shift)
+   let l32: u32 = bit::rotl32(x32, k32);    // shift count masked mod 32 (`k & 31`)
+   let l64: u64 = bit::rotl64(x64, 13u64);  // single `ROL r64, imm8` (or `CL`)
+   let r64: u64 = bit::rotr64(x64, k64);    // shift count masked mod 64 (`k & 63`)
+   ```
+
+3. **Freestanding Linux UDP Batching (`os::udp_*`) & Multi-Worker `SO_REUSEPORT` (`os::fork`/`os::waitpid`)**:
+   - `os::monotonic_ns() -> u64` — `CLOCK_MONOTONIC` nanosecond timestamp (`effect(io)`).
+   - `os::udp_bind(ipv4_host: u32, port: u32, sockbuf_bytes: u32, reuseport: bool) -> i64` — creates non-blocking IPv4 UDP socket (`SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC`), sets `SO_REUSEPORT` if requested, tunes `SO_RCVBUF`/`SO_SNDBUF`, binds `(ipv4_host, port)` (pass `port = 0u32` for an ephemeral port), returns `fd >= 0` or `-errno`.
+   - `os::udp_local_port(fd: i64) -> i64` — queries bound port via `getsockname` (useful after `port = 0u32`).
+   - `os::udp_sendto(fd, buf, len, peer)` / `os::udp_recvfrom(fd, buf, out_peer)` — single-datagram non-blocking I/O (`peer = net::peer_pack(ip, port)`).
+   - `os::udp_sendmmsg(fd, arena_buf, stride, lens, peers, count)` / `os::udp_recvmmsg(fd, arena_buf, stride, out_lens, out_peers, max_count)` — up to `64` datagrams per syscall (`MSG_DONTWAIT`) with fail-closed `-EINVAL (-22)` checks on `count > 64`, `stride == 0`, overflow-safe `stride * count > arena_buf.len`, and `lens[i] > stride`.
+   - `os::udp_poll(fd, timeout_us)` — waits via `ppoll` with `EINTR` retry (`1` readable, `0` timeout, `-errno` error).
+   - `os::fd_close(fd)`, `os::fork()`, `os::waitpid(pid)` (`SYS_wait4 = 61` with `EINTR` retry; returns exit code `>= 0`, `-sig` on signal termination, or `-errno`). For `SO_REUSEPORT` worker pools, always call `os::fork()` **before** `os::udp_bind(..., true)` so each worker receives an independent kernel RX queue.
 
 ### Self-Hosting & 3-Stage Bit-Exact Bootstrap (`bootstrap/raisin_self/`)
 Raisin v0.3 ships a **modular 6-file self-hosted compiler written purely in `.rsn`** under [`bootstrap/raisin_self/`](../bootstrap/raisin_self/):

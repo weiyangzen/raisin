@@ -559,4 +559,246 @@ fn main() -> i32 effect(io) {
         assert!(syscall_count >= 7, "expected >=7 syscalls (mmap + clock_gettime + nanosleep + ioctl*3 + ppoll + read), got {}:\n{}", syscall_count, joined);
         assert!(joined.contains("lea") && joined.contains("rip"), "expected RIP-relative lea for .bss termios:\n{}", joined);
     }
+
+    #[test]
+    fn oracle_verifies_v05_exact_byte_encodings_16bit_sib_rot_bswap_mul() {
+        // 1. Exact byte-level checks (catching Carbon P0 trap: 0x66 MUST precede REX on 16-bit ops!)
+        {
+            let mut a = X86Asm::new();
+            a.movzx_load16_sib(Reg::Rax, Reg::Rdi, Reg::Rsi);
+            assert_eq!(a.code, vec![0x0F, 0xB7, 0x04, 0x37]);
+        }
+        {
+            let mut a = X86Asm::new();
+            a.movzx_load16_sib(Reg::R11, Reg::R13, Reg::R14);
+            assert_eq!(a.code, vec![0x47, 0x0F, 0xB7, 0x5C, 0x35, 0x00]);
+        }
+        {
+            let mut a = X86Asm::new();
+            a.movzx_load16_sib(Reg::Rax, Reg::Rbp, Reg::Rcx);
+            assert_eq!(a.code, vec![0x0F, 0xB7, 0x44, 0x0D, 0x00]);
+        }
+        {
+            let mut a = X86Asm::new();
+            a.mov_store16_sib(Reg::Rdi, Reg::Rsi, Reg::Rax);
+            assert_eq!(a.code, vec![0x66, 0x89, 0x04, 0x37]);
+        }
+        {
+            let mut a = X86Asm::new();
+            a.mov_store16_sib(Reg::R13, Reg::R12, Reg::R15);
+            // CRITICAL Carbon P0: 0x66 MUST come BEFORE REX (0x47)!
+            assert_eq!(a.code, vec![0x66, 0x47, 0x89, 0x7C, 0x25, 0x00]);
+        }
+        {
+            let mut a = X86Asm::new();
+            a.mov_store16_sib(Reg::R8, Reg::R9, Reg::R10);
+            assert_eq!(a.code, vec![0x66, 0x47, 0x89, 0x14, 0x08]);
+        }
+        {
+            let mut a = X86Asm::new();
+            a.mov_store16_disp(Reg::R13, 2, Reg::R15);
+            assert_eq!(a.code, vec![0x66, 0x45, 0x89, 0x7D, 0x02]);
+        }
+        {
+            let mut a = X86Asm::new();
+            a.rol_imm(Reg::Rax, 13, true);
+            assert_eq!(a.code, vec![0x48, 0xC1, 0xC0, 13]);
+        }
+        {
+            let mut a = X86Asm::new();
+            a.ror_imm(Reg::R11, 16, false);
+            assert_eq!(a.code, vec![0x41, 0xC1, 0xCB, 16]);
+        }
+        {
+            let mut a = X86Asm::new();
+            a.rol_cl(Reg::R14, true);
+            assert_eq!(a.code, vec![0x49, 0xD3, 0xC6]);
+        }
+        {
+            let mut a = X86Asm::new();
+            a.ror_cl(Reg::Rdx, false);
+            assert_eq!(a.code, vec![0xD3, 0xCA]);
+        }
+        {
+            let mut a = X86Asm::new();
+            a.rol16_imm8(Reg::Rax, 8);
+            assert_eq!(a.code, vec![0x66, 0xC1, 0xC0, 8]);
+        }
+        {
+            let mut a = X86Asm::new();
+            a.rol16_imm8(Reg::R9, 8);
+            assert_eq!(a.code, vec![0x66, 0x41, 0xC1, 0xC1, 8]);
+        }
+        {
+            let mut a = X86Asm::new();
+            a.bswap32(Reg::Rax);
+            assert_eq!(a.code, vec![0x0F, 0xC8]);
+        }
+        {
+            let mut a = X86Asm::new();
+            a.bswap32(Reg::R15);
+            assert_eq!(a.code, vec![0x41, 0x0F, 0xCF]);
+        }
+        {
+            let mut a = X86Asm::new();
+            a.mul_r(Reg::Rcx);
+            assert_eq!(a.code, vec![0x48, 0xF7, 0xE1]);
+        }
+        {
+            let mut a = X86Asm::new();
+            a.mul_r(Reg::R12);
+            assert_eq!(a.code, vec![0x49, 0xF7, 0xE4]);
+        }
+
+        // 2. Full objdump -d -M intel decode verification across low/high regs & rbp/r13/rsp/r12 edges!
+        let mut a = X86Asm::new();
+        let mut expected: Vec<(&'static str, &'static str)> = Vec::new();
+        for &(dst, base, idx) in &[
+            (Reg::Rax, Reg::Rdi, Reg::Rsi),
+            (Reg::R11, Reg::R13, Reg::R14),
+            (Reg::R15, Reg::Rbp, Reg::R12),
+            (Reg::R8, Reg::Rsp, Reg::R9),
+            (Reg::Rdx, Reg::R12, Reg::R13),
+        ] {
+            a.movzx_load16_sib(dst, base, idx);
+            expected.push(("movzx", gpr_name64(base)));
+            a.mov_store16_sib(base, idx, dst);
+            expected.push(("mov", gpr_name64(base)));
+        }
+        a.mov_load32(Reg::R10, Reg::Rsp, 56); expected.push(("mov", "r10d"));
+        a.mov_store32(Reg::R13, 0, Reg::R14); expected.push(("mov", "r14d"));
+        a.movzx_load16_disp(Reg::R9, Reg::Rbp, 2); expected.push(("movzx", "r9d"));
+        a.mov_store16_disp(Reg::R12, 48, Reg::R11); expected.push(("mov", "r11w"));
+        a.rol_imm(Reg::Rax, 13, true); expected.push(("rol", "rax"));
+        a.rol_imm(Reg::R12, 7, false); expected.push(("rol", "r12d"));
+        a.ror_imm(Reg::R15, 32, true); expected.push(("ror", "r15"));
+        a.ror_imm(Reg::Rbx, 16, false); expected.push(("ror", "ebx"));
+        a.rol_cl(Reg::R14, true); expected.push(("rol", "r14"));
+        a.rol_cl(Reg::Rsi, false); expected.push(("rol", "esi"));
+        a.ror_cl(Reg::R8, true); expected.push(("ror", "r8"));
+        a.ror_cl(Reg::R11, false); expected.push(("ror", "r11d"));
+        a.rol16_imm8(Reg::Rax, 8); expected.push(("rol", "ax"));
+        a.rol16_imm8(Reg::R13, 8); expected.push(("rol", "r13w"));
+        a.bswap32(Reg::Rcx); expected.push(("bswap", "ecx"));
+        a.bswap32(Reg::R15); expected.push(("bswap", "r15d"));
+        a.mul_r(Reg::Rcx); expected.push(("mul", "rcx"));
+        a.mul_r(Reg::R14); expected.push(("mul", "r14"));
+        a.ret(); expected.push(("ret", ""));
+
+        a.finalize().unwrap();
+        let obj = wrap_asm_as_obj(a, "oracle_v05_ops");
+        let insns = disassemble_and_check_clean(&obj, "v05_ops");
+        assert_eq!(
+            insns.len(),
+            expected.len(),
+            "v0.5 instruction count mismatch!\ngot:\n{}",
+            insns.join("\n")
+        );
+        for (i, ((exp_mnem, exp_sub), got)) in expected.iter().zip(insns.iter()).enumerate() {
+            let g = norm_ws(got);
+            assert!(
+                g.starts_with(exp_mnem),
+                "v0.5 insn #{}: expected mnemonic `{}`, got `{}`",
+                i, exp_mnem, g
+            );
+            assert!(
+                !g.contains("rip"),
+                "v0.5 insn #{}: unexpected RIP-relative decode `{}`",
+                i, g
+            );
+            if !exp_sub.is_empty() {
+                assert!(
+                    g.contains(exp_sub),
+                    "v0.5 insn #{}: expected operand `{}` in `{}`",
+                    i, exp_sub, g
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oracle_verifies_v05_elf_emission_for_byte_mem_rot_net_and_all_11_syscalls() {
+        // 1. Compile stdlib/net.rsn + tests/v05/pos_byte_mem_rot.rsn into real ET_EXEC & ET_REL!
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        for rel in ["stdlib/net.rsn", "tests/v05/pos_byte_mem_rot.rsn"] {
+            let p = repo_root.join(rel);
+            let src = fs::read_to_string(&p).unwrap_or_else(|e| panic!("read {:?}: {}", p, e));
+            let mut mir = compile_to_mir(&src).unwrap_or_else(|e| panic!("MIR {:?}: {:?}", p, e));
+            prove_module(&mut mir).unwrap_or_else(|e| panic!("prove {:?}: {:?}", p, e));
+            optimize_module(&mut mir, OptLevel::O3);
+            let compiled = compile_module_x86(&mir, CpuTarget::Avx2, OptLevel::O3)
+                .unwrap_or_else(|e| panic!("codegen {:?}: {}", p, e));
+            let exec = emit_elf64_exec(&compiled).expect("ET_EXEC emission");
+            assert_eq!(&exec[0..4], b"\x7fELF");
+            assert_eq!(u16::from_le_bytes([exec[56], exec[57]]), 3);
+            let obj = emit_elf64_obj(&compiled);
+            let insns = disassemble_and_check_clean(&obj, &rel.replace(['/', '.'], "_"));
+            let joined = insns.join("\n");
+            assert!(
+                joined.contains("rol") || joined.contains("ror"),
+                "expected hardware rol/ror in {}:\n{}",
+                rel, joined
+            );
+            if rel.ends_with("pos_byte_mem_rot.rsn") {
+                assert!(joined.contains("movzx"), "expected movzx for load_u16_le in {}", rel);
+                assert!(joined.contains("ud2"), "expected ud2 trap for @verify(checked) ByteLoadLe/ByteStoreLe");
+            }
+        }
+
+        // 2. Compile a comprehensive standalone module exercising ALL 11 new v0.5 OsOps + runtime BitRot aliasing!
+        let src_all11 = r#"
+module m_v05_all11;
+fn rot_alias(x: u32, k: u32) -> u32 effect(pure) {
+    let mut a: u32 = bit::rotl32(x, k);
+    a = bit::rotr32(a, 7u32);
+    return a;
+}
+fn main() -> i32 effect(io) {
+    let t0: u64 = os::monotonic_ns();
+    let r: u32 = rot_alias(0x12345678u32, (t0 & 31u64) as u32);
+    let sfd: i64 = os::udp_bind(0x7F000001u32, 0u32, 65536u32, true);
+    let port: i64 = os::udp_local_port(sfd);
+    let peer: u64 = (0x7F000001u64 << 32u64) | ((port as u64) & 0xFFFFu64);
+    arena ws(16384u64) {
+        let mut tx: MutSlice<u8> = ws.alloc_slice::<u8>(256u64);
+        let mut rx: MutSlice<u8> = ws.alloc_slice::<u8>(256u64);
+        let mut lens: MutSlice<u64> = ws.alloc_slice::<u64>(4u64);
+        let mut peers: MutSlice<u64> = ws.alloc_slice::<u64>(4u64);
+        let mut opeer: MutSlice<u64> = ws.alloc_slice::<u64>(1u64);
+        mem::store_u16_le(tx, 0u64, r & 0xFFFFu32);
+        mem::store_u32_le(tx, 2u64, r);
+        mem::store_u64_le(tx, 6u64, t0);
+        lens[0u64] = 14u64;
+        peers[0u64] = peer;
+        let _s1: i64 = os::udp_sendto(sfd, tx, 14u64, peer);
+        let _p: i64 = os::udp_poll(sfd, 1000u64);
+        let _r1: i64 = os::udp_recvfrom(sfd, rx, opeer);
+        let _sm: i64 = os::udp_sendmmsg(sfd, tx, 64u64, lens, peers, 1u64);
+        let _rm: i64 = os::udp_recvmmsg(sfd, rx, 64u64, lens, peers, 1u64);
+    }
+    let _c: i64 = os::fd_close(sfd);
+    let pid: i64 = os::fork();
+    if pid > 0i64 {
+        let _w: i64 = os::waitpid(pid);
+    }
+    return 0i32;
+}
+"#;
+        for opt in [OptLevel::O0, OptLevel::O3] {
+            let mut mir = compile_to_mir(src_all11).unwrap();
+            prove_module(&mut mir).unwrap();
+            optimize_module(&mut mir, opt);
+            let compiled = compile_module_x86(&mir, CpuTarget::Avx2, opt).unwrap();
+            let exec = emit_elf64_exec(&compiled).unwrap();
+            assert_eq!(&exec[0..4], b"\x7fELF");
+            let obj = emit_elf64_obj(&compiled);
+            let insns = disassemble_and_check_clean(&obj, &format!("v05_all11_{:?}", opt));
+            let joined = insns.join("\n");
+            let syscalls = insns.iter().filter(|l| l.starts_with("syscall")).count();
+            // clock_gettime + socket + setsockopt*4 + bind + close + getsockname + sendto + ppoll + recvfrom + sendmmsg + recvmmsg + close + fork + wait4 + mmap
+            assert!(syscalls >= 16, "expected >=16 syscalls across all 11 OsOps, got {}:\n{}", syscalls, joined);
+            assert!(joined.contains("bswap"), "expected bswap for IPv4 htonl/ntohl:\n{}", joined);
+            assert!(joined.contains("mul"), "expected unsigned mul for mmsg stride*count overflow check:\n{}", joined);
+        }
+    }
 }

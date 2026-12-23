@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_ARENA_USE_AFTER_RESET")
+module v05_twin_byte_mem_uaf_err;
+
+fn bad(a: inout Arena) -> u32 effect(pure) {
+    let mut b: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+    mem::store_u32_le(b, 0u64, 42u32);
+    a.reset();
+    return mem::load_u32_le(b, 0u64);
+}

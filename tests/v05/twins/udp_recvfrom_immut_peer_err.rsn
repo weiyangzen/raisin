@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_IMMUT_SLICE")
+module v05_twin_udp_recvfrom_immut_peer_err;
+
+fn bad(fd: i64, buf: MutSlice<u8>, peer: Slice<u64>) -> i64 effect(io) {
+    return os::udp_recvfrom(fd, buf, peer);
+}

@@ -421,6 +421,32 @@ impl X86Asm {
         self.emit(0x89);
         self.emit_mem_disp(src.lo(), base, disp);
     }
+    /// `mov dst32, dword ptr [base + disp]` (zero-extends 32-bit word to 64-bit `dst`)
+    pub fn mov_load32(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(false, dst.hi(), 0, base.hi());
+        self.emit(0x8B);
+        self.emit_mem_disp(dst.lo(), base, disp);
+    }
+    /// `mov dword ptr [base + disp], src32`
+    pub fn mov_store32(&mut self, base: Reg, disp: i32, src: Reg) {
+        self.rex(false, src.hi(), 0, base.hi());
+        self.emit(0x89);
+        self.emit_mem_disp(src.lo(), base, disp);
+    }
+    /// `movzx dst32, word ptr [base + disp]` (zero-extends 16-bit word to 64-bit `dst`)
+    pub fn movzx_load16_disp(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(false, dst.hi(), 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0xB7);
+        self.emit_mem_disp(dst.lo(), base, disp);
+    }
+    /// `mov word ptr [base + disp], src16` (`0x66` operand-size prefix strictly BEFORE optional `REX`)
+    pub fn mov_store16_disp(&mut self, base: Reg, disp: i32, src: Reg) {
+        self.emit(0x66);
+        self.rex(false, src.hi(), 0, base.hi());
+        self.emit(0x89);
+        self.emit_mem_disp(src.lo(), base, disp);
+    }
     pub fn lea_disp(&mut self, dst: Reg, base: Reg, disp: i32) {
         self.rex(true, dst.hi(), 0, base.hi());
         self.emit(0x8D);
@@ -489,6 +515,24 @@ impl X86Asm {
         }
         self.emit(0x85);
         self.emit(0xC0 | (b.lo() << 3) | a.lo());
+    }
+
+    /// Unscaled 16-bit SIB load: `movzx dst32, word ptr [base + idx*1]` (zero-extends to 64-bit `dst`).
+    /// Emits `[optional REX(w=false)] 0F B7 ModRM SIB`, handling `rbp`/`r13` disp8=0 cleanly.
+    pub fn movzx_load16_sib(&mut self, dst: Reg, base: Reg, idx: Reg) {
+        self.rex(false, dst.hi(), idx.hi(), base.hi());
+        self.emit(0x0F);
+        self.emit(0xB7);
+        self.emit_mem_sib(dst.lo(), base, idx, 1, 0);
+    }
+
+    /// Unscaled 16-bit SIB store: `mov word ptr [base + idx*1], src16`.
+    /// CRITICAL: `0x66` operand-size override prefix MUST precede optional `REX(w=false)`!
+    pub fn mov_store16_sib(&mut self, base: Reg, idx: Reg, src: Reg) {
+        self.emit(0x66);
+        self.rex(false, src.hi(), idx.hi(), base.hi());
+        self.emit(0x89);
+        self.emit_mem_sib(src.lo(), base, idx, 1, 0);
     }
 
     pub fn mov_load_sib(&mut self, dst: Reg, base: Reg, idx: Reg, scale: u8, elem_bytes: u32) {
@@ -647,7 +691,7 @@ impl X86Asm {
         self.emit(0xD0 | dst.lo());
     }
 
-    /// Shift `dst` by `cl` (ext: 4 = shl, 5 = shr, 7 = sar)
+    /// Shift/rotate `dst` by `cl` (ext: 0 = rol, 1 = ror, 4 = shl, 5 = shr, 7 = sar)
     pub fn shift_cl(&mut self, ext: u8, dst: Reg, w64: bool) {
         self.rex(w64, 0, 0, dst.hi());
         self.emit(0xD3);
@@ -658,6 +702,34 @@ impl X86Asm {
         self.emit(0xC1);
         self.emit(0xC0 | (ext << 3) | dst.lo());
         self.emit(imm);
+    }
+    pub fn rol_imm(&mut self, dst: Reg, imm: u8, w64: bool) { self.shift_imm(0, dst, imm, w64); }
+    pub fn ror_imm(&mut self, dst: Reg, imm: u8, w64: bool) { self.shift_imm(1, dst, imm, w64); }
+    pub fn rol_cl(&mut self, dst: Reg, w64: bool) { self.shift_cl(0, dst, w64); }
+    pub fn ror_cl(&mut self, dst: Reg, w64: bool) { self.shift_cl(1, dst, w64); }
+
+    /// 16-bit rotate left by imm8: `66 [REX] C1 /0 ib` (e.g. `rol16_imm8(r, 8)` for `htons`/`ntohs`).
+    /// CRITICAL: `0x66` operand-size prefix strictly precedes optional `REX`!
+    pub fn rol16_imm8(&mut self, dst: Reg, imm: u8) {
+        self.emit(0x66);
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0xC1);
+        self.emit(0xC0 | dst.lo());
+        self.emit(imm);
+    }
+
+    /// 32-bit byte-swap (`[REX.B] 0F C8+r`), zero-extending result to 64-bit `dst` (`htonl`/`ntohl`).
+    pub fn bswap32(&mut self, dst: Reg) {
+        self.rex(false, 0, 0, dst.hi());
+        self.emit(0x0F);
+        self.emit(0xC8 + dst.lo());
+    }
+
+    /// Unsigned 64x64 -> 128-bit multiply `RDX:RAX = RAX * src` (`REX.W F7 /4`), setting `CF=OF=1` iff `RDX != 0`.
+    pub fn mul_r(&mut self, src: Reg) {
+        self.rex(true, 0, 0, src.hi());
+        self.emit(0xF7);
+        self.emit(0xE0 | src.lo());
     }
 
     /// Unsigned divide RDX:RAX by `src` (quotient -> RAX, rem -> RDX)

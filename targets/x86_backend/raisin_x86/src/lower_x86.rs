@@ -1289,6 +1289,24 @@ fn lower_fn(
                         }
                     }
                 }
+                if let (
+                    MirInst::BitRot { dst: t, val, count, is_left, is_u64 },
+                    MirInst::Copy { dst: x, src, .. },
+                ) = (&blk.insts[next_ops_idx[0]], &blk.insts[next_ops_idx[1]]) {
+                    if *src == *t
+                        && *t != *x
+                        && vreg_uses_all[*t as usize] == 1
+                        && matches!(f.vreg_types[*x as usize], MirType::Prim(_))
+                        && f.vreg_types[*t as usize] == f.vreg_types[*x as usize]
+                    {
+                        let fused_inst = MirInst::BitRot {
+                            dst: *x, val: *val, count: *count, is_left: *is_left, is_u64: *is_u64,
+                        };
+                        lower_inst(asm, &fused_inst, f, module, &layout, fn_labels, cpu, &mut used_avx)?;
+                        ii = next_ops_idx[1] + 1;
+                        continue;
+                    }
+                }
             }
             lower_inst(asm, &blk.insts[ii], f, module, &layout, fn_labels, cpu, &mut used_avx)?;
             ii += 1;
@@ -2825,6 +2843,131 @@ fn lower_inst(
                 }
             }
         }
+        MirInst::ByteLoadLe { dst, base, byte_off, width, bounds, .. } => {
+            if *bounds == BoundsProof::Unproven {
+                return Err("F15: refusing to lower Unproven ByteLoadLe".into());
+            }
+            if !matches!(*width, 2 | 4 | 8) {
+                return Err(format!("F03: invalid ByteLoadLe width {}", width));
+            }
+            if f.vreg_types[*byte_off as usize] != MirType::Prim(PrimType::U64) {
+                return Err(format!("F06: ByteLoadLe byte_off must be U64, got {:?}", f.vreg_types[*byte_off as usize]));
+            }
+            let expected_dst = if *width == 8 { PrimType::U64 } else { PrimType::U32 };
+            if f.vreg_types[*dst as usize] != MirType::Prim(expected_dst) {
+                return Err(format!("F06: ByteLoadLe width {} dst must be {:?}, got {:?}", width, expected_dst, f.vreg_types[*dst as usize]));
+            }
+            let breg = layout.read_gpr(asm, *base, Reg::Rax);
+            let oreg = layout.read_gpr(asm, *byte_off, Reg::Rcx);
+            if *bounds != BoundsProof::StaticProven {
+                let &loff = layout.len_slot.get(base)
+                    .ok_or_else(|| "F15: missing len_slot for RuntimeChecked ByteLoadLe".to_string())?;
+                let ok = asm.new_label();
+                let trap = asm.new_label();
+                // Wrap-safe bounds check: NEVER `add off, width`!
+                asm.mov_load64(Reg::Rdx, Reg::Rbp, loff);
+                asm.cmp_rr(oreg, Reg::Rdx);
+                asm.jcc(Cond::A, trap); // off > len => trap
+                asm.sub_rr(Reg::Rdx, oreg); // rdx = len - off >= 0
+                asm.cmp_ri32(Reg::Rdx, *width as i32);
+                asm.jcc(Cond::Ae, ok); // len - off >= width => ok
+                asm.bind_label(trap);
+                asm.ud2();
+                asm.bind_label(ok);
+            }
+            let target = layout.reg_map[*dst as usize].unwrap_or(Reg::Rdx);
+            match *width {
+                2 => asm.movzx_load16_sib(target, breg, oreg),
+                4 => asm.mov_load_sib(target, breg, oreg, 1, 4),
+                8 => asm.mov_load_sib(target, breg, oreg, 1, 8),
+                _ => unreachable!(),
+            }
+            if layout.reg_map[*dst as usize].is_none() {
+                layout.write_gpr(asm, *dst, target);
+            }
+        }
+        MirInst::ByteStoreLe { base, byte_off, val, width, bounds, .. } => {
+            if *bounds == BoundsProof::Unproven {
+                return Err("F15: refusing to lower Unproven ByteStoreLe".into());
+            }
+            if !matches!(*width, 2 | 4 | 8) {
+                return Err(format!("F03: invalid ByteStoreLe width {}", width));
+            }
+            if f.vreg_types[*byte_off as usize] != MirType::Prim(PrimType::U64) {
+                return Err(format!("F06: ByteStoreLe byte_off must be U64, got {:?}", f.vreg_types[*byte_off as usize]));
+            }
+            let expected_val = if *width == 8 { PrimType::U64 } else { PrimType::U32 };
+            if f.vreg_types[*val as usize] != MirType::Prim(expected_val) {
+                return Err(format!("F06: ByteStoreLe width {} val must be {:?}, got {:?}", width, expected_val, f.vreg_types[*val as usize]));
+            }
+            let breg = layout.read_gpr(asm, *base, Reg::Rax);
+            let oreg = layout.read_gpr(asm, *byte_off, Reg::Rcx);
+            if *bounds != BoundsProof::StaticProven {
+                let &loff = layout.len_slot.get(base)
+                    .ok_or_else(|| "F15: missing len_slot for RuntimeChecked ByteStoreLe".to_string())?;
+                let ok = asm.new_label();
+                let trap = asm.new_label();
+                // Wrap-safe bounds check: NEVER `add off, width`!
+                asm.mov_load64(Reg::Rdx, Reg::Rbp, loff);
+                asm.cmp_rr(oreg, Reg::Rdx);
+                asm.jcc(Cond::A, trap); // off > len => trap
+                asm.sub_rr(Reg::Rdx, oreg); // rdx = len - off >= 0
+                asm.cmp_ri32(Reg::Rdx, *width as i32);
+                asm.jcc(Cond::Ae, ok); // len - off >= width => ok
+                asm.bind_label(trap);
+                asm.ud2();
+                asm.bind_label(ok);
+            }
+            let vreg = layout.read_gpr(asm, *val, Reg::Rdx);
+            match *width {
+                2 => asm.mov_store16_sib(breg, oreg, vreg),
+                4 => asm.mov_store_sib(breg, oreg, 1, vreg, 4),
+                8 => asm.mov_store_sib(breg, oreg, 1, vreg, 8),
+                _ => unreachable!(),
+            }
+        }
+        MirInst::BitRot { dst, val, count, is_left, is_u64 } => {
+            let vreg = layout.read_gpr(asm, *val, Reg::Rax);
+            let dreg_opt = layout.reg_map[*dst as usize];
+            if let Some(cv) = layout.const_imm[*count as usize] {
+                let sh = (cv & if *is_u64 { 63 } else { 31 }) as u8;
+                let target = dreg_opt.unwrap_or(Reg::Rax);
+                if *is_u64 {
+                    asm.mov_rr(target, vreg);
+                } else if sh == 0 || target != vreg {
+                    asm.mov_rr32(target, vreg);
+                }
+                if sh != 0 {
+                    if *is_left {
+                        asm.rol_imm(target, sh, *is_u64);
+                    } else {
+                        asm.ror_imm(target, sh, *is_u64);
+                    }
+                }
+                if dreg_opt.is_none() {
+                    layout.write_gpr(asm, *dst, target);
+                }
+            } else {
+                // Runtime rotate count: safely handle `dst == count` aliasing and guarantee 32-bit zero-extension!
+                let creg = layout.read_gpr(asm, *count, Reg::Rcx);
+                let target = match dreg_opt {
+                    Some(d) if d != creg => d,
+                    _ => Reg::Rax,
+                };
+                asm.mov_rr(Reg::Rcx, creg);
+                if *is_u64 {
+                    asm.mov_rr(target, vreg);
+                } else {
+                    asm.mov_rr32(target, vreg);
+                }
+                if *is_left {
+                    asm.rol_cl(target, *is_u64);
+                } else {
+                    asm.ror_cl(target, *is_u64);
+                }
+                layout.write_gpr(asm, *dst, target);
+            }
+        }
         MirInst::LeaseEnter { .. } | MirInst::LeaseExit { .. }
         | MirInst::LoopHint { .. } => {}
     }
@@ -3249,6 +3392,691 @@ fn emit_os_call(
 
             asm.bind_label(done);
             asm.add_ri32(Reg::Rsp, 64);
+            if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
+        }
+        OsOp::MonotonicNs => {
+            // SYS_clock_gettime(CLOCK_MONOTONIC=1, rsp) -> tv_sec * 1_000_000_000 + tv_nsec
+            asm.sub_ri32(Reg::Rsp, 16);
+            asm.mov_ri64(Reg::Rdi, 1); // CLOCK_MONOTONIC
+            asm.mov_rr(Reg::Rsi, Reg::Rsp);
+            asm.mov_ri64(Reg::Rax, 228); // SYS_clock_gettime
+            asm.syscall();
+            asm.mov_load64(Reg::Rax, Reg::Rsp, 0); // tv_sec
+            asm.mov_ri64(Reg::Rcx, 1_000_000_000);
+            asm.imul_rr(Reg::Rax, Reg::Rcx, true);
+            asm.mov_load64(Reg::Rdx, Reg::Rsp, 8); // tv_nsec
+            asm.add_rr(Reg::Rax, Reg::Rdx);
+            asm.add_ri32(Reg::Rsp, 16);
+            if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
+        }
+        OsOp::UdpBind => {
+            // args: [ipv4_host: u32, port: u32, sockbuf_bytes: u32, reuseport: bool] -> i64
+            // Stack frame (64B, 16B aligned):
+            // [rsp+0]=ipv4_host, [rsp+8]=port, [rsp+16]=sockbuf_bytes, [rsp+24]=reuseport,
+            // [rsp+32]=fd, [rsp+40]=optval / saved_errno, [rsp+48..64]=sockaddr_in
+            asm.sub_ri32(Reg::Rsp, 64);
+            let ip_r = layout.read_gpr(asm, args[0], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 0, ip_r);
+            let port_r = layout.read_gpr(asm, args[1], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 8, port_r);
+            let sbuf_r = layout.read_gpr(asm, args[2], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 16, sbuf_r);
+            let reuse_r = layout.read_gpr(asm, args[3], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 24, reuse_r);
+
+            let skip_reuseport = asm.new_label();
+            let skip_sockbuf = asm.new_label();
+            let close_and_err = asm.new_label();
+            let ret_einval = asm.new_label();
+            let done = asm.new_label();
+
+            // Validate port <= 65535
+            asm.mov_load32(Reg::Rax, Reg::Rsp, 8);
+            asm.cmp_ri32(Reg::Rax, 65535);
+            asm.jcc(Cond::A, ret_einval);
+
+            // SYS_socket(AF_INET=2, SOCK_DGRAM|SOCK_NONBLOCK=2050, 0)
+            asm.mov_ri64(Reg::Rdi, 2);
+            asm.mov_ri64(Reg::Rsi, 2050);
+            asm.xor_rr32(Reg::Rdx, Reg::Rdx);
+            asm.mov_ri64(Reg::Rax, 41); // SYS_socket
+            asm.syscall();
+            asm.test_rr(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::L, done);
+            asm.mov_store64(Reg::Rsp, 32, Reg::Rax); // fd
+
+            // When reuseport != 0: set SO_REUSEADDR(2)=1 and SO_REUSEPORT(15)=1.
+            // When reuseport == 0: keep exclusive UDP bind so duplicate bind returns -EADDRINUSE (-98) on Linux!
+            asm.mov_load64(Reg::Rax, Reg::Rsp, 24);
+            asm.test_rr32(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::E, skip_reuseport);
+            asm.mov_ri64(Reg::Rax, 1);
+            asm.mov_store32(Reg::Rsp, 40, Reg::Rax);
+            asm.mov_load64(Reg::Rdi, Reg::Rsp, 32);
+            asm.mov_ri64(Reg::Rsi, 1);  // SOL_SOCKET
+            asm.mov_ri64(Reg::Rdx, 2);  // SO_REUSEADDR
+            asm.lea_disp(Reg::R10, Reg::Rsp, 40);
+            asm.mov_ri64(Reg::R8, 4);
+            asm.mov_ri64(Reg::Rax, 54); // SYS_setsockopt
+            asm.syscall();
+
+            asm.mov_ri64(Reg::Rax, 1);
+            asm.mov_store32(Reg::Rsp, 40, Reg::Rax);
+            asm.mov_load64(Reg::Rdi, Reg::Rsp, 32);
+            asm.mov_ri64(Reg::Rsi, 1);  // SOL_SOCKET
+            asm.mov_ri64(Reg::Rdx, 15); // SO_REUSEPORT
+            asm.lea_disp(Reg::R10, Reg::Rsp, 40);
+            asm.mov_ri64(Reg::R8, 4);
+            asm.mov_ri64(Reg::Rax, 54); // SYS_setsockopt
+            asm.syscall();
+            asm.test_rr(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::L, close_and_err);
+            asm.bind_label(skip_reuseport);
+
+            // If sockbuf_bytes > 0: set SO_RCVBUF(8) and SO_SNDBUF(7)
+            asm.mov_load32(Reg::Rax, Reg::Rsp, 16);
+            asm.test_rr32(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::E, skip_sockbuf);
+            asm.mov_store32(Reg::Rsp, 40, Reg::Rax);
+            asm.mov_load64(Reg::Rdi, Reg::Rsp, 32);
+            asm.mov_ri64(Reg::Rsi, 1);  // SOL_SOCKET
+            asm.mov_ri64(Reg::Rdx, 8);  // SO_RCVBUF
+            asm.lea_disp(Reg::R10, Reg::Rsp, 40);
+            asm.mov_ri64(Reg::R8, 4);
+            asm.mov_ri64(Reg::Rax, 54); // SYS_setsockopt
+            asm.syscall();
+
+            asm.mov_load64(Reg::Rdi, Reg::Rsp, 32);
+            asm.mov_ri64(Reg::Rsi, 1);  // SOL_SOCKET
+            asm.mov_ri64(Reg::Rdx, 7);  // SO_SNDBUF
+            asm.lea_disp(Reg::R10, Reg::Rsp, 40);
+            asm.mov_ri64(Reg::R8, 4);
+            asm.mov_ri64(Reg::Rax, 54); // SYS_setsockopt
+            asm.syscall();
+            asm.bind_label(skip_sockbuf);
+
+            // Build 16B sockaddr_in at [rsp+48..64]
+            asm.xor_rr32(Reg::Rax, Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 56, Reg::Rax); // sin_zero = 0
+            asm.mov_ri64(Reg::Rax, 2);
+            asm.mov_store16_disp(Reg::Rsp, 48, Reg::Rax); // sin_family = AF_INET
+            asm.mov_load32(Reg::Rax, Reg::Rsp, 8);
+            asm.rol16_imm8(Reg::Rax, 8);
+            asm.mov_store16_disp(Reg::Rsp, 50, Reg::Rax); // sin_port = htons(port)
+            asm.mov_load32(Reg::Rax, Reg::Rsp, 0);
+            asm.bswap32(Reg::Rax);
+            asm.mov_store32(Reg::Rsp, 52, Reg::Rax); // sin_addr = htonl(ipv4_host)
+
+            // SYS_bind(fd, &sockaddr_in, 16)
+            asm.mov_load64(Reg::Rdi, Reg::Rsp, 32);
+            asm.lea_disp(Reg::Rsi, Reg::Rsp, 48);
+            asm.mov_ri64(Reg::Rdx, 16);
+            asm.mov_ri64(Reg::Rax, 49); // SYS_bind
+            asm.syscall();
+            asm.test_rr(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::L, close_and_err);
+            asm.mov_load64(Reg::Rax, Reg::Rsp, 32); // return fd
+            asm.jmp(done);
+
+            asm.bind_label(close_and_err);
+            asm.mov_store64(Reg::Rsp, 40, Reg::Rax); // preserve -errno
+            asm.mov_load64(Reg::Rdi, Reg::Rsp, 32);
+            asm.mov_ri64(Reg::Rax, 3); // SYS_close
+            asm.syscall();
+            asm.mov_load64(Reg::Rax, Reg::Rsp, 40);
+            asm.jmp(done);
+
+            asm.bind_label(ret_einval);
+            asm.mov_ri64(Reg::Rax, EINVAL);
+
+            asm.bind_label(done);
+            asm.add_ri32(Reg::Rsp, 64);
+            if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
+        }
+        OsOp::UdpLocalPort => {
+            // args: [fd: i64] -> i64
+            // Stack frame (32B, 16B aligned): [rsp+0..16]=sockaddr_in, [rsp+16..20]=addrlen(16)
+            let fd_r = layout.read_gpr(asm, args[0], Reg::Rdi);
+            if fd_r != Reg::Rdi { asm.mov_rr(Reg::Rdi, fd_r); }
+            asm.sub_ri32(Reg::Rsp, 32);
+            asm.xor_rr32(Reg::Rax, Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 0, Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 8, Reg::Rax);
+            asm.mov_ri64(Reg::Rax, 16);
+            asm.mov_store32(Reg::Rsp, 16, Reg::Rax);
+
+            asm.mov_rr(Reg::Rsi, Reg::Rsp);      // &sockaddr_in
+            asm.lea_disp(Reg::Rdx, Reg::Rsp, 16); // &addrlen
+            asm.mov_ri64(Reg::Rax, 51);           // SYS_getsockname
+            asm.syscall();
+
+            let done = asm.new_label();
+            asm.test_rr(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::L, done);
+            asm.movzx_load16_disp(Reg::Rax, Reg::Rsp, 2); // sin_port (zero-extended)
+            asm.rol16_imm8(Reg::Rax, 8);                  // ntohs(sin_port)
+
+            asm.bind_label(done);
+            asm.add_ri32(Reg::Rsp, 32);
+            if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
+        }
+        OsOp::UdpSendTo => {
+            // args: [fd: i64, buf: Slice<u8>, len: u64, peer_ip_port: u64] -> i64
+            let &buf_loff = layout.len_slot.get(&args[1])
+                .ok_or_else(|| "OsCall::UdpSendTo missing buf len_slot".to_string())?;
+            // Stack frame (48B, 16B aligned):
+            // [rsp+0]=fd, [rsp+8]=buf.ptr, [rsp+16]=len, [rsp+32..48]=sockaddr_in
+            asm.sub_ri32(Reg::Rsp, 48);
+            let fd_r = layout.read_gpr(asm, args[0], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 0, fd_r);
+            let buf_r = layout.read_gpr(asm, args[1], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 8, buf_r);
+            let len_r = layout.read_gpr(asm, args[2], Reg::Rdx);
+            asm.mov_store64(Reg::Rsp, 16, len_r);
+            let peer_r = layout.read_gpr(asm, args[3], Reg::R8);
+            if peer_r != Reg::R8 { asm.mov_rr(Reg::R8, peer_r); }
+
+            let send_lp = asm.new_label();
+            let ret_einval = asm.new_label();
+            let done = asm.new_label();
+
+            // Bounds check: len <= buf.len
+            asm.mov_load64(Reg::R9, Reg::Rbp, buf_loff);
+            asm.mov_load64(Reg::Rdx, Reg::Rsp, 16);
+            asm.cmp_rr(Reg::Rdx, Reg::R9);
+            asm.jcc(Cond::A, ret_einval);
+
+            // Unpack peer_ip_port (in R8) into sockaddr_in at [rsp+32..48]
+            asm.xor_rr32(Reg::Rax, Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 40, Reg::Rax);      // sin_zero = 0
+            asm.mov_ri64(Reg::Rax, 2);
+            asm.mov_store16_disp(Reg::Rsp, 32, Reg::Rax); // sin_family = AF_INET
+            asm.mov_rr(Reg::Rax, Reg::R8);
+            asm.rol16_imm8(Reg::Rax, 8);
+            asm.mov_store16_disp(Reg::Rsp, 34, Reg::Rax); // sin_port = htons(peer & 0xFFFF)
+            asm.mov_rr(Reg::Rax, Reg::R8);
+            asm.shift_imm(5, Reg::Rax, 32, true);
+            asm.bswap32(Reg::Rax);
+            asm.mov_store32(Reg::Rsp, 36, Reg::Rax);      // sin_addr = htonl(peer >> 32)
+
+            asm.bind_label(send_lp);
+            asm.mov_load64(Reg::Rdi, Reg::Rsp, 0);  // fd
+            asm.mov_load64(Reg::Rsi, Reg::Rsp, 8);  // buf.ptr
+            asm.mov_load64(Reg::Rdx, Reg::Rsp, 16); // len
+            asm.mov_ri64(Reg::R10, 0x40);           // MSG_DONTWAIT
+            asm.lea_disp(Reg::R8, Reg::Rsp, 32);    // &sockaddr_in
+            asm.mov_ri64(Reg::R9, 16);              // addrlen = 16
+            asm.mov_ri64(Reg::Rax, 44);             // SYS_sendto
+            asm.syscall();
+            asm.cmp_ri32(Reg::Rax, EINTR);
+            asm.jcc(Cond::E, send_lp);
+            asm.jmp(done);
+
+            asm.bind_label(ret_einval);
+            asm.mov_ri64(Reg::Rax, EINVAL);
+
+            asm.bind_label(done);
+            asm.add_ri32(Reg::Rsp, 48);
+            if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
+        }
+        OsOp::UdpRecvFrom => {
+            // args: [fd: i64, buf: MutSlice<u8>, out_peer: MutSlice<u64>] -> i64
+            let &buf_loff = layout.len_slot.get(&args[1])
+                .ok_or_else(|| "OsCall::UdpRecvFrom missing buf len_slot".to_string())?;
+            let &peer_loff = layout.len_slot.get(&args[2])
+                .ok_or_else(|| "OsCall::UdpRecvFrom missing out_peer len_slot".to_string())?;
+            // Stack frame (64B, 16B aligned):
+            // [rsp+0]=fd, [rsp+8]=buf.ptr, [rsp+16]=buf.len, [rsp+24]=out_peer.ptr,
+            // [rsp+32..48]=sockaddr_in, [rsp+48..52]=addrlen
+            asm.sub_ri32(Reg::Rsp, 64);
+            let fd_r = layout.read_gpr(asm, args[0], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 0, fd_r);
+            let buf_r = layout.read_gpr(asm, args[1], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 8, buf_r);
+            asm.mov_load64(Reg::Rax, Reg::Rbp, buf_loff);
+            asm.mov_store64(Reg::Rsp, 16, Reg::Rax);
+            let opeer_r = layout.read_gpr(asm, args[2], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 24, opeer_r);
+
+            let recv_lp = asm.new_label();
+            let ret_einval = asm.new_label();
+            let done = asm.new_label();
+
+            // Check out_peer.len >= 1
+            asm.mov_load64(Reg::Rax, Reg::Rbp, peer_loff);
+            asm.cmp_ri32(Reg::Rax, 1);
+            asm.jcc(Cond::B, ret_einval);
+
+            asm.bind_label(recv_lp);
+            asm.xor_rr32(Reg::Rax, Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 32, Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 40, Reg::Rax);
+            asm.mov_ri64(Reg::Rax, 16);
+            asm.mov_store32(Reg::Rsp, 48, Reg::Rax);
+
+            asm.mov_load64(Reg::Rdi, Reg::Rsp, 0);  // fd
+            asm.mov_load64(Reg::Rsi, Reg::Rsp, 8);  // buf.ptr
+            asm.mov_load64(Reg::Rdx, Reg::Rsp, 16); // buf.len
+            asm.mov_ri64(Reg::R10, 0x40);           // MSG_DONTWAIT
+            asm.lea_disp(Reg::R8, Reg::Rsp, 32);    // &sockaddr_in
+            asm.lea_disp(Reg::R9, Reg::Rsp, 48);    // &addrlen
+            asm.mov_ri64(Reg::Rax, 45);             // SYS_recvfrom
+            asm.syscall();
+            asm.cmp_ri32(Reg::Rax, EINTR);
+            asm.jcc(Cond::E, recv_lp);
+            asm.test_rr(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::L, done);
+
+            // Unpack sockaddr_in -> ((ip_host as u64) << 32) | (port_host as u64) -> out_peer[0]
+            asm.mov_load32(Reg::Rcx, Reg::Rsp, 36);        // sin_addr (net order)
+            asm.bswap32(Reg::Rcx);                         // ip_host
+            asm.shift_imm(4, Reg::Rcx, 32, true);          // ip_host << 32
+            asm.movzx_load16_disp(Reg::Rdx, Reg::Rsp, 34); // sin_port (zero-extended)
+            asm.rol16_imm8(Reg::Rdx, 8);                   // port_host
+            asm.or_rr(Reg::Rcx, Reg::Rdx);
+            asm.mov_load64(Reg::R8, Reg::Rsp, 24);         // out_peer.ptr
+            asm.mov_store64(Reg::R8, 0, Reg::Rcx);
+            asm.jmp(done);
+
+            asm.bind_label(ret_einval);
+            asm.mov_ri64(Reg::Rax, EINVAL);
+
+            asm.bind_label(done);
+            asm.add_ri32(Reg::Rsp, 64);
+            if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
+        }
+        OsOp::UdpSendMmsg => {
+            // args: [fd: i64, arena_buf: Slice<u8>, stride: u64, lens: Slice<u64>, peers: Slice<u64>, count: u64] -> i64
+            let &arena_loff = layout.len_slot.get(&args[1])
+                .ok_or_else(|| "OsCall::UdpSendMmsg missing arena_buf len_slot".to_string())?;
+            let &lens_loff = layout.len_slot.get(&args[3])
+                .ok_or_else(|| "OsCall::UdpSendMmsg missing lens len_slot".to_string())?;
+            let &peers_loff = layout.len_slot.get(&args[4])
+                .ok_or_else(|| "OsCall::UdpSendMmsg missing peers len_slot".to_string())?;
+            // Stack frame (6,192 B, 16B aligned):
+            // [rsp+0]=fd, [rsp+8]=arena_ptr, [rsp+16]=stride, [rsp+24]=lens_ptr, [rsp+32]=peers_ptr, [rsp+40]=count
+            // [rsp+48..1072]=sockaddr_in[64], [rsp+1072..2096]=iovec[64], [rsp+2096..6192]=mmsghdr[64]
+            asm.sub_ri32(Reg::Rsp, 6192);
+            let fd_r = layout.read_gpr(asm, args[0], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 0, fd_r);
+            let arena_r = layout.read_gpr(asm, args[1], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 8, arena_r);
+            let stride_r = layout.read_gpr(asm, args[2], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 16, stride_r);
+            let lens_r = layout.read_gpr(asm, args[3], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 24, lens_r);
+            let peers_r = layout.read_gpr(asm, args[4], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 32, peers_r);
+            let cnt_r = layout.read_gpr(asm, args[5], Reg::Rcx);
+            if cnt_r != Reg::Rcx { asm.mov_rr(Reg::Rcx, cnt_r); }
+            asm.mov_store64(Reg::Rsp, 40, Reg::Rcx);
+
+            let build_lp = asm.new_label();
+            let build_done = asm.new_label();
+            let send_lp = asm.new_label();
+            let ret_zero = asm.new_label();
+            let ret_einval = asm.new_label();
+            let done = asm.new_label();
+
+            // Fail-closed EINVAL checks: count <= 64, count <= lens.len, count <= peers.len
+            asm.cmp_ri32(Reg::Rcx, 64);
+            asm.jcc(Cond::A, ret_einval);
+            asm.mov_load64(Reg::R8, Reg::Rbp, lens_loff);
+            asm.cmp_rr(Reg::Rcx, Reg::R8);
+            asm.jcc(Cond::A, ret_einval);
+            asm.mov_load64(Reg::R8, Reg::Rbp, peers_loff);
+            asm.cmp_rr(Reg::Rcx, Reg::R8);
+            asm.jcc(Cond::A, ret_einval);
+            asm.test_rr(Reg::Rcx, Reg::Rcx);
+            asm.jcc(Cond::E, ret_zero);
+
+            // count > 0: check stride > 0 and overflow-checked stride * count <= arena_buf.len
+            asm.mov_load64(Reg::Rax, Reg::Rsp, 16); // stride
+            asm.test_rr(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::E, ret_einval);
+            asm.mul_r(Reg::Rcx);                    // unsigned RDX:RAX = stride * count
+            asm.jcc(Cond::O, ret_einval);           // overflow => -EINVAL
+            asm.mov_load64(Reg::R8, Reg::Rbp, arena_loff);
+            asm.cmp_rr(Reg::Rax, Reg::R8);
+            asm.jcc(Cond::A, ret_einval);           // stride * count > arena_buf.len => -EINVAL
+
+            // Populate sockaddr_in[i], iovec[i], mmsghdr[i] for i = 0..count
+            asm.xor_rr32(Reg::R8, Reg::R8);         // i = 0
+            asm.lea_disp(Reg::R9, Reg::Rsp, 48);    // &sockaddr_in[i]
+            asm.lea_disp(Reg::R10, Reg::Rsp, 1072); // &iovec[i]
+            asm.lea_disp(Reg::R11, Reg::Rsp, 2096); // &mmsghdr[i]
+            asm.mov_load64(Reg::Rdi, Reg::Rsp, 8);  // arena_ptr + i * stride
+            asm.mov_load64(Reg::Rsi, Reg::Rsp, 24); // lens.ptr
+            asm.mov_load64(Reg::Rdx, Reg::Rsp, 32); // peers.ptr
+
+            asm.bind_label(build_lp);
+            asm.mov_load64(Reg::Rax, Reg::Rsp, 40); // count
+            asm.cmp_rr(Reg::R8, Reg::Rax);
+            asm.jcc(Cond::Ae, build_done);
+
+            // Check lens[i] <= stride
+            asm.mov_load_sib(Reg::Rax, Reg::Rsi, Reg::R8, 8, 8); // lens[i]
+            asm.mov_load64(Reg::Rcx, Reg::Rsp, 16);              // stride
+            asm.cmp_rr(Reg::Rax, Reg::Rcx);
+            asm.jcc(Cond::A, ret_einval);
+
+            // iovec[i] = { arena_ptr + i*stride, lens[i] }
+            asm.mov_store64(Reg::R10, 0, Reg::Rdi);
+            asm.mov_store64(Reg::R10, 8, Reg::Rax);
+            asm.add_rr(Reg::Rdi, Reg::Rcx); // advance arena ptr by stride
+
+            // sockaddr_in[i] from peers[i]
+            asm.mov_load_sib(Reg::Rcx, Reg::Rdx, Reg::R8, 8, 8); // peers[i]
+            asm.xor_rr32(Reg::Rax, Reg::Rax);
+            asm.mov_store64(Reg::R9, 8, Reg::Rax);      // sin_zero = 0
+            asm.mov_ri64(Reg::Rax, 2);
+            asm.mov_store16_disp(Reg::R9, 0, Reg::Rax); // sin_family = AF_INET
+            asm.mov_rr(Reg::Rax, Reg::Rcx);
+            asm.rol16_imm8(Reg::Rax, 8);
+            asm.mov_store16_disp(Reg::R9, 2, Reg::Rax); // sin_port = htons(peer & 0xFFFF)
+            asm.mov_rr(Reg::Rax, Reg::Rcx);
+            asm.shift_imm(5, Reg::Rax, 32, true);
+            asm.bswap32(Reg::Rax);
+            asm.mov_store32(Reg::R9, 4, Reg::Rax);      // sin_addr = htonl(peer >> 32)
+
+            // mmsghdr[i] (64B)
+            asm.mov_store64(Reg::R11, 0, Reg::R9);  // msg_name = &sockaddr_in[i]
+            asm.mov_ri64(Reg::Rax, 16);
+            asm.mov_store64(Reg::R11, 8, Reg::Rax); // msg_namelen = 16 (+ 4B zero pad)
+            asm.mov_store64(Reg::R11, 16, Reg::R10);// msg_iov = &iovec[i]
+            asm.mov_ri64(Reg::Rax, 1);
+            asm.mov_store64(Reg::R11, 24, Reg::Rax);// msg_iovlen = 1
+            asm.xor_rr32(Reg::Rax, Reg::Rax);
+            asm.mov_store64(Reg::R11, 32, Reg::Rax);// msg_control = 0
+            asm.mov_store64(Reg::R11, 40, Reg::Rax);// msg_controllen = 0
+            asm.mov_store64(Reg::R11, 48, Reg::Rax);// msg_flags = 0 (+ pad)
+            asm.mov_store64(Reg::R11, 56, Reg::Rax);// msg_len = 0 (+ pad)
+
+            asm.add_ri32(Reg::R8, 1);
+            asm.add_ri32(Reg::R9, 16);
+            asm.add_ri32(Reg::R10, 16);
+            asm.add_ri32(Reg::R11, 64);
+            asm.jmp(build_lp);
+
+            asm.bind_label(build_done);
+            asm.bind_label(send_lp);
+            asm.mov_load64(Reg::Rdi, Reg::Rsp, 0);    // fd
+            asm.lea_disp(Reg::Rsi, Reg::Rsp, 2096);   // &mmsghdr[0]
+            asm.mov_load64(Reg::Rdx, Reg::Rsp, 40);   // vlen = count
+            asm.mov_ri64(Reg::R10, 0x40);             // MSG_DONTWAIT
+            asm.mov_ri64(Reg::Rax, 307);              // SYS_sendmmsg
+            asm.syscall();
+            asm.cmp_ri32(Reg::Rax, EINTR);
+            asm.jcc(Cond::E, send_lp);
+            asm.jmp(done);
+
+            asm.bind_label(ret_zero);
+            asm.xor_rr32(Reg::Rax, Reg::Rax);
+            asm.jmp(done);
+
+            asm.bind_label(ret_einval);
+            asm.mov_ri64(Reg::Rax, EINVAL);
+
+            asm.bind_label(done);
+            asm.add_ri32(Reg::Rsp, 6192);
+            if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
+        }
+        OsOp::UdpRecvMmsg => {
+            // args: [fd: i64, arena_buf: MutSlice<u8>, stride: u64, out_lens: MutSlice<u64>, out_peers: MutSlice<u64>, max_count: u64] -> i64
+            let &arena_loff = layout.len_slot.get(&args[1])
+                .ok_or_else(|| "OsCall::UdpRecvMmsg missing arena_buf len_slot".to_string())?;
+            let &lens_loff = layout.len_slot.get(&args[3])
+                .ok_or_else(|| "OsCall::UdpRecvMmsg missing out_lens len_slot".to_string())?;
+            let &peers_loff = layout.len_slot.get(&args[4])
+                .ok_or_else(|| "OsCall::UdpRecvMmsg missing out_peers len_slot".to_string())?;
+            // Stack frame (6,192 B, 16B aligned):
+            // [rsp+0]=fd, [rsp+8]=arena_ptr, [rsp+16]=stride, [rsp+24]=out_lens_ptr, [rsp+32]=out_peers_ptr, [rsp+40]=max_count
+            // [rsp+48..1072]=sockaddr_in[64], [rsp+1072..2096]=iovec[64], [rsp+2096..6192]=mmsghdr[64]
+            asm.sub_ri32(Reg::Rsp, 6192);
+            let fd_r = layout.read_gpr(asm, args[0], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 0, fd_r);
+            let arena_r = layout.read_gpr(asm, args[1], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 8, arena_r);
+            let stride_r = layout.read_gpr(asm, args[2], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 16, stride_r);
+            let lens_r = layout.read_gpr(asm, args[3], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 24, lens_r);
+            let peers_r = layout.read_gpr(asm, args[4], Reg::Rax);
+            asm.mov_store64(Reg::Rsp, 32, peers_r);
+            let cnt_r = layout.read_gpr(asm, args[5], Reg::Rcx);
+            if cnt_r != Reg::Rcx { asm.mov_rr(Reg::Rcx, cnt_r); }
+            asm.mov_store64(Reg::Rsp, 40, Reg::Rcx);
+
+            let build_lp = asm.new_label();
+            let build_done = asm.new_label();
+            let recv_lp = asm.new_label();
+            let unpack_lp = asm.new_label();
+            let unpack_done = asm.new_label();
+            let ret_zero = asm.new_label();
+            let ret_einval = asm.new_label();
+            let done = asm.new_label();
+
+            // Fail-closed EINVAL checks
+            asm.cmp_ri32(Reg::Rcx, 64);
+            asm.jcc(Cond::A, ret_einval);
+            asm.mov_load64(Reg::R8, Reg::Rbp, lens_loff);
+            asm.cmp_rr(Reg::Rcx, Reg::R8);
+            asm.jcc(Cond::A, ret_einval);
+            asm.mov_load64(Reg::R8, Reg::Rbp, peers_loff);
+            asm.cmp_rr(Reg::Rcx, Reg::R8);
+            asm.jcc(Cond::A, ret_einval);
+            asm.test_rr(Reg::Rcx, Reg::Rcx);
+            asm.jcc(Cond::E, ret_zero);
+
+            // max_count > 0: check stride > 0 and overflow-checked stride * max_count <= arena_buf.len
+            asm.mov_load64(Reg::Rax, Reg::Rsp, 16); // stride
+            asm.test_rr(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::E, ret_einval);
+            asm.mul_r(Reg::Rcx);                    // unsigned RDX:RAX = stride * max_count
+            asm.jcc(Cond::O, ret_einval);
+            asm.mov_load64(Reg::R8, Reg::Rbp, arena_loff);
+            asm.cmp_rr(Reg::Rax, Reg::R8);
+            asm.jcc(Cond::A, ret_einval);
+
+            // Populate sockaddr_in[i], iovec[i], mmsghdr[i] for i = 0..max_count
+            asm.xor_rr32(Reg::R8, Reg::R8);          // i = 0
+            asm.lea_disp(Reg::R9, Reg::Rsp, 48);     // &sockaddr_in[i]
+            asm.lea_disp(Reg::R10, Reg::Rsp, 1072);  // &iovec[i]
+            asm.lea_disp(Reg::R11, Reg::Rsp, 2096);  // &mmsghdr[i]
+            asm.mov_load64(Reg::Rdi, Reg::Rsp, 8);   // arena_ptr + i * stride
+            asm.mov_load64(Reg::Rsi, Reg::Rsp, 16);  // stride
+            asm.mov_load64(Reg::Rdx, Reg::Rsp, 40);  // max_count
+
+            asm.bind_label(build_lp);
+            asm.cmp_rr(Reg::R8, Reg::Rdx);
+            asm.jcc(Cond::Ae, build_done);
+
+            asm.xor_rr32(Reg::Rax, Reg::Rax);
+            asm.mov_store64(Reg::R9, 0, Reg::Rax);   // zero sockaddr_in[i]
+            asm.mov_store64(Reg::R9, 8, Reg::Rax);
+
+            asm.mov_store64(Reg::R10, 0, Reg::Rdi);  // iov_base
+            asm.mov_store64(Reg::R10, 8, Reg::Rsi);  // iov_len = stride
+            asm.add_rr(Reg::Rdi, Reg::Rsi);          // arena_ptr += stride
+
+            asm.mov_store64(Reg::R11, 0, Reg::R9);   // msg_name = &sockaddr_in[i]
+            asm.mov_ri64(Reg::Rcx, 16);
+            asm.mov_store64(Reg::R11, 8, Reg::Rcx);  // msg_namelen = 16
+            asm.mov_store64(Reg::R11, 16, Reg::R10); // msg_iov = &iovec[i]
+            asm.mov_ri64(Reg::Rcx, 1);
+            asm.mov_store64(Reg::R11, 24, Reg::Rcx); // msg_iovlen = 1
+            asm.mov_store64(Reg::R11, 32, Reg::Rax); // msg_control = 0
+            asm.mov_store64(Reg::R11, 40, Reg::Rax); // msg_controllen = 0
+            asm.mov_store64(Reg::R11, 48, Reg::Rax); // msg_flags = 0
+            asm.mov_store64(Reg::R11, 56, Reg::Rax); // msg_len = 0
+
+            asm.add_ri32(Reg::R8, 1);
+            asm.add_ri32(Reg::R9, 16);
+            asm.add_ri32(Reg::R10, 16);
+            asm.add_ri32(Reg::R11, 64);
+            asm.jmp(build_lp);
+
+            asm.bind_label(build_done);
+            asm.bind_label(recv_lp);
+            asm.mov_load64(Reg::Rdi, Reg::Rsp, 0);   // fd
+            asm.lea_disp(Reg::Rsi, Reg::Rsp, 2096);  // &mmsghdr[0]
+            asm.mov_load64(Reg::Rdx, Reg::Rsp, 40);  // vlen = max_count
+            asm.mov_ri64(Reg::R10, 0x40);            // MSG_DONTWAIT
+            asm.xor_rr32(Reg::R8, Reg::R8);          // timeout = NULL
+            asm.mov_ri64(Reg::Rax, 299);             // SYS_recvmmsg
+            asm.syscall();
+            asm.cmp_ri32(Reg::Rax, EINTR);
+            asm.jcc(Cond::E, recv_lp);
+            asm.test_rr(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::Le, done);                 // <= 0 => return 0 or -errno
+
+            // Unpack n received messages into out_lens[0..n] and out_peers[0..n]
+            asm.mov_rr(Reg::Rdi, Reg::Rax);          // rdi = n
+            asm.xor_rr32(Reg::R8, Reg::R8);          // i = 0
+            asm.lea_disp(Reg::R9, Reg::Rsp, 48);     // &sockaddr_in[i]
+            asm.lea_disp(Reg::R11, Reg::Rsp, 2096);  // &mmsghdr[i]
+            asm.mov_load64(Reg::Rsi, Reg::Rsp, 24);  // out_lens.ptr
+            asm.mov_load64(Reg::Rdx, Reg::Rsp, 32);  // out_peers.ptr
+
+            asm.bind_label(unpack_lp);
+            asm.cmp_rr(Reg::R8, Reg::Rdi);
+            asm.jcc(Cond::Ae, unpack_done);
+
+            asm.mov_load32(Reg::Rax, Reg::R11, 56);  // mmsghdr[i].msg_len (zero-ext u32 -> u64)
+            asm.mov_store_sib(Reg::Rsi, Reg::R8, 8, Reg::Rax, 8); // out_lens[i] = msg_len
+
+            asm.mov_load32(Reg::Rcx, Reg::R9, 4);    // sin_addr (net order)
+            asm.bswap32(Reg::Rcx);                   // ip_host
+            asm.shift_imm(4, Reg::Rcx, 32, true);    // ip_host << 32
+            asm.movzx_load16_disp(Reg::Rax, Reg::R9, 2); // sin_port (zero-ext u16 -> u64)
+            asm.rol16_imm8(Reg::Rax, 8);             // port_host
+            asm.or_rr(Reg::Rcx, Reg::Rax);
+            asm.mov_store_sib(Reg::Rdx, Reg::R8, 8, Reg::Rcx, 8); // out_peers[i]
+
+            asm.add_ri32(Reg::R8, 1);
+            asm.add_ri32(Reg::R9, 16);
+            asm.add_ri32(Reg::R11, 64);
+            asm.jmp(unpack_lp);
+
+            asm.bind_label(unpack_done);
+            asm.mov_rr(Reg::Rax, Reg::Rdi);          // return n
+            asm.jmp(done);
+
+            asm.bind_label(ret_zero);
+            asm.xor_rr32(Reg::Rax, Reg::Rax);
+            asm.jmp(done);
+
+            asm.bind_label(ret_einval);
+            asm.mov_ri64(Reg::Rax, EINVAL);
+
+            asm.bind_label(done);
+            asm.add_ri32(Reg::Rsp, 6192);
+            if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
+        }
+        OsOp::UdpPoll => {
+            // args: [fd: i64, timeout_us: u64] -> i64
+            // Stack frame (32B, 16B aligned): [rsp+0..16]=timespec, [rsp+16..24]=pollfd{fd:i32, events:i16=1, revents:i16=0}
+            let fd_r = layout.read_gpr(asm, args[0], Reg::R8);
+            if fd_r != Reg::R8 { asm.mov_rr(Reg::R8, fd_r); }
+            let tmo_r = layout.read_gpr(asm, args[1], Reg::Rax);
+            if tmo_r != Reg::Rax { asm.mov_rr(Reg::Rax, tmo_r); }
+
+            asm.sub_ri32(Reg::Rsp, 32);
+            asm.mov_store32(Reg::Rsp, 16, Reg::R8);  // pollfd.fd
+            asm.mov_ri64(Reg::Rcx, 1);               // events=POLLIN(1), revents=0
+            asm.mov_store32(Reg::Rsp, 20, Reg::Rcx);
+
+            // timespec { tv_sec = timeout_us / 1_000_000, tv_nsec = (timeout_us % 1_000_000) * 1000 }
+            asm.xor_rr32(Reg::Rdx, Reg::Rdx);
+            asm.mov_ri64(Reg::Rcx, 1_000_000);
+            asm.div_r(Reg::Rcx, false, true);
+            asm.mov_store64(Reg::Rsp, 0, Reg::Rax);
+            asm.mov_ri64(Reg::Rcx, 1000);
+            asm.imul_rr(Reg::Rdx, Reg::Rcx, true);
+            asm.mov_store64(Reg::Rsp, 8, Reg::Rdx);
+
+            let poll_lp = asm.new_label();
+            let done = asm.new_label();
+
+            asm.bind_label(poll_lp);
+            asm.lea_disp(Reg::Rdi, Reg::Rsp, 16); // &pollfd
+            asm.mov_ri64(Reg::Rsi, 1);            // nfds = 1
+            asm.mov_rr(Reg::Rdx, Reg::Rsp);       // &timespec
+            asm.xor_rr32(Reg::R10, Reg::R10);     // sigmask = NULL
+            asm.mov_ri64(Reg::R8, 8);             // sigsetsize = 8
+            asm.mov_ri64(Reg::Rax, 271);          // SYS_ppoll
+            asm.syscall();
+            asm.cmp_ri32(Reg::Rax, EINTR);
+            asm.jcc(Cond::E, poll_lp);
+            asm.test_rr(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::Le, done);
+            // If kernel reported POLLNVAL (0x20), surface -EBADF (-9)
+            asm.movzx_load16_disp(Reg::Rcx, Reg::Rsp, 22);
+            asm.and_ri32(Reg::Rcx, 0x20);
+            asm.test_rr32(Reg::Rcx, Reg::Rcx);
+            asm.jcc(Cond::E, done);
+            asm.mov_ri64(Reg::Rax, (-9i64) as u64);
+
+            asm.bind_label(done);
+            asm.add_ri32(Reg::Rsp, 32);
+            if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
+        }
+        OsOp::FdClose => {
+            // args: [fd: i64] -> i64
+            let fd_r = layout.read_gpr(asm, args[0], Reg::Rdi);
+            if fd_r != Reg::Rdi { asm.mov_rr(Reg::Rdi, fd_r); }
+            asm.mov_ri64(Reg::Rax, 3); // SYS_close
+            asm.syscall();
+            if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
+        }
+        OsOp::Fork => {
+            // args: [] -> i64
+            asm.mov_ri64(Reg::Rax, 57); // SYS_fork
+            asm.syscall();
+            if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
+        }
+        OsOp::WaitPid => {
+            // args: [pid: i64] -> i64
+            // CRITICAL Carbon P0: Linux x86-64 uses SYS_wait4(61) (pid, &status_i32, 0, NULL) with EINTR retry!
+            let pid_r = layout.read_gpr(asm, args[0], Reg::Rax);
+            asm.sub_ri32(Reg::Rsp, 16);
+            asm.mov_store64(Reg::Rsp, 0, pid_r);
+            asm.xor_rr32(Reg::Rcx, Reg::Rcx);
+            asm.mov_store32(Reg::Rsp, 8, Reg::Rcx);
+
+            let wait_lp = asm.new_label();
+            let sig_death = asm.new_label();
+            let done = asm.new_label();
+
+            asm.bind_label(wait_lp);
+            asm.mov_load64(Reg::Rdi, Reg::Rsp, 0); // pid
+            asm.lea_disp(Reg::Rsi, Reg::Rsp, 8);   // &wstatus
+            asm.xor_rr32(Reg::Rdx, Reg::Rdx);      // options = 0
+            asm.xor_rr32(Reg::R10, Reg::R10);      // rusage = NULL
+            asm.mov_ri64(Reg::Rax, 61);            // SYS_wait4
+            asm.syscall();
+            asm.cmp_ri32(Reg::Rax, EINTR);
+            asm.jcc(Cond::E, wait_lp);
+            asm.test_rr(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::L, done);
+
+            // Decode POSIX wait status:
+            // if (status & 0x7f) == 0 -> (status >> 8) & 0xff, else -((status & 0x7f) as i64)
+            asm.mov_load32(Reg::Rax, Reg::Rsp, 8);
+            asm.mov_rr(Reg::Rcx, Reg::Rax);
+            asm.and_ri32(Reg::Rcx, 0x7F);
+            asm.test_rr32(Reg::Rcx, Reg::Rcx);
+            asm.jcc(Cond::Ne, sig_death);
+            asm.shift_imm(5, Reg::Rax, 8, false);
+            asm.and_ri32(Reg::Rax, 0xFF);
+            asm.jmp(done);
+
+            asm.bind_label(sig_death);
+            asm.mov_rr(Reg::Rax, Reg::Rcx);
+            asm.neg_r(Reg::Rax, true);
+
+            asm.bind_label(done);
+            asm.add_ri32(Reg::Rsp, 16);
             if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
         }
     }
