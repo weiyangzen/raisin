@@ -78,3 +78,14 @@ budget_enforcement: empirical
   - est_loc: 2150
   - estimate_basis: incremental delta over VER-005: formal/Specs/V04Soundness.lean proofs & negative counterexamples (~620 LOC) + TypedCoverage.lean/coverage_obligations.json/ConformanceRunner.lean v0.4 cells & vectors (~460 LOC) + conformance.rs/regression.rs (>=112 cases)/mutate.rs (>=56 live pass mutants) (~970 LOC) + gate VER-006.sh (~100 LOC)
   - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
+
+- [ ] [VER-007] Lean 4.29 `v0.5` Soundness Proofs (LE Byte-Memory Bounds, `mmsghdr` Stride Non-Overlap & `BitVec` Rotate Refinement), Extended Conformance & Live Pass-Mutation Suite (`formal/`, `targets/formal_verify/raisin_verify/`): Mechanize in `formal/Specs/V05Soundness.lean` (`0 sorry`, `0 axiom`, Standard Axioms Only) with Negative Counterexamples: (1) `readU16LE`/`writeU16LE`/`U32LE`/`U64LE` Roundtrip, Disjoint-Offset Non-Interference & Wrap-Safe DBM `off + width <= len` Bounds Safety; (2) `BitVec.rotateLeft`/`rotateRight` Modulo-Width Hardware Count-Mask Refinement (`k & 31` / `k & 63`, Including `k = 0`); (3) `sendmmsg`/`recvmmsg` Batch Stride Bounds Safety (`i < count ∧ len_i <= stride ∧ stride * count <= buf_len -> i * stride + len_i <= buf_len`) & Non-Overlap Disjointness; Preserve `formal/coverage_obligations.json` Untouched for `M-005.sh` While Extending `raisin-verify` Conformance (`0` Mismatches), Regression (`>= 124` Twin Cases) & Pass-Mutation (`>= 62` Live Mutants, `0` Survivors)
+  - layer: L16
+  - depends_on: [VER-006, plt#PLT-007]
+  - owned_paths: formal/, targets/formal_verify/raisin_verify/, verify/gates/VER-007.sh
+  - oracle: verify/gates/VER-007.sh
+  - tier: T3
+  - budget: loc<2600
+  - est_loc: 1850
+  - estimate_basis: incremental delta over VER-006: formal/Specs/V05Soundness.lean & lakefile.toml (~640 LOC) + raisin_verify conformance/regression (>=124)/mutate (>=62) extensions (~1,080 LOC) + gate VER-007.sh (~130 LOC)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]

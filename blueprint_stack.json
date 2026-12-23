@@ -20,7 +20,10 @@
     "L11",
     "L12",
     "L13",
-    "L14"
+    "L14",
+    "L15",
+    "L16",
+    "L17"
   ],
   "blueprints": [
     {
@@ -64,7 +67,8 @@
     "raisintt_deterministic_rsn_proof_kernel",
     "raisin_stdlib_and_twin_rsn_corpus",
     "raisin_v03_general_frontend_prover_stdlib",
-    "raisin_v04_hygiene_inout_tui_patterns"
+    "raisin_v04_hygiene_inout_tui_patterns",
+    "raisin_v05_native_net_mem_rot"
   ],
   "boundaries": {
     "platform_root": "platform",

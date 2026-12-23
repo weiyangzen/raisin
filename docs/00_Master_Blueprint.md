@@ -84,3 +84,14 @@ DECIDE v04_hygiene_inout_tui_patterns=module_scoped_symbols_general_inout_tui_sy
   - est_loc: 1650
   - estimate_basis: dual-host v0.4 diff/issues/conformance/formal JSON receipts (~980 LOC) + README.md & docs/GUIDE.md v0.4 updates (~560 LOC) + zero-.py/zero-crate/24-gate M-005.sh (~110 LOC)
   - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]
+
+- [ ] [M-006] Wave-5 `v0.5` Native Bare-Metal RPC & Networking Silicon Closure (`50.55` AVX2 + `50.165` Zen 4 AVX-512 + `50.249` Zen 5 AVX-512): Verify Full `v0.5` `.rsn` Corpus Across `RefEval` == Native x86-64 ELF64 (Including Real Kernel `sendmmsg`/`recvmmsg`/`SO_REUSEPORT`/`fork`/`wait4` Loopback & LAN Parity, Hardware `ROL`/`ROR` Disasm Audit, RFC CRC-16/SipHash-2-4/BLAKE3-256 Vector Parity), Record Multi-Host Silicon Receipts & `verify/GRAND_TABLE_V05.md` (`raisin table --lint-file`), Preserve `M-005.sh` 100% Untouched & Green (`0` `.py`, `0` Crates, `0` `sorry`), and Certify `28/28` `b3ehive` + `b3elean` Stack
+  - layer: L17
+  - depends_on: [M-005, x86#X86-008, ver#VER-007]
+  - owned_paths: verify/waves/wave5_v05_50165.json, verify/waves/wave5_v05_5055.json, verify/waves/wave5_v05_50249.json, verify/waves/wave5_conformance.json, verify/GRAND_TABLE_V05.md, README.md, docs/GUIDE.md, verify/gates/M-006.sh
+  - oracle: verify/gates/M-006.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 1150
+  - estimate_basis: 3-host v0.5 silicon & conformance JSON receipts (~520 LOC) + verified unified medal GRAND_TABLE_V05.md (~180 LOC) + README.md/GUIDE.md v0.5 updates (~330 LOC) + zero-.py/28-gate M-006.sh (~120 LOC)
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]

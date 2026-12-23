@@ -84,3 +84,15 @@ budget_enforcement: empirical
   - estimate_basis: incremental delta over PLT-005: hygienic module_loader.rs & resolve_stdlib_dir (~480 LOC) + lexer/parser/ast/mono impl/generic-enum/loop/or-pat (~680 LOC) + mir.rs/ref_eval.rs/prover.rs/opt.rs generalized inout & 4 TUI OsOps (~840 LOC) + stdlib/{option,result,ringbuf,os}.rsn (~460 LOC) + examples/06_design_patterns_and_tui.rsn & tests/v04/ twins (~980 LOC) + LANGUAGE_SPEC/GUIDE updates & gate PLT-006.sh (~410 LOC)
   - capability: raisin_v04_hygiene_inout_tui_patterns
   - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [ ] [PLT-007] Raisin `v0.5` Bare-Metal Networking, Zero-Parse LE Byte-Memory, Hardware Rotate Intrinsics & Crypto/Net Stdlib (`platform/raisin_core/`, `platform/raisin_prove_opt/`, `stdlib/{os,net}.rsn`, `tests/v05/`, `docs/grills/carbon_grill_v05_rpc.md`): Add Dedicated Unscaled `MirInst::ByteLoadLe` / `MirInst::ByteStoreLe` (`width ∈ {2,4,8}`, `mem::load_u16_le -> u32` with DBM `[0,65535]`, `mem::load_u32_le -> u32`, `mem::load_u64_le -> u64`, `mem::store_u{16,32,64}_le` with Static DBM `off + width <= buf.len`, `needs_full_prover`, Arena-Reset & `E_IMMUT_SLICE` Checks, Non-DCE `opt.rs` Guards), Hardware Rotate Pure Ops `MirInst::BitRot` (`bit::rotl32/rotr32/rotl64/rotr64`), and 11 Freestanding `OsOp` Networking/Timing/Process Syscalls (`MonotonicNs`, `UdpBind`, `UdpLocalPort`, `UdpSendTo`, `UdpRecvFrom`, `UdpSendMmsg`, `UdpRecvMmsg`, `UdpPoll`, `FdClose`, `Fork`, `WaitPid`) with Deterministic Virtual Loopback UDP & Fork Tables in `RefEval` (Strict Fail-Closed `count <= 64`, Overflow-Safe `stride * count <= buf.len`, `lens[i] <= stride`, `effect(io)`); Author `stdlib/net.rsn` (IPv4 Pack/Unpack, 256-Entry `@verify(strict)` CRC-16/CCITT-FALSE LUT, RFC SipHash-2-4 + `normalize_nonzero_mac`, RFC BLAKE3-256) & `tests/v05/` Positive/Negative Twin Corpus
+  - layer: L15
+  - depends_on: [PLT-006]
+  - owned_paths: platform/raisin_core/, platform/raisin_prove_opt/, stdlib/os.rsn, stdlib/net.rsn, tests/v05/, docs/grills/carbon_grill_v05_rpc.md, verify/gates/PLT-007.sh
+  - oracle: verify/gates/PLT-007.sh
+  - tier: T3
+  - budget: loc<3200
+  - est_loc: 2450
+  - estimate_basis: incremental delta over PLT-006: mir.rs/ref_eval.rs/prover.rs/opt.rs ByteLoadLe/ByteStoreLe/BitRot & 11 net/process OsOps (~1,120 LOC) + stdlib/net.rsn CRC16 LUT/SipHash-2-4/BLAKE3-256 & os.rsn wrappers (~620 LOC) + tests/v05/ twins & Carbon Grill record (~560 LOC) + gate PLT-007.sh (~150 LOC)
+  - capability: raisin_v05_native_net_mem_rot
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
