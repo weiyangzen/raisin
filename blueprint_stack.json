@@ -23,7 +23,10 @@
     "L14",
     "L15",
     "L16",
-    "L17"
+    "L17",
+    "L18",
+    "L19",
+    "L20"
   ],
   "blueprints": [
     {
@@ -68,7 +71,8 @@
     "raisin_stdlib_and_twin_rsn_corpus",
     "raisin_v03_general_frontend_prover_stdlib",
     "raisin_v04_hygiene_inout_tui_patterns",
-    "raisin_v05_native_net_mem_rot"
+    "raisin_v05_native_net_mem_rot",
+    "raisin_v06_inline_regcrypto_fastprover"
   ],
   "boundaries": {
     "platform_root": "platform",

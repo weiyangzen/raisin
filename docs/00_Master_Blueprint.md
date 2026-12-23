@@ -95,3 +95,14 @@ DECIDE v04_hygiene_inout_tui_patterns=module_scoped_symbols_general_inout_tui_sy
   - est_loc: 1150
   - estimate_basis: 3-host v0.5 silicon & conformance JSON receipts (~520 LOC) + verified unified medal GRAND_TABLE_V05.md (~180 LOC) + README.md/GUIDE.md v0.5 updates (~330 LOC) + zero-.py/28-gate M-006.sh (~120 LOC)
   - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [M-007] Wave-6 `v0.6` Certified `A1 + A3` Promotion (`Opt-1` MIR Inlining + Register-Resident BLAKE3/SipHash + `Opt-3` Fast Prover, Excluding `Opt-2` `io_uring`) Silicon & Formal Closure (`50.249` Zen 5 AVX-512): Record Verified Zen 5 `50.249` Ablation Receipt (`verify/waves/wave6_v06_50249.json`: SipHash `36.26–40.82 M/s` `4.02×–4.38×`, BLAKE3 `4.25–4.29 M/s` `3.24×–10.69×`, `prove_ms 6.13–8.0 ms` `3.51×–18.6×`, `compile_ms 31.5 ms`, `96 KiB` static binary, `V06Soundness` theorems, `70/70` live pass mutants), Render & Mechanically Lint Unified Per-Column Medal `verify/GRAND_TABLE_V06.md` & `README.md` (`raisin table --lint-file`), Preserve `M-005.sh`/`M-006.sh`/`VER-007.sh`/`coverage_obligations.json` 100% Untouched & Green (`0` `.py`, `0` Crates, `0` `sorry`), and Certify `31/31` `b3ehive` + `b3elean` Stack
+  - layer: L20
+  - depends_on: [M-006, ver#VER-008]
+  - owned_paths: verify/waves/wave6_v06_50249.json, verify/GRAND_TABLE_V06.md, README.md, verify/gates/M-007.sh
+  - oracle: verify/gates/M-007.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 950
+  - estimate_basis: wave6_v06_50249.json Zen 5 ablation & formal receipt (~240 LOC) + verified unified per-column medal GRAND_TABLE_V06.md (~180 LOC) + README.md v0.6 highlights (~420 LOC) + zero-.py/31-gate M-007.sh (~110 LOC)
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]

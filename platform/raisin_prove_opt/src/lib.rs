@@ -538,4 +538,115 @@ fn calc(buf: inout MutSlice<u8>, x: u32) -> u32
             }
         }
     }
+
+    #[test]
+    fn opt1_small_fn_inlining_inout_multiblock_and_slice_parity() {
+        let src = r#"
+module m_opt1_inline;
+fn step_inout(a: inout u64, b: inout u64, k: u64) -> void effect(pure) {
+    a = a +% b;
+    b = bit::rotl64(b ^ a, 13u64);
+    a = a +% k;
+}
+fn clamp_u64(x: u64, hi: u64) -> u64 effect(pure) {
+    if x > hi {
+        return hi;
+    }
+    return x;
+}
+fn sum_pair(s: Slice<u32>, i: u64) -> u32 effect(pure) requires(s.len >= 4) requires(i < 3) {
+    return s[i] +% s[i +% 1u64];
+}
+fn alias_add(a: inout u64, b: u64) -> u64 effect(pure) {
+    a = a +% 10u64;
+    return a +% b;
+}
+fn run(s: Slice<u32>, x: u64) -> u64 effect(pure) requires(s.len >= 4) {
+    let mut a: u64 = x;
+    let mut b: u64 = x ^ 0x1234u64;
+    step_inout(a, b, 7u64);
+    step_inout(a, b, 11u64);
+    let c: u64 = clamp_u64(a, 99999u64);
+    let sp: u32 = sum_pair(s, 1u64);
+    let mut z: u64 = x +% 3u64;
+    let al: u64 = alias_add(z, z);
+    return (c ^ b ^ z ^ al) +% (sp as u64);
+}
+fn driver(x: u64) -> u64 effect(pure) {
+    arena a(256u64) {
+        let mut s: MutSlice<u32> = a.alloc_slice::<u32>(4u64);
+        s[0u64] = 30u32;
+        s[1u64] = 33u32;
+        s[2u64] = 36u32;
+        s[3u64] = 39u32;
+        return run(s, x);
+    }
+}
+"#;
+        let mut base = compile_to_mir(src).unwrap();
+        prove_module(&mut base).unwrap();
+
+        let mut no_inl = base.clone();
+        let st_no = optimize_module_with_config(&mut no_inl, PassConfig { inline: false, ..PassConfig::for_level(OptLevel::O3) });
+        assert_eq!(st_no.inlined_calls, 0);
+
+        let mut with_inl = base.clone();
+        let st_yes = optimize_module_with_config(&mut with_inl, PassConfig::for_level(OptLevel::O3));
+        assert!(st_yes.inlined_calls >= 5, "expected >= 5 inlined calls, got {:?}", st_yes);
+
+        // Verify ZERO Call insts remain in `run`
+        let run_fn = with_inl.funcs.iter().find(|f| f.name == "run").unwrap();
+        let remaining_calls: usize = run_fn.blocks.iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i, MirInst::Call { .. }))
+            .count();
+        assert_eq!(remaining_calls, 0, "all 5 small helper calls in `run` should be inlined");
+
+        // Bit-exact RefEval parity across O0, O3-noinline, O3-inline (including aliased `alias_add(z, z)`!)
+        for x in [0u64, 1, 42, 123456, u64::MAX - 7] {
+            let mut h0 = EvalHeap::default();
+            let mut h1 = EvalHeap::default();
+            let mut h2 = EvalHeap::default();
+            let v0 = eval_fn(&base, "driver", &[Val::Int(x)], &mut h0).unwrap();
+            let v1 = eval_fn(&no_inl, "driver", &[Val::Int(x)], &mut h1).unwrap();
+            let v2 = eval_fn(&with_inl, "driver", &[Val::Int(x)], &mut h2).unwrap();
+            assert_eq!(v0, v1, "noinline mismatch at x={}", x);
+            assert_eq!(v0, v2, "inlined mismatch at x={}", x);
+        }
+    }
+
+    #[test]
+    fn opt3_fast_prover_dbm_parity_on_cycles_overflow_and_multihop() {
+        // 1. Disconnected negative cycle MUST NOT be bypassed by 1-hop or interval fast path!
+        let mut pe_cyc = ProofEnv::default();
+        pe_cyc.set_diff(0, 1, -1);
+        pe_cyc.set_diff(2, 3, -1);
+        pe_cyc.set_diff(3, 2, -1);
+        assert!(!pe_cyc.proves_diff_fast(0, 1, -1));
+        assert_eq!(pe_cyc.proves_diff_verdict(0, 1, -1), DbmVerdict::Inconsistent);
+
+        // 2. Overflowing negative chain MUST NOT be bypassed!
+        let mut pe_ov = ProofEnv::default();
+        pe_ov.set_diff(1, 2, -(1i128 << 100));
+        pe_ov.set_diff(2, 3, -1);
+        assert!(!pe_ov.proves_diff_fast(0, 0, 0));
+        assert_eq!(pe_ov.proves_diff_verdict(0, 0, 0), DbmVerdict::UnknownOverflow);
+
+        // 3. 129-node graph MUST return false / UnknownOverflow!
+        let mut pe_129 = ProofEnv::default();
+        for i in 0..128u32 {
+            pe_129.set_diff(i, i + 1, 0);
+        }
+        assert!(!pe_129.proves_diff_fast(0, 128, 0));
+        assert_eq!(pe_129.proves_diff_verdict(0, 128, 0), DbmVerdict::UnknownOverflow);
+
+        // 4. Multi-hop consistent chain + 1-hop + interval all entail cleanly!
+        let mut pe_ok = ProofEnv::default();
+        pe_ok.set_diff(1, 2, -4);
+        pe_ok.set_diff(2, 3, 0);
+        pe_ok.set_diff(3, 4, 0);
+        assert!(pe_ok.proves_diff_fast(1, 2, -4));
+        assert!(pe_ok.proves_diff_fast(1, 4, -4));
+        assert!(!pe_ok.proves_diff_fast(1, 4, -5));
+    }
 }

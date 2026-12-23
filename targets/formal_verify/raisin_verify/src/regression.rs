@@ -13,10 +13,13 @@ use std::path::{Path, PathBuf};
 
 use raisin_core::{
     compile_file_to_mir, compile_file_to_mir_with_stdlib, compile_to_mir, eval_fn, lex,
-    lower_module, parse, resolve_stdlib_dir, BinOp, EvalHeap, MirBlock, MirInst, MirTerm,
-    MirType, PrimType, Val,
+    lower_module, parse, resolve_stdlib_dir, AliasClass, BinOp, EvalHeap, MirBlock, MirInst,
+    MirTerm, MirType, PrimType, Val,
 };
-use raisin_prove_opt::{optimize_module, prove_module, OptLevel};
+use raisin_prove_opt::{
+    optimize_module, optimize_module_with_config, prove_module, DbmVerdict, Interval, OptLevel,
+    PassConfig, ProofEnv,
+};
 use raisin_tt::{
     check_batch_parallel, check_dbm_goal, obligations_from_mir, verify_dbm_goal, Arena, BvOp,
     DbmCheckVerdict, Term,
@@ -1754,6 +1757,307 @@ fn m128() -> MutationResult {
     MutationResult { id: 128, name: "v05_udp_mmsg_stride_failclosed_and_fork_o0_o3", killed, detail }
 }
 
+fn m129() -> MutationResult {
+    // Opt-1 MIR small-function inlining: single-block inout + multi-block branch + aliased `alias_add(z, z)`!
+    let src = r#"
+module m129_opt1_inline;
+fn step_inout(a: inout u64, b: inout u64, k: u64) -> void effect(pure) {
+    a = a +% b;
+    b = bit::rotl64(b ^ a, 13u64);
+    a = a +% k;
+}
+fn clamp_u64(x: u64, hi: u64) -> u64 effect(pure) {
+    if x > hi { return hi; }
+    return x;
+}
+fn alias_add(a: inout u64, b: u64) -> u64 effect(pure) {
+    a = a +% 10u64;
+    return a +% b;
+}
+fn run(x: u64) -> u64 effect(pure) {
+    let mut a: u64 = x;
+    let mut b: u64 = x ^ 0x1234u64;
+    step_inout(a, b, 7u64);
+    step_inout(a, b, 11u64);
+    let c: u64 = clamp_u64(a, 50000u64);
+    let mut z: u64 = x +% 3u64;
+    let al: u64 = alias_add(z, z);
+    return c ^ b ^ z ^ al;
+}
+"#;
+    let mut base = compile_to_mir(src).unwrap();
+    prove_module(&mut base).unwrap();
+    let mut no_inl = base.clone();
+    let st_no = optimize_module_with_config(
+        &mut no_inl,
+        PassConfig { inline: false, ..PassConfig::for_level(OptLevel::O3) },
+    );
+    let mut with_inl = base.clone();
+    let st_yes = optimize_module_with_config(&mut with_inl, PassConfig::for_level(OptLevel::O3));
+    let rem_calls: usize = with_inl
+        .funcs
+        .iter()
+        .find(|f| f.name == "run")
+        .map_or(99, |f| {
+            f.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| matches!(i, MirInst::Call { .. }))
+                .count()
+        });
+    let mut all_match = st_no.inlined_calls == 0 && st_yes.inlined_calls >= 4 && rem_calls == 0;
+    for x in [0u64, 1, 5, 42, 99999, u64::MAX - 7] {
+        let mut h0 = EvalHeap::default();
+        let mut h1 = EvalHeap::default();
+        let mut h2 = EvalHeap::default();
+        let v0 = eval_fn(&base, "run", &[Val::Int(x)], &mut h0);
+        let v1 = eval_fn(&no_inl, "run", &[Val::Int(x)], &mut h1);
+        let v2 = eval_fn(&with_inl, "run", &[Val::Int(x)], &mut h2);
+        if v0.is_err() || v0 != v1 || v0 != v2 {
+            all_match = false;
+        }
+    }
+    MutationResult {
+        id: 129,
+        name: "v06_opt1_inline_aliased_inout_and_multiblock_parity",
+        killed: all_match,
+        detail: format!("inlined={} rem_calls={} no_inl={}", st_yes.inlined_calls, rem_calls, st_no.inlined_calls),
+    }
+}
+
+fn m130() -> MutationResult {
+    // Opt-1 inlined memory ops & SubSlice MUST conservatively reset AliasClass to MayAlias!
+    let src = r#"
+module m130_opt1_alias;
+fn bump_slice(dst: inout MutSlice<u32>, src: Slice<u32>) -> u32
+    effect(pure)
+    requires(dst.len >= 4)
+    requires(src.len >= 4)
+{
+    let sub: Slice<u32> = src[0..4];
+    dst[0u64] = sub[0u64] +% src[1u64];
+    return dst[0u64];
+}
+fn caller(a: inout MutSlice<u32>, b: Slice<u32>) -> u32
+    effect(pure)
+    requires(a.len >= 4)
+    requires(b.len >= 4)
+{
+    return bump_slice(a, b);
+}
+"#;
+    let mut base = compile_to_mir(src).unwrap();
+    prove_module(&mut base).unwrap();
+    let mut opt_m = base.clone();
+    let st = optimize_module_with_config(&mut opt_m, PassConfig::for_level(OptLevel::O3));
+    let mut mem_ops = 0usize;
+    let mut all_may_alias = true;
+    if let Some(cf) = opt_m.funcs.iter().find(|f| f.name == "caller") {
+        for bb in &cf.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    MirInst::Load { alias, .. }
+                    | MirInst::Store { alias, .. }
+                    | MirInst::SubSlice { alias, .. } => {
+                        mem_ops += 1;
+                        if *alias != AliasClass::MayAlias {
+                            all_may_alias = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    } else {
+        all_may_alias = false;
+    }
+    let mut h0 = EvalHeap::default();
+    let mut h3 = EvalHeap::default();
+    let a0 = h0.alloc_slice(PrimType::U32, 4);
+    let b0 = h0.alloc_slice(PrimType::U32, 4);
+    let a3 = h3.alloc_slice(PrimType::U32, 4);
+    let b3 = h3.alloc_slice(PrimType::U32, 4);
+    let r0 = eval_fn(&base, "caller", &[a0, b0], &mut h0);
+    let r3 = eval_fn(&opt_m, "caller", &[a3, b3], &mut h3);
+    let killed = st.inlined_calls >= 1 && mem_ops >= 4 && all_may_alias && r0.is_ok() && r0 == r3;
+    MutationResult {
+        id: 130,
+        name: "v06_opt1_inlined_memop_subslice_may_alias_reset",
+        killed,
+        detail: format!("inlined={} mem_ops={} all_may_alias={} parity={}", st.inlined_calls, mem_ops, all_may_alias, r0 == r3),
+    }
+}
+
+fn m131() -> MutationResult {
+    // Opt-1 recursive & mutually recursive SCC functions MUST NOT be inlined (terminates cleanly & matches O0)!
+    let src = r#"
+module m131_opt1_rec;
+fn fact(n: u64) -> u64 effect(pure) {
+    if n <= 1u64 { return 1u64; }
+    return n *% fact(n -% 1u64);
+}
+fn is_even(n: u64) -> u64 effect(pure) {
+    if n == 0u64 { return 1u64; }
+    return is_odd(n -% 1u64);
+}
+fn is_odd(n: u64) -> u64 effect(pure) {
+    if n == 0u64 { return 0u64; }
+    return is_even(n -% 1u64);
+}
+fn driver(n: u64) -> u64 effect(pure) {
+    return fact(n) +% is_even(n);
+}
+"#;
+    let mut base = compile_to_mir(src).unwrap();
+    prove_module(&mut base).unwrap();
+    let mut opt_m = base.clone();
+    let st = optimize_module_with_config(&mut opt_m, PassConfig::for_level(OptLevel::O3));
+    let mut h0 = EvalHeap::default();
+    let mut h3 = EvalHeap::default();
+    let r0 = eval_fn(&base, "driver", &[Val::Int(6)], &mut h0);
+    let r3 = eval_fn(&opt_m, "driver", &[Val::Int(6)], &mut h3);
+    let killed = st.inlined_calls == 0 && r0 == Ok(Val::Int(721)) && r3 == r0;
+    MutationResult {
+        id: 131,
+        name: "v06_opt1_recursive_scc_excluded_from_inlining",
+        killed,
+        detail: format!("inlined={} r0={:?} r3={:?}", st.inlined_calls, r0, r3),
+    }
+}
+
+fn m132() -> MutationResult {
+    // Opt-3 fast prover DBM parity: disconnected neg-cycle, extreme overflow, 129 nodes, 1-hop, interval, multi-hop!
+    let mut pe_cyc = ProofEnv::default();
+    pe_cyc.set_diff(0, 1, -1);
+    pe_cyc.set_diff(2, 3, -1);
+    pe_cyc.set_diff(3, 2, -1);
+    let ok_cyc = !pe_cyc.proves_diff_fast(0, 1, -1)
+        && pe_cyc.proves_diff_verdict(0, 1, -1) == DbmVerdict::Inconsistent;
+
+    let mut pe_ov = ProofEnv::default();
+    pe_ov.set_diff(0, 1, -1);
+    pe_ov.set_diff(1, 2, -(1i128 << 100));
+    pe_ov.set_diff(2, 3, -1);
+    let ok_ov = !pe_ov.proves_diff_fast(0, 1, -1)
+        && pe_ov.proves_diff_verdict(0, 1, -1) == DbmVerdict::UnknownOverflow;
+
+    let mut pe_129 = ProofEnv::default();
+    for i in 0..128u32 {
+        pe_129.set_diff(i, i + 1, 0);
+    }
+    let ok_129 = !pe_129.proves_diff_fast(0, 128, 0)
+        && pe_129.proves_diff_verdict(0, 128, 0) == DbmVerdict::UnknownOverflow;
+
+    let mut pe_ok = ProofEnv::default();
+    pe_ok.set_diff(1, 2, -4);
+    pe_ok.set_diff(2, 3, 0);
+    pe_ok.set_diff(3, 4, 0);
+    pe_ok.intervals.insert(10, Interval { lo: 0, hi: 5 });
+    pe_ok.intervals.insert(11, Interval { lo: 10, hi: 20 });
+    let ok_pos = pe_ok.proves_diff_fast(1, 2, -4)
+        && pe_ok.proves_diff_fast(1, 4, -4)
+        && !pe_ok.proves_diff_fast(1, 4, -5)
+        && pe_ok.proves_diff_fast(10, 11, -5)
+        && !pe_ok.proves_diff_fast(10, 11, -6);
+
+    MutationResult {
+        id: 132,
+        name: "v06_opt3_fast_prover_dbm_cycles_overflow_129_and_interval",
+        killed: ok_cyc && ok_ov && ok_129 && ok_pos,
+        detail: format!("cyc={} ov={} n129={} pos={}", ok_cyc, ok_ov, ok_129, ok_pos),
+    }
+}
+
+fn m133() -> MutationResult {
+    // Opt-3 RPO + dense vreg_flags kill-on-redef soundness: redefined index / divisor MUST still be rejected!
+    let r_oob = check_twin_rejects(
+        133,
+        "v06_opt3_rpo_kill_redef_bounds",
+        "module m133a_ok; fn ok(s: Slice<u64>, n: u64) -> u64 effect(pure) requires(s.len >= 8) { let mut i: u64 = 0u64; while i < n { i = i +% 1u64; } if i < s.len { return s[i]; } return 0u64; }",
+        "module m133a; fn bad(s: Slice<u64>, n: u64) -> u64 effect(pure) requires(s.len >= 8) { let mut i: u64 = 0u64; while i < n { i = i +% 1u64; } return s[i]; }",
+        "E_BOUNDS_UNPROVEN",
+    );
+    let r_div = check_twin_rejects(
+        133,
+        "v06_opt3_rpo_kill_redef_nonzero",
+        "module m133b_ok; fn ok(x: u64, cond: bool) -> u64 effect(pure) { let mut d: u64 = 3u64; if cond { d = 5u64; } return x / d; }",
+        "module m133b; fn bad(x: u64, y: u64, cond: bool) -> u64 effect(pure) { let mut d: u64 = 3u64; if cond { d = y; } return x / d; }",
+        "E_DIV_BY_ZERO_POSSIBLE",
+    );
+    MutationResult {
+        id: 133,
+        name: "v06_opt3_rpo_and_vreg_flags_kill_on_redef_twins",
+        killed: r_oob.killed && r_div.killed,
+        detail: format!("oob=({}) div=({})", r_oob.detail, r_div.detail),
+    }
+}
+
+fn m134() -> MutationResult {
+    // v0.6 register-resident stdlib/net.rsn: blake3_g & sipround fully inlined + O0 == O3-noinline == O3-inline parity!
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cand1 = manifest_dir.join("../../../stdlib/net.rsn");
+    let net_path = if cand1.exists() { cand1 } else { PathBuf::from("stdlib/net.rsn") };
+    let detail: String;
+    let mut killed = false;
+    match compile_file_to_mir(&net_path) {
+        Ok((mut mir_o0, _)) => match prove_module(&mut mir_o0) {
+            Ok(ps) => {
+                let mut mir_noinl = mir_o0.clone();
+                let st_no = optimize_module_with_config(
+                    &mut mir_noinl,
+                    PassConfig { inline: false, ..PassConfig::for_level(OptLevel::O3) },
+                );
+                let mut mir_inl = mir_o0.clone();
+                let st_yes = optimize_module_with_config(&mut mir_inl, PassConfig::for_level(OptLevel::O3));
+                let sip_calls: usize = mir_inl
+                    .funcs
+                    .iter()
+                    .find(|f| f.name == "siphash24")
+                    .map_or(99, |f| {
+                        f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, MirInst::Call { .. })).count()
+                    });
+                let b3_g_calls: usize = mir_inl
+                    .funcs
+                    .iter()
+                    .find(|f| f.name == "blake3_hash_single_chunk")
+                    .map_or(99, |f| {
+                        f.blocks
+                            .iter()
+                            .flat_map(|b| &b.insts)
+                            .filter(|i| matches!(i, MirInst::Call { callee, .. } if callee == "blake3_g"))
+                            .count()
+                    });
+                let mut h0 = EvalHeap::default();
+                let mut h1 = EvalHeap::default();
+                let mut h2 = EvalHeap::default();
+                let r0 = eval_fn(&mir_o0, "test_net_ipv4_crc16_siphash_blake3_vectors", &[], &mut h0);
+                let r1 = eval_fn(&mir_noinl, "test_net_ipv4_crc16_siphash_blake3_vectors", &[], &mut h1);
+                let r2 = eval_fn(&mir_inl, "test_net_ipv4_crc16_siphash_blake3_vectors", &[], &mut h2);
+                killed = ps.unproven_ops == 0
+                    && st_no.inlined_calls == 0
+                    && st_yes.inlined_calls >= 100
+                    && sip_calls == 0
+                    && b3_g_calls == 0
+                    && r0 == Ok(Val::Int(0))
+                    && r1 == Ok(Val::Int(0))
+                    && r2 == Ok(Val::Int(0));
+                detail = format!(
+                    "unproven={} inlined={} sip_rem={} b3g_rem={} r0={:?} r1={:?} r2={:?}",
+                    ps.unproven_ops, st_yes.inlined_calls, sip_calls, b3_g_calls, r0, r1, r2
+                );
+            }
+            Err(es) => detail = format!("prove net.rsn failed: {:?}", es),
+        },
+        Err((es, _)) => detail = format!("compile {} failed: {:?}", net_path.display(), es),
+    }
+    MutationResult {
+        id: 134,
+        name: "v06_regcrypto_net_rsn_inlined_blake3_siphash_parity",
+        killed,
+        detail,
+    }
+}
+
 pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 1, name: "unproven_oob_load", run: m01 },
     RegressionCase { id: 2, name: "off_by_one_inclusive_loop", run: m02 },
@@ -1883,6 +2187,12 @@ pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 126, name: "v05_bitrot_o0_o3_const_fold_identity_and_store_no_dce", run: m126 },
     RegressionCase { id: 127, name: "v05_net_rsn_rfc_crypto_vectors_o0_o3", run: m127 },
     RegressionCase { id: 128, name: "v05_udp_mmsg_stride_failclosed_and_fork_o0_o3", run: m128 },
+    RegressionCase { id: 129, name: "v06_opt1_inline_aliased_inout_and_multiblock_parity", run: m129 },
+    RegressionCase { id: 130, name: "v06_opt1_inlined_memop_subslice_may_alias_reset", run: m130 },
+    RegressionCase { id: 131, name: "v06_opt1_recursive_scc_excluded_from_inlining", run: m131 },
+    RegressionCase { id: 132, name: "v06_opt3_fast_prover_dbm_cycles_overflow_129_and_interval", run: m132 },
+    RegressionCase { id: 133, name: "v06_opt3_rpo_and_vreg_flags_kill_on_redef_twins", run: m133 },
+    RegressionCase { id: 134, name: "v06_regcrypto_net_rsn_inlined_blake3_siphash_parity", run: m134 },
 ];
 
 pub fn parse_expect_err_header(src: &str) -> Option<(String, Option<usize>, Option<usize>)> {
@@ -2050,7 +2360,7 @@ pub fn run_regression(id_filter: Option<&str>, tests_dir: Option<&Path>) -> Resu
             .filter(|c| num_opt == Some(c.id) || c.name == norm)
             .collect();
         if matches.is_empty() {
-            return Err(format!("unknown regression id `{}` (expected M01..M128 or case name)", raw));
+            return Err(format!("unknown regression id `{}` (expected M01..M134 or case name)", raw));
         }
         matches
     } else {

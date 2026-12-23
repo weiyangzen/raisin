@@ -96,3 +96,15 @@ budget_enforcement: empirical
   - estimate_basis: incremental delta over PLT-006: mir.rs/ref_eval.rs/prover.rs/opt.rs ByteLoadLe/ByteStoreLe/BitRot & 11 net/process OsOps (~1,120 LOC) + stdlib/net.rsn CRC16 LUT/SipHash-2-4/BLAKE3-256 & os.rsn wrappers (~620 LOC) + tests/v05/ twins & Carbon Grill record (~560 LOC) + gate PLT-007.sh (~150 LOC)
   - capability: raisin_v05_native_net_mem_rot
   - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [PLT-008] Raisin `v0.6` Post-Prover MIR Small-Function Inlining (`Opt-1`), Register-Resident Zero-Arena BLAKE3-256 / SipHash-2-4 (`stdlib/net.rsn`), and Fast RPO / Cached-DBM / Dense-Bitmask Static Prover (`Opt-3`) (`platform/raisin_prove_opt/`, `stdlib/net.rsn`, `verify/gates/PLT-008.sh`): Add Sound Acyclic MIR Small-Function Inliner (`opt.rs`: Single-Block In-Place + Multi-Block DAG Split, `arg_unique` Copy-Setup Eliminating `f(z, z)` Aliasing, `InoutWriteBack` Rewrite, Conservative `AliasClass::MayAlias` Reset on Inlined Memory/SubSlice Ops, Recursive-SCC Exclusion, 2-Round Post-Inline Cleanup, `RAISIN_NO_INLINE=1` OFAT Toggle); Optimize `stdlib/net.rsn` with Zero-Arena Register-Resident Single-Chunk `blake3_hash_single_chunk` (`len <= 1024 B`), Fully-Unrolled 7-Round Static Message Schedule & 2-Address In-Place `blake3_g`/`sipround`; Accelerate `prover.rs` with Reverse-Post-Order Priority-Heap Worklist (`compute_rpo_ranks`), In-Place `meet_in_place`/`widen_in_place`/`widen_to_top_in_place`, Dense `vreg_flags` O(1) `kill_vreg`, FNV-1a `FastMap`/`FastSet`, `u128` Bitset `RegionSet`, and Cached-Consistency + 1-Hop + Direct-Interval `proves_diff_fast` (`RAISIN_LEGACY_PROVER=1` OFAT Toggle); Strictly Exclude `Opt-2` (`io_uring`)
+  - layer: L18
+  - depends_on: [PLT-007]
+  - owned_paths: platform/raisin_prove_opt/, stdlib/net.rsn, verify/gates/PLT-008.sh
+  - oracle: verify/gates/PLT-008.sh
+  - tier: T3
+  - budget: loc<2800
+  - est_loc: 1650
+  - estimate_basis: incremental delta over PLT-007: opt.rs sound acyclic small-fn inliner (~580 LOC) + prover.rs RPO heap, cached-DBM 1-hop/interval fast path, vreg_flags & in-place lattice meet/widen (~650 LOC) + stdlib/net.rsn register-resident single-chunk BLAKE3 & 2-addr crypto (~290 LOC) + lib.rs Opt-1/Opt-3 parity unit tests & gate PLT-008.sh (~130 LOC)
+  - capability: raisin_v06_inline_regcrypto_fastprover
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

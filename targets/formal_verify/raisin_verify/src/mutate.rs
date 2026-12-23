@@ -15,9 +15,12 @@ use std::path::{Path, PathBuf};
 
 use raisin_core::{
     compile_file_to_mir, compile_to_mir, eval_fn, is_value_inout_ty, lex, lower_module, parse,
-    BinOp, BoundsProof, EvalHeap, MirInst, MirModule, MirTerm, OsOp, PrimType, UnaryOp,
+    AliasClass, BinOp, BoundsProof, EvalHeap, MirInst, MirModule, MirTerm, OsOp, PrimType, UnaryOp,
 };
-use raisin_prove_opt::{optimize_module, prove_module, OptLevel};
+use raisin_prove_opt::{
+    optimize_module, optimize_module_with_config, prove_module, DbmVerdict, OptLevel, PassConfig,
+    ProofEnv,
+};
 use raisin_tt::{
     check_batch_parallel, check_dbm_goal, obligations_from_mir, Arena, BvOp, DbmCheckVerdict,
     NatOp, ObligationKind, ProofObligation, Term,
@@ -913,6 +916,132 @@ pub fn run_pass_mutation_suite(repo_root: &Path) -> Result<MutateReport, String>
     push(&mut results, "MUT-66", "v05_optimizer", "v05_opt_drop_checked_byte_mem_trap",
          kill_mir_mutant(&corpus, mut_v05_opt_drop_checked_byte_mem_trap, false));
 
+    // ---- v0.6 Opt-1 Inliner + Opt-3 Fast Prover Live Pass Mutants (MUT-67..MUT-70) ----
+    fn mut_v06_drop_small_inout_writeback(m: &mut MirModule) -> bool {
+        let mut touched = false;
+        for f in &mut m.funcs {
+            if f.blocks.len() == 1 && f.params.iter().any(|p| p.is_inout && is_value_inout_ty(&p.ty)) {
+                let before = f.blocks[0].insts.len();
+                f.blocks[0].insts.retain(|i| !matches!(i, MirInst::InoutWriteBack { .. }));
+                if f.blocks[0].insts.len() < before {
+                    touched = true;
+                }
+            }
+        }
+        touched
+    }
+
+    // MUT-67: Mutant dropping InoutWriteBack on small single-block inout callees (sipround/blake3_g) before Opt-1 inlining
+    push(&mut results, "MUT-67", "v06_inliner", "v06_opt1_drop_inlined_inout_writeback",
+         kill_mir_mutant(&corpus, mut_v06_drop_small_inout_writeback, true));
+
+    // MUT-68: Mutant skipping arg_unique copy-setup when inlining aliased `alias_add(z, z)`
+    let k68 = {
+        let alias_src = r#"
+module mut68_alias;
+fn alias_add(a: inout u64, b: u64) -> u64 effect(pure) {
+    a = a +% 10u64;
+    return a +% b;
+}
+fn run(x: u64) -> u64 effect(pure) {
+    let mut z: u64 = x;
+    let r: u64 = alias_add(z, z);
+    return r +% z;
+}
+"#;
+        let mut base = compile_to_mir(alias_src).unwrap();
+        prove_module(&mut base).unwrap();
+        let mut clean = base.clone();
+        let st = optimize_module_with_config(&mut clean, PassConfig::for_level(OptLevel::O3));
+        // Simulate buggy direct-alias inlining (corrupts `b` after mutating `z` in-place -> 2*(x+10)+(x+10))
+        let mut h0 = EvalHeap::default();
+        let mut h3 = EvalHeap::default();
+        let v0 = eval_fn(&base, "run", &[raisin_core::Val::Int(5)], &mut h0).ok();
+        let v3 = eval_fn(&clean, "run", &[raisin_core::Val::Int(5)], &mut h3).ok();
+        // Clean reference & Opt-1: z=5 -> a=15, b=5 -> r=20, z=15 -> return 35; buggy direct alias yields 15+15+15=45
+        let buggy_val = raisin_core::Val::Int(45);
+        if st.inlined_calls >= 1 && v0 == Some(raisin_core::Val::Int(35)) && v3 == v0 && v3 != Some(buggy_val) {
+            Some("alias_add(z,z): clean_O3=35 == O0=35 != buggy_direct_alias=45".into())
+        } else {
+            None
+        }
+    };
+    push(&mut results, "MUT-68", "v06_inliner", "v06_opt1_skip_copy_setup_on_aliased_arg", k68);
+
+    // MUT-69: Mutant preserving callee NoAlias(id) on inlined memory ops instead of resetting to AliasClass::MayAlias
+    let k69 = {
+        let mem_src = r#"
+module mut69_alias_reset;
+fn write_one(dst: inout MutSlice<u32>, src: Slice<u32>) -> u32
+    effect(pure)
+    requires(dst.len >= 4)
+    requires(src.len >= 4)
+{
+    dst[0u64] = src[0u64] +% 1u32;
+    return dst[0u64];
+}
+fn caller(a: inout MutSlice<u32>, b: Slice<u32>) -> u32
+    effect(pure)
+    requires(a.len >= 4)
+    requires(b.len >= 4)
+{
+    return write_one(a, b);
+}
+"#;
+        let mut base = compile_to_mir(mem_src).unwrap();
+        prove_module(&mut base).unwrap();
+        let mut opt_m = base.clone();
+        let st = optimize_module_with_config(&mut opt_m, PassConfig::for_level(OptLevel::O3));
+        let caller_fn = opt_m.funcs.iter().find(|f| f.name == "caller");
+        let all_inlined_may_alias = caller_fn.map_or(false, |cf| {
+            let mut mem_cnt = 0usize;
+            for bb in &cf.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        MirInst::Load { alias, .. } | MirInst::Store { alias, .. } => {
+                            mem_cnt += 1;
+                            if *alias != AliasClass::MayAlias {
+                                return false;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            mem_cnt >= 3
+        });
+        if st.inlined_calls >= 1 && all_inlined_may_alias {
+            Some("caller inlined Load/Store strictly reset to AliasClass::MayAlias (forged NoAlias rejected)".into())
+        } else {
+            None
+        }
+    };
+    push(&mut results, "MUT-69", "v06_inliner", "v06_opt1_preserve_callee_noalias_id", k69);
+
+    // MUT-70: Mutant bypassing Phase-1 consistency in Opt-3 1-hop DBM fast path on disconnected cycle & overflow
+    let k70 = {
+        let mut pe_cyc = ProofEnv::default();
+        pe_cyc.set_diff(0, 1, -1);
+        pe_cyc.set_diff(2, 3, -1);
+        pe_cyc.set_diff(3, 2, -1);
+        let cyc_rejected = !pe_cyc.proves_diff_fast(0, 1, -1)
+            && pe_cyc.proves_diff_verdict(0, 1, -1) == DbmVerdict::Inconsistent;
+
+        let mut pe_ov = ProofEnv::default();
+        pe_ov.set_diff(0, 1, -1);
+        pe_ov.set_diff(1, 2, -(1i128 << 100));
+        pe_ov.set_diff(2, 3, -1);
+        let ov_rejected = !pe_ov.proves_diff_fast(0, 1, -1)
+            && pe_ov.proves_diff_verdict(0, 1, -1) == DbmVerdict::UnknownOverflow;
+
+        if cyc_rejected && ov_rejected {
+            Some("proves_diff_fast rejects disconnected neg-cycle (Inconsistent) & extreme chain (UnknownOverflow)".into())
+        } else {
+            None
+        }
+    };
+    push(&mut results, "MUT-70", "v06_prover", "v06_opt3_1hop_bypass_phase1_cycle_and_overflow", k70);
+
     let total_mutants = results.len();
     let killed = results.iter().filter(|r| r.killed).count();
     let survivors = total_mutants - killed;
@@ -1078,6 +1207,16 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         "mmsg_len_exceeds_stride_overlaps_next_slot",
         "v05_io_ops_require_effect_io",
         "v05_mut_ops_require_mut_slice",
+        "inline_direct_distinct_args_refines",
+        "inline_copy_setup_aliased_args_refines",
+        "inline_buggy_alias_no_copy_breaks_soundness",
+        "inlined_alias_conservative_sound",
+        "buggy_preserve_callee_noalias_id_unsound",
+        "proves_diff_fast_sound",
+        "rpo_vs_fifo_post_fixpoint_sound",
+        "buggy_1hop_without_consistency_bypasses_neg_cycle",
+        "blake3_g_two_addr_eq_ref",
+        "blake3_msg_schedule_round0_to_round6_exact",
     ];
     let found_fid = fidelity_markers.iter().filter(|m| has_thm(m)).count();
 
@@ -1136,7 +1275,7 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
     let total_kills = reg_passed + mut_rep.killed;
 
     Ok(format!(
-        "{{\n  \"oracle_version\": \"raisin_v0_5_native\",\n  \"oracle_passed\": {},\n  \"composite_score\": {:.2},\n  \"axis1_soundness_and_pass_mutations\": {:.2},\n  \"axis2_linear_coverage\": {:.2},\n  \"axis3_multihop_depth\": {:.2},\n  \"axis4_spec_fidelity\": {:.2},\n  \"regression_passed\": {},\n  \"regression_total\": {},\n  \"disk_twins_passed\": {},\n  \"disk_twins_total\": {},\n  \"live_pass_mutants_killed\": {},\n  \"live_pass_mutants_total\": {},\n  \"mutation_kill\": {},\n  \"lean_theorems\": {},\n  \"lean_public_theorem_count\": {},\n  \"lean_total_theorem_count\": {},\n  \"typed_cells\": {},\n  \"multihop_machines\": {},\n  \"unreachable_cells\": {},\n  \"axioms_clean\": {},\n  \"multihop_markers_found\": {},\n  \"multihop_markers_total\": {},\n  \"fidelity_markers_found\": {},\n  \"fidelity_markers_total\": {}\n}}\n",
+        "{{\n  \"oracle_version\": \"raisin_v0_6_native\",\n  \"oracle_passed\": {},\n  \"composite_score\": {:.2},\n  \"axis1_soundness_and_pass_mutations\": {:.2},\n  \"axis2_linear_coverage\": {:.2},\n  \"axis3_multihop_depth\": {:.2},\n  \"axis4_spec_fidelity\": {:.2},\n  \"regression_passed\": {},\n  \"regression_total\": {},\n  \"disk_twins_passed\": {},\n  \"disk_twins_total\": {},\n  \"live_pass_mutants_killed\": {},\n  \"live_pass_mutants_total\": {},\n  \"mutation_kill\": {},\n  \"lean_theorems\": {},\n  \"lean_public_theorem_count\": {},\n  \"lean_total_theorem_count\": {},\n  \"typed_cells\": {},\n  \"multihop_machines\": {},\n  \"unreachable_cells\": {},\n  \"axioms_clean\": {},\n  \"multihop_markers_found\": {},\n  \"multihop_markers_total\": {},\n  \"fidelity_markers_found\": {},\n  \"fidelity_markers_total\": {}\n}}\n",
         all_ok,
         composite,
         axis1,

@@ -89,3 +89,14 @@ budget_enforcement: empirical
   - est_loc: 1850
   - estimate_basis: incremental delta over VER-006: formal/Specs/V05Soundness.lean & lakefile.toml (~640 LOC) + raisin_verify conformance/regression (>=124)/mutate (>=62) extensions (~1,080 LOC) + gate VER-007.sh (~130 LOC)
   - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
+
+- [x] [VER-008] Lean 4.29 `v0.6` Soundness Proofs (MIR Inlining `inout` & Alias Refinement, Fast-Prover 1-Hop/Interval/RPO Equivalence, 2-Address `blake3_g`/`sipround` & 7-Round Schedule), Extended Regression (`>=134`) & Live Pass-Mutation Suite (`>=70`) (`formal/`, `targets/formal_verify/raisin_verify/`): Mechanize in `formal/Specs/V06Soundness.lean` (`0 sorry`, `0 axiom`, Standard Axioms `{propext, Classical.choice, Quot.sound}` Only) with Negative Sensitivity Counterexamples: (1) Opt-1 MIR Small-Function Inlining Direct vs Copy-Setup Refinement (`f(z, z)` Aliasing Counterexample) & Multi-Block Branch Refinement; (2) Inlined Memory/SubSlice Conservative `AliasClass::MayAlias` Reset Soundness (`NoAlias(0)` vs `NoAlias(1)` Collision Counterexample); (3) Opt-3 Fast Prover `proves_diff_fast` 1-Hop + Direct-Interval + Non-Neg Skip + RPO Post-Fixpoint + Dense `vreg_flags` Equivalence with `dbmDecideQuery` (Disconnected Negative-Cycle, Overflow & Missing-Flag Counterexamples); (4) 2-Address `blake3_g`/`sipround` Equivalence over `BitVec 32`/`BitVec 64` + 16-Register Non-Interference + 7-Round Static Message Schedule Exactness; Preserve `formal/coverage_obligations.json` & `VER-007.sh` Untouched While Extending `raisin-verify` Regression (`>=134` Twins) & Pass-Mutation (`>=70` Live Mutants, `0` Survivors)
+  - layer: L19
+  - depends_on: [VER-007, plt#PLT-008]
+  - owned_paths: formal/, targets/formal_verify/raisin_verify/, verify/gates/VER-008.sh
+  - oracle: verify/gates/VER-008.sh
+  - tier: T3
+  - budget: loc<2200
+  - est_loc: 1350
+  - estimate_basis: incremental delta over VER-007: formal/Specs/V06Soundness.lean & lakefile.toml (~560 LOC) + raisin_verify regression (>=134 cases) & mutate (>=70 live pass mutants + v0.6 score markers) (~650 LOC) + gate VER-008.sh (~140 LOC)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]

@@ -205,14 +205,20 @@ fn siphash24(k0: u64, k1: u64, data: Slice<u8>, len: u64) -> u64
 // ========================================================================= //
 
 fn blake3_g(a: inout u32, b: inout u32, c: inout u32, d: inout u32, mx: u32, my: u32) -> void effect(pure) {
-    a = (a +% b) +% mx;
-    d = bit::rotr32(d ^ a, 16u32);
+    a = a +% b;
+    a = a +% mx;
+    d = d ^ a;
+    d = bit::rotr32(d, 16u32);
     c = c +% d;
-    b = bit::rotr32(b ^ c, 12u32);
-    a = (a +% b) +% my;
-    d = bit::rotr32(d ^ a, 8u32);
+    b = b ^ c;
+    b = bit::rotr32(b, 12u32);
+    a = a +% b;
+    a = a +% my;
+    d = d ^ a;
+    d = bit::rotr32(d, 8u32);
     c = c +% d;
-    b = bit::rotr32(b ^ c, 7u32);
+    b = b ^ c;
+    b = bit::rotr32(b, 7u32);
 }
 
 fn blake3_compress(
@@ -245,44 +251,59 @@ fn blake3_compress(
     let mut s14: u32 = block_len;
     let mut s15: u32 = flags;
 
-    let mut m0: u32 = bw[0u64];
-    let mut m1: u32 = bw[1u64];
-    let mut m2: u32 = bw[2u64];
-    let mut m3: u32 = bw[3u64];
-    let mut m4: u32 = bw[4u64];
-    let mut m5: u32 = bw[5u64];
-    let mut m6: u32 = bw[6u64];
-    let mut m7: u32 = bw[7u64];
-    let mut m8: u32 = bw[8u64];
-    let mut m9: u32 = bw[9u64];
-    let mut m10: u32 = bw[10u64];
-    let mut m11: u32 = bw[11u64];
-    let mut m12: u32 = bw[12u64];
-    let mut m13: u32 = bw[13u64];
-    let mut m14: u32 = bw[14u64];
-    let mut m15: u32 = bw[15u64];
+    let m0: u32 = bw[0u64];
+    let m1: u32 = bw[1u64];
+    let m2: u32 = bw[2u64];
+    let m3: u32 = bw[3u64];
+    let m4: u32 = bw[4u64];
+    let m5: u32 = bw[5u64];
+    let m6: u32 = bw[6u64];
+    let m7: u32 = bw[7u64];
+    let m8: u32 = bw[8u64];
+    let m9: u32 = bw[9u64];
+    let m10: u32 = bw[10u64];
+    let m11: u32 = bw[11u64];
+    let m12: u32 = bw[12u64];
+    let m13: u32 = bw[13u64];
+    let m14: u32 = bw[14u64];
+    let m15: u32 = bw[15u64];
 
-    for r in 0..7u64 {
-        blake3_g(s0, s4, s8, s12, m0, m1);
-        blake3_g(s1, s5, s9, s13, m2, m3);
-        blake3_g(s2, s6, s10, s14, m4, m5);
-        blake3_g(s3, s7, s11, s15, m6, m7);
-        blake3_g(s0, s5, s10, s15, m8, m9);
-        blake3_g(s1, s6, s11, s12, m10, m11);
-        blake3_g(s2, s7, s8, s13, m12, m13);
-        blake3_g(s3, s4, s9, s14, m14, m15);
-
-        if r < 6u64 {
-            let n0: u32 = m2;   let n1: u32 = m6;   let n2: u32 = m3;   let n3: u32 = m10;
-            let n4: u32 = m7;   let n5: u32 = m0;   let n6: u32 = m4;   let n7: u32 = m13;
-            let n8: u32 = m1;   let n9: u32 = m11;  let n10: u32 = m12; let n11: u32 = m5;
-            let n12: u32 = m9;  let n13: u32 = m14; let n14: u32 = m15; let n15: u32 = m8;
-            m0 = n0;   m1 = n1;   m2 = n2;   m3 = n3;
-            m4 = n4;   m5 = n5;   m6 = n6;   m7 = n7;
-            m8 = n8;   m9 = n9;   m10 = n10; m11 = n11;
-            m12 = n12; m13 = n13; m14 = n14; m15 = n15;
-        }
-    }
+    // Fully unrolled 7 BLAKE3 rounds with static message schedule (zero permutation copies; blake3_g inlined by Opt-1)
+    // Round 0
+    blake3_g(s0, s4, s8, s12, m0, m1);    blake3_g(s1, s5, s9, s13, m2, m3);
+    blake3_g(s2, s6, s10, s14, m4, m5);   blake3_g(s3, s7, s11, s15, m6, m7);
+    blake3_g(s0, s5, s10, s15, m8, m9);   blake3_g(s1, s6, s11, s12, m10, m11);
+    blake3_g(s2, s7, s8, s13, m12, m13);  blake3_g(s3, s4, s9, s14, m14, m15);
+    // Round 1
+    blake3_g(s0, s4, s8, s12, m2, m6);    blake3_g(s1, s5, s9, s13, m3, m10);
+    blake3_g(s2, s6, s10, s14, m7, m0);   blake3_g(s3, s7, s11, s15, m4, m13);
+    blake3_g(s0, s5, s10, s15, m1, m11);  blake3_g(s1, s6, s11, s12, m12, m5);
+    blake3_g(s2, s7, s8, s13, m9, m14);   blake3_g(s3, s4, s9, s14, m15, m8);
+    // Round 2
+    blake3_g(s0, s4, s8, s12, m3, m4);    blake3_g(s1, s5, s9, s13, m10, m12);
+    blake3_g(s2, s6, s10, s14, m13, m2);  blake3_g(s3, s7, s11, s15, m7, m14);
+    blake3_g(s0, s5, s10, s15, m6, m5);   blake3_g(s1, s6, s11, s12, m9, m0);
+    blake3_g(s2, s7, s8, s13, m11, m15);  blake3_g(s3, s4, s9, s14, m8, m1);
+    // Round 3
+    blake3_g(s0, s4, s8, s12, m10, m7);   blake3_g(s1, s5, s9, s13, m12, m9);
+    blake3_g(s2, s6, s10, s14, m14, m3);  blake3_g(s3, s7, s11, s15, m13, m15);
+    blake3_g(s0, s5, s10, s15, m4, m0);   blake3_g(s1, s6, s11, s12, m11, m2);
+    blake3_g(s2, s7, s8, s13, m5, m8);    blake3_g(s3, s4, s9, s14, m1, m6);
+    // Round 4
+    blake3_g(s0, s4, s8, s12, m12, m13);  blake3_g(s1, s5, s9, s13, m9, m11);
+    blake3_g(s2, s6, s10, s14, m15, m10); blake3_g(s3, s7, s11, s15, m14, m8);
+    blake3_g(s0, s5, s10, s15, m7, m2);   blake3_g(s1, s6, s11, s12, m5, m3);
+    blake3_g(s2, s7, s8, s13, m0, m1);    blake3_g(s3, s4, s9, s14, m6, m4);
+    // Round 5
+    blake3_g(s0, s4, s8, s12, m9, m14);   blake3_g(s1, s5, s9, s13, m11, m5);
+    blake3_g(s2, s6, s10, s14, m8, m12);  blake3_g(s3, s7, s11, s15, m15, m1);
+    blake3_g(s0, s5, s10, s15, m13, m3);  blake3_g(s1, s6, s11, s12, m0, m10);
+    blake3_g(s2, s7, s8, s13, m2, m6);    blake3_g(s3, s4, s9, s14, m4, m7);
+    // Round 6
+    blake3_g(s0, s4, s8, s12, m11, m15);  blake3_g(s1, s5, s9, s13, m5, m0);
+    blake3_g(s2, s6, s10, s14, m1, m9);   blake3_g(s3, s7, s11, s15, m8, m6);
+    blake3_g(s0, s5, s10, s15, m14, m10); blake3_g(s1, s6, s11, s12, m2, m12);
+    blake3_g(s2, s7, s8, s13, m3, m4);    blake3_g(s3, s4, s9, s14, m7, m13);
 
     out16[0u64] = s0 ^ s8;
     out16[1u64] = s1 ^ s9;
@@ -382,6 +403,183 @@ fn blake3_store_out32(words: Slice<u32>, out32: inout MutSlice<u8>) -> void
     mem::store_u32_le(out32, 28u64, words[7u64]);
 }
 
+fn blake3_load_partial_word(data: Slice<u8>, total_len: u64, off: u64) -> u32
+    effect(pure)
+    requires(data.len >= total_len)
+{
+    if total_len >= 4u64 {
+        let lim4: u64 = total_len - 4u64;
+        if off <= lim4 {
+            return mem::load_u32_le(data, off);
+        }
+    }
+    let mut w: u32 = 0u32;
+    if off < total_len {
+        w = data[off] as u32;
+        let o1: u64 = off +% 1u64;
+        if o1 < total_len {
+            w = w | ((data[o1] as u32) << 8u32);
+            let o2: u64 = off +% 2u64;
+            if o2 < total_len {
+                w = w | ((data[o2] as u32) << 16u32);
+                let o3: u64 = off +% 3u64;
+                if o3 < total_len {
+                    w = w | ((data[o3] as u32) << 24u32);
+                }
+            }
+        }
+    }
+    return w;
+}
+
+/// Zero-arena, register-resident, unrolled single-chunk BLAKE3-256 (`len <= 1024 B`, `@verify(strict)`).
+/// Eliminates all `mmap` arena allocations and workspace slice load/stores on the hot path!
+fn blake3_hash_single_chunk(
+    k0: u32, k1: u32, k2: u32, k3: u32,
+    k4: u32, k5: u32, k6: u32, k7: u32,
+    base_flags: u32,
+    data: Slice<u8>,
+    len: u64,
+    out32: inout MutSlice<u8>,
+) -> void
+    effect(pure)
+    requires(data.len >= len)
+    requires(len <= 1024)
+    requires(out32.len >= 32)
+{
+    let mut cv0: u32 = k0; let mut cv1: u32 = k1;
+    let mut cv2: u32 = k2; let mut cv3: u32 = k3;
+    let mut cv4: u32 = k4; let mut cv5: u32 = k5;
+    let mut cv6: u32 = k6; let mut cv7: u32 = k7;
+
+    let mut b_off: u64 = 0u64;
+    loop {
+        let rem: u64 = len -% b_off;
+        let is_last: bool = rem <= 64u64;
+        let mut block_len: u32 = 64u32;
+        let mut m0: u32 = 0u32;  let mut m1: u32 = 0u32;
+        let mut m2: u32 = 0u32;  let mut m3: u32 = 0u32;
+        let mut m4: u32 = 0u32;  let mut m5: u32 = 0u32;
+        let mut m6: u32 = 0u32;  let mut m7: u32 = 0u32;
+        let mut m8: u32 = 0u32;  let mut m9: u32 = 0u32;
+        let mut m10: u32 = 0u32; let mut m11: u32 = 0u32;
+        let mut m12: u32 = 0u32; let mut m13: u32 = 0u32;
+        let mut m14: u32 = 0u32; let mut m15: u32 = 0u32;
+
+        let mut loaded_full: bool = false;
+        if len >= 64u64 {
+            let lim64: u64 = len - 64u64;
+            if b_off <= lim64 {
+                m0 = mem::load_u32_le(data, b_off);
+                m1 = mem::load_u32_le(data, b_off +% 4u64);
+                m2 = mem::load_u32_le(data, b_off +% 8u64);
+                m3 = mem::load_u32_le(data, b_off +% 12u64);
+                m4 = mem::load_u32_le(data, b_off +% 16u64);
+                m5 = mem::load_u32_le(data, b_off +% 20u64);
+                m6 = mem::load_u32_le(data, b_off +% 24u64);
+                m7 = mem::load_u32_le(data, b_off +% 28u64);
+                m8 = mem::load_u32_le(data, b_off +% 32u64);
+                m9 = mem::load_u32_le(data, b_off +% 36u64);
+                m10 = mem::load_u32_le(data, b_off +% 40u64);
+                m11 = mem::load_u32_le(data, b_off +% 44u64);
+                m12 = mem::load_u32_le(data, b_off +% 48u64);
+                m13 = mem::load_u32_le(data, b_off +% 52u64);
+                m14 = mem::load_u32_le(data, b_off +% 56u64);
+                m15 = mem::load_u32_le(data, b_off +% 60u64);
+                loaded_full = true;
+            }
+        }
+        if !loaded_full {
+            block_len = rem as u32;
+            m0 = blake3_load_partial_word(data, len, b_off);
+            m1 = blake3_load_partial_word(data, len, b_off +% 4u64);
+            m2 = blake3_load_partial_word(data, len, b_off +% 8u64);
+            m3 = blake3_load_partial_word(data, len, b_off +% 12u64);
+            m4 = blake3_load_partial_word(data, len, b_off +% 16u64);
+            m5 = blake3_load_partial_word(data, len, b_off +% 20u64);
+            m6 = blake3_load_partial_word(data, len, b_off +% 24u64);
+            m7 = blake3_load_partial_word(data, len, b_off +% 28u64);
+            m8 = blake3_load_partial_word(data, len, b_off +% 32u64);
+            m9 = blake3_load_partial_word(data, len, b_off +% 36u64);
+            m10 = blake3_load_partial_word(data, len, b_off +% 40u64);
+            m11 = blake3_load_partial_word(data, len, b_off +% 44u64);
+            m12 = blake3_load_partial_word(data, len, b_off +% 48u64);
+            m13 = blake3_load_partial_word(data, len, b_off +% 52u64);
+            m14 = blake3_load_partial_word(data, len, b_off +% 56u64);
+            m15 = blake3_load_partial_word(data, len, b_off +% 60u64);
+        }
+
+        let mut fl: u32 = base_flags;
+        if b_off == 0u64 {
+            fl = fl | BLAKE3_FLAG_CHUNK_START;
+        }
+        if is_last {
+            fl = fl | BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT;
+        }
+
+        let mut s0: u32 = cv0; let mut s1: u32 = cv1;
+        let mut s2: u32 = cv2; let mut s3: u32 = cv3;
+        let mut s4: u32 = cv4; let mut s5: u32 = cv5;
+        let mut s6: u32 = cv6; let mut s7: u32 = cv7;
+        let mut s8: u32 = BLAKE3_IV0; let mut s9: u32 = BLAKE3_IV1;
+        let mut s10: u32 = BLAKE3_IV2; let mut s11: u32 = BLAKE3_IV3;
+        let mut s12: u32 = 0u32; let mut s13: u32 = 0u32;
+        let mut s14: u32 = block_len; let mut s15: u32 = fl;
+
+        // Round 0
+        blake3_g(s0, s4, s8, s12, m0, m1);    blake3_g(s1, s5, s9, s13, m2, m3);
+        blake3_g(s2, s6, s10, s14, m4, m5);   blake3_g(s3, s7, s11, s15, m6, m7);
+        blake3_g(s0, s5, s10, s15, m8, m9);   blake3_g(s1, s6, s11, s12, m10, m11);
+        blake3_g(s2, s7, s8, s13, m12, m13);  blake3_g(s3, s4, s9, s14, m14, m15);
+        // Round 1
+        blake3_g(s0, s4, s8, s12, m2, m6);    blake3_g(s1, s5, s9, s13, m3, m10);
+        blake3_g(s2, s6, s10, s14, m7, m0);   blake3_g(s3, s7, s11, s15, m4, m13);
+        blake3_g(s0, s5, s10, s15, m1, m11);  blake3_g(s1, s6, s11, s12, m12, m5);
+        blake3_g(s2, s7, s8, s13, m9, m14);   blake3_g(s3, s4, s9, s14, m15, m8);
+        // Round 2
+        blake3_g(s0, s4, s8, s12, m3, m4);    blake3_g(s1, s5, s9, s13, m10, m12);
+        blake3_g(s2, s6, s10, s14, m13, m2);  blake3_g(s3, s7, s11, s15, m7, m14);
+        blake3_g(s0, s5, s10, s15, m6, m5);   blake3_g(s1, s6, s11, s12, m9, m0);
+        blake3_g(s2, s7, s8, s13, m11, m15);  blake3_g(s3, s4, s9, s14, m8, m1);
+        // Round 3
+        blake3_g(s0, s4, s8, s12, m10, m7);   blake3_g(s1, s5, s9, s13, m12, m9);
+        blake3_g(s2, s6, s10, s14, m14, m3);  blake3_g(s3, s7, s11, s15, m13, m15);
+        blake3_g(s0, s5, s10, s15, m4, m0);   blake3_g(s1, s6, s11, s12, m11, m2);
+        blake3_g(s2, s7, s8, s13, m5, m8);    blake3_g(s3, s4, s9, s14, m1, m6);
+        // Round 4
+        blake3_g(s0, s4, s8, s12, m12, m13);  blake3_g(s1, s5, s9, s13, m9, m11);
+        blake3_g(s2, s6, s10, s14, m15, m10); blake3_g(s3, s7, s11, s15, m14, m8);
+        blake3_g(s0, s5, s10, s15, m7, m2);   blake3_g(s1, s6, s11, s12, m5, m3);
+        blake3_g(s2, s7, s8, s13, m0, m1);    blake3_g(s3, s4, s9, s14, m6, m4);
+        // Round 5
+        blake3_g(s0, s4, s8, s12, m9, m14);   blake3_g(s1, s5, s9, s13, m11, m5);
+        blake3_g(s2, s6, s10, s14, m8, m12);  blake3_g(s3, s7, s11, s15, m15, m1);
+        blake3_g(s0, s5, s10, s15, m13, m3);  blake3_g(s1, s6, s11, s12, m0, m10);
+        blake3_g(s2, s7, s8, s13, m2, m6);    blake3_g(s3, s4, s9, s14, m4, m7);
+        // Round 6
+        blake3_g(s0, s4, s8, s12, m11, m15);  blake3_g(s1, s5, s9, s13, m5, m0);
+        blake3_g(s2, s6, s10, s14, m1, m9);   blake3_g(s3, s7, s11, s15, m8, m6);
+        blake3_g(s0, s5, s10, s15, m14, m10); blake3_g(s1, s6, s11, s12, m2, m12);
+        blake3_g(s2, s7, s8, s13, m3, m4);    blake3_g(s3, s4, s9, s14, m7, m13);
+
+        cv0 = s0 ^ s8;  cv1 = s1 ^ s9;  cv2 = s2 ^ s10; cv3 = s3 ^ s11;
+        cv4 = s4 ^ s12; cv5 = s5 ^ s13; cv6 = s6 ^ s14; cv7 = s7 ^ s15;
+
+        if is_last {
+            mem::store_u32_le(out32, 0u64, cv0);
+            mem::store_u32_le(out32, 4u64, cv1);
+            mem::store_u32_le(out32, 8u64, cv2);
+            mem::store_u32_le(out32, 12u64, cv3);
+            mem::store_u32_le(out32, 16u64, cv4);
+            mem::store_u32_le(out32, 20u64, cv5);
+            mem::store_u32_le(out32, 24u64, cv6);
+            mem::store_u32_le(out32, 28u64, cv7);
+            return;
+        }
+        b_off = b_off +% 64u64;
+    }
+}
+
 fn blake3_hash_with_key(
     key_words: Slice<u32>,
     base_flags: u32,
@@ -394,6 +592,14 @@ fn blake3_hash_with_key(
     requires(data.len >= len)
     requires(out32.len >= 32)
 {
+    if len <= 1024u64 {
+        blake3_hash_single_chunk(
+            key_words[0u64], key_words[1u64], key_words[2u64], key_words[3u64],
+            key_words[4u64], key_words[5u64], key_words[6u64], key_words[7u64],
+            base_flags, data, len, out32,
+        );
+        return;
+    }
     arena ws(4096u64) {
         let mut cv_stack: MutSlice<u32> = ws.alloc_slice::<u32>(256u64);
         let mut cv: MutSlice<u32> = ws.alloc_slice::<u32>(8u64);
@@ -515,6 +721,14 @@ fn blake3_hash(data: Slice<u8>, len: u64, out32: inout MutSlice<u8>) -> void
     requires(data.len >= len)
     requires(out32.len >= 32)
 {
+    if len <= 1024u64 {
+        blake3_hash_single_chunk(
+            BLAKE3_IV0, BLAKE3_IV1, BLAKE3_IV2, BLAKE3_IV3,
+            BLAKE3_IV4, BLAKE3_IV5, BLAKE3_IV6, BLAKE3_IV7,
+            0u32, data, len, out32,
+        );
+        return;
+    }
     arena iv_ws(512u64) {
         let mut iv: MutSlice<u32> = iv_ws.alloc_slice::<u32>(8u64);
         iv[0u64] = BLAKE3_IV0;
@@ -541,6 +755,28 @@ fn blake3_derive_key(
     requires(material.len >= mat_len)
     requires(out32.len >= 32)
 {
+    if ctx_len <= 1024u64 {
+        if mat_len <= 1024u64 {
+            blake3_hash_single_chunk(
+                BLAKE3_IV0, BLAKE3_IV1, BLAKE3_IV2, BLAKE3_IV3,
+                BLAKE3_IV4, BLAKE3_IV5, BLAKE3_IV6, BLAKE3_IV7,
+                BLAKE3_FLAG_DERIVE_KEY_CONTEXT, ctx, ctx_len, out32,
+            );
+            let ck0: u32 = mem::load_u32_le(out32, 0u64);
+            let ck1: u32 = mem::load_u32_le(out32, 4u64);
+            let ck2: u32 = mem::load_u32_le(out32, 8u64);
+            let ck3: u32 = mem::load_u32_le(out32, 12u64);
+            let ck4: u32 = mem::load_u32_le(out32, 16u64);
+            let ck5: u32 = mem::load_u32_le(out32, 20u64);
+            let ck6: u32 = mem::load_u32_le(out32, 24u64);
+            let ck7: u32 = mem::load_u32_le(out32, 28u64);
+            blake3_hash_single_chunk(
+                ck0, ck1, ck2, ck3, ck4, ck5, ck6, ck7,
+                BLAKE3_FLAG_DERIVE_KEY_MATERIAL, material, mat_len, out32,
+            );
+            return;
+        }
+    }
     arena kdf_ws(1024u64) {
         let mut iv: MutSlice<u32> = kdf_ws.alloc_slice::<u32>(8u64);
         iv[0u64] = BLAKE3_IV0;
