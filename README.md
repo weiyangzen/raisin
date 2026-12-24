@@ -8,9 +8,9 @@
 [![Ring-0 Dependencies](https://img.shields.io/badge/Ring--0-0%20External%20Crates-2ea44f.svg)](#architecture)
 [![Zero Python](https://img.shields.io/badge/Toolchain-0%20Python%20Files-0969da.svg)](#quick-start)
 [![Self-Hosted](https://img.shields.io/badge/Bootstrap-3--Stage%20Bit--Exact%20(4.56%20ms)-ec4899.svg)](#self-hosting-3-stage-fixed-point-bootstrap)
-[![Lean 4.29](https://img.shields.io/badge/Lean%204.29-526%20Theorems%20%C2%B7%200%20sorry-8957e5.svg)](#formal-assurance--differential-testing)
+[![Lean 4.29](https://img.shields.io/badge/Lean%204.29-556%20Theorems%20%C2%B7%200%20sorry-8957e5.svg)](#formal-assurance--differential-testing)
 [![Silicon Verified](https://img.shields.io/badge/Silicon-Zen%205%20%26%20Zen%204%20AVX--512%20%C2%B7%20EPYC%20AVX2-f97316.svg)](#unified-benchmark--assurance-grand-table)
-[![b3ehive Certified](https://img.shields.io/badge/b3ehive%20v3.3-35%2F35%20Certified-14b8a6.svg)](docs/00_Master_Blueprint.md)
+[![b3ehive Certified](https://img.shields.io/badge/b3ehive%20v3.3-39%2F39%20Certified-14b8a6.svg)](docs/00_Master_Blueprint.md)
 
 [Why Raisin](#why-raisin) · [Unified `.rsn` Showcase](#unified-rsn-in-60-seconds) · [Self-Hosting](#self-hosting-3-stage-fixed-point-bootstrap) · [Developer Guide](docs/GUIDE.md) · [Grand Table](#unified-benchmark--assurance-grand-table) · [Architecture](#architecture) · [Quick Start](#quick-start) · [License (MITNC)](#license)
 
@@ -18,7 +18,7 @@
 
 ---
 
-**Raisin v0.7** is a **Ring-0** (`0` crates.io dependencies, `0` LLVM, `0` Python scripts) general-purpose & systems programming language, self-hosted compiler, and mechanized proof kernel where **systems kernels, bare-metal Linux TCP/UDP/TLS 1.3 engines, hardware-accelerated pure-`.rsn` cryptography, interactive freestanding CLI/TUI apps, zero-cost design patterns, mechanized theorems, and differential tests all live natively in `.rsn`**.
+**Raisin v0.7.1** is a **Ring-0** (`0` crates.io dependencies, `0` LLVM, `0` Python scripts) general-purpose & systems programming language, self-hosted compiler, mechanized proof kernel, and **standalone pure-`.rsn` Lean 4.29 independent kernel proof checker (`raisin-lean`)** where **systems kernels, bare-metal Linux TCP/UDP/TLS 1.3 engines, hardware-accelerated pure-`.rsn` cryptography, interactive freestanding CLI/TUI apps, zero-cost design patterns, mechanized theorems, and differential tests all live natively in `.rsn`**.
 
 It compiles directly in memory from multi-file `.rsn` → Arena AST → Auto-SoA `FlatSSA-MIR` → `<3 ms` always-on `i128`-DBM/Region/Alias Prover → linear-scan register-allocated **x86-64 / VEX AVX2 / EVEX AVX-512 3-segment ELF64** machine code (`ET_EXEC` `.text`/`.rodata`/`.bss` & `ET_REL`) — driven exclusively by native Ring-0 binaries (`raisin`, `raisin-verify`, and the self-hosted `.rsn` compiler in `bootstrap/raisin_self/`).
 
@@ -39,6 +39,10 @@ It compiles directly in memory from multi-file `.rsn` → Arena AST → Auto-SoA
 - **🔬 Better Lean (`RaisinTT`) + End-to-End Lean 4.29 Certification**
   - **B7 1,000-Theorem Batch**: **`2.34 ms`** — **`9.12×`** faster than live **Anthropic `AnTT` Core** (`21.35 ms`), **`60.3×`** faster than live **Anthropic `AnTT` Surface** (`141.04 ms`), and **`812×`** faster than **`Lean 4.29`** (`1,900.39 ms`) on the exact 1:1 exported theorems.
   - **Formal Kernel & Live Verification (`v0.6`)**: **`493`** public (**`615`** total) `Init`-only Lean 4.29 theorems (`0 sorry`, `{propext, Classical.choice, Quot.sound}` only; **`+32`** new `V06Soundness` theorems covering Opt-1 MIR small-function inlining `inout`/aliased-arg/multiblock refinement, conservative `AliasClass::MayAlias` reset, Opt-3 fast prover 1-hop/direct-interval/RPO/`vreg_flags` soundness, and 2-address `blake3_g`/`sipround` + 7-round static message-schedule equivalence), **`164`** typed Anti-Cartesian linear cells across **`10`** multi-hop state machines, **`166/166`** shared-corpus Rust↔Lean trace conformance (`0` mismatches), **5-way `RefEval(O0/O2/O3)` == `Native(Scalar/AVX2/AVX-512)` differential execution** across 3 Linux x86-64 hosts (`50.249` Zen 5, `50.165` Zen 4, `50.55` EPYC), **`134/134`** selectable exact-code twin regressions + **`71/71`** disk `.rsn` twin pairs, and **`70/70`** live compiler-pass fault-injection mutants killed (`0` survivors, **`204`** total kills, **`100.00/100`** composite score).
+- **🏛️ `v0.7.1` Pure-`.rsn` Native Lean 4.29 Independent Kernel Proof Checker (`tools/raisin_lean/` · [`verify/GRAND_TABLE_V071.md`](verify/GRAND_TABLE_V071.md))**
+  - **Zero-Libc Freestanding ELF64 (`448 KiB`, `0` Shared Libs — `424×` Smaller Than Lean 4.29's `185.6 MiB` Runtime)**: 7 pure-`.rsn` modules (`7,298` LOC: `arena_layout`, `bignat`, `level`, `whnf`, `checker`, `parser`, `main`) compiled directly by `raisin` (`O3 AVX-512` / `O3 Scalar`) into a single statically freestanding x86-64 ELF64 binary (`raisin-lean`) that independently typechecks full Lean 4.29 kernel `.export` proofs from the empty environment — no `libc`, no C/C++, no Rust runtime!
+  - **Self-Certifying Loop & `6,539 decls/s` on Zen 5 (`50.249`)**: Independently verifies **all `11,197` transitive declarations (`7.32M` hash-consed `Expr`s)** across all 4 real Lean 4.29 proof suites in **`1,712.4 ms`** under `--strict-axioms` (exact AST pinning of `{propext, Classical.choice, Quot.sound}` only): `V06Soundness` (`2,125` decls, **`173.3 ms`**), `V07Soundness` (`2,689` decls, **`456.0 ms`**), `AntiCartesian` (`4,309` decls incl. 3 mutual `2 4 2` blocks + nested `Lean.Syntax`, **`933.6 ms`**), and **`V071Soundness` itself (`2,074` decls, `149.5 ms`)**! Diff-verified OFAT ablations confirm **`68.4×`** speedup on `V06` from 64K `DAG_MEMO_OFF`, **`1.47×`** on `V07` from split-epoch ground caching, and **`2.19×`** from Raisin's `O3` optimizer.
+  - **3-Round Adversarial Carbon Security Sign-Off (`GO: 0 P0 / 0 P1 / 0 P2`)**: Zero finite probes (`9` universal symbolic Peano equations over FVars + `6` hardware SHA-NI 256-bit SHA-256 transitive structural Merkle DAG pins), complete normal/reflexive/mutual/nested inductive & recursor verifier, three-regime `Prop`/`Maybe-Prop`/`Type` large-elimination gate, dense non-zero `BLK_POS_VIS` strict positivity, strict RFC-3629 UTF-8, **`39/39`** adversarial torture suite ([`verify/tests/lean4_torture_20.sh`](verify/tests/lean4_torture_20.sh)), and **`+30`** new Lean 4.29 theorems in [`V071Soundness.lean`](formal/Specs/V071Soundness.lean) (**`556`** public / **`686`** total, `0 sorry`, `0 warnings`, `39/39` `b3ehive` gates; [`wave8_v071_50249.json`](verify/waves/wave8_v071_50249.json)).
 - **⚡ `v0.7` Hardware-Accelerated Cryptography, Backward Live-Root DCE, `disp32` Addressing & Production TLS 1.3 Stack ([`verify/GRAND_TABLE_V07.md`](verify/GRAND_TABLE_V07.md))**
   - **Language & Compiler (`v0.7`)**: Unaligned Big-Endian `mem::load_u{16,32,64}_be` / `store_u{16,32,64}_be`, `MulHiU64`, overlap-safe zero-GPR-clobber SIMD `MemCopy` (`1..=256B`), `StaticProven` direct `[base + disp32]` addressing, hardware SHA-NI `Sha256Compress`, AVX-512 16-block `ChaCha20Xor` + 8-way radix-`2^26` / 2-way `Poly1305`, backward mark-sweep live-root DCE, whole-function Struct SROA, Cooper–Harvey–Kennedy dominators, Cast/Copy dead-operand coalescing, and whole-program DFE.
   - **Pure-`.rsn` RFC Cryptography Stdlib (`22` stdlib modules)**: `stdlib::crypto_sha256`, `stdlib::crypto_chacha`, `stdlib::crypto_x25519` (`82 µs` Zen 5), `stdlib::crypto_p256` (`105 µs` CT 4-comb sign / `171 µs` Jacobian inversion-free verify), and `stdlib::crypto_tls13` (RFC 8446 strict; `5,617.6 MB/s` 16 KiB ChaCha20-Poly1305 AEAD, **`1.57×`** faster than Rust `ring`), certified by **`+33`** new Lean 4.29 theorems in [`V07Soundness.lean`](formal/Specs/V07Soundness.lean) (**`526`** public / **`655`** total, `0 sorry`, `0 warnings`, `35/35` `b3ehive` gates; [`wave7_v07_50249.json`](verify/waves/wave7_v07_50249.json)).
@@ -192,8 +196,9 @@ flowchart LR
 ```text
 raisin/
 ├── bootstrap/raisin_self/          # 6-module self-hosted .rsn compiler (lexer, parser, prover, codegen_x86, elf64, main)
+├── tools/raisin_lean/              # 7-module pure-.rsn zero-libc ELF64 independent Lean 4.29 kernel checker (`raisin-lean`, 448 KiB)
 ├── examples/                       # 6 runnable starters (basics, Arena+SoA+SIMD, proofs, CLI JSON, generics/enums, 14 design patterns + TUI)
-├── stdlib/                         # 17 verified .rsn stdlib modules (net, option, result, ringbuf, os, buf, str, hashmap, json, slice, arena, soa, simd, crc, math, algorithms, crypto_hash)
+├── stdlib/                         # 22 verified .rsn stdlib modules (incl. RFC crypto_{sha256,chacha,x25519,p256,tls13}, net, option, result, ...)
 ├── tests/                          # 150+ .rsn tests (71 1-mutation twin pairs incl. v0.4 inout/hygiene/TUI & v0.5 byte-mem/BitRot/UDP/crypto)
 ├── benchmarks/workloads/           # b2_physics.rsn .. b6_exprc.rsn, b8_json_scan.rsn, b9_hashmap.rsn
 ├── platform/                       # Shared Ring-0 core (0 external crates.io dependencies)
@@ -222,8 +227,15 @@ Zero Python. Zero crates.io downloads. Clean release build takes **~3 seconds** 
 cargo build --release --manifest-path targets/x86_backend/raisin_x86/Cargo.toml
 cargo build --release --manifest-path targets/formal_verify/raisin_verify/Cargo.toml
 
-# 2. Run the full 31-gate Wave-6 closure suite (0 .py, 0 crates, 0 sorry, 70/70 pass mutants, Grand Table v0.6 + README lint)
-bash verify/gates/M-007.sh
+# 2. Run the full 39-gate Wave-8 closure suite (0 .py, 0 crates, 0 sorry, 70/70 pass mutants, Grand Table v0.7.1 + v0.7 + v0.6 + README lint)
+bash verify/gates/M-009.sh
+
+# 2b. Build & run the zero-libc freestanding pure-.rsn Lean 4.29 independent kernel checker (`raisin-lean`, Linux x86-64)
+./targets/x86_backend/raisin_x86/target/release/raisin build \
+  tools/raisin_lean/main.rsn --opt O3 --cpu avx512 -o /tmp/raisin-lean
+bash verify/tests/lean4_torture_20.sh /tmp/raisin-lean
+(cd formal && lake env lean --run Tools/ExportKernel.lean Specs.V071Soundness /tmp/v071.export RaisinFormal.V071Soundness)
+/tmp/raisin-lean --strict-axioms --stats /tmp/v071.export
 
 # 3. Compile any .rsn file from anywhere (CWD-independent stdlib:: discovery, or override with --stdlib <dir>)
 ./targets/x86_backend/raisin_x86/target/release/raisin build \

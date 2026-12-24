@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin v0.7.1 — Pure-.rsn Independent Lean 4.29 Kernel Checker
+// Module 2/7: Arbitrary-Precision Base-2^64 BigNat (up to 64 limbs = 4,096 bits)
+module raisin_lean_bignat;
+import ./arena_layout;
+
+// Canonical normalized BigNat representation in M64_BIGNAT_OFF:
+//   0 is represented with `len = 0` (`off = 0`).
+//   Positive values have `len >= 1` with `limbs[len - 1] != 0`.
+// Scratch registers in M64_BN_SCRATCH_OFF: each slot holds 64 limbs (`BN_MAX_LIMBS = 64`).
+
+const BN_MAX_LIMBS: u64 = 64u64;
+const BN_MAX_BITS:  u64 = 4096u64;
+const BN_ERR_OVERFLOW: u32 = 0xFFFFFFFFu32;
+
+@verify(checked)
+fn bn_norm_len(m64: Slice<u64>, base: u64, len: u64) -> u64 effect(pure) {
+    let mut n: u64 = len;
+    while n > 0u64 {
+        if m64[base +% n -% 1u64] != 0u64 { break; }
+        n = n -% 1u64;
+    }
+    return n;
+}
+
+@verify(checked)
+fn bn_intern_from(m64: inout MutSlice<u64>, src_base: u64, raw_len: u64, out_off: inout u32, out_len: inout u32) -> bool effect(pure) {
+    let n: u64 = bn_norm_len(m64, src_base, raw_len);
+    if n == 0u64 {
+        out_off = 0u32;
+        out_len = 0u32;
+        return true;
+    }
+    if n > BN_MAX_LIMBS { return false; }
+    let pos: u64 = m64[HDR_BIGNAT_LEN];
+    if pos +% n > MAX_BIGNAT_LIMBS {
+        fail_err(m64, ERR_CAPACITY);
+        return false;
+    }
+    let mut i: u64 = 0u64;
+    while i < n {
+        m64[M64_BIGNAT_OFF +% pos +% i] = m64[src_base +% i];
+        i = i +% 1u64;
+    }
+    m64[HDR_BIGNAT_LEN] = pos +% n;
+    out_off = pos as u32;
+    out_len = n as u32;
+    return true;
+}
+
+@verify(checked)
+fn bn_from_u64(m64: inout MutSlice<u64>, v: u64, out_off: inout u32, out_len: inout u32) -> bool effect(pure) {
+    if v == 0u64 {
+        out_off = 0u32;
+        out_len = 0u32;
+        return true;
+    }
+    let pos: u64 = m64[HDR_BIGNAT_LEN];
+    if pos +% 1u64 > MAX_BIGNAT_LIMBS {
+        fail_err(m64, ERR_CAPACITY);
+        return false;
+    }
+    m64[M64_BIGNAT_OFF +% pos] = v;
+    m64[HDR_BIGNAT_LEN] = pos +% 1u64;
+    out_off = pos as u32;
+    out_len = 1u32;
+    return true;
+}
+
+@verify(checked)
+fn bn_is_zero(len: u32) -> bool effect(pure) {
+    return len == 0u32;
+}
+
+@verify(checked)
+fn bn_to_u64_if_small(m64: Slice<u64>, off: u32, len: u32, out: inout u64) -> bool effect(pure) {
+    if len == 0u32 { out = 0u64; return true; }
+    if len == 1u32 { out = m64[M64_BIGNAT_OFF +% (off as u64)]; return true; }
+    return false;
+}
+
+// Parse arbitrary-length decimal ASCII digits from `m8[src_off .. src_off + slen)` into BigNat pool!
+@verify(checked)
+fn bn_from_dec(m8: Slice<u8>, m64: inout MutSlice<u64>, src_off: u64, slen: u64, out_off: inout u32, out_len: inout u32) -> bool effect(pure) {
+    if slen == 0u64 { return false; }
+    // Fast path for <= 19 digits (fits in u64!)
+    if slen <= 19u64 {
+        let mut v: u64 = 0u64;
+        let mut i: u64 = 0u64;
+        while i < slen {
+            let ch: u8 = m8[src_off +% i];
+            if ch < b'0' || ch > b'9' { return false; }
+            v = v *% 10u64 +% ((ch -% b'0') as u64);
+            i = i +% 1u64;
+        }
+        return bn_from_u64(m64, v, out_off, out_len);
+    }
+    let acc: u64 = M64_BN_SCRATCH_OFF;
+    let mut alen: u64 = 0u64;
+    let mut i: u64 = 0u64;
+    while i < slen {
+        let ch: u8 = m8[src_off +% i];
+        if ch < b'0' || ch > b'9' { return false; }
+        let d: u64 = (ch -% b'0') as u64;
+        let mut carry: u64 = d;
+        let mut j: u64 = 0u64;
+        while j < alen {
+            let limb: u64 = m64[acc +% j];
+            let lo: u64 = limb *% 10u64;
+            let hi: u64 = bit::mulhi_u64(limb, 10u64);
+            let s: u64 = lo +% carry;
+            let mut c2: u64 = 0u64;
+            if s < lo { c2 = 1u64; }
+            m64[acc +% j] = s;
+            carry = hi +% c2;
+            j = j +% 1u64;
+        }
+        if carry != 0u64 {
+            if alen >= BN_MAX_LIMBS { return false; }
+            m64[acc +% alen] = carry;
+            alen = alen +% 1u64;
+        }
+        i = i +% 1u64;
+    }
+    return bn_intern_from(m64, acc, alen, out_off, out_len);
+}
+
+// Compare raw slices `a[0..la)` vs `b[0..lb)`: -1 if a<b, 0 if a==b, 1 if a>b
+@verify(checked)
+fn bn_cmp_raw(m64: Slice<u64>, ab: u64, la: u64, bb: u64, lb: u64) -> i64 effect(pure) {
+    if la < lb { return -1i64; }
+    if la > lb { return 1i64; }
+    let mut i: u64 = la;
+    while i > 0u64 {
+        i = i -% 1u64;
+        let va: u64 = m64[ab +% i];
+        let vb: u64 = m64[bb +% i];
+        if va < vb { return -1i64; }
+        if va > vb { return 1i64; }
+    }
+    return 0i64;
+}
+
+@verify(checked)
+fn bn_cmp(m64: Slice<u64>, ao: u32, al: u32, bo: u32, bl: u32) -> i64 effect(pure) {
+    return bn_cmp_raw(m64, M64_BIGNAT_OFF +% (ao as u64), al as u64, M64_BIGNAT_OFF +% (bo as u64), bl as u64);
+}
+
+@verify(checked)
+fn bn_add(m64: inout MutSlice<u64>, ao: u32, al: u32, bo: u32, bl: u32, oo: inout u32, ol: inout u32) -> bool effect(pure) {
+    let la: u64 = al as u64;
+    let lb: u64 = bl as u64;
+    if la == 0u64 { oo = bo; ol = bl; return true; }
+    if lb == 0u64 { oo = ao; ol = al; return true; }
+    let ab: u64 = M64_BIGNAT_OFF +% (ao as u64);
+    let bb: u64 = M64_BIGNAT_OFF +% (bo as u64);
+    let dst: u64 = M64_BN_SCRATCH_OFF;
+    let mut mlen: u64 = la;
+    if lb > mlen { mlen = lb; }
+    let mut carry: u64 = 0u64;
+    let mut i: u64 = 0u64;
+    while i < mlen {
+        let mut va: u64 = 0u64;
+        if i < la { va = m64[ab +% i]; }
+        let mut vb: u64 = 0u64;
+        if i < lb { vb = m64[bb +% i]; }
+        let s1: u64 = va +% vb;
+        let mut c1: u64 = 0u64;
+        if s1 < va { c1 = 1u64; }
+        let s2: u64 = s1 +% carry;
+        let mut c2: u64 = 0u64;
+        if s2 < s1 { c2 = 1u64; }
+        m64[dst +% i] = s2;
+        carry = c1 +% c2;
+        i = i +% 1u64;
+    }
+    let mut rlen: u64 = mlen;
+    if carry != 0u64 {
+        if rlen >= BN_MAX_LIMBS { return false; }
+        m64[dst +% rlen] = carry;
+        rlen = rlen +% 1u64;
+    }
+    return bn_intern_from(m64, dst, rlen, oo, ol);
+}
+
+@verify(checked)
+fn bn_add_u64(m64: inout MutSlice<u64>, ao: u32, al: u32, k: u64, oo: inout u32, ol: inout u32) -> bool effect(pure) {
+    if k == 0u64 { oo = ao; ol = al; return true; }
+    if al == 0u32 { return bn_from_u64(m64, k, oo, ol); }
+    let la: u64 = al as u64;
+    let ab: u64 = M64_BIGNAT_OFF +% (ao as u64);
+    let dst: u64 = M64_BN_SCRATCH_OFF;
+    let mut carry: u64 = k;
+    let mut i: u64 = 0u64;
+    while i < la {
+        let va: u64 = m64[ab +% i];
+        let s: u64 = va +% carry;
+        if s < va { carry = 1u64; } else { carry = 0u64; }
+        m64[dst +% i] = s;
+        i = i +% 1u64;
+    }
+    let mut rlen: u64 = la;
+    if carry != 0u64 {
+        if rlen >= BN_MAX_LIMBS { return false; }
+        m64[dst +% rlen] = carry;
+        rlen = rlen +% 1u64;
+    }
+    return bn_intern_from(m64, dst, rlen, oo, ol);
+}
+
+// Truncating Lean Nat.sub: returns 0 when a <= b!
+@verify(checked)
+fn bn_sub(m64: inout MutSlice<u64>, ao: u32, al: u32, bo: u32, bl: u32, oo: inout u32, ol: inout u32) -> bool effect(pure) {
+    if bn_cmp(m64, ao, al, bo, bl) <= 0i64 {
+        oo = 0u32; ol = 0u32; return true;
+    }
+    let la: u64 = al as u64;
+    let lb: u64 = bl as u64;
+    let ab: u64 = M64_BIGNAT_OFF +% (ao as u64);
+    let bb: u64 = M64_BIGNAT_OFF +% (bo as u64);
+    let dst: u64 = M64_BN_SCRATCH_OFF;
+    let mut borrow: u64 = 0u64;
+    let mut i: u64 = 0u64;
+    while i < la {
+        let va: u64 = m64[ab +% i];
+        let mut vb: u64 = 0u64;
+        if i < lb { vb = m64[bb +% i]; }
+        let d1: u64 = va -% vb;
+        let mut b1: u64 = 0u64;
+        if va < vb { b1 = 1u64; }
+        let d2: u64 = d1 -% borrow;
+        let mut b2: u64 = 0u64;
+        if d1 < borrow { b2 = 1u64; }
+        m64[dst +% i] = d2;
+        borrow = b1 +% b2;
+        i = i +% 1u64;
+    }
+    return bn_intern_from(m64, dst, la, oo, ol);
+}
+
+@verify(checked)
+fn bn_mul(m64: inout MutSlice<u64>, ao: u32, al: u32, bo: u32, bl: u32, oo: inout u32, ol: inout u32) -> bool effect(pure) {
+    if al == 0u32 || bl == 0u32 { oo = 0u32; ol = 0u32; return true; }
+    let la: u64 = al as u64;
+    let lb: u64 = bl as u64;
+    if la +% lb > BN_MAX_LIMBS { return false; }
+    let ab: u64 = M64_BIGNAT_OFF +% (ao as u64);
+    let bb: u64 = M64_BIGNAT_OFF +% (bo as u64);
+    let dst: u64 = M64_BN_SCRATCH_OFF;
+    let mut z: u64 = 0u64;
+    while z < la +% lb { m64[dst +% z] = 0u64; z = z +% 1u64; }
+    let mut i: u64 = 0u64;
+    while i < la {
+        let va: u64 = m64[ab +% i];
+        let mut carry: u64 = 0u64;
+        let mut j: u64 = 0u64;
+        while j < lb {
+            let vb: u64 = m64[bb +% j];
+            let lo: u64 = va *% vb;
+            let hi: u64 = bit::mulhi_u64(va, vb);
+            let cur: u64 = m64[dst +% i +% j];
+            let s1: u64 = cur +% lo;
+            let mut c1: u64 = 0u64;
+            if s1 < cur { c1 = 1u64; }
+            let s2: u64 = s1 +% carry;
+            let mut c2: u64 = 0u64;
+            if s2 < s1 { c2 = 1u64; }
+            m64[dst +% i +% j] = s2;
+            carry = hi +% c1 +% c2;
+            j = j +% 1u64;
+        }
+        m64[dst +% i +% lb] = carry;
+        i = i +% 1u64;
+    }
+    return bn_intern_from(m64, dst, la +% lb, oo, ol);
+}
+
+@verify(checked)
+fn bn_bit_len_raw(m64: Slice<u64>, base: u64, len: u64) -> u64 effect(pure) {
+    let n: u64 = bn_norm_len(m64, base, len);
+    if n == 0u64 { return 0u64; }
+    let mut top: u64 = m64[base +% n -% 1u64];
+    let mut bits: u64 = (n -% 1u64) *% 64u64;
+    while top > 0u64 {
+        bits = bits +% 1u64;
+        top = top >> 1u64;
+    }
+    return bits;
+}
+
+// Exact binary long division: Lean 4 total semantics (div x 0 = 0, mod x 0 = x)!
+// Uses scratch regs at +256 (Q), +320 (R), +384 (D).
+@verify(checked)
+fn bn_divmod(
+    m64: inout MutSlice<u64>,
+    ao: u32, al: u32,
+    bo: u32, bl: u32,
+    qo: inout u32, ql: inout u32,
+    ro: inout u32, rl: inout u32,
+) -> bool effect(pure) {
+    if bl == 0u32 {
+        qo = 0u32; ql = 0u32;
+        ro = ao; rl = al;
+        return true;
+    }
+    let cmp: i64 = bn_cmp(m64, ao, al, bo, bl);
+    if cmp < 0i64 {
+        qo = 0u32; ql = 0u32;
+        ro = ao; rl = al;
+        return true;
+    }
+    if cmp == 0i64 {
+        let _ok: bool = bn_from_u64(m64, 1u64, qo, ql);
+        ro = 0u32; rl = 0u32;
+        return _ok;
+    }
+    // Single-u64 fast path!
+    if al == 1u32 && bl == 1u32 {
+        let va: u64 = m64[M64_BIGNAT_OFF +% (ao as u64)];
+        let vb: u64 = m64[M64_BIGNAT_OFF +% (bo as u64)];
+        let ok1: bool = bn_from_u64(m64, va / vb, qo, ql);
+        let ok2: bool = bn_from_u64(m64, va % vb, ro, rl);
+        return ok1 && ok2;
+    }
+    let qbuf: u64 = M64_BN_SCRATCH_OFF +% 256u64;
+    let rbuf: u64 = M64_BN_SCRATCH_OFF +% 320u64;
+    let dbuf: u64 = M64_BN_SCRATCH_OFF +% 384u64;
+    let la: u64 = al as u64;
+    let lb: u64 = bl as u64;
+    let ab: u64 = M64_BIGNAT_OFF +% (ao as u64);
+    let bb: u64 = M64_BIGNAT_OFF +% (bo as u64);
+    for z in 0..BN_MAX_LIMBS {
+        m64[qbuf +% z] = 0u64;
+        m64[rbuf +% z] = 0u64;
+        m64[dbuf +% z] = 0u64;
+    }
+    for j in 0..lb { m64[dbuf +% j] = m64[bb +% j]; }
+
+    let total_bits: u64 = bn_bit_len_raw(m64, ab, la);
+    let mut rlen: u64 = 0u64;
+    let mut bi: u64 = total_bits;
+    while bi > 0u64 {
+        bi = bi -% 1u64;
+        // Shift R left by 1 bit and shift in bit `bi` of A
+        let bit_a: u64 = (m64[ab +% (bi >> 6u64)] >> (bi & 63u64)) & 1u64;
+        let mut carry: u64 = bit_a;
+        let mut k: u64 = 0u64;
+        while k < rlen {
+            let cur: u64 = m64[rbuf +% k];
+            let next_c: u64 = cur >> 63u64;
+            m64[rbuf +% k] = (cur << 1u64) | carry;
+            carry = next_c;
+            k = k +% 1u64;
+        }
+        if carry != 0u64 {
+            if rlen >= BN_MAX_LIMBS { return false; }
+            m64[rbuf +% rlen] = carry;
+            rlen = rlen +% 1u64;
+        }
+        if bn_cmp_raw(m64, rbuf, rlen, dbuf, lb) >= 0i64 {
+            // R = R - D
+            let mut bor: u64 = 0u64;
+            let mut s: u64 = 0u64;
+            while s < rlen {
+                let vr: u64 = m64[rbuf +% s];
+                let mut vd: u64 = 0u64;
+                if s < lb { vd = m64[dbuf +% s]; }
+                let d1: u64 = vr -% vd;
+                let mut b1: u64 = 0u64;
+                if vr < vd { b1 = 1u64; }
+                let d2: u64 = d1 -% bor;
+                let mut b2: u64 = 0u64;
+                if d1 < bor { b2 = 1u64; }
+                m64[rbuf +% s] = d2;
+                bor = b1 +% b2;
+                s = s +% 1u64;
+            }
+            rlen = bn_norm_len(m64, rbuf, rlen);
+            let qw: u64 = bi >> 6u64;
+            m64[qbuf +% qw] = m64[qbuf +% qw] | (1u64 << (bi & 63u64));
+        }
+    }
+    let ok1: bool = bn_intern_from(m64, qbuf, la, qo, ql);
+    let ok2: bool = bn_intern_from(m64, rbuf, rlen, ro, rl);
+    return ok1 && ok2;
+}
+
+@verify(checked)
+fn bn_pow(m64: inout MutSlice<u64>, ao: u32, al: u32, eo: u32, el: u32, oo: inout u32, ol: inout u32) -> bool effect(pure) {
+    // Handle exact O(1) edge cases: x^0 = 1, 0^k = 0 (k>0), 1^k = 1!
+    if el == 0u32 { return bn_from_u64(m64, 1u64, oo, ol); }
+    if al == 0u32 { oo = 0u32; ol = 0u32; return true; }
+    if al == 1u32 && m64[M64_BIGNAT_OFF +% (ao as u64)] == 1u64 {
+        return bn_from_u64(m64, 1u64, oo, ol);
+    }
+    let mut exp: u64 = 0u64;
+    if !bn_to_u64_if_small(m64, eo, el, exp) { return false; }
+    if exp > BN_MAX_BITS { return false; }
+    let mut res_o: u32 = 0u32;
+    let mut res_l: u32 = 0u32;
+    if !bn_from_u64(m64, 1u64, res_o, res_l) { return false; }
+    let mut base_o: u32 = ao;
+    let mut base_l: u32 = al;
+    while exp > 0u64 {
+        if (exp & 1u64) != 0u64 {
+            let mut no: u32 = 0u32; let mut nl: u32 = 0u32;
+            if !bn_mul(m64, res_o, res_l, base_o, base_l, no, nl) { return false; }
+            res_o = no; res_l = nl;
+        }
+        exp = exp >> 1u64;
+        if exp > 0u64 {
+            let mut bo2: u32 = 0u32; let mut bl2: u32 = 0u32;
+            if !bn_mul(m64, base_o, base_l, base_o, base_l, bo2, bl2) { return false; }
+            base_o = bo2; base_l = bl2;
+        }
+    }
+    oo = res_o; ol = res_l;
+    return true;
+}
+
+@verify(checked)
+fn bn_gcd(m64: inout MutSlice<u64>, ao: u32, al: u32, bo: u32, bl: u32, oo: inout u32, ol: inout u32) -> bool effect(pure) {
+    let mut xo: u32 = ao; let mut xl: u32 = al;
+    let mut yo: u32 = bo; let mut yl: u32 = bl;
+    for _step in 0..8192u64 {
+        if yl == 0u32 { oo = xo; ol = xl; return true; }
+        let mut qo: u32 = 0u32; let mut ql: u32 = 0u32;
+        let mut ro: u32 = 0u32; let mut rl: u32 = 0u32;
+        if !bn_divmod(m64, xo, xl, yo, yl, qo, ql, ro, rl) { return false; }
+        xo = yo; xl = yl;
+        yo = ro; yl = rl;
+    }
+    return false;
+}
+
+// Bitwise ops: op 0 = land, 1 = lor, 2 = xor
+@verify(checked)
+fn bn_bitwise(m64: inout MutSlice<u64>, op: u8, ao: u32, al: u32, bo: u32, bl: u32, oo: inout u32, ol: inout u32) -> bool effect(pure) {
+    let la: u64 = al as u64;
+    let lb: u64 = bl as u64;
+    let ab: u64 = M64_BIGNAT_OFF +% (ao as u64);
+    let bb: u64 = M64_BIGNAT_OFF +% (bo as u64);
+    let dst: u64 = M64_BN_SCRATCH_OFF;
+    let mut mlen: u64 = la;
+    if lb > mlen { mlen = lb; }
+    let mut i: u64 = 0u64;
+    while i < mlen {
+        let mut va: u64 = 0u64;
+        if i < la { va = m64[ab +% i]; }
+        let mut vb: u64 = 0u64;
+        if i < lb { vb = m64[bb +% i]; }
+        if op == 0u8 { m64[dst +% i] = va & vb; }
+        else if op == 1u8 { m64[dst +% i] = va | vb; }
+        else { m64[dst +% i] = va ^ vb; }
+        i = i +% 1u64;
+    }
+    return bn_intern_from(m64, dst, mlen, oo, ol);
+}
+
+@verify(checked)
+fn bn_shl(m64: inout MutSlice<u64>, ao: u32, al: u32, eo: u32, el: u32, oo: inout u32, ol: inout u32) -> bool effect(pure) {
+    if al == 0u32 { oo = 0u32; ol = 0u32; return true; }
+    if el == 0u32 { oo = ao; ol = al; return true; }
+    let mut sh: u64 = 0u64;
+    if !bn_to_u64_if_small(m64, eo, el, sh) { return false; }
+    let ab: u64 = M64_BIGNAT_OFF +% (ao as u64);
+    let la: u64 = al as u64;
+    let bits_a: u64 = bn_bit_len_raw(m64, ab, la);
+    if sh > BN_MAX_BITS || bits_a +% sh > BN_MAX_BITS { return false; }
+    let wsh: u64 = sh >> 6u64;
+    let bsh: u64 = sh & 63u64;
+    let dst: u64 = M64_BN_SCRATCH_OFF;
+    for z in 0..BN_MAX_LIMBS { m64[dst +% z] = 0u64; }
+    let mut i: u64 = 0u64;
+    while i < la {
+        let v: u64 = m64[ab +% i];
+        m64[dst +% i +% wsh] = m64[dst +% i +% wsh] | (v << bsh);
+        if bsh != 0u64 && i +% wsh +% 1u64 < BN_MAX_LIMBS {
+            m64[dst +% i +% wsh +% 1u64] = m64[dst +% i +% wsh +% 1u64] | (v >> (64u64 -% bsh));
+        }
+        i = i +% 1u64;
+    }
+    let mut rlen: u64 = la +% wsh +% 1u64;
+    if rlen > BN_MAX_LIMBS { rlen = BN_MAX_LIMBS; }
+    return bn_intern_from(m64, dst, rlen, oo, ol);
+}
+
+@verify(checked)
+fn bn_shr(m64: inout MutSlice<u64>, ao: u32, al: u32, eo: u32, el: u32, oo: inout u32, ol: inout u32) -> bool effect(pure) {
+    if al == 0u32 { oo = 0u32; ol = 0u32; return true; }
+    if el == 0u32 { oo = ao; ol = al; return true; }
+    let mut sh: u64 = 0u64;
+    if !bn_to_u64_if_small(m64, eo, el, sh) || sh >= BN_MAX_BITS {
+        oo = 0u32; ol = 0u32; return true;
+    }
+    let la: u64 = al as u64;
+    let wsh: u64 = sh >> 6u64;
+    if wsh >= la { oo = 0u32; ol = 0u32; return true; }
+    let bsh: u64 = sh & 63u64;
+    let ab: u64 = M64_BIGNAT_OFF +% (ao as u64);
+    let dst: u64 = M64_BN_SCRATCH_OFF;
+    let rlen: u64 = la -% wsh;
+    let mut i: u64 = 0u64;
+    while i < rlen {
+        let mut v: u64 = m64[ab +% i +% wsh] >> bsh;
+        if bsh != 0u64 && i +% wsh +% 1u64 < la {
+            v = v | (m64[ab +% i +% wsh +% 1u64] << (64u64 -% bsh));
+        }
+        m64[dst +% i] = v;
+        i = i +% 1u64;
+    }
+    return bn_intern_from(m64, dst, rlen, oo, ol);
+}

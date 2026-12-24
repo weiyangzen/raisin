@@ -1,0 +1,2484 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin v0.7.1 — Pure-.rsn Independent Lean 4.29 Kernel Checker
+// Module 5/7: Hardened Declaration Verifier
+//   - Exact Strict-Axiom AST Pinning (propext, Classical.choice, Quot.sound)
+//   - Universal Symbolic Peano Verification (9 ops) + SHA-256 Merkle DAG Pinning (6 ops)
+//   - Full Canonical String/List/Char Chain Verification
+//   - Complete Deterministic Inductive/Ctor/Rec Validator (Normal, Reflexive, Mutual & Nested)
+module raisin_lean_checker;
+import stdlib::crypto_sha256;
+import ./arena_layout;
+import ./bignat;
+import ./level;
+import ./whnf;
+
+// Temporary block storage in M64_AUX_OFF (above axiom list [0..1024)):
+//   IND  dids: M64_AUX_OFF + 1024 .. +2048
+//   CTOR dids: M64_AUX_OFF + 2048 .. +3072
+//   REC  dids: M64_AUX_OFF + 3072 .. +4096
+//   POS  vis : M64_AUX_OFF + 4096 .. +4224 (coinductive positivity stack)
+//   MOT  meta: M64_AUX_OFF + 4352 .. +4864 (up to 64 motives * 8 u64 slots)
+const BLK_IND_OFF:  u64 = 1024u64;
+const BLK_CTOR_OFF: u64 = 2048u64;
+const BLK_REC_OFF:  u64 = 3072u64;
+const BLK_POS_VIS:  u64 = 4096u64;
+const BLK_MOT_OFF:  u64 = 4352u64;
+const BLK_MAX_ITEM: u64 = 1024u64;
+const BLK_MAX_MOT:  u64 = 64u64;
+
+// Header slots for active #IND_BEGIN .. #IND_END block counters
+const HDR_BLK_EXP_IND:  u64 = 60u64;
+const HDR_BLK_EXP_CTOR: u64 = 61u64;
+const HDR_BLK_EXP_REC:  u64 = 62u64;
+const HDR_BLK_CUR_IND:  u64 = 63u64;
+const HDR_BLK_CUR_CTOR: u64 = 64u64;
+const HDR_BLK_CUR_REC:  u64 = 65u64;
+
+// ========================================================================= //
+// Common Helpers: Preamble, Exact Expected AST Builders
+// ========================================================================= //
+
+@verify(checked)
+fn decl_check_preamble(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    nid: u32,
+    ty: u32,
+    up_off: u32,
+    up_len: u32,
+) -> u32 effect(pure) {
+    m64[HDR_ERR_DECL_NAME] = nid as u64;
+    if !uparams_are_unique(m32, up_off, up_len) {
+        fail_err(m64, ERR_LEVEL_PARAM);
+        return U32_NONE;
+    }
+    m64[HDR_CUR_UP_OFF] = up_off as u64;
+    m64[HDR_CUR_UP_LEN] = up_len as u64;
+    bump_infer_gen(m32, m64);
+    if expr_lbr(m32, ty) != 0u32 || expr_has_fvar(m8, ty) {
+        fail_err(m64, ERR_LOOSE_BVAR);
+        return U32_NONE;
+    }
+    let s0: u32 = infer_type(m8, m32, m64, ty, 0u32);
+    if s0 == U32_NONE { return U32_NONE; }
+    let s: u32 = whnf(m8, m32, m64, s0, 0u32);
+    if expr_kind(m8, s) != EK_SORT {
+        fail_err(m64, ERR_NOT_SORT);
+        return U32_NONE;
+    }
+    return expr_a(m32, s);
+}
+
+@verify(checked)
+fn alloc_single_lvl(m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, lvl: u32) -> u32 effect(pure) {
+    let off: u32 = list_alloc(m64, 1u64);
+    if m64[HDR_ERR_CODE] != ERR_OK { return 0u32; }
+    m32[M32_LIST_POOL_OFF +% (off as u64)] = lvl;
+    return off;
+}
+
+@verify(checked)
+fn mk_const0(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, nid: u32) -> u32 effect(pure) {
+    return mk_const(m8, m32, m64, nid, 0u32, 0u32);
+}
+
+@verify(checked)
+fn mk_const1(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, nid: u32, lvl: u32) -> u32 effect(pure) {
+    let off: u32 = alloc_single_lvl(m32, m64, lvl);
+    return mk_const(m8, m32, m64, nid, off, 1u32);
+}
+
+@verify(checked)
+fn mk_app2(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, f: u32, a: u32, b: u32) -> u32 effect(pure) {
+    let t: u32 = mk_app(m8, m32, m64, f, a);
+    return mk_app(m8, m32, m64, t, b);
+}
+
+@verify(checked)
+fn mk_app3(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, f: u32, a: u32, b: u32, c: u32) -> u32 effect(pure) {
+    let t: u32 = mk_app2(m8, m32, m64, f, a, b);
+    return mk_app(m8, m32, m64, t, c);
+}
+
+@verify(checked)
+fn mk_nat_u64(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, v: u64) -> u32 effect(pure) {
+    let mut bo: u32 = 0u32; let mut bl: u32 = 0u32;
+    let _ok: bool = bn_from_u64(m64, v, bo, bl);
+    return mk_natlit(m8, m32, m64, bo, bl);
+}
+
+// ========================================================================= //
+// 256-Bit SHA-256 Alpha-Invariant Structural Transitive DAG Merkle Hasher
+// (P0-2: Cryptographically pins Lean 4.29 Init Nat.{div,mod,gcd,land,lor,xor}!)
+// ========================================================================= //
+
+@verify(checked)
+fn sha_feed_u8(st: inout MutSlice<u8>, scratch: inout MutSlice<u8>, v: u8) -> void effect(pure) {
+    scratch[0] = v;
+    sha256_update(st, scratch, 0u64, 1u64);
+}
+
+@verify(checked)
+fn sha_feed_u32(st: inout MutSlice<u8>, scratch: inout MutSlice<u8>, v: u32) -> void effect(pure) {
+    mem::store_u32_le(scratch, 0u64, v);
+    sha256_update(st, scratch, 0u64, 4u64);
+}
+
+@verify(checked)
+fn sha_feed_u64(st: inout MutSlice<u8>, scratch: inout MutSlice<u8>, v: u64) -> void effect(pure) {
+    mem::store_u64_le(scratch, 0u64, v);
+    sha256_update(st, scratch, 0u64, 8u64);
+}
+
+@verify(checked)
+fn merkle_feed_level(
+    m8: Slice<u8>,
+    m32: Slice<u32>,
+    st: inout MutSlice<u8>,
+    scratch: inout MutSlice<u8>,
+    lid: u32,
+    up_off: u32,
+    up_len: u32,
+    depth: u32,
+) -> void effect(pure) {
+    if depth >= 64u32 { sha_feed_u8(st, scratch, 0xFFu8); return; }
+    let k: u8 = lvl_kind(m8, lid);
+    sha_feed_u8(st, scratch, k);
+    if k == LK_ZERO { return; }
+    if k == LK_PARAM {
+        let pnm: u32 = lvl_a(m32, lid);
+        let mut idx: u32 = U32_NONE;
+        let mut i: u32 = 0u32;
+        while i < up_len {
+            if m32[M32_LIST_POOL_OFF +% (up_off as u64) +% (i as u64)] == pnm {
+                idx = i; break;
+            }
+            i = i +% 1u32;
+        }
+        sha_feed_u32(st, scratch, idx);
+        return;
+    }
+    if k == LK_SUCC {
+        merkle_feed_level(m8, m32, st, scratch, lvl_a(m32, lid), up_off, up_len, depth +% 1u32);
+        return;
+    }
+    merkle_feed_level(m8, m32, st, scratch, lvl_a(m32, lid), up_off, up_len, depth +% 1u32);
+    merkle_feed_level(m8, m32, st, scratch, lvl_b(m32, lid), up_off, up_len, depth +% 1u32);
+}
+
+@verify(checked)
+fn merkle_feed_expr(
+    m8: inout MutSlice<u8>,
+    m32: Slice<u32>,
+    m64: Slice<u64>,
+    st: inout MutSlice<u8>,
+    scratch: inout MutSlice<u8>,
+    eid: u32,
+    up_off: u32,
+    up_len: u32,
+    decl_depth: u32,
+    expr_depth: u32,
+) -> void effect(pure) {
+    if expr_depth >= 512u32 { sha_feed_u8(st, scratch, 0xFEu8); return; }
+    let k: u8 = expr_kind(m8, eid);
+    sha_feed_u8(st, scratch, k);
+    if k == EK_BVAR || k == EK_FVAR {
+        sha_feed_u32(st, scratch, expr_a(m32, eid));
+    } else if k == EK_SORT {
+        merkle_feed_level(m8, m32, st, scratch, expr_a(m32, eid), up_off, up_len, 0u32);
+    } else if k == EK_CONST {
+        let nid: u32 = expr_a(m32, eid);
+        let loff: u32 = expr_b(m32, eid);
+        let llen: u32 = expr_c(m32, eid);
+        let did: u32 = find_decl_by_name(m32, nid);
+        if did == U32_NONE {
+            sha_feed_u8(st, scratch, 0xFDu8);
+        } else {
+            merkle_hash_decl(m8, m32, m64, did, decl_depth +% 1u32);
+            let hst: u8 = m8[M8_DECL_HASHED_OFF +% (did as u64)];
+            if hst == 2u8 {
+                sha_feed_u8(st, scratch, 0xC1u8);
+                sha256_update(st, m8, M8_DECL_DIGEST_OFF +% (did as u64) *% 32u64, 32u64);
+            } else {
+                // Active mutual/self recursion cycle sentinel (position-invariant within cycle)
+                sha_feed_u8(st, scratch, 0xC2u8);
+                sha_feed_u8(st, scratch, decl_kind(m8, did));
+            }
+        }
+        sha_feed_u32(st, scratch, llen);
+        let mut i: u32 = 0u32;
+        while i < llen {
+            let lv: u32 = m32[M32_LIST_POOL_OFF +% (loff as u64) +% (i as u64)];
+            merkle_feed_level(m8, m32, st, scratch, lv, up_off, up_len, 0u32);
+            i = i +% 1u32;
+        }
+    } else if k == EK_APP || k == EK_LAM || k == EK_PI {
+        merkle_feed_expr(m8, m32, m64, st, scratch, expr_a(m32, eid), up_off, up_len, decl_depth, expr_depth +% 1u32);
+        merkle_feed_expr(m8, m32, m64, st, scratch, expr_b(m32, eid), up_off, up_len, decl_depth, expr_depth +% 1u32);
+    } else if k == EK_LET {
+        merkle_feed_expr(m8, m32, m64, st, scratch, expr_a(m32, eid), up_off, up_len, decl_depth, expr_depth +% 1u32);
+        merkle_feed_expr(m8, m32, m64, st, scratch, expr_b(m32, eid), up_off, up_len, decl_depth, expr_depth +% 1u32);
+        merkle_feed_expr(m8, m32, m64, st, scratch, expr_c(m32, eid), up_off, up_len, decl_depth, expr_depth +% 1u32);
+    } else if k == EK_PROJ {
+        let sdid: u32 = find_decl_by_name(m32, expr_a(m32, eid));
+        if sdid != U32_NONE {
+            merkle_hash_decl(m8, m32, m64, sdid, decl_depth +% 1u32);
+            if m8[M8_DECL_HASHED_OFF +% (sdid as u64)] == 2u8 {
+                sha256_update(st, m8, M8_DECL_DIGEST_OFF +% (sdid as u64) *% 32u64, 32u64);
+            }
+        }
+        sha_feed_u32(st, scratch, expr_b(m32, eid));
+        merkle_feed_expr(m8, m32, m64, st, scratch, expr_c(m32, eid), up_off, up_len, decl_depth, expr_depth +% 1u32);
+    } else if k == EK_NATLIT {
+        let bo: u32 = expr_a(m32, eid);
+        let bl: u32 = expr_b(m32, eid);
+        sha_feed_u32(st, scratch, bl);
+        let mut i: u64 = 0u64;
+        while i < (bl as u64) {
+            sha_feed_u64(st, scratch, m64[M64_BIGNAT_OFF +% (bo as u64) +% i]);
+            i = i +% 1u64;
+        }
+    } else if k == EK_STRLIT {
+        let so: u64 = expr_a(m32, eid) as u64;
+        let sl: u64 = expr_b(m32, eid) as u64;
+        sha_feed_u64(st, scratch, sl);
+        sha256_update(st, m8, M8_STR_OFF +% so, sl);
+    }
+}
+
+@verify(checked)
+fn merkle_hash_decl(
+    m8: inout MutSlice<u8>,
+    m32: Slice<u32>,
+    m64: Slice<u64>,
+    did: u32,
+    decl_depth: u32,
+) -> void effect(pure) {
+    let hst: u8 = m8[M8_DECL_HASHED_OFF +% (did as u64)];
+    if hst != 0u8 || decl_depth >= 128u32 { return; }
+    m8[M8_DECL_HASHED_OFF +% (did as u64)] = 1u8;
+
+    let dk: u8 = decl_kind(m8, did);
+    let uo: u32 = decl_up_off(m32, did);
+    let ul: u32 = decl_up_len(m32, did);
+
+    arena ha(256u64) {
+        let mut st: MutSlice<u8> = ha.alloc_slice::<u8>(SHA256_STATE_SIZE);
+        let mut scratch: MutSlice<u8> = ha.alloc_slice::<u8>(32u64);
+        disjoint_check(m8, st);
+        disjoint_check(m8, scratch);
+        disjoint_check(st, scratch);
+        disjoint_check(m32, st);
+        disjoint_check(m32, scratch);
+        disjoint_check(m64, st);
+        disjoint_check(m64, scratch);
+        sha256_init(st);
+        sha_feed_u8(st, scratch, 0xD1u8);
+        sha_feed_u8(st, scratch, dk);
+        sha_feed_u32(st, scratch, ul);
+        merkle_feed_expr(m8, m32, m64, st, scratch, decl_type(m32, did), uo, ul, decl_depth, 0u32);
+
+        if dk == DK_DEF {
+            sha_feed_u8(st, scratch, 0xD2u8);
+            merkle_feed_expr(m8, m32, m64, st, scratch, decl_val(m32, did), uo, ul, decl_depth, 0u32);
+        } else if dk == DK_IND {
+            sha_feed_u32(st, scratch, decl_val(m32, did));
+            sha_feed_u32(st, scratch, decl_ex0(m32, did));
+            sha_feed_u8(st, scratch, decl_flags(m8, did) & (IF_IS_REC | IF_IS_NESTED | IF_IS_PROP));
+            let imeta: u64 = M32_LIST_POOL_OFF +% (decl_ex1(m32, did) as u64);
+            let clen: u32 = m32[imeta +% 3u64];
+            let coff: u32 = m32[imeta +% 2u64];
+            sha_feed_u32(st, scratch, clen);
+            let mut ci: u32 = 0u32;
+            while ci < clen {
+                let cdid: u32 = find_decl_by_name(m32, m32[M32_LIST_POOL_OFF +% (coff as u64) +% (ci as u64)]);
+                if cdid != U32_NONE {
+                    sha_feed_u32(st, scratch, decl_ex0(m32, cdid));
+                    sha_feed_u32(st, scratch, decl_ex1(m32, cdid));
+                    sha_feed_u32(st, scratch, decl_ex2(m32, cdid));
+                    merkle_feed_expr(m8, m32, m64, st, scratch, decl_type(m32, cdid), decl_up_off(m32, cdid), decl_up_len(m32, cdid), decl_depth, 0u32);
+                }
+                ci = ci +% 1u32;
+            }
+        } else if dk == DK_CTOR {
+            sha_feed_u32(st, scratch, decl_ex0(m32, did));
+            sha_feed_u32(st, scratch, decl_ex1(m32, did));
+            sha_feed_u32(st, scratch, decl_ex2(m32, did));
+        } else if dk == DK_REC {
+            let rmeta: u64 = M32_LIST_POOL_OFF +% (decl_ex0(m32, did) as u64);
+            sha_feed_u32(st, scratch, decl_val(m32, did));
+            sha_feed_u32(st, scratch, m32[rmeta]);
+            sha_feed_u32(st, scratch, m32[rmeta +% 1u64]);
+            sha_feed_u32(st, scratch, m32[rmeta +% 2u64]);
+            sha_feed_u32(st, scratch, decl_ex1(m32, did));
+            let roff: u32 = m32[rmeta +% 5u64];
+            let rlen: u32 = m32[rmeta +% 6u64];
+            sha_feed_u32(st, scratch, rlen);
+            let mut ri: u64 = 0u64;
+            while ri < (rlen as u64) {
+                let nf: u32 = m32[M32_LIST_POOL_OFF +% (roff as u64) +% ri *% 3u64 +% 1u64];
+                let rhs: u32 = m32[M32_LIST_POOL_OFF +% (roff as u64) +% ri *% 3u64 +% 2u64];
+                sha_feed_u32(st, scratch, nf);
+                merkle_feed_expr(m8, m32, m64, st, scratch, rhs, uo, ul, decl_depth, 0u32);
+                ri = ri +% 1u64;
+            }
+        } else if dk == DK_QUOT {
+            sha_feed_u32(st, scratch, decl_val(m32, did));
+        }
+        // Note: DK_THM / DK_OPAQUE / DK_AXIOM never unfold in WHNF; pinning their type suffices!
+        sha256_final(st, scratch, 0u64);
+        let dst: u64 = M8_DECL_DIGEST_OFF +% (did as u64) *% 32u64;
+        for b in 0..32u64 { m8[dst +% b] = scratch[b]; }
+    }
+    m8[M8_DECL_HASHED_OFF +% (did as u64)] = 2u8;
+}
+
+// Pinned 256-bit SHA-256 Merkle roots of official Lean 4.29.0 `Init` definitions for the 6 fuel/WF Nat ops
+// (cross-checked bit-for-bit identically across Specs.V06Soundness, Specs.V07Soundness & Specs.AntiCartesian):
+const PIN_NAT_DIV:  Slice<u8> = b"\x38\xdf\x9c\x03\xd7\x8b\x45\xdd\xbd\x8f\x47\xdd\x05\x3f\x28\x31\xcd\x73\x5d\xa7\xed\x80\xb0\x78\x21\x41\xa2\xbf\xfe\xb1\xcd\xeb";
+const PIN_NAT_MOD:  Slice<u8> = b"\xa5\xc2\x8d\xea\x52\xd0\xc1\x77\xd2\x41\xf0\x3f\x56\xf7\x97\xe9\xff\x59\xea\x62\x5c\x52\x5b\x88\x91\xba\x86\xba\xe9\x1e\xfa\x46";
+const PIN_NAT_GCD:  Slice<u8> = b"\xd2\x87\x22\x30\x4b\x8c\x06\xa8\xed\xe2\x6e\x36\x1e\x0f\x13\x68\xe2\xe4\x09\x70\x16\x79\xc6\xa2\x4d\x84\x35\x5d\x2f\x34\xc3\x55";
+const PIN_NAT_LAND: Slice<u8> = b"\x1d\xe1\x3c\xdc\x68\x67\x64\xd5\xf8\x51\x18\x64\x19\x41\xd4\x19\x52\x8d\xe7\x7d\xca\xf6\xfe\xb4\x8a\x98\x46\x62\x37\xa1\x38\x3c";
+const PIN_NAT_LOR:  Slice<u8> = b"\x32\x61\x58\x36\x71\xae\xe5\x1e\x4e\x4a\x9d\xaa\x84\xeb\x51\x65\x0f\xde\x12\x7b\x27\xe6\x6b\x96\x6f\xb6\xab\x0c\xdd\xda\x7b\x87";
+const PIN_NAT_XOR:  Slice<u8> = b"\x01\xb7\x7d\x6b\x6f\x58\x48\x95\x14\x89\x26\x5e\xa7\x61\x27\xba\xfe\x3d\xc5\x4a\xa0\xf1\xed\x01\x5f\xe5\x62\x8d\x7b\x41\x8d\xbc";
+
+@verify(checked)
+fn digest_eq_pin(m8: Slice<u8>, did: u32, pin: Slice<u8>) -> bool effect(pure) {
+    if m8[M8_DECL_HASHED_OFF +% (did as u64)] != 2u8 { return false; }
+    let off: u64 = M8_DECL_DIGEST_OFF +% (did as u64) *% 32u64;
+    let mut diff: u8 = 0u8;
+    for i in 0..32u64 {
+        diff = diff | (m8[off +% i] ^ pin[i]);
+    }
+    return diff == 0u8;
+}
+
+// ========================================================================= //
+// Strict Axiom Exact-AST Verifier (propext, Classical.choice, Quot.sound)
+// ========================================================================= //
+
+@verify(checked)
+fn verify_strict_axiom_ast(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    tag: u8,
+    ty: u32,
+    up_off: u32,
+    up_len: u32,
+) -> bool effect(pure) {
+    let cf: u64 = m64[HDR_CANON_FLAGS];
+    let prop_e: u32 = mk_sort(m8, m32, m64, 0u32);
+    let b0: u32 = mk_bvar(m8, m32, m64, 0u32);
+    let b1: u32 = mk_bvar(m8, m32, m64, 1u32);
+    let b2: u32 = mk_bvar(m8, m32, m64, 2u32);
+    let b3: u32 = mk_bvar(m8, m32, m64, 3u32);
+    let b4: u32 = mk_bvar(m8, m32, m64, 4u32);
+
+    if tag == NT_PROPEXT {
+        if up_len != 0u32 || (cf & CF_IFF_OK) == 0u64 || (cf & CF_EQ_OK) == 0u64 { return false; }
+        let lvl1: u32 = mk_lvl_succ(m8, m32, m64, 0u32);
+        let iff_c: u32 = mk_const0(m8, m32, m64, m64[HDR_WELL_IFF] as u32);
+        let eq_c: u32 = mk_const1(m8, m32, m64, m64[HDR_WELL_EQ] as u32, lvl1);
+        let dom_iff: u32 = mk_app2(m8, m32, m64, iff_c, b1, b0);
+        let ret_eq: u32 = mk_app3(m8, m32, m64, eq_c, prop_e, b2, b1);
+        let exp: u32 = mk_pi(m8, m32, m64, prop_e, mk_pi(m8, m32, m64, prop_e, mk_pi(m8, m32, m64, dom_iff, ret_eq)));
+        return ty == exp;
+    }
+    if tag == NT_CHOICE {
+        if up_len != 1u32 || (cf & CF_NONEMPTY_OK) == 0u64 { return false; }
+        let u_nm: u32 = m32[M32_LIST_POOL_OFF +% (up_off as u64)];
+        let u_lvl: u32 = mk_lvl_param(m8, m32, m64, u_nm);
+        let sort_u: u32 = mk_sort(m8, m32, m64, u_lvl);
+        let ne_c: u32 = mk_const1(m8, m32, m64, m64[HDR_WELL_NONEMPTY] as u32, u_lvl);
+        let dom_ne: u32 = mk_app(m8, m32, m64, ne_c, b0);
+        let exp: u32 = mk_pi(m8, m32, m64, sort_u, mk_pi(m8, m32, m64, dom_ne, b1));
+        return ty == exp;
+    }
+    if tag == NT_QUOT_SOUND {
+        if up_len != 1u32 || (cf & CF_QUOT_OK) == 0u64 || (cf & CF_QUOT_MK_OK) == 0u64 || (cf & CF_EQ_OK) == 0u64 {
+            return false;
+        }
+        let u_nm: u32 = m32[M32_LIST_POOL_OFF +% (up_off as u64)];
+        let u_lvl: u32 = mk_lvl_param(m8, m32, m64, u_nm);
+        let sort_u: u32 = mk_sort(m8, m32, m64, u_lvl);
+        let quot_c: u32 = mk_const1(m8, m32, m64, m64[HDR_WELL_QUOT] as u32, u_lvl);
+        let qmk_c: u32 = mk_const1(m8, m32, m64, m64[HDR_WELL_QUOT_MK] as u32, u_lvl);
+        let eq_c: u32 = mk_const1(m8, m32, m64, m64[HDR_WELL_EQ] as u32, u_lvl);
+        let q_ar: u32 = mk_app2(m8, m32, m64, quot_c, b4, b3);
+        let qm_a: u32 = mk_app3(m8, m32, m64, qmk_c, b4, b3, b2);
+        let qm_b: u32 = mk_app3(m8, m32, m64, qmk_c, b4, b3, b1);
+        let ret_eq: u32 = mk_app3(m8, m32, m64, eq_c, q_ar, qm_a, qm_b);
+        let dom_h: u32 = mk_app2(m8, m32, m64, b2, b1, b0);
+        let r_ty: u32 = mk_pi(m8, m32, m64, b0, mk_pi(m8, m32, m64, b1, prop_e));
+        let exp: u32 = mk_pi(m8, m32, m64, sort_u,
+                       mk_pi(m8, m32, m64, r_ty,
+                       mk_pi(m8, m32, m64, b1,
+                       mk_pi(m8, m32, m64, b2,
+                       mk_pi(m8, m32, m64, dom_h, ret_eq)))));
+        return ty == exp;
+    }
+    return false;
+}
+
+@verify(checked)
+fn check_axiom(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    nid: u32,
+    ty: u32,
+    up_off: u32,
+    up_len: u32,
+) -> bool effect(pure) {
+    if m64[HDR_IND_BLK_ACTIVE] != 0u64 { fail_err(m64, ERR_IND_INVALID); return false; }
+    let u_s: u32 = decl_check_preamble(m8, m32, m64, nid, ty, up_off, up_len);
+    if u_s == U32_NONE { return false; }
+    let tag: u8 = m8[M8_NAME_TAG_OFF +% (nid as u64)];
+    if m64[HDR_STRICT_AXIOMS] != 0u64 {
+        if !verify_strict_axiom_ast(m8, m32, m64, tag, ty, up_off, up_len) {
+            m64[HDR_STRICT_FAIL_NM] = nid as u64;
+            fail_err(m64, ERR_STRICT_AXIOM);
+            return false;
+        }
+    }
+    let did: u32 = decl_alloc(m8, m32, m64, nid, DK_AXIOM);
+    if did == U32_NONE { return false; }
+    let db: u64 = M32_DECL_DATA_OFF +% (did as u64) *% 8u64;
+    m32[db +% 1u64] = ty;
+    m32[db +% 3u64] = up_off;
+    m32[db +% 4u64] = up_len;
+    record_axiom_name(m64, nid);
+    m64[HDR_STAT_AX] = m64[HDR_STAT_AX] +% 1u64;
+    return true;
+}
+
+// ========================================================================= //
+// P0-2 Hardened Nat Fast-Path Verifier: ZERO Finite Probes!
+//   - 9 structural ops: 100% Universal Symbolic Peano Equations over FVar a,b
+//   - 6 fuel/WF ops:    256-bit SHA-256 Transitive Merkle DAG Pinning
+// ========================================================================= //
+
+@verify(checked)
+fn verify_nat_fast_op(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    tag: u8,
+    did: u32,
+    nid: u32,
+    ty: u32,
+    up_len: u32,
+) -> void effect(pure) {
+    if up_len != 0u32 || (m64[HDR_CANON_FLAGS] & CF_NAT_OK) == 0u64 { return; }
+    let nat_c: u32 = mk_const0(m8, m32, m64, m64[HDR_WELL_NAT] as u32);
+    let zero_c: u32 = mk_const0(m8, m32, m64, m64[HDR_WELL_NAT_ZERO] as u32);
+    let succ_c: u32 = mk_const0(m8, m32, m64, m64[HDR_WELL_NAT_SUCC] as u32);
+    let fn_c: u32 = mk_const0(m8, m32, m64, nid);
+
+    let mut exp_ty: u32 = U32_NONE;
+    if tag == NT_NAT_PRED {
+        exp_ty = mk_pi(m8, m32, m64, nat_c, nat_c);
+    } else if tag == NT_NAT_BEQ || tag == NT_NAT_BLE {
+        if (m64[HDR_CANON_FLAGS] & CF_BOOL_OK) == 0u64 { return; }
+        let bool_c: u32 = mk_const0(m8, m32, m64, m64[HDR_WELL_BOOL] as u32);
+        exp_ty = mk_pi(m8, m32, m64, nat_c, mk_pi(m8, m32, m64, nat_c, bool_c));
+    } else {
+        exp_ty = mk_pi(m8, m32, m64, nat_c, mk_pi(m8, m32, m64, nat_c, nat_c));
+    }
+    if !is_def_eq(m8, m32, m64, ty, exp_ty, 0u32) {
+        if m64[HDR_ERR_CODE] == ERR_DEPTH_EXCEEDED { m64[HDR_ERR_CODE] = ERR_OK; }
+        return;
+    }
+
+    // Disable ALL fast-path reductions during verification!
+    m64[HDR_VERIFY_NAT_OPS] = 1u64;
+    bump_cache_gen(m32, m64);
+
+    let fa_id: u32 = fvar_alloc(m32, m64, nat_c, U32_NONE);
+    let fb_id: u32 = fvar_alloc(m32, m64, nat_c, U32_NONE);
+    let a: u32 = mk_fvar(m8, m32, m64, fa_id);
+    let b: u32 = mk_fvar(m8, m32, m64, fb_id);
+    let sa: u32 = mk_app(m8, m32, m64, succ_c, a);
+    let sb: u32 = mk_app(m8, m32, m64, succ_c, b);
+    let mut ok: bool = false;
+
+    if tag == NT_NAT_PRED {
+        ok = is_def_eq(m8, m32, m64, mk_app(m8, m32, m64, fn_c, zero_c), zero_c, 0u32)
+          && is_def_eq(m8, m32, m64, mk_app(m8, m32, m64, fn_c, sa), a, 0u32);
+    } else if tag == NT_NAT_ADD {
+        let lhs1: u32 = mk_app2(m8, m32, m64, fn_c, a, sb);
+        let rhs1: u32 = mk_app(m8, m32, m64, succ_c, mk_app2(m8, m32, m64, fn_c, a, b));
+        ok = is_def_eq(m8, m32, m64, mk_app2(m8, m32, m64, fn_c, a, zero_c), a, 0u32)
+          && is_def_eq(m8, m32, m64, lhs1, rhs1, 0u32);
+    } else if tag == NT_NAT_SUB {
+        let pred_nid: u32 = m64[HDR_WELL_NAT_PRED] as u32;
+        if pred_nid != 0u32 && (m64[HDR_NAT_FAST_MASK] & 1u64) != 0u64 {
+            let pred_c: u32 = mk_const0(m8, m32, m64, pred_nid);
+            let lhs1: u32 = mk_app2(m8, m32, m64, fn_c, a, sb);
+            let rhs1: u32 = mk_app(m8, m32, m64, pred_c, mk_app2(m8, m32, m64, fn_c, a, b));
+            ok = is_def_eq(m8, m32, m64, mk_app2(m8, m32, m64, fn_c, a, zero_c), a, 0u32)
+              && is_def_eq(m8, m32, m64, lhs1, rhs1, 0u32);
+        }
+    } else if tag == NT_NAT_MUL {
+        let add_nid: u32 = m64[HDR_WELL_NAT_ADD] as u32;
+        if add_nid != 0u32 && (m64[HDR_NAT_FAST_MASK] & 2u64) != 0u64 {
+            let add_c: u32 = mk_const0(m8, m32, m64, add_nid);
+            let lhs1: u32 = mk_app2(m8, m32, m64, fn_c, a, sb);
+            let rhs1: u32 = mk_app2(m8, m32, m64, add_c, mk_app2(m8, m32, m64, fn_c, a, b), a);
+            ok = is_def_eq(m8, m32, m64, mk_app2(m8, m32, m64, fn_c, a, zero_c), zero_c, 0u32)
+              && is_def_eq(m8, m32, m64, lhs1, rhs1, 0u32);
+        }
+    } else if tag == NT_NAT_POW {
+        let mul_nid: u32 = m64[HDR_WELL_NAT_MUL] as u32;
+        if mul_nid != 0u32 && (m64[HDR_NAT_FAST_MASK] & 8u64) != 0u64 {
+            let mul_c: u32 = mk_const0(m8, m32, m64, mul_nid);
+            let n1: u32 = mk_nat_u64(m8, m32, m64, 1u64);
+            let lhs1: u32 = mk_app2(m8, m32, m64, fn_c, a, sb);
+            let rhs1: u32 = mk_app2(m8, m32, m64, mul_c, mk_app2(m8, m32, m64, fn_c, a, b), a);
+            ok = is_def_eq(m8, m32, m64, mk_app2(m8, m32, m64, fn_c, a, zero_c), n1, 0u32)
+              && is_def_eq(m8, m32, m64, lhs1, rhs1, 0u32);
+        }
+    } else if tag == NT_NAT_BEQ {
+        let bt: u32 = mk_bool_const(m8, m32, m64, true);
+        let bf: u32 = mk_bool_const(m8, m32, m64, false);
+        ok = is_def_eq(m8, m32, m64, mk_app2(m8, m32, m64, fn_c, zero_c, zero_c), bt, 0u32)
+          && is_def_eq(m8, m32, m64, mk_app2(m8, m32, m64, fn_c, zero_c, sb), bf, 0u32)
+          && is_def_eq(m8, m32, m64, mk_app2(m8, m32, m64, fn_c, sa, zero_c), bf, 0u32)
+          && is_def_eq(m8, m32, m64, mk_app2(m8, m32, m64, fn_c, sa, sb), mk_app2(m8, m32, m64, fn_c, a, b), 0u32);
+    } else if tag == NT_NAT_BLE {
+        let bt: u32 = mk_bool_const(m8, m32, m64, true);
+        let bf: u32 = mk_bool_const(m8, m32, m64, false);
+        ok = is_def_eq(m8, m32, m64, mk_app2(m8, m32, m64, fn_c, zero_c, b), bt, 0u32)
+          && is_def_eq(m8, m32, m64, mk_app2(m8, m32, m64, fn_c, sa, zero_c), bf, 0u32)
+          && is_def_eq(m8, m32, m64, mk_app2(m8, m32, m64, fn_c, sa, sb), mk_app2(m8, m32, m64, fn_c, a, b), 0u32);
+    } else if tag == NT_NAT_SHL {
+        // Universal symbolic Peano: `shiftLeft a 0 ≡ a`, `shiftLeft a (succ b) ≡ shiftLeft (Nat.mul 2 a) b`!
+        let mul_nid: u32 = m64[HDR_WELL_NAT_MUL] as u32;
+        if mul_nid != 0u32 && (m64[HDR_NAT_FAST_MASK] & 8u64) != 0u64 {
+            let mul_c: u32 = mk_const0(m8, m32, m64, mul_nid);
+            let n2: u32 = mk_nat_u64(m8, m32, m64, 2u64);
+            let lhs1: u32 = mk_app2(m8, m32, m64, fn_c, a, sb);
+            let rhs1: u32 = mk_app2(m8, m32, m64, fn_c, mk_app2(m8, m32, m64, mul_c, n2, a), b);
+            ok = is_def_eq(m8, m32, m64, mk_app2(m8, m32, m64, fn_c, a, zero_c), a, 0u32)
+              && is_def_eq(m8, m32, m64, lhs1, rhs1, 0u32);
+        }
+    } else if tag == NT_NAT_SHR {
+        // Universal symbolic Peano: `shiftRight a 0 ≡ a`, `shiftRight a (succ b) ≡ Nat.div (shiftRight a b) 2`!
+        let div_nid: u32 = m64[HDR_WELL_NAT_DIV] as u32;
+        if div_nid != 0u32 && (m64[HDR_NAT_FAST_MASK] & 32u64) != 0u64 {
+            let div_c: u32 = mk_const0(m8, m32, m64, div_nid);
+            let n2: u32 = mk_nat_u64(m8, m32, m64, 2u64);
+            let lhs1: u32 = mk_app2(m8, m32, m64, fn_c, a, sb);
+            let rhs1: u32 = mk_app2(m8, m32, m64, div_c, mk_app2(m8, m32, m64, fn_c, a, b), n2);
+            ok = is_def_eq(m8, m32, m64, mk_app2(m8, m32, m64, fn_c, a, zero_c), a, 0u32)
+              && is_def_eq(m8, m32, m64, lhs1, rhs1, 0u32);
+        }
+    } else if tag == NT_NAT_DIV || tag == NT_NAT_MOD || tag == NT_NAT_GCD
+           || tag == NT_NAT_LAND || tag == NT_NAT_LOR || tag == NT_NAT_XOR
+    {
+        // 256-bit SHA-256 transitive structural Merkle DAG pinning!
+        merkle_hash_decl(m8, m32, m64, did, 0u32);
+        if tag == NT_NAT_DIV { ok = digest_eq_pin(m8, did, PIN_NAT_DIV); }
+        else if tag == NT_NAT_MOD { ok = digest_eq_pin(m8, did, PIN_NAT_MOD); }
+        else if tag == NT_NAT_GCD { ok = digest_eq_pin(m8, did, PIN_NAT_GCD); }
+        else if tag == NT_NAT_LAND { ok = digest_eq_pin(m8, did, PIN_NAT_LAND); }
+        else if tag == NT_NAT_LOR { ok = digest_eq_pin(m8, did, PIN_NAT_LOR); }
+        else if tag == NT_NAT_XOR { ok = digest_eq_pin(m8, did, PIN_NAT_XOR); }
+    }
+
+    // P2-2: If optional fast-path probe hit ERR_DEPTH_EXCEEDED on a valid custom Nat def,
+    // simply decline the fast-path bit instead of rejecting the already-typechecked #DEF!
+    if m64[HDR_ERR_CODE] == ERR_DEPTH_EXCEEDED {
+        m64[HDR_ERR_CODE] = ERR_OK;
+        ok = false;
+    }
+    m64[HDR_VERIFY_NAT_OPS] = 0u64;
+    bump_cache_gen(m32, m64);
+    if ok && m64[HDR_ERR_CODE] == ERR_OK {
+        let bit: u64 = 1u64 << ((tag -% NT_NAT_PRED) as u64);
+        m64[HDR_NAT_FAST_MASK] = m64[HDR_NAT_FAST_MASK] | bit;
+    }
+}
+
+// ========================================================================= //
+// `#DEF`, `#THM`, `#OPQ`, `#QUOT` Validators
+// ========================================================================= //
+
+@verify(checked)
+fn maybe_mark_canon_def(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    tag: u8,
+    ty: u32,
+    up_len: u32,
+) -> void effect(pure) {
+    if up_len != 0u32 { return; }
+    let cf: u64 = m64[HDR_CANON_FLAGS];
+    if tag == NT_CHAR_OFNAT && (cf & CF_NAT_OK) != 0u64 && (cf & CF_CHAR_IND_OK) != 0u64 {
+        let nat_c: u32 = mk_const0(m8, m32, m64, m64[HDR_WELL_NAT] as u32);
+        let char_c: u32 = mk_const0(m8, m32, m64, m64[HDR_WELL_CHAR] as u32);
+        let exp: u32 = mk_pi(m8, m32, m64, nat_c, char_c);
+        if is_def_eq(m8, m32, m64, ty, exp, 0u32) && m64[HDR_ERR_CODE] == ERR_OK {
+            m64[HDR_CANON_FLAGS] = m64[HDR_CANON_FLAGS] | CF_CHAR_OFNAT_OK;
+        } else if m64[HDR_ERR_CODE] == ERR_DEPTH_EXCEEDED {
+            m64[HDR_ERR_CODE] = ERR_OK;
+        }
+    } else if tag == NT_STRING_OFLIST && (cf & CF_LIST_OK) != 0u64
+        && (cf & CF_CHAR_IND_OK) != 0u64 && (cf & CF_STRING_IND_OK) != 0u64
+    {
+        let list_c: u32 = mk_const(m8, m32, m64, m64[HDR_WELL_LIST] as u32, LIST_ZERO_LVL_OFF, 1u32);
+        let char_c: u32 = mk_const0(m8, m32, m64, m64[HDR_WELL_CHAR] as u32);
+        let str_c: u32 = mk_const0(m8, m32, m64, m64[HDR_WELL_STRING] as u32);
+        let exp: u32 = mk_pi(m8, m32, m64, mk_app(m8, m32, m64, list_c, char_c), str_c);
+        if is_def_eq(m8, m32, m64, ty, exp, 0u32) && m64[HDR_ERR_CODE] == ERR_OK {
+            m64[HDR_CANON_FLAGS] = m64[HDR_CANON_FLAGS] | CF_STRING_OFLIST_OK;
+        } else if m64[HDR_ERR_CODE] == ERR_DEPTH_EXCEEDED {
+            m64[HDR_ERR_CODE] = ERR_OK;
+        }
+    }
+}
+
+@verify(checked)
+fn check_def(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    nid: u32,
+    ty: u32,
+    val: u32,
+    hint_kind: u8,
+    height: u32,
+    up_off: u32,
+    up_len: u32,
+) -> bool effect(pure) {
+    if m64[HDR_IND_BLK_ACTIVE] != 0u64 { fail_err(m64, ERR_IND_INVALID); return false; }
+    let u_s: u32 = decl_check_preamble(m8, m32, m64, nid, ty, up_off, up_len);
+    if u_s == U32_NONE { return false; }
+    if expr_lbr(m32, val) != 0u32 || expr_has_fvar(m8, val) {
+        fail_err(m64, ERR_LOOSE_BVAR); return false;
+    }
+    let vty: u32 = infer_type(m8, m32, m64, val, 0u32);
+    if vty == U32_NONE { return false; }
+    if !is_def_eq(m8, m32, m64, ty, vty, 0u32) {
+        fail_err(m64, ERR_TYPE_MISMATCH); return false;
+    }
+    let did: u32 = decl_alloc(m8, m32, m64, nid, DK_DEF);
+    if did == U32_NONE { return false; }
+    m8[M8_DECL_FLAGS_OFF +% (did as u64)] = hint_kind;
+    let db: u64 = M32_DECL_DATA_OFF +% (did as u64) *% 8u64;
+    m32[db +% 1u64] = ty;
+    m32[db +% 2u64] = val;
+    m32[db +% 3u64] = up_off;
+    m32[db +% 4u64] = up_len;
+    m32[db +% 5u64] = height;
+    m64[HDR_STAT_DEF] = m64[HDR_STAT_DEF] +% 1u64;
+    bump_cache_gen(m32, m64);
+
+    let tag: u8 = m8[M8_NAME_TAG_OFF +% (nid as u64)];
+    if tag == NT_CHAR_OFNAT || tag == NT_STRING_OFLIST {
+        maybe_mark_canon_def(m8, m32, m64, tag, ty, up_len);
+    } else if tag >= NT_NAT_PRED && tag <= NT_NAT_SHR {
+        verify_nat_fast_op(m8, m32, m64, tag, did, nid, ty, up_len);
+    }
+    return m64[HDR_ERR_CODE] == ERR_OK;
+}
+
+@verify(checked)
+fn check_thm(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    nid: u32,
+    ty: u32,
+    val: u32,
+    up_off: u32,
+    up_len: u32,
+) -> bool effect(pure) {
+    if m64[HDR_IND_BLK_ACTIVE] != 0u64 { fail_err(m64, ERR_IND_INVALID); return false; }
+    let u_s: u32 = decl_check_preamble(m8, m32, m64, nid, ty, up_off, up_len);
+    if u_s == U32_NONE { return false; }
+    if !lvl_is_zero(m8, m32, m64, u_s) {
+        fail_err(m64, ERR_THM_NOT_PROP); return false;
+    }
+    if expr_lbr(m32, val) != 0u32 || expr_has_fvar(m8, val) {
+        fail_err(m64, ERR_LOOSE_BVAR); return false;
+    }
+    let vty: u32 = infer_type(m8, m32, m64, val, 0u32);
+    if vty == U32_NONE { return false; }
+    if !is_def_eq(m8, m32, m64, ty, vty, 0u32) {
+        fail_err(m64, ERR_TYPE_MISMATCH); return false;
+    }
+    let did: u32 = decl_alloc(m8, m32, m64, nid, DK_THM);
+    if did == U32_NONE { return false; }
+    let db: u64 = M32_DECL_DATA_OFF +% (did as u64) *% 8u64;
+    m32[db +% 1u64] = ty;
+    m32[db +% 2u64] = val;
+    m32[db +% 3u64] = up_off;
+    m32[db +% 4u64] = up_len;
+    m64[HDR_STAT_THM] = m64[HDR_STAT_THM] +% 1u64;
+    return true;
+}
+
+@verify(checked)
+fn check_opaque(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    nid: u32,
+    ty: u32,
+    val: u32,
+    up_off: u32,
+    up_len: u32,
+) -> bool effect(pure) {
+    if m64[HDR_IND_BLK_ACTIVE] != 0u64 { fail_err(m64, ERR_IND_INVALID); return false; }
+    let u_s: u32 = decl_check_preamble(m8, m32, m64, nid, ty, up_off, up_len);
+    if u_s == U32_NONE { return false; }
+    if expr_lbr(m32, val) != 0u32 || expr_has_fvar(m8, val) {
+        fail_err(m64, ERR_LOOSE_BVAR); return false;
+    }
+    let vty: u32 = infer_type(m8, m32, m64, val, 0u32);
+    if vty == U32_NONE { return false; }
+    if !is_def_eq(m8, m32, m64, ty, vty, 0u32) {
+        fail_err(m64, ERR_TYPE_MISMATCH); return false;
+    }
+    let did: u32 = decl_alloc(m8, m32, m64, nid, DK_OPAQUE);
+    if did == U32_NONE { return false; }
+    let db: u64 = M32_DECL_DATA_OFF +% (did as u64) *% 8u64;
+    m32[db +% 1u64] = ty;
+    m32[db +% 2u64] = val;
+    m32[db +% 3u64] = up_off;
+    m32[db +% 4u64] = up_len;
+    m64[HDR_STAT_OPQ] = m64[HDR_STAT_OPQ] +% 1u64;
+    return true;
+}
+
+@verify(checked)
+fn check_quot(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    nid: u32,
+    ty: u32,
+    qk: u32,
+    up_off: u32,
+    up_len: u32,
+) -> bool effect(pure) {
+    if m64[HDR_IND_BLK_ACTIVE] != 0u64 { fail_err(m64, ERR_IND_INVALID); return false; }
+    let u_s: u32 = decl_check_preamble(m8, m32, m64, nid, ty, up_off, up_len);
+    if u_s == U32_NONE { return false; }
+
+    let tag: u8 = m8[M8_NAME_TAG_OFF +% (nid as u64)];
+    let cf: u64 = m64[HDR_CANON_FLAGS];
+    let prop_e: u32 = mk_sort(m8, m32, m64, 0u32);
+    let b0: u32 = mk_bvar(m8, m32, m64, 0u32);
+    let b1: u32 = mk_bvar(m8, m32, m64, 1u32);
+    let b2: u32 = mk_bvar(m8, m32, m64, 2u32);
+    let b3: u32 = mk_bvar(m8, m32, m64, 3u32);
+    let b4: u32 = mk_bvar(m8, m32, m64, 4u32);
+
+    let mut ok: bool = false;
+    let mut new_cf: u64 = 0u64;
+    if qk == 0u32 {
+        if tag == NT_QUOT && up_len == 1u32 {
+            let ul: u32 = mk_lvl_param(m8, m32, m64, m32[M32_LIST_POOL_OFF +% (up_off as u64)]);
+            let su: u32 = mk_sort(m8, m32, m64, ul);
+            let r_ty: u32 = mk_pi(m8, m32, m64, b0, mk_pi(m8, m32, m64, b1, prop_e));
+            let exp: u32 = mk_pi(m8, m32, m64, su, mk_pi(m8, m32, m64, r_ty, su));
+            ok = (ty == exp);
+            new_cf = CF_QUOT_OK;
+        }
+    } else if qk == 1u32 {
+        if tag == NT_QUOT_MK && up_len == 1u32 && (cf & CF_QUOT_OK) != 0u64 {
+            let ul: u32 = mk_lvl_param(m8, m32, m64, m32[M32_LIST_POOL_OFF +% (up_off as u64)]);
+            let su: u32 = mk_sort(m8, m32, m64, ul);
+            let qc: u32 = mk_const1(m8, m32, m64, m64[HDR_WELL_QUOT] as u32, ul);
+            let r_ty: u32 = mk_pi(m8, m32, m64, b0, mk_pi(m8, m32, m64, b1, prop_e));
+            let ret: u32 = mk_app2(m8, m32, m64, qc, b2, b1);
+            let exp: u32 = mk_pi(m8, m32, m64, su, mk_pi(m8, m32, m64, r_ty, mk_pi(m8, m32, m64, b1, ret)));
+            ok = (ty == exp);
+            new_cf = CF_QUOT_MK_OK;
+        }
+    } else if qk == 2u32 {
+        if tag == NT_QUOT_LIFT && up_len == 2u32 && (cf & CF_QUOT_OK) != 0u64 && (cf & CF_EQ_OK) != 0u64 {
+            let ul: u32 = mk_lvl_param(m8, m32, m64, m32[M32_LIST_POOL_OFF +% (up_off as u64)]);
+            let vl: u32 = mk_lvl_param(m8, m32, m64, m32[M32_LIST_POOL_OFF +% (up_off as u64) +% 1u64]);
+            let su: u32 = mk_sort(m8, m32, m64, ul);
+            let sv: u32 = mk_sort(m8, m32, m64, vl);
+            let qc: u32 = mk_const1(m8, m32, m64, m64[HDR_WELL_QUOT] as u32, ul);
+            let eqv: u32 = mk_const1(m8, m32, m64, m64[HDR_WELL_EQ] as u32, vl);
+            let r_ty: u32 = mk_pi(m8, m32, m64, b0, mk_pi(m8, m32, m64, b1, prop_e));
+            let f_ty: u32 = mk_pi(m8, m32, m64, b2, b1);
+            let eq_fa_fb: u32 = mk_app3(m8, m32, m64, eqv, b4, mk_app(m8, m32, m64, b3, b2), mk_app(m8, m32, m64, b3, b1));
+            let rab: u32 = mk_app2(m8, m32, m64, b4, b1, b0);
+            let h_ty: u32 = mk_pi(m8, m32, m64, b3, mk_pi(m8, m32, m64, b4, mk_pi(m8, m32, m64, rab, eq_fa_fb)));
+            let q_ar: u32 = mk_app2(m8, m32, m64, qc, b4, b3);
+            let tail: u32 = mk_pi(m8, m32, m64, q_ar, b3);
+            let exp: u32 = mk_pi(m8, m32, m64, su,
+                           mk_pi(m8, m32, m64, r_ty,
+                           mk_pi(m8, m32, m64, sv,
+                           mk_pi(m8, m32, m64, f_ty,
+                           mk_pi(m8, m32, m64, h_ty, tail)))));
+            ok = (ty == exp);
+            new_cf = CF_QUOT_LIFT_OK;
+        }
+    } else if qk == 3u32 {
+        if tag == NT_QUOT_IND && up_len == 1u32 && (cf & CF_QUOT_OK) != 0u64 && (cf & CF_QUOT_MK_OK) != 0u64 {
+            let ul: u32 = mk_lvl_param(m8, m32, m64, m32[M32_LIST_POOL_OFF +% (up_off as u64)]);
+            let su: u32 = mk_sort(m8, m32, m64, ul);
+            let qc: u32 = mk_const1(m8, m32, m64, m64[HDR_WELL_QUOT] as u32, ul);
+            let qmk: u32 = mk_const1(m8, m32, m64, m64[HDR_WELL_QUOT_MK] as u32, ul);
+            let r_ty: u32 = mk_pi(m8, m32, m64, b0, mk_pi(m8, m32, m64, b1, prop_e));
+            let beta_ty: u32 = mk_pi(m8, m32, m64, mk_app2(m8, m32, m64, qc, b1, b0), prop_e);
+            let h_ty: u32 = mk_pi(m8, m32, m64, b2, mk_app(m8, m32, m64, b1, mk_app3(m8, m32, m64, qmk, b3, b2, b0)));
+            let tail: u32 = mk_pi(m8, m32, m64, mk_app2(m8, m32, m64, qc, b3, b2), mk_app(m8, m32, m64, b2, b0));
+            let exp: u32 = mk_pi(m8, m32, m64, su,
+                           mk_pi(m8, m32, m64, r_ty,
+                           mk_pi(m8, m32, m64, beta_ty,
+                           mk_pi(m8, m32, m64, h_ty, tail))));
+            ok = (ty == exp);
+            new_cf = CF_QUOT_IND_OK;
+        }
+    }
+    if !ok {
+        fail_err(m64, ERR_QUOT_INVALID);
+        return false;
+    }
+    let did: u32 = decl_alloc(m8, m32, m64, nid, DK_QUOT);
+    if did == U32_NONE { return false; }
+    let db: u64 = M32_DECL_DATA_OFF +% (did as u64) *% 8u64;
+    m32[db +% 1u64] = ty;
+    m32[db +% 2u64] = qk;
+    m32[db +% 3u64] = up_off;
+    m32[db +% 4u64] = up_len;
+    m64[HDR_CANON_FLAGS] = m64[HDR_CANON_FLAGS] | new_cf;
+    m64[HDR_STAT_QUOT] = m64[HDR_STAT_QUOT] +% 1u64;
+    bump_cache_gen(m32, m64);
+    return true;
+}
+
+// ========================================================================= //
+// Inductive Family Atomic Block Registration (`#IND_BEGIN .. #IND_END`)
+// ========================================================================= //
+
+@verify(checked)
+fn ind_block_begin(m64: inout MutSlice<u64>, n_ind: u64, n_ctor: u64, n_rec: u64) -> bool effect(pure) {
+    if m64[HDR_IND_BLK_ACTIVE] != 0u64 || n_ind == 0u64 || n_ind > BLK_MAX_ITEM || n_ctor > BLK_MAX_ITEM || n_rec > BLK_MAX_ITEM {
+        fail_err(m64, ERR_IND_INVALID);
+        return false;
+    }
+    m64[HDR_IND_BLK_ACTIVE] = 1u64;
+    m64[HDR_BLK_EXP_IND] = n_ind;
+    m64[HDR_BLK_EXP_CTOR] = n_ctor;
+    m64[HDR_BLK_EXP_REC] = n_rec;
+    m64[HDR_BLK_CUR_IND] = 0u64;
+    m64[HDR_BLK_CUR_CTOR] = 0u64;
+    m64[HDR_BLK_CUR_REC] = 0u64;
+    return true;
+}
+
+@verify(checked)
+fn ind_block_add_ind(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    nid: u32,
+    ty: u32,
+    nparams: u32,
+    nindices: u32,
+    flags: u8,
+    all_off: u32,
+    all_len: u32,
+    ctors_off: u32,
+    ctors_len: u32,
+    up_off: u32,
+    up_len: u32,
+) -> bool effect(pure) {
+    if m64[HDR_IND_BLK_ACTIVE] == 0u64 || m64[HDR_BLK_CUR_IND] >= m64[HDR_BLK_EXP_IND] {
+        fail_err(m64, ERR_IND_INVALID); return false;
+    }
+    let did: u32 = decl_alloc(m8, m32, m64, nid, DK_IND);
+    if did == U32_NONE { return false; }
+    let meta: u32 = list_alloc(m64, 5u64);
+    if m64[HDR_ERR_CODE] != ERR_OK { return false; }
+    let mb: u64 = M32_LIST_POOL_OFF +% (meta as u64);
+    m32[mb] = all_off;
+    m32[mb +% 1u64] = all_len;
+    m32[mb +% 2u64] = ctors_off;
+    m32[mb +% 3u64] = ctors_len;
+    m32[mb +% 4u64] = 0u32;
+    m8[M8_DECL_FLAGS_OFF +% (did as u64)] = flags;
+    let db: u64 = M32_DECL_DATA_OFF +% (did as u64) *% 8u64;
+    m32[db +% 1u64] = ty;
+    m32[db +% 2u64] = nparams;
+    m32[db +% 3u64] = up_off;
+    m32[db +% 4u64] = up_len;
+    m32[db +% 5u64] = nindices;
+    m32[db +% 6u64] = meta;
+    let idx: u64 = m64[HDR_BLK_CUR_IND];
+    m64[M64_AUX_OFF +% BLK_IND_OFF +% idx] = did as u64;
+    m64[HDR_BLK_CUR_IND] = idx +% 1u64;
+    m64[HDR_STAT_IND] = m64[HDR_STAT_IND] +% 1u64;
+    return true;
+}
+
+@verify(checked)
+fn ind_block_add_ctor(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    nid: u32,
+    ty: u32,
+    ind_name: u32,
+    cidx: u32,
+    nparams: u32,
+    nfields: u32,
+    up_off: u32,
+    up_len: u32,
+) -> bool effect(pure) {
+    if m64[HDR_IND_BLK_ACTIVE] == 0u64 || m64[HDR_BLK_CUR_CTOR] >= m64[HDR_BLK_EXP_CTOR] {
+        fail_err(m64, ERR_IND_INVALID); return false;
+    }
+    let did: u32 = decl_alloc(m8, m32, m64, nid, DK_CTOR);
+    if did == U32_NONE { return false; }
+    let db: u64 = M32_DECL_DATA_OFF +% (did as u64) *% 8u64;
+    m32[db +% 1u64] = ty;
+    m32[db +% 2u64] = ind_name;
+    m32[db +% 3u64] = up_off;
+    m32[db +% 4u64] = up_len;
+    m32[db +% 5u64] = cidx;
+    m32[db +% 6u64] = nparams;
+    m32[db +% 7u64] = nfields;
+    let idx: u64 = m64[HDR_BLK_CUR_CTOR];
+    m64[M64_AUX_OFF +% BLK_CTOR_OFF +% idx] = did as u64;
+    m64[HDR_BLK_CUR_CTOR] = idx +% 1u64;
+    m64[HDR_STAT_CTOR] = m64[HDR_STAT_CTOR] +% 1u64;
+    return true;
+}
+
+@verify(checked)
+fn ind_block_add_rec(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    nid: u32,
+    ty: u32,
+    nparams: u32,
+    nindices: u32,
+    nmotives: u32,
+    nminors: u32,
+    is_k: u32,
+    all_off: u32,
+    all_len: u32,
+    rules_off: u32,
+    rules_len: u32,
+    up_off: u32,
+    up_len: u32,
+) -> bool effect(pure) {
+    if m64[HDR_IND_BLK_ACTIVE] == 0u64 || m64[HDR_BLK_CUR_REC] >= m64[HDR_BLK_EXP_REC] {
+        fail_err(m64, ERR_IND_INVALID); return false;
+    }
+    let did: u32 = decl_alloc(m8, m32, m64, nid, DK_REC);
+    if did == U32_NONE { return false; }
+    let meta: u32 = list_alloc(m64, 7u64);
+    if m64[HDR_ERR_CODE] != ERR_OK { return false; }
+    let mb: u64 = M32_LIST_POOL_OFF +% (meta as u64);
+    m32[mb] = nindices;
+    m32[mb +% 1u64] = nmotives;
+    m32[mb +% 2u64] = nminors;
+    m32[mb +% 3u64] = all_off;
+    m32[mb +% 4u64] = all_len;
+    m32[mb +% 5u64] = rules_off;
+    m32[mb +% 6u64] = rules_len;
+    let db: u64 = M32_DECL_DATA_OFF +% (did as u64) *% 8u64;
+    m32[db +% 1u64] = ty;
+    m32[db +% 2u64] = nparams;
+    m32[db +% 3u64] = up_off;
+    m32[db +% 4u64] = up_len;
+    m32[db +% 5u64] = meta;
+    m32[db +% 6u64] = is_k;
+    let idx: u64 = m64[HDR_BLK_CUR_REC];
+    m64[M64_AUX_OFF +% BLK_REC_OFF +% idx] = did as u64;
+    m64[HDR_BLK_CUR_REC] = idx +% 1u64;
+    m64[HDR_STAT_REC] = m64[HDR_STAT_REC] +% 1u64;
+    return true;
+}
+
+// ========================================================================= //
+// Block Mention, Local-FVar & Hardened Strict Positivity Checks (P0-4, P1-1)
+// ========================================================================= //
+
+@verify(checked)
+fn is_block_ind_name(m32: Slice<u32>, m64: Slice<u64>, nid: u32) -> bool effect(pure) {
+    let n: u64 = m64[HDR_BLK_CUR_IND];
+    let mut i: u64 = 0u64;
+    while i < n {
+        if decl_name(m32, m64[M64_AUX_OFF +% BLK_IND_OFF +% i] as u32) == nid { return true; }
+        i = i +% 1u64;
+    }
+    return false;
+}
+
+@verify(checked)
+fn is_block_ctor_or_rec_name(m32: Slice<u32>, m64: Slice<u64>, nid: u32) -> bool effect(pure) {
+    let nc: u64 = m64[HDR_BLK_CUR_CTOR];
+    let mut i: u64 = 0u64;
+    while i < nc {
+        if decl_name(m32, m64[M64_AUX_OFF +% BLK_CTOR_OFF +% i] as u32) == nid { return true; }
+        i = i +% 1u64;
+    }
+    let nr: u64 = m64[HDR_BLK_CUR_REC];
+    i = 0u64;
+    while i < nr {
+        if decl_name(m32, m64[M64_AUX_OFF +% BLK_REC_OFF +% i] as u32) == nid { return true; }
+        i = i +% 1u64;
+    }
+    return false;
+}
+
+// mode 0 = mentions any block IND; mode 1 = mentions ANY block decl; mode 2 = mentions block CTOR/REC or Proj(block_ind)
+@verify(checked)
+fn expr_mentions_block(m8: Slice<u8>, m32: Slice<u32>, m64: Slice<u64>, e: u32, mode: u8, depth: u32) -> bool effect(pure) {
+    if depth >= MAX_DEPTH { return true; }
+    let k: u8 = expr_kind(m8, e);
+    if k == EK_CONST {
+        let nm: u32 = expr_a(m32, e);
+        if mode == 0u8 { return is_block_ind_name(m32, m64, nm); }
+        if mode == 2u8 { return is_block_ctor_or_rec_name(m32, m64, nm); }
+        return is_block_ind_name(m32, m64, nm) || is_block_ctor_or_rec_name(m32, m64, nm);
+    }
+    if k == EK_APP || k == EK_LAM || k == EK_PI {
+        return expr_mentions_block(m8, m32, m64, expr_a(m32, e), mode, depth +% 1u32)
+            || expr_mentions_block(m8, m32, m64, expr_b(m32, e), mode, depth +% 1u32);
+    }
+    if k == EK_LET {
+        return expr_mentions_block(m8, m32, m64, expr_a(m32, e), mode, depth +% 1u32)
+            || expr_mentions_block(m8, m32, m64, expr_b(m32, e), mode, depth +% 1u32)
+            || expr_mentions_block(m8, m32, m64, expr_c(m32, e), mode, depth +% 1u32);
+    }
+    if k == EK_PROJ {
+        let sn: u32 = expr_a(m32, e);
+        if is_block_ind_name(m32, m64, sn) || is_block_ctor_or_rec_name(m32, m64, sn) { return true; }
+        return expr_mentions_block(m8, m32, m64, expr_c(m32, e), mode, depth +% 1u32);
+    }
+    return false;
+}
+
+@verify(checked)
+fn expr_has_specific_fvar(m8: Slice<u8>, m32: Slice<u32>, e: u32, target_fid: u32, depth: u32) -> bool effect(pure) {
+    if !expr_has_fvar(m8, e) { return false; }
+    if depth >= MAX_DEPTH { return true; }
+    let k: u8 = expr_kind(m8, e);
+    if k == EK_FVAR { return expr_a(m32, e) == target_fid; }
+    if k == EK_APP || k == EK_LAM || k == EK_PI {
+        return expr_has_specific_fvar(m8, m32, expr_a(m32, e), target_fid, depth +% 1u32)
+            || expr_has_specific_fvar(m8, m32, expr_b(m32, e), target_fid, depth +% 1u32);
+    }
+    if k == EK_LET {
+        return expr_has_specific_fvar(m8, m32, expr_a(m32, e), target_fid, depth +% 1u32)
+            || expr_has_specific_fvar(m8, m32, expr_b(m32, e), target_fid, depth +% 1u32)
+            || expr_has_specific_fvar(m8, m32, expr_c(m32, e), target_fid, depth +% 1u32);
+    }
+    if k == EK_PROJ { return expr_has_specific_fvar(m8, m32, expr_c(m32, e), target_fid, depth +% 1u32); }
+    return false;
+}
+
+@verify(checked)
+fn expr_has_fvar_geq(m8: Slice<u8>, m32: Slice<u32>, e: u32, min_fid: u32, depth: u32) -> bool effect(pure) {
+    if !expr_has_fvar(m8, e) { return false; }
+    if depth >= MAX_DEPTH { return true; }
+    let k: u8 = expr_kind(m8, e);
+    if k == EK_FVAR { return expr_a(m32, e) >= min_fid; }
+    if k == EK_APP || k == EK_LAM || k == EK_PI {
+        return expr_has_fvar_geq(m8, m32, expr_a(m32, e), min_fid, depth +% 1u32)
+            || expr_has_fvar_geq(m8, m32, expr_b(m32, e), min_fid, depth +% 1u32);
+    }
+    if k == EK_LET {
+        return expr_has_fvar_geq(m8, m32, expr_a(m32, e), min_fid, depth +% 1u32)
+            || expr_has_fvar_geq(m8, m32, expr_b(m32, e), min_fid, depth +% 1u32)
+            || expr_has_fvar_geq(m8, m32, expr_c(m32, e), min_fid, depth +% 1u32);
+    }
+    if k == EK_PROJ { return expr_has_fvar_geq(m8, m32, expr_c(m32, e), min_fid, depth +% 1u32); }
+    return false;
+}
+
+@verify(checked)
+fn mark_block_flag(m8: inout MutSlice<u8>, m64: Slice<u64>, flag_bit: u8) -> void effect(pure) {
+    let n: u64 = m64[HDR_BLK_CUR_IND];
+    let mut i: u64 = 0u64;
+    while i < n {
+        let idid: u64 = m64[M64_AUX_OFF +% BLK_IND_OFF +% i];
+        m8[M8_DECL_FLAGS_OFF +% idid] = m8[M8_DECL_FLAGS_OFF +% idid] | flag_bit;
+        i = i +% 1u64;
+    }
+}
+
+@verify(checked)
+fn check_param_pos_in_field(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    e_in: u32,
+    target_fid: u32,
+    vis_len: u32,
+    fdepth: u32,
+) -> bool effect(pure) {
+    if fdepth >= 32u32 { return false; }
+    let mut cur: u32 = whnf(m8, m32, m64, e_in, fdepth +% 1u32);
+    while expr_kind(m8, cur) == EK_PI {
+        let dom: u32 = expr_a(m32, cur);
+        if expr_has_specific_fvar(m8, m32, dom, target_fid, 0u32) { return false; }
+        let fid: u32 = fvar_alloc(m32, m64, dom, U32_NONE);
+        cur = whnf(m8, m32, m64, instantiate_one(m8, m32, m64, expr_b(m32, cur), mk_fvar(m8, m32, m64, fid)), fdepth +% 1u32);
+    }
+    if !expr_has_specific_fvar(m8, m32, cur, target_fid, 0u32) { return true; }
+    if expr_kind(m8, cur) == EK_FVAR && expr_a(m32, cur) == target_fid { return true; }
+    let mut aoff: u64 = 0u64; let mut nargs: u32 = 0u32;
+    let hd: u32 = collect_app_spine(m8, m32, m64, cur, aoff, nargs);
+    if expr_kind(m8, hd) != EK_CONST { m64[HDR_STACK_TOP] = aoff; return false; }
+    let gdid: u32 = find_decl_by_name(m32, expr_a(m32, hd));
+    if gdid == U32_NONE || decl_kind(m8, gdid) != DK_IND || (decl_flags(m8, gdid) & IF_SEALED) == 0u8 {
+        m64[HDR_STACK_TOP] = aoff; return false;
+    }
+    let gnp: u32 = decl_val(m32, gdid);
+    let mut i: u32 = 0u32;
+    while i < nargs {
+        let ai: u32 = m32[M32_STACK_OFF +% aoff +% (i as u64)];
+        if expr_has_specific_fvar(m8, m32, ai, target_fid, 0u32) {
+            if i >= gnp { m64[HDR_STACK_TOP] = aoff; return false; }
+            if !check_ind_param_is_positive(m8, m32, m64, gdid, i, vis_len) {
+                m64[HDR_STACK_TOP] = aoff; return false;
+            }
+            if !check_param_pos_in_field(m8, m32, m64, ai, target_fid, vis_len, fdepth +% 1u32) {
+                m64[HDR_STACK_TOP] = aoff; return false;
+            }
+        }
+        i = i +% 1u32;
+    }
+    m64[HDR_STACK_TOP] = aoff;
+    return true;
+}
+
+// P0-4 + P1-3 + R2-P0-2 Hardened: Verify sealed inductive `gdid` uses `param_idx` strictly positively:
+//  (1) `target_fid` MUST NOT occur in any later param/index domain of `decl_type(gdid)`,
+//  (2) `target_fid` MUST NOT occur in any ctor return index `roff[gnp..gnp+gni)` (blocks Eq Russell exploit 4c!),
+//  (3) `target_fid` MUST occur only strictly positively in all ctor fields,
+//  (4) Dense `BLK_POS_VIS[0..vis_len)` stack with non-zero key `((gdid + 1) << 32) | param_idx` (blocks did=0 zero collision!),
+//  (5) `bump_infer_gen` called on both HDR_CUR_UP swaps!
+@verify(checked)
+fn check_ind_param_is_positive(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    gdid: u32,
+    param_idx: u32,
+    vis_len: u32,
+) -> bool effect(pure) {
+    let key: u64 = (((gdid as u64) +% 1u64) << 32u64) | (param_idx as u64);
+    let mut vi: u64 = 0u64;
+    let v_u64: u64 = vis_len as u64;
+    while vi < v_u64 {
+        if m64[M64_AUX_OFF +% BLK_POS_VIS +% vi] == key { return true; }
+        vi = vi +% 1u64;
+    }
+    if vis_len >= 32u32 { return false; }
+    m64[M64_AUX_OFF +% BLK_POS_VIS +% v_u64] = key;
+
+    let saved_uo: u64 = m64[HDR_CUR_UP_OFF];
+    let saved_ul: u64 = m64[HDR_CUR_UP_LEN];
+    m64[HDR_CUR_UP_OFF] = decl_up_off(m32, gdid) as u64;
+    m64[HDR_CUR_UP_LEN] = decl_up_len(m32, gdid) as u64;
+    bump_infer_gen(m32, m64);
+
+    let gnp: u32 = decl_val(m32, gdid);
+    let gni: u32 = decl_ex0(m32, gdid);
+    let mut all_ok: bool = (param_idx < gnp) && (gni == 0u32);
+
+    // Check `decl_type(gdid)`: `target_fid` MUST NOT appear in any later parameter domain!
+    if all_ok {
+        let mut ity: u32 = decl_type(m32, gdid);
+        let mut tfid0: u32 = U32_NONE;
+        let mut p: u32 = 0u32;
+        while p < gnp +% gni {
+            ity = whnf(m8, m32, m64, ity, vis_len +% 1u32);
+            if expr_kind(m8, ity) != EK_PI { all_ok = false; break; }
+            let dom: u32 = expr_a(m32, ity);
+            if p > param_idx && expr_has_specific_fvar(m8, m32, dom, tfid0, 0u32) { all_ok = false; break; }
+            let fid: u32 = fvar_alloc(m32, m64, dom, U32_NONE);
+            if p == param_idx { tfid0 = fid; }
+            ity = instantiate_one(m8, m32, m64, expr_b(m32, ity), mk_fvar(m8, m32, m64, fid));
+            p = p +% 1u32;
+        }
+    }
+
+    let imeta: u64 = M32_LIST_POOL_OFF +% (decl_ex1(m32, gdid) as u64);
+    let coff: u32 = m32[imeta +% 2u64];
+    let clen: u32 = m32[imeta +% 3u64];
+    let mut ci: u64 = 0u64;
+    let clim: u64 = clen as u64;
+    while ci < clim && all_ok {
+        let cname: u32 = m32[M32_LIST_POOL_OFF +% (coff as u64) +% ci];
+        let cdid: u32 = find_decl_by_name(m32, cname);
+        if cdid == U32_NONE || decl_kind(m8, cdid) != DK_CTOR { all_ok = false; break; }
+        let mut cty: u32 = decl_type(m32, cdid);
+        let mut target_fid: u32 = U32_NONE;
+        let mut p: u32 = 0u32;
+        while p < gnp {
+            cty = whnf(m8, m32, m64, cty, vis_len +% 1u32);
+            if expr_kind(m8, cty) != EK_PI { all_ok = false; break; }
+            let fid: u32 = fvar_alloc(m32, m64, expr_a(m32, cty), U32_NONE);
+            if p == param_idx { target_fid = fid; }
+            cty = instantiate_one(m8, m32, m64, expr_b(m32, cty), mk_fvar(m8, m32, m64, fid));
+            p = p +% 1u32;
+        }
+        if !all_ok { break; }
+        let cnf: u32 = decl_ex2(m32, cdid);
+        let mut f: u32 = 0u32;
+        while f < cnf {
+            cty = whnf(m8, m32, m64, cty, vis_len +% 1u32);
+            if expr_kind(m8, cty) != EK_PI { all_ok = false; break; }
+            let fdom: u32 = expr_a(m32, cty);
+            if !check_param_pos_in_field(m8, m32, m64, fdom, target_fid, vis_len +% 1u32, 0u32) { all_ok = false; break; }
+            let fid: u32 = fvar_alloc(m32, m64, fdom, U32_NONE);
+            cty = instantiate_one(m8, m32, m64, expr_b(m32, cty), mk_fvar(m8, m32, m64, fid));
+            f = f +% 1u32;
+        }
+        if all_ok {
+            let ret: u32 = whnf(m8, m32, m64, cty, vis_len +% 1u32);
+            let mut roff: u64 = 0u64; let mut rn: u32 = 0u32;
+            let _rhd: u32 = collect_app_spine(m8, m32, m64, ret, roff, rn);
+            let mut ii: u32 = gnp;
+            while ii < rn {
+                if expr_has_specific_fvar(m8, m32, m32[M32_STACK_OFF +% roff +% (ii as u64)], target_fid, 0u32) {
+                    all_ok = false; break;
+                }
+                ii = ii +% 1u32;
+            }
+            m64[HDR_STACK_TOP] = roff;
+        }
+        ci = ci +% 1u64;
+    }
+    m64[HDR_CUR_UP_OFF] = saved_uo;
+    m64[HDR_CUR_UP_LEN] = saved_ul;
+    bump_infer_gen(m32, m64);
+    return all_ok;
+}
+
+@verify(checked)
+fn const_lvls_match_uparams(
+    m8: Slice<u8>,
+    m32: Slice<u32>,
+    c_loff: u32,
+    c_llen: u32,
+    up_off: u32,
+    up_len: u32,
+) -> bool effect(pure) {
+    if c_llen != up_len { return false; }
+    let mut i: u64 = 0u64;
+    let lu: u64 = up_len as u64;
+    while i < lu {
+        let lv: u32 = m32[M32_LIST_POOL_OFF +% (c_loff as u64) +% i];
+        let pnm: u32 = m32[M32_LIST_POOL_OFF +% (up_off as u64) +% i];
+        if lvl_kind(m8, lv) != LK_PARAM || lvl_a(m32, lv) != pnm { return false; }
+        i = i +% 1u64;
+    }
+    return true;
+}
+
+// Strict positivity check (P0-4 + P0-6):
+//   - Computes IF_IS_REC and IF_IS_NESTED strictly (never trusts untrusted flags!)
+//   - Enforces uniform outer params & exact level params on recursive occurrences
+//   - Forbids Pi-local FVars inside nested container args
+@verify(checked)
+fn check_strict_positivity(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    f_ty_in: u32,
+    params_sp0: u64,
+    outer_np: u32,
+    min_local_fid: u32,
+    depth: u32,
+) -> bool effect(pure) {
+    if depth >= 32u32 { return false; }
+    let mut cur: u32 = whnf(m8, m32, m64, f_ty_in, depth +% 1u32);
+    while expr_kind(m8, cur) == EK_PI {
+        let dom: u32 = expr_a(m32, cur);
+        let dom_w: u32 = whnf(m8, m32, m64, dom, depth +% 1u32);
+        if expr_mentions_block(m8, m32, m64, dom, 0u8, 0u32) || expr_mentions_block(m8, m32, m64, dom_w, 0u8, 0u32) {
+            return false;
+        }
+        let fid: u32 = fvar_alloc(m32, m64, dom, U32_NONE);
+        cur = whnf(m8, m32, m64, instantiate_one(m8, m32, m64, expr_b(m32, cur), mk_fvar(m8, m32, m64, fid)), depth +% 1u32);
+    }
+    if !expr_mentions_block(m8, m32, m64, cur, 0u8, 0u32) { return true; }
+    mark_block_flag(m8, m64, IF_IS_REC);
+
+    let mut aoff: u64 = 0u64; let mut nargs: u32 = 0u32;
+    let hd: u32 = collect_app_spine(m8, m32, m64, cur, aoff, nargs);
+    if expr_kind(m8, hd) != EK_CONST { m64[HDR_STACK_TOP] = aoff; return false; }
+    let hname: u32 = expr_a(m32, hd);
+    if is_block_ind_name(m32, m64, hname) {
+        let tdid: u32 = find_decl_by_name(m32, hname);
+        let tnp: u32 = decl_val(m32, tdid);
+        let tni: u32 = decl_ex0(m32, tdid);
+        if nargs != tnp +% tni || tnp != outer_np
+            || !const_lvls_match_uparams(m8, m32, expr_b(m32, hd), expr_c(m32, hd), decl_up_off(m32, tdid), decl_up_len(m32, tdid))
+        {
+            m64[HDR_STACK_TOP] = aoff; return false;
+        }
+        let mut i: u32 = 0u32;
+        while i < tnp {
+            let ai: u32 = m32[M32_STACK_OFF +% aoff +% (i as u64)];
+            let pi: u32 = m32[M32_STACK_OFF +% params_sp0 +% (i as u64)];
+            if !is_def_eq(m8, m32, m64, ai, pi, 0u32) {
+                m64[HDR_STACK_TOP] = aoff; return false;
+            }
+            i = i +% 1u32;
+        }
+        while i < nargs {
+            let ai: u32 = m32[M32_STACK_OFF +% aoff +% (i as u64)];
+            if expr_mentions_block(m8, m32, m64, ai, 0u8, 0u32) {
+                m64[HDR_STACK_TOP] = aoff; return false;
+            }
+            i = i +% 1u32;
+        }
+        m64[HDR_STACK_TOP] = aoff;
+        return true;
+    }
+    // Nested container inductive (e.g. `Array Syntax`, `List Syntax`)
+    let gdid: u32 = find_decl_by_name(m32, hname);
+    if gdid == U32_NONE || decl_kind(m8, gdid) != DK_IND
+        || (decl_flags(m8, gdid) & IF_SEALED) == 0u8
+        || decl_ex0(m32, gdid) != 0u32
+    {
+        m64[HDR_STACK_TOP] = aoff; return false;
+    }
+    mark_block_flag(m8, m64, IF_IS_NESTED);
+    let gnp: u32 = decl_val(m32, gdid);
+    if nargs != gnp { m64[HDR_STACK_TOP] = aoff; return false; }
+    let mut i: u32 = 0u32;
+    while i < nargs {
+        let ai: u32 = m32[M32_STACK_OFF +% aoff +% (i as u64)];
+        if expr_mentions_block(m8, m32, m64, ai, 0u8, 0u32) {
+            if expr_has_fvar_geq(m8, m32, ai, min_local_fid, 0u32) {
+                m64[HDR_STACK_TOP] = aoff; return false;
+            }
+            if !check_ind_param_is_positive(m8, m32, m64, gdid, i, 0u32) {
+                m64[HDR_STACK_TOP] = aoff; return false;
+            }
+            if !check_strict_positivity(m8, m32, m64, ai, params_sp0, outer_np, min_local_fid, depth +% 1u32) {
+                m64[HDR_STACK_TOP] = aoff; return false;
+            }
+        }
+        i = i +% 1u32;
+    }
+    m64[HDR_STACK_TOP] = aoff;
+    return true;
+}
+
+// ========================================================================= //
+// Canonical Core Inductive Verification (P0-3 Hardened: Nat, Bool, List, Char, String, Eq, Iff, Nonempty)
+// ========================================================================= //
+
+@verify(checked)
+fn maybe_mark_canon_ind(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    idid: u32,
+) -> void effect(pure) {
+    let nid: u32 = decl_name(m32, idid);
+    let tag: u8 = m8[M8_NAME_TAG_OFF +% (nid as u64)];
+    if tag == NT_NONE { return; }
+    let ty: u32 = decl_type(m32, idid);
+    let np: u32 = decl_val(m32, idid);
+    let ni: u32 = decl_ex0(m32, idid);
+    let up_off: u32 = decl_up_off(m32, idid);
+    let up_len: u32 = decl_up_len(m32, idid);
+    let imeta: u64 = M32_LIST_POOL_OFF +% (decl_ex1(m32, idid) as u64);
+    let coff: u32 = m32[imeta +% 2u64];
+    let clen: u32 = m32[imeta +% 3u64];
+    let prop_e: u32 = mk_sort(m8, m32, m64, 0u32);
+    let type0_e: u32 = mk_sort(m8, m32, m64, mk_lvl_succ(m8, m32, m64, 0u32));
+    let b0: u32 = mk_bvar(m8, m32, m64, 0u32);
+    let b1: u32 = mk_bvar(m8, m32, m64, 1u32);
+    let b2: u32 = mk_bvar(m8, m32, m64, 2u32);
+    let b3: u32 = mk_bvar(m8, m32, m64, 3u32);
+
+    if tag == NT_NAT {
+        if up_len == 0u32 && np == 0u32 && ni == 0u32 && ty == type0_e && clen == 2u32 {
+            let c0: u32 = m32[M32_LIST_POOL_OFF +% (coff as u64)];
+            let c1: u32 = m32[M32_LIST_POOL_OFF +% (coff as u64) +% 1u64];
+            let d0: u32 = find_decl_by_name(m32, c0);
+            let d1: u32 = find_decl_by_name(m32, c1);
+            let nat_c: u32 = mk_const0(m8, m32, m64, nid);
+            if m8[M8_NAME_TAG_OFF +% (c0 as u64)] == NT_NAT_ZERO
+                && m8[M8_NAME_TAG_OFF +% (c1 as u64)] == NT_NAT_SUCC
+                && decl_type(m32, d0) == nat_c
+                && decl_type(m32, d1) == mk_pi(m8, m32, m64, nat_c, nat_c)
+            {
+                m64[HDR_CANON_FLAGS] = m64[HDR_CANON_FLAGS] | CF_NAT_OK;
+            }
+        }
+    } else if tag == NT_BOOL {
+        if up_len == 0u32 && np == 0u32 && ni == 0u32 && ty == type0_e && clen == 2u32 {
+            let c0: u32 = m32[M32_LIST_POOL_OFF +% (coff as u64)];
+            let c1: u32 = m32[M32_LIST_POOL_OFF +% (coff as u64) +% 1u64];
+            let d0: u32 = find_decl_by_name(m32, c0);
+            let d1: u32 = find_decl_by_name(m32, c1);
+            let bool_c: u32 = mk_const0(m8, m32, m64, nid);
+            if m8[M8_NAME_TAG_OFF +% (c0 as u64)] == NT_BOOL_FALSE
+                && m8[M8_NAME_TAG_OFF +% (c1 as u64)] == NT_BOOL_TRUE
+                && decl_type(m32, d0) == bool_c
+                && decl_type(m32, d1) == bool_c
+            {
+                m64[HDR_CANON_FLAGS] = m64[HDR_CANON_FLAGS] | CF_BOOL_OK;
+            }
+        }
+    } else if tag == NT_LIST {
+        // List.{u} : Type u -> Type u; nil : ∀ α, List α; cons : ∀ α, α -> List α -> List α
+        if up_len == 1u32 && np == 1u32 && ni == 0u32 && clen == 2u32 {
+            let ul: u32 = mk_lvl_param(m8, m32, m64, m32[M32_LIST_POOL_OFF +% (up_off as u64)]);
+            let tu: u32 = mk_sort(m8, m32, m64, mk_lvl_succ(m8, m32, m64, ul));
+            let exp_ty: u32 = mk_pi(m8, m32, m64, tu, tu);
+            let c0: u32 = m32[M32_LIST_POOL_OFF +% (coff as u64)];
+            let c1: u32 = m32[M32_LIST_POOL_OFF +% (coff as u64) +% 1u64];
+            let d0: u32 = find_decl_by_name(m32, c0);
+            let d1: u32 = find_decl_by_name(m32, c1);
+            let lc: u32 = mk_const1(m8, m32, m64, nid, ul);
+            let exp_nil: u32 = mk_pi(m8, m32, m64, tu, mk_app(m8, m32, m64, lc, b0));
+            let exp_cons: u32 = mk_pi(m8, m32, m64, tu,
+                                mk_pi(m8, m32, m64, b0,
+                                mk_pi(m8, m32, m64, mk_app(m8, m32, m64, lc, b1),
+                                                    mk_app(m8, m32, m64, lc, b2))));
+            if ty == exp_ty
+                && m8[M8_NAME_TAG_OFF +% (c0 as u64)] == NT_LIST_NIL && decl_type(m32, d0) == exp_nil
+                && m8[M8_NAME_TAG_OFF +% (c1 as u64)] == NT_LIST_CONS && decl_type(m32, d1) == exp_cons
+            {
+                m64[HDR_CANON_FLAGS] = m64[HDR_CANON_FLAGS] | CF_LIST_OK;
+            }
+        }
+    } else if tag == NT_CHAR {
+        if up_len == 0u32 && np == 0u32 && ni == 0u32 && ty == type0_e && clen == 1u32 {
+            m64[HDR_CANON_FLAGS] = m64[HDR_CANON_FLAGS] | CF_CHAR_IND_OK;
+        }
+    } else if tag == NT_STRING {
+        // P0-3: Only marks CF_STRING_IND_OK; #ELS requires ALL 6 flags via canon_string_ready()!
+        if up_len == 0u32 && np == 0u32 && ni == 0u32 && ty == type0_e && clen == 1u32 {
+            m64[HDR_CANON_FLAGS] = m64[HDR_CANON_FLAGS] | CF_STRING_IND_OK;
+        }
+    } else if tag == NT_EQ {
+        if up_len == 1u32 && np == 2u32 && ni == 1u32 && clen == 1u32 {
+            let ul: u32 = mk_lvl_param(m8, m32, m64, m32[M32_LIST_POOL_OFF +% (up_off as u64)]);
+            let su: u32 = mk_sort(m8, m32, m64, ul);
+            let exp_ty: u32 = mk_pi(m8, m32, m64, su, mk_pi(m8, m32, m64, b0, mk_pi(m8, m32, m64, b1, prop_e)));
+            let c0: u32 = m32[M32_LIST_POOL_OFF +% (coff as u64)];
+            let d0: u32 = find_decl_by_name(m32, c0);
+            let eq_c: u32 = mk_const1(m8, m32, m64, nid, ul);
+            let exp_c0: u32 = mk_pi(m8, m32, m64, su, mk_pi(m8, m32, m64, b0, mk_app3(m8, m32, m64, eq_c, b1, b0, b0)));
+            if ty == exp_ty && m8[M8_NAME_TAG_OFF +% (c0 as u64)] == NT_EQ_REFL && decl_type(m32, d0) == exp_c0 {
+                m64[HDR_CANON_FLAGS] = m64[HDR_CANON_FLAGS] | CF_EQ_OK;
+            }
+        }
+    } else if tag == NT_IFF {
+        if up_len == 0u32 && np == 2u32 && ni == 0u32 && clen == 1u32 {
+            let exp_ty: u32 = mk_pi(m8, m32, m64, prop_e, mk_pi(m8, m32, m64, prop_e, prop_e));
+            let c0: u32 = m32[M32_LIST_POOL_OFF +% (coff as u64)];
+            let d0: u32 = find_decl_by_name(m32, c0);
+            let iff_c: u32 = mk_const0(m8, m32, m64, nid);
+            let ab: u32 = mk_pi(m8, m32, m64, b1, b1);
+            let ba: u32 = mk_pi(m8, m32, m64, b1, b3);
+            let ret: u32 = mk_app2(m8, m32, m64, iff_c, b3, b2);
+            let exp_c0: u32 = mk_pi(m8, m32, m64, prop_e, mk_pi(m8, m32, m64, prop_e, mk_pi(m8, m32, m64, ab, mk_pi(m8, m32, m64, ba, ret))));
+            if ty == exp_ty && decl_type(m32, d0) == exp_c0 {
+                m64[HDR_CANON_FLAGS] = m64[HDR_CANON_FLAGS] | CF_IFF_OK;
+            }
+        }
+    } else if tag == NT_NONEMPTY {
+        if up_len == 1u32 && np == 1u32 && ni == 0u32 && clen == 1u32 {
+            let ul: u32 = mk_lvl_param(m8, m32, m64, m32[M32_LIST_POOL_OFF +% (up_off as u64)]);
+            let su: u32 = mk_sort(m8, m32, m64, ul);
+            let exp_ty: u32 = mk_pi(m8, m32, m64, su, prop_e);
+            let c0: u32 = m32[M32_LIST_POOL_OFF +% (coff as u64)];
+            let d0: u32 = find_decl_by_name(m32, c0);
+            let ne_c: u32 = mk_const1(m8, m32, m64, nid, ul);
+            let exp_c0: u32 = mk_pi(m8, m32, m64, su, mk_pi(m8, m32, m64, b0, mk_app(m8, m32, m64, ne_c, b1)));
+            if ty == exp_ty && decl_type(m32, d0) == exp_c0 {
+                m64[HDR_CANON_FLAGS] = m64[HDR_CANON_FLAGS] | CF_NONEMPTY_OK;
+            }
+        }
+    }
+}
+
+// ========================================================================= //
+// `#IND_END`: Phase 1 (`validate_ind_header`), Phase 2 (`validate_ctor`),
+//             Phase 3 (Complete Deterministic `validate_rec` — P0-1!)
+// ========================================================================= //
+
+@verify(checked)
+fn validate_ind_header(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    idid: u32,
+) -> bool effect(pure) {
+    let nid: u32 = decl_name(m32, idid);
+    let ty: u32 = decl_type(m32, idid);
+    let up_off: u32 = decl_up_off(m32, idid);
+    let up_len: u32 = decl_up_len(m32, idid);
+    if expr_mentions_block(m8, m32, m64, ty, 1u8, 0u32) {
+        fail_err(m64, ERR_IND_INVALID); return false;
+    }
+    let u_s: u32 = decl_check_preamble(m8, m32, m64, nid, ty, up_off, up_len);
+    if u_s == U32_NONE { return false; }
+
+    let np: u32 = decl_val(m32, idid);
+    let ni: u32 = decl_ex0(m32, idid);
+    let mut cur: u32 = ty;
+    let mut k: u32 = 0u32;
+    while k < np +% ni {
+        cur = whnf(m8, m32, m64, cur, 0u32);
+        if expr_kind(m8, cur) != EK_PI { fail_err(m64, ERR_IND_INVALID); return false; }
+        let fid: u32 = fvar_alloc(m32, m64, expr_a(m32, cur), U32_NONE);
+        cur = instantiate_one(m8, m32, m64, expr_b(m32, cur), mk_fvar(m8, m32, m64, fid));
+        k = k +% 1u32;
+    }
+    cur = whnf(m8, m32, m64, cur, 0u32);
+    if expr_kind(m8, cur) != EK_SORT { fail_err(m64, ERR_IND_INVALID); return false; }
+    let u_res: u32 = expr_a(m32, cur);
+    let imeta: u64 = M32_LIST_POOL_OFF +% (decl_ex1(m32, idid) as u64);
+    m32[imeta +% 4u64] = u_res;
+    let lvl1: u32 = mk_lvl_succ(m8, m32, m64, 0u32);
+    if lvl_is_zero(m8, m32, m64, u_res) {
+        m8[M8_DECL_FLAGS_OFF +% (idid as u64)] = m8[M8_DECL_FLAGS_OFF +% (idid as u64)] | IF_IS_PROP;
+    }
+    if !lvl_is_geq(m8, m32, m64, u_res, lvl1) {
+        // R3-P0-1: Both `Prop` (`u_res == 0`) AND `Maybe-Prop` (`Sort u`, `Sort (imax 1 u)`, `Sort (max u v)`)
+        // MUST obey Lean 4's Prop large-elimination restriction because instantiating `u := 0` enters `Prop`!
+        m8[M8_DECL_FLAGS_OFF +% (idid as u64)] = m8[M8_DECL_FLAGS_OFF +% (idid as u64)] | IF_MAYBE_PROP;
+        if m64[HDR_BLK_CUR_IND] == 1u64 && m32[imeta +% 3u64] == 0u32 {
+            m8[M8_DECL_FLAGS_OFF +% (idid as u64)] = m8[M8_DECL_FLAGS_OFF +% (idid as u64)] | IF_LARGE_ELIM;
+        }
+    } else {
+        m8[M8_DECL_FLAGS_OFF +% (idid as u64)] = m8[M8_DECL_FLAGS_OFF +% (idid as u64)] | IF_LARGE_ELIM;
+    }
+
+    // P0-6: Verify `all` list is exact ordered bijection `[I_0, ..., I_{n_ind-1}]`
+    let n_ind: u64 = m64[HDR_BLK_CUR_IND];
+    if (m32[imeta +% 1u64] as u64) != n_ind { fail_err(m64, ERR_IND_INVALID); return false; }
+    let aoff: u64 = M32_LIST_POOL_OFF +% (m32[imeta] as u64);
+    let mut ai: u64 = 0u64;
+    while ai < n_ind {
+        let exp_nm: u32 = decl_name(m32, m64[M64_AUX_OFF +% BLK_IND_OFF +% ai] as u32);
+        if m32[aoff +% ai] != exp_nm { fail_err(m64, ERR_IND_INVALID); return false; }
+        ai = ai +% 1u64;
+    }
+    return true;
+}
+
+@verify(checked)
+fn validate_ctor(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    cdid: u32,
+) -> bool effect(pure) {
+    let nid: u32 = decl_name(m32, cdid);
+    let cty0: u32 = decl_type(m32, cdid);
+    let ind_name: u32 = decl_val(m32, cdid);
+    let up_off: u32 = decl_up_off(m32, cdid);
+    let up_len: u32 = decl_up_len(m32, cdid);
+    let cidx: u32 = decl_ex0(m32, cdid);
+    let np: u32 = decl_ex1(m32, cdid);
+    let nf: u32 = decl_ex2(m32, cdid);
+
+    let idid: u32 = find_decl_by_name(m32, ind_name);
+    if idid == U32_NONE || decl_kind(m8, idid) != DK_IND || !is_block_ind_name(m32, m64, ind_name) {
+        fail_err(m64, ERR_IND_INVALID); return false;
+    }
+    if np != decl_val(m32, idid) || up_len != decl_up_len(m32, idid)
+        || !u32_list_eq(m32, up_off, up_len, decl_up_off(m32, idid), up_len)
+    {
+        fail_err(m64, ERR_IND_INVALID); return false;
+    }
+    let imeta: u64 = M32_LIST_POOL_OFF +% (decl_ex1(m32, idid) as u64);
+    let clen: u32 = m32[imeta +% 3u64];
+    if cidx >= clen || m32[M32_LIST_POOL_OFF +% (m32[imeta +% 2u64] as u64) +% (cidx as u64)] != nid {
+        fail_err(m64, ERR_IND_INVALID); return false;
+    }
+    // P1-1: Constructor type MUST NOT reference any block CTOR, block REC, or Proj(block_ind)!
+    if expr_mentions_block(m8, m32, m64, cty0, 2u8, 0u32) {
+        fail_err(m64, ERR_IND_INVALID); return false;
+    }
+    let u_s: u32 = decl_check_preamble(m8, m32, m64, nid, cty0, up_off, up_len);
+    if u_s == U32_NONE { return false; }
+
+    let u_res: u32 = m32[imeta +% 4u64];
+    let is_prop: bool = (decl_flags(m8, idid) & IF_IS_PROP) != 0u8;
+    let maybe_prop: bool = (decl_flags(m8, idid) & IF_MAYBE_PROP) != 0u8;
+    let sp0: u64 = m64[HDR_STACK_TOP];
+
+    let mut ity: u32 = decl_type(m32, idid);
+    let mut cty: u32 = cty0;
+    let mut p: u32 = 0u32;
+    while p < np {
+        ity = whnf(m8, m32, m64, ity, 0u32);
+        cty = whnf(m8, m32, m64, cty, 0u32);
+        if expr_kind(m8, ity) != EK_PI || expr_kind(m8, cty) != EK_PI {
+            m64[HDR_STACK_TOP] = sp0; fail_err(m64, ERR_IND_INVALID); return false;
+        }
+        let idom: u32 = expr_a(m32, ity);
+        let cdom: u32 = expr_a(m32, cty);
+        if !is_def_eq(m8, m32, m64, idom, cdom, 0u32) {
+            m64[HDR_STACK_TOP] = sp0; fail_err(m64, ERR_IND_INVALID); return false;
+        }
+        let fid: u32 = fvar_alloc(m32, m64, idom, U32_NONE);
+        let fv: u32 = mk_fvar(m8, m32, m64, fid);
+        if !stack_push(m32, m64, fv) { m64[HDR_STACK_TOP] = sp0; return false; }
+        ity = instantiate_one(m8, m32, m64, expr_b(m32, ity), fv);
+        cty = instantiate_one(m8, m32, m64, expr_b(m32, cty), fv);
+        p = p +% 1u32;
+    }
+
+    let nf_fids_off: u64 = m64[HDR_STACK_TOP];
+    let mut non_prop_cnt: u32 = 0u32;
+    let mut f: u32 = 0u32;
+    while f < nf {
+        cty = whnf(m8, m32, m64, cty, 0u32);
+        if expr_kind(m8, cty) != EK_PI {
+            m64[HDR_STACK_TOP] = sp0; fail_err(m64, ERR_IND_INVALID); return false;
+        }
+        let fdom: u32 = expr_a(m32, cty);
+        let min_local_fid: u32 = m64[HDR_NEXT_FVAR] as u32;
+        if !check_strict_positivity(m8, m32, m64, fdom, sp0, np, min_local_fid, 0u32) {
+            m64[HDR_STACK_TOP] = sp0; fail_err(m64, ERR_IND_POSITIVITY); return false;
+        }
+        let fs0: u32 = infer_type(m8, m32, m64, fdom, 0u32);
+        if fs0 == U32_NONE { m64[HDR_STACK_TOP] = sp0; return false; }
+        let fs: u32 = whnf(m8, m32, m64, fs0, 0u32);
+        if expr_kind(m8, fs) != EK_SORT {
+            m64[HDR_STACK_TOP] = sp0; fail_err(m64, ERR_NOT_SORT); return false;
+        }
+        let u_f: u32 = expr_a(m32, fs);
+        if !is_prop {
+            if !lvl_is_geq(m8, m32, m64, u_res, u_f) {
+                m64[HDR_STACK_TOP] = sp0; fail_err(m64, ERR_IND_UNIVERSE); return false;
+            }
+        }
+        let fid: u32 = fvar_alloc(m32, m64, fdom, U32_NONE);
+        if maybe_prop && !lvl_is_zero(m8, m32, m64, u_f) {
+            if !stack_push(m32, m64, fid) { m64[HDR_STACK_TOP] = sp0; return false; }
+            non_prop_cnt = non_prop_cnt +% 1u32;
+        }
+        cty = instantiate_one(m8, m32, m64, expr_b(m32, cty), mk_fvar(m8, m32, m64, fid));
+        f = f +% 1u32;
+    }
+
+    // P0-4: Verify return head is `I.{exact_up_params} p_0..p_{np-1} idx_0..idx_{ni-1}` AND no block mention in indices!
+    let ret: u32 = whnf(m8, m32, m64, cty, 0u32);
+    let mut roff: u64 = 0u64; let mut rn: u32 = 0u32;
+    let rhd: u32 = collect_app_spine(m8, m32, m64, ret, roff, rn);
+    let ni: u32 = decl_ex0(m32, idid);
+    if expr_kind(m8, rhd) != EK_CONST || expr_a(m32, rhd) != ind_name || rn != np +% ni
+        || !const_lvls_match_uparams(m8, m32, expr_b(m32, rhd), expr_c(m32, rhd), up_off, up_len)
+    {
+        m64[HDR_STACK_TOP] = sp0; fail_err(m64, ERR_IND_INVALID); return false;
+    }
+    let mut pi: u32 = 0u32;
+    while pi < np {
+        let rp: u32 = m32[M32_STACK_OFF +% roff +% (pi as u64)];
+        let ep: u32 = m32[M32_STACK_OFF +% sp0 +% (pi as u64)];
+        if !is_def_eq(m8, m32, m64, rp, ep, 0u32) {
+            m64[HDR_STACK_TOP] = sp0; fail_err(m64, ERR_IND_INVALID); return false;
+        }
+        pi = pi +% 1u32;
+    }
+    let mut ii: u32 = 0u32;
+    while ii < ni {
+        let idx_arg: u32 = m32[M32_STACK_OFF +% roff +% ((np +% ii) as u64)];
+        if expr_mentions_block(m8, m32, m64, idx_arg, 1u8, 0u32) {
+            m64[HDR_STACK_TOP] = sp0; fail_err(m64, ERR_IND_POSITIVITY); return false;
+        }
+        ii = ii +% 1u32;
+    }
+
+    // P0-5 + R3-P0-1: Single-inductive non-nested 1-ctor Prop/Maybe-Prop large-elimination (Acc.rec / PUnit.{u}!)
+    if maybe_prop && clen == 1u32 && m64[HDR_BLK_CUR_IND] == 1u64 && (decl_flags(m8, idid) & IF_IS_NESTED) == 0u8 {
+        let mut all_ok: bool = true;
+        let mut k: u32 = 0u32;
+        while k < non_prop_cnt {
+            let nfid: u32 = m32[M32_STACK_OFF +% nf_fids_off +% (k as u64)];
+            let mut in_idx: bool = false;
+            ii = 0u32;
+            while ii < ni {
+                let idx_arg: u32 = m32[M32_STACK_OFF +% roff +% ((np +% ii) as u64)];
+                if expr_kind(m8, idx_arg) == EK_FVAR && expr_a(m32, idx_arg) == nfid {
+                    in_idx = true; break;
+                }
+                ii = ii +% 1u32;
+            }
+            if !in_idx { all_ok = false; break; }
+            k = k +% 1u32;
+        }
+        if all_ok {
+            m8[M8_DECL_FLAGS_OFF +% (idid as u64)] = m8[M8_DECL_FLAGS_OFF +% (idid as u64)] | IF_LARGE_ELIM;
+        }
+    }
+    m64[HDR_STACK_TOP] = sp0;
+    return true;
+}
+
+// ========================================================================= //
+// P0-1 Complete Deterministic Recursor Verifier (`validate_rec`)
+// Motive table per slot `m` in `M64_AUX_OFF + BLK_MOT_OFF + m * 8`:
+//   [0] target_ind_did  [1] target_type_app (for nested; 0 for block ind)
+//   [2] target_ni       [3] minor_start_idx
+//   [4] target_us_off   [5] target_us_len
+//   [6] target_p_sp     [7] target_np (offset into M32_STACK_OFF + count of params!)
+// ========================================================================= //
+
+// Helper: Check if a field type `fdom` has codomain matching one of the `nmot` motives `[0..nmot)`.
+// If matched, builds the exact IH type `∀ (x_0:D_0).., motive_m idx_args (field_fv x_0..)` and returns it; else `U32_NONE`!
+@verify(checked)
+fn build_field_ih_type(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    fdom: u32,
+    field_fv: u32,
+    sp_pre: u64,
+    np: u32,
+    nmot: u32,
+) -> u32 effect(pure) {
+    if !expr_mentions_block(m8, m32, m64, fdom, 0u8, 0u32) { return U32_NONE; }
+    let sp0: u64 = m64[HDR_STACK_TOP];
+    let mut cur: u32 = whnf(m8, m32, m64, fdom, 0u32);
+    let mut arity: u32 = 0u32;
+    // Collect Pi domains at [sp0..sp0+arity), then FVar exprs at [sp0+arity..sp0+2*arity), then FVar IDs at [sp0+2*arity..sp0+3*arity)
+    while expr_kind(m8, cur) == EK_PI {
+        let dom: u32 = expr_a(m32, cur);
+        let fid: u32 = fvar_alloc(m32, m64, dom, U32_NONE);
+        let fv: u32 = mk_fvar(m8, m32, m64, fid);
+        if !stack_push(m32, m64, dom) || !stack_push(m32, m64, fv) { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+        cur = whnf(m8, m32, m64, instantiate_one(m8, m32, m64, expr_b(m32, cur), fv), 0u32);
+        arity = arity +% 1u32;
+    }
+    // Check if `cur` matches motive `m` (`0 <= m < nmot`)
+    let mut aoff: u64 = 0u64; let mut nargs: u32 = 0u32;
+    let hd: u32 = collect_app_spine(m8, m32, m64, cur, aoff, nargs);
+    let mut match_m: u32 = U32_NONE;
+    if expr_kind(m8, hd) == EK_CONST {
+        let hnm: u32 = expr_a(m32, hd);
+        let mut m: u32 = 0u32;
+        while m < nmot {
+            let mb: u64 = M64_AUX_OFF +% BLK_MOT_OFF +% (m as u64) *% 8u64;
+            let tdid: u32 = m64[mb] as u32;
+            let t_app: u32 = m64[mb +% 1u64] as u32;
+            let t_ni: u32 = m64[mb +% 2u64] as u32;
+            let t_np: u32 = m64[mb +% 7u64] as u32;
+            if decl_name(m32, tdid) == hnm && nargs == t_np +% t_ni {
+                if t_app != 0u32 {
+                    if is_def_eq(m8, m32, m64, cur, t_app, 0u32) { match_m = m; break; }
+                } else {
+                    // Block inductive: verify level instantiation AND outer params match!
+                    if is_def_eq_lvl_list(m8, m32, m64, expr_b(m32, hd), expr_c(m32, hd), m64[mb +% 4u64] as u32, m64[mb +% 5u64] as u32) {
+                        let mut p_ok: bool = true;
+                        let mut pi: u32 = 0u32;
+                        while pi < t_np {
+                            let a_p: u32 = m32[M32_STACK_OFF +% aoff +% (pi as u64)];
+                            let o_p: u32 = m32[M32_STACK_OFF +% sp_pre +% (pi as u64)];
+                            if !is_def_eq(m8, m32, m64, a_p, o_p, 0u32) { p_ok = false; break; }
+                            pi = pi +% 1u32;
+                        }
+                        if p_ok { match_m = m; break; }
+                    }
+                }
+            }
+            m = m +% 1u32;
+        }
+    }
+    if match_m == U32_NONE {
+        m64[HDR_STACK_TOP] = sp0;
+        return U32_NONE;
+    }
+    let mb: u64 = M64_AUX_OFF +% BLK_MOT_OFF +% (match_m as u64) *% 8u64;
+    let t_ni: u32 = m64[mb +% 2u64] as u32;
+    let t_np: u32 = m64[mb +% 7u64] as u32;
+    let mot_fv: u32 = m32[M32_STACK_OFF +% sp_pre +% ((np +% match_m) as u64)];
+    // Build `motive_m idx_0..idx_{t_ni-1} (field_fv x_0..x_{arity-1})`
+    let mut call_f: u32 = field_fv;
+    let mut ai: u32 = 0u32;
+    while ai < arity {
+        call_f = mk_app(m8, m32, m64, call_f, m32[M32_STACK_OFF +% sp0 +% (ai as u64) *% 2u64 +% 1u64]);
+        ai = ai +% 1u32;
+    }
+    let mut ret: u32 = mk_app_range(m8, m32, m64, mot_fv, aoff, t_np, t_np +% t_ni);
+    ret = mk_app(m8, m32, m64, ret, call_f);
+    m64[HDR_STACK_TOP] = aoff;
+
+    // Abstract `arity` FVars back into `Pi` binders from inner to outer!
+    let mut j: u32 = arity;
+    while j > 0u32 {
+        j = j -% 1u32;
+        let dom_j: u32 = m32[M32_STACK_OFF +% sp0 +% (j as u64) *% 2u64];
+        let fv_j: u32 = m32[M32_STACK_OFF +% sp0 +% (j as u64) *% 2u64 +% 1u64];
+        let fid_j: u32 = expr_a(m32, fv_j);
+        let fid_sp: u64 = m64[HDR_STACK_TOP];
+        let _ok: bool = stack_push(m32, m64, fid_j);
+        let abs_ret: u32 = abstract_fvars(m8, m32, m64, ret, fid_sp, 1u32, 0u32, 0u32);
+        m64[HDR_STACK_TOP] = fid_sp;
+        ret = mk_pi(m8, m32, m64, dom_j, abs_ret);
+    }
+    m64[HDR_STACK_TOP] = sp0;
+    return ret;
+}
+
+// Helper: Build exact expected minor premise type for `(motive k, ctor cdid)`!
+@verify(checked)
+fn build_expected_minor_type(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    k: u32,
+    cdid: u32,
+    sp_pre: u64,
+    np: u32,
+    nmot: u32,
+) -> u32 effect(pure) {
+    let mb: u64 = M64_AUX_OFF +% BLK_MOT_OFF +% (k as u64) *% 8u64;
+    let t_ni: u32 = m64[mb +% 2u64] as u32;
+    let t_us_off: u32 = m64[mb +% 4u64] as u32;
+    let t_us_len: u32 = m64[mb +% 5u64] as u32;
+    let t_p_sp: u64 = m64[mb +% 6u64];
+    let t_np: u32 = m64[mb +% 7u64] as u32;
+
+    if t_us_len != decl_up_len(m32, cdid) || t_np != decl_ex1(m32, cdid) { return U32_NONE; }
+    let mut cty: u32 = subst_levels(m8, m32, m64, decl_type(m32, cdid), decl_up_off(m32, cdid), t_us_off, t_us_len, 0u32);
+    let mut p: u32 = 0u32;
+    while p < t_np {
+        cty = whnf(m8, m32, m64, cty, 0u32);
+        if expr_kind(m8, cty) != EK_PI { return U32_NONE; }
+        cty = instantiate_one(m8, m32, m64, expr_b(m32, cty), m32[M32_STACK_OFF +% t_p_sp +% (p as u64)]);
+        p = p +% 1u32;
+    }
+
+    let nf: u32 = decl_ex2(m32, cdid);
+    let sp0: u64 = m64[HDR_STACK_TOP];
+    // Store `(dom, fv)` pairs for fields [0..nf), then `(ih_dom, ih_fv)` pairs for IHs [0..n_ih)
+    let mut f: u32 = 0u32;
+    while f < nf {
+        cty = whnf(m8, m32, m64, cty, 0u32);
+        if expr_kind(m8, cty) != EK_PI { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+        let fdom: u32 = expr_a(m32, cty);
+        let fid: u32 = fvar_alloc(m32, m64, fdom, U32_NONE);
+        let fv: u32 = mk_fvar(m8, m32, m64, fid);
+        if !stack_push(m32, m64, fdom) || !stack_push(m32, m64, fv) { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+        cty = instantiate_one(m8, m32, m64, expr_b(m32, cty), fv);
+        f = f +% 1u32;
+    }
+    let ret_ctor_ty: u32 = whnf(m8, m32, m64, cty, 0u32);
+
+    // Collect IH binders for every recursive field
+    let ih_sp: u64 = m64[HDR_STACK_TOP];
+    let mut n_ih: u32 = 0u32;
+    f = 0u32;
+    while f < nf {
+        let fdom: u32 = m32[M32_STACK_OFF +% sp0 +% (f as u64) *% 2u64];
+        let ffv: u32 = m32[M32_STACK_OFF +% sp0 +% (f as u64) *% 2u64 +% 1u64];
+        let ih_ty: u32 = build_field_ih_type(m8, m32, m64, fdom, ffv, sp_pre, np, nmot);
+        if ih_ty != U32_NONE {
+            let ih_fid: u32 = fvar_alloc(m32, m64, ih_ty, U32_NONE);
+            if !stack_push(m32, m64, ih_ty) || !stack_push(m32, m64, mk_fvar(m8, m32, m64, ih_fid)) {
+                m64[HDR_STACK_TOP] = sp0; return U32_NONE;
+            }
+            n_ih = n_ih +% 1u32;
+        }
+        f = f +% 1u32;
+    }
+
+    // Build `ctor_app = C.{t_us} t_params f_0..f_{nf-1}` and `motive_k ctor_indices ctor_app`
+    let ctor_c: u32 = mk_const(m8, m32, m64, decl_name(m32, cdid), t_us_off, t_us_len);
+    let mut ctor_app: u32 = mk_app_range(m8, m32, m64, ctor_c, t_p_sp, 0u32, t_np);
+    f = 0u32;
+    while f < nf {
+        ctor_app = mk_app(m8, m32, m64, ctor_app, m32[M32_STACK_OFF +% sp0 +% (f as u64) *% 2u64 +% 1u64]);
+        f = f +% 1u32;
+    }
+    let mut roff: u64 = 0u64; let mut rn: u32 = 0u32;
+    let _rhd: u32 = collect_app_spine(m8, m32, m64, ret_ctor_ty, roff, rn);
+    if rn != t_np +% t_ni { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+    let mot_fv: u32 = m32[M32_STACK_OFF +% sp_pre +% ((np +% k) as u64)];
+    let mut res: u32 = mk_app_range(m8, m32, m64, mot_fv, roff, t_np, t_np +% t_ni);
+    res = mk_app(m8, m32, m64, res, ctor_app);
+    m64[HDR_STACK_TOP] = roff;
+
+    // Wrap IH binders (non-dependent in res) then field binders (dependent!) from inner to outer
+    let mut ji: u32 = n_ih;
+    while ji > 0u32 {
+        ji = ji -% 1u32;
+        let ih_dom: u32 = m32[M32_STACK_OFF +% ih_sp +% (ji as u64) *% 2u64];
+        let ih_fv: u32 = m32[M32_STACK_OFF +% ih_sp +% (ji as u64) *% 2u64 +% 1u64];
+        let fsp: u64 = m64[HDR_STACK_TOP];
+        let _ok: bool = stack_push(m32, m64, expr_a(m32, ih_fv));
+        let ar: u32 = abstract_fvars(m8, m32, m64, res, fsp, 1u32, 0u32, 0u32);
+        m64[HDR_STACK_TOP] = fsp;
+        res = mk_pi(m8, m32, m64, ih_dom, ar);
+    }
+    let mut jf: u32 = nf;
+    while jf > 0u32 {
+        jf = jf -% 1u32;
+        let fdom: u32 = m32[M32_STACK_OFF +% sp0 +% (jf as u64) *% 2u64];
+        let ffv: u32 = m32[M32_STACK_OFF +% sp0 +% (jf as u64) *% 2u64 +% 1u64];
+        let fsp: u64 = m64[HDR_STACK_TOP];
+        let _ok: bool = stack_push(m32, m64, expr_a(m32, ffv));
+        let ar: u32 = abstract_fvars(m8, m32, m64, res, fsp, 1u32, 0u32, 0u32);
+        m64[HDR_STACK_TOP] = fsp;
+        res = mk_pi(m8, m32, m64, fdom, ar);
+    }
+    m64[HDR_STACK_TOP] = sp0;
+    return res;
+}
+
+@verify(checked)
+fn validate_rec(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    rdid: u32,
+) -> bool effect(pure) {
+    let nid: u32 = decl_name(m32, rdid);
+    let rty0: u32 = decl_type(m32, rdid);
+    let np: u32 = decl_val(m32, rdid);
+    let up_off: u32 = decl_up_off(m32, rdid);
+    let up_len: u32 = decl_up_len(m32, rdid);
+    let rmeta: u64 = M32_LIST_POOL_OFF +% (decl_ex0(m32, rdid) as u64);
+    let ni: u32 = m32[rmeta];
+    let nmot: u32 = m32[rmeta +% 1u64];
+    let nmin: u32 = m32[rmeta +% 2u64];
+    let all_off: u32 = m32[rmeta +% 3u64];
+    let all_len: u32 = m32[rmeta +% 4u64];
+    let rules_off: u32 = m32[rmeta +% 5u64];
+    let rules_len: u32 = m32[rmeta +% 6u64];
+    let is_k: u32 = decl_ex1(m32, rdid);
+
+    let n_ind: u32 = m64[HDR_BLK_CUR_IND] as u32;
+    if all_len != n_ind || nmot < n_ind || (nmot as u64) > BLK_MAX_MOT {
+        fail_err(m64, ERR_REC_INVALID); return false;
+    }
+    // 1. Verify `rec.all[0..n_ind)` matches `[I_0, ..., I_{n_ind-1}]` exactly!
+    let mut ai: u32 = 0u32;
+    while ai < n_ind {
+        let exp_nm: u32 = decl_name(m32, m64[M64_AUX_OFF +% BLK_IND_OFF +% (ai as u64)] as u32);
+        if m32[M32_LIST_POOL_OFF +% (all_off as u64) +% (ai as u64)] != exp_nm {
+            fail_err(m64, ERR_REC_INVALID); return false;
+        }
+        ai = ai +% 1u32;
+    }
+    let i0_did: u32 = m64[M64_AUX_OFF +% BLK_IND_OFF] as u32;
+    if np != decl_val(m32, i0_did) { fail_err(m64, ERR_REC_INVALID); return false; }
+
+    let u_s: u32 = decl_check_preamble(m8, m32, m64, nid, rty0, up_off, up_len);
+    if u_s == U32_NONE { return false; }
+
+    let i0_flags: u8 = decl_flags(m8, i0_did);
+    let i0_is_prop: bool = (i0_flags & IF_IS_PROP) != 0u8;
+    let i0_large_elim: bool = (i0_flags & IF_LARGE_ELIM) != 0u8;
+    let i0_is_nested: bool = (i0_flags & IF_IS_NESTED) != 0u8;
+    let i0_up_len: u32 = decl_up_len(m32, i0_did);
+
+    // 2. Verify universe params: `[u_mot, I0.up...]` (if large-elim) or `[I0.up...]` (if Prop-only)
+    if up_len != i0_up_len && up_len != i0_up_len +% 1u32 {
+        fail_err(m64, ERR_REC_INVALID); return false;
+    }
+    if !i0_large_elim && up_len != i0_up_len {
+        fail_err(m64, ERR_REC_INVALID); return false;
+    }
+    if !i0_is_nested && nmot != n_ind {
+        fail_err(m64, ERR_REC_INVALID); return false;
+    }
+    let ind_up_start: u32 = up_len -% i0_up_len;
+    if !u32_list_eq(m32, up_off +% ind_up_start, i0_up_len, decl_up_off(m32, i0_did), i0_up_len) {
+        fail_err(m64, ERR_REC_INVALID); return false;
+    }
+    let mut exp_u_mot: u32 = 0u32;
+    if ind_up_start == 1u32 {
+        exp_u_mot = mk_lvl_param(m8, m32, m64, m32[M32_LIST_POOL_OFF +% (up_off as u64)]);
+    }
+
+    let ind_lvls_off: u32 = list_alloc(m64, i0_up_len as u64);
+    if m64[HDR_ERR_CODE] != ERR_OK { return false; }
+    let mut lu: u32 = 0u32;
+    while lu < i0_up_len {
+        let pnm: u32 = m32[M32_LIST_POOL_OFF +% (up_off as u64) +% ((ind_up_start +% lu) as u64)];
+        m32[M32_LIST_POOL_OFF +% (ind_lvls_off as u64) +% (lu as u64)] = mk_lvl_param(m8, m32, m64, pnm);
+        lu = lu +% 1u32;
+    }
+
+    let sp_pre: u64 = m64[HDR_STACK_TOP];
+    let mut rty: u32 = rty0;
+
+    // 3. Verify `np` parameter binders match `I_0`'s exact parameter domains!
+    let mut i0_ty: u32 = decl_type(m32, i0_did);
+    let mut p: u32 = 0u32;
+    while p < np {
+        rty = whnf(m8, m32, m64, rty, 0u32);
+        i0_ty = whnf(m8, m32, m64, i0_ty, 0u32);
+        if expr_kind(m8, rty) != EK_PI || expr_kind(m8, i0_ty) != EK_PI {
+            m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false;
+        }
+        if !is_def_eq(m8, m32, m64, expr_a(m32, rty), expr_a(m32, i0_ty), 0u32) {
+            m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false;
+        }
+        let fid: u32 = fvar_alloc(m32, m64, expr_a(m32, rty), U32_NONE);
+        let fv: u32 = mk_fvar(m8, m32, m64, fid);
+        if !stack_push(m32, m64, fv) { m64[HDR_STACK_TOP] = sp_pre; return false; }
+        rty = instantiate_one(m8, m32, m64, expr_b(m32, rty), fv);
+        i0_ty = instantiate_one(m8, m32, m64, expr_b(m32, i0_ty), fv);
+        p = p +% 1u32;
+    }
+
+    // Record minimum FVarId for motives/later binders so nested container motives cannot capture earlier motives!
+    let min_mot_fid: u32 = m64[HDR_NEXT_FVAR] as u32;
+
+    // Reserve `nmot + nmin` slots on `M32_STACK_OFF` for `[motive_0..nmot-1, minor_0..nmin-1]`
+    // so nested param slices can be pushed right after `sp_pre + pre` without shifting `sp_pre`!
+    let pre: u32 = np +% nmot +% nmin;
+    let mut pad: u32 = np;
+    while pad < pre {
+        if !stack_push(m32, m64, 0u32) { m64[HDR_STACK_TOP] = sp_pre; return false; }
+        pad = pad +% 1u32;
+    }
+
+    // 4. Verify ALL `nmot` motives (`k = 0..nmot-1`)!
+    let mut minor_acc: u32 = 0u32;
+    let mut k: u32 = 0u32;
+    while k < nmot {
+        rty = whnf(m8, m32, m64, rty, 0u32);
+        if expr_kind(m8, rty) != EK_PI { m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false; }
+        let mdom: u32 = expr_a(m32, rty);
+        let mb: u64 = M64_AUX_OFF +% BLK_MOT_OFF +% (k as u64) *% 8u64;
+
+        if k < n_ind {
+            // Block inductive motive: `∀ idx_0..idx_{ni_k-1}, I_k.{ind_lvls} p_0..p_{np-1} idx_0..idx_{ni_k-1} -> Sort exp_u_mot`
+            let ik_did: u32 = m64[M64_AUX_OFF +% BLK_IND_OFF +% (k as u64)] as u32;
+            let ik_ni: u32 = decl_ex0(m32, ik_did);
+            let mut ik_ty: u32 = decl_type(m32, ik_did);
+            p = 0u32;
+            while p < np {
+                ik_ty = whnf(m8, m32, m64, ik_ty, 0u32);
+                ik_ty = instantiate_one(m8, m32, m64, expr_b(m32, ik_ty), m32[M32_STACK_OFF +% sp_pre +% (p as u64)]);
+                p = p +% 1u32;
+            }
+            let mut mcur: u32 = mdom;
+            let idx_sp: u64 = m64[HDR_STACK_TOP];
+            let mut ii: u32 = 0u32;
+            while ii < ik_ni {
+                mcur = whnf(m8, m32, m64, mcur, 0u32);
+                ik_ty = whnf(m8, m32, m64, ik_ty, 0u32);
+                if expr_kind(m8, mcur) != EK_PI || expr_kind(m8, ik_ty) != EK_PI
+                    || !is_def_eq(m8, m32, m64, expr_a(m32, mcur), expr_a(m32, ik_ty), 0u32)
+                { m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false; }
+                let ifid: u32 = fvar_alloc(m32, m64, expr_a(m32, mcur), U32_NONE);
+                let ifv: u32 = mk_fvar(m8, m32, m64, ifid);
+                if !stack_push(m32, m64, ifv) { m64[HDR_STACK_TOP] = sp_pre; return false; }
+                mcur = instantiate_one(m8, m32, m64, expr_b(m32, mcur), ifv);
+                ik_ty = instantiate_one(m8, m32, m64, expr_b(m32, ik_ty), ifv);
+                ii = ii +% 1u32;
+            }
+            // Major premise binder: MUST be `I_k.{ind_lvls} p_0..p_{np-1} idx_0..idx_{ik_ni-1}`
+            mcur = whnf(m8, m32, m64, mcur, 0u32);
+            if expr_kind(m8, mcur) != EK_PI { m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false; }
+            let exp_maj_hd: u32 = mk_const(m8, m32, m64, decl_name(m32, ik_did), ind_lvls_off, i0_up_len);
+            let exp_maj_p: u32 = mk_app_range(m8, m32, m64, exp_maj_hd, sp_pre, 0u32, np);
+            let exp_maj: u32 = mk_app_range(m8, m32, m64, exp_maj_p, idx_sp, 0u32, ik_ni);
+            if !is_def_eq(m8, m32, m64, expr_a(m32, mcur), exp_maj, 0u32) {
+                m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false;
+            }
+            let maj_fid: u32 = fvar_alloc(m32, m64, expr_a(m32, mcur), U32_NONE);
+            let mcod: u32 = whnf(m8, m32, m64, instantiate_one(m8, m32, m64, expr_b(m32, mcur), mk_fvar(m8, m32, m64, maj_fid)), 0u32);
+            m64[HDR_STACK_TOP] = idx_sp;
+            if expr_kind(m8, mcod) != EK_SORT || !lvl_is_eq(m8, m32, m64, expr_a(m32, mcod), exp_u_mot) {
+                m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false;
+            }
+            let ik_meta: u64 = M32_LIST_POOL_OFF +% (decl_ex1(m32, ik_did) as u64);
+            m64[mb] = ik_did as u64;
+            m64[mb +% 1u64] = 0u64;
+            m64[mb +% 2u64] = ik_ni as u64;
+            m64[mb +% 3u64] = minor_acc as u64;
+            m64[mb +% 4u64] = ind_lvls_off as u64;
+            m64[mb +% 5u64] = i0_up_len as u64;
+            m64[mb +% 6u64] = sp_pre;
+            m64[mb +% 7u64] = np as u64;
+            minor_acc = minor_acc +% m32[ik_meta +% 3u64];
+        } else {
+            // Nested container motive (`k >= n_ind`): `G.{g_us} g_params -> Sort exp_u_mot`
+            let mcur: u32 = whnf(m8, m32, m64, mdom, 0u32);
+            if expr_kind(m8, mcur) != EK_PI { m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false; }
+            let t_app: u32 = whnf(m8, m32, m64, expr_a(m32, mcur), 0u32);
+            let maj_fid: u32 = fvar_alloc(m32, m64, t_app, U32_NONE);
+            let mcod: u32 = whnf(m8, m32, m64, instantiate_one(m8, m32, m64, expr_b(m32, mcur), mk_fvar(m8, m32, m64, maj_fid)), 0u32);
+            if expr_kind(m8, mcod) != EK_SORT || !lvl_is_eq(m8, m32, m64, expr_a(m32, mcod), exp_u_mot) {
+                m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false;
+            }
+            if !expr_mentions_block(m8, m32, m64, t_app, 0u8, 0u32)
+                || expr_has_fvar_geq(m8, m32, t_app, min_mot_fid, 0u32)
+                || !check_strict_positivity(m8, m32, m64, t_app, sp_pre, np, min_mot_fid, 0u32)
+            {
+                m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false;
+            }
+            let mut goff: u64 = 0u64; let mut gn: u32 = 0u32;
+            let ghd: u32 = collect_app_spine(m8, m32, m64, t_app, goff, gn);
+            if expr_kind(m8, ghd) != EK_CONST { m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false; }
+            let gdid: u32 = find_decl_by_name(m32, expr_a(m32, ghd));
+            if gdid == U32_NONE || decl_kind(m8, gdid) != DK_IND
+                || (decl_flags(m8, gdid) & IF_SEALED) == 0u8
+                || decl_ex0(m32, gdid) != 0u32 || gn != decl_val(m32, gdid)
+                || expr_c(m32, ghd) != decl_up_len(m32, gdid)
+                || (ind_up_start != 0u32 && (decl_flags(m8, gdid) & IF_LARGE_ELIM) == 0u8)
+            { m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false; }
+            // Keep `goff..goff+gn` live on stack for build_expected_minor_type & rule verification!
+            let gmeta: u64 = M32_LIST_POOL_OFF +% (decl_ex1(m32, gdid) as u64);
+            m64[mb] = gdid as u64;
+            m64[mb +% 1u64] = t_app as u64;
+            m64[mb +% 2u64] = 0u64;
+            m64[mb +% 3u64] = minor_acc as u64;
+            m64[mb +% 4u64] = expr_b(m32, ghd) as u64;
+            m64[mb +% 5u64] = expr_c(m32, ghd) as u64;
+            m64[mb +% 6u64] = goff;
+            m64[mb +% 7u64] = gn as u64;
+            minor_acc = minor_acc +% m32[gmeta +% 3u64];
+        }
+        let mfid: u32 = fvar_alloc(m32, m64, mdom, U32_NONE);
+        let mfv: u32 = mk_fvar(m8, m32, m64, mfid);
+        m32[M32_STACK_OFF +% sp_pre +% ((np +% k) as u64)] = mfv;
+        rty = instantiate_one(m8, m32, m64, expr_b(m32, rty), mfv);
+        k = k +% 1u32;
+    }
+
+    // 5. Verify EXACT minor count & EXACT minor premise type for EVERY `(motive k, ctor c)`!
+    if nmin != minor_acc { m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false; }
+    let mut mi: u32 = 0u32;
+    k = 0u32;
+    while k < nmot {
+        let mb: u64 = M64_AUX_OFF +% BLK_MOT_OFF +% (k as u64) *% 8u64;
+        let tdid: u32 = m64[mb] as u32;
+        let tmeta: u64 = M32_LIST_POOL_OFF +% (decl_ex1(m32, tdid) as u64);
+        let coff: u32 = m32[tmeta +% 2u64];
+        let clen: u32 = m32[tmeta +% 3u64];
+        let mut ci: u32 = 0u32;
+        while ci < clen {
+            rty = whnf(m8, m32, m64, rty, 0u32);
+            if expr_kind(m8, rty) != EK_PI { m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false; }
+            let cname: u32 = m32[M32_LIST_POOL_OFF +% (coff as u64) +% (ci as u64)];
+            let cdid: u32 = find_decl_by_name(m32, cname);
+            if cdid == U32_NONE || decl_kind(m8, cdid) != DK_CTOR {
+                m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false;
+            }
+            let exp_min_ty: u32 = build_expected_minor_type(m8, m32, m64, k, cdid, sp_pre, np, nmot);
+            if exp_min_ty == U32_NONE || !is_def_eq(m8, m32, m64, expr_a(m32, rty), exp_min_ty, 0u32) {
+                m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false;
+            }
+            let min_fid: u32 = fvar_alloc(m32, m64, expr_a(m32, rty), U32_NONE);
+            let min_fv: u32 = mk_fvar(m8, m32, m64, min_fid);
+            m32[M32_STACK_OFF +% sp_pre +% ((np +% nmot +% mi) as u64)] = min_fv;
+            rty = instantiate_one(m8, m32, m64, expr_b(m32, rty), min_fv);
+            mi = mi +% 1u32;
+            ci = ci +% 1u32;
+        }
+        k = k +% 1u32;
+    }
+
+    // 6. Verify `ni` indices + major binder + final return codomain `motive_{target_m} indices major`!
+    let tail_sp: u64 = m64[HDR_STACK_TOP];
+    let mut ii: u32 = 0u32;
+    while ii < ni {
+        rty = whnf(m8, m32, m64, rty, 0u32);
+        if expr_kind(m8, rty) != EK_PI { m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false; }
+        let ifid: u32 = fvar_alloc(m32, m64, expr_a(m32, rty), U32_NONE);
+        let ifv: u32 = mk_fvar(m8, m32, m64, ifid);
+        if !stack_push(m32, m64, ifv) { m64[HDR_STACK_TOP] = sp_pre; return false; }
+        rty = instantiate_one(m8, m32, m64, expr_b(m32, rty), ifv);
+        ii = ii +% 1u32;
+    }
+    rty = whnf(m8, m32, m64, rty, 0u32);
+    if expr_kind(m8, rty) != EK_PI { m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false; }
+    let maj_dom: u32 = whnf(m8, m32, m64, expr_a(m32, rty), 0u32);
+    let maj_fid: u32 = fvar_alloc(m32, m64, maj_dom, U32_NONE);
+    let maj_fv: u32 = mk_fvar(m8, m32, m64, maj_fid);
+    let final_cod: u32 = instantiate_one(m8, m32, m64, expr_b(m32, rty), maj_fv);
+
+    // Match `maj_dom` to exact `target_m` in `0..nmot`
+    let mut target_m: u32 = U32_NONE;
+    k = 0u32;
+    while k < nmot {
+        let mb: u64 = M64_AUX_OFF +% BLK_MOT_OFF +% (k as u64) *% 8u64;
+        let tdid: u32 = m64[mb] as u32;
+        let t_app: u32 = m64[mb +% 1u64] as u32;
+        let t_ni: u32 = m64[mb +% 2u64] as u32;
+        if ni == t_ni {
+            let mut exp_maj: u32 = t_app;
+            if t_app == 0u32 {
+                let hd: u32 = mk_const(m8, m32, m64, decl_name(m32, tdid), ind_lvls_off, i0_up_len);
+                let hp: u32 = mk_app_range(m8, m32, m64, hd, sp_pre, 0u32, np);
+                exp_maj = mk_app_range(m8, m32, m64, hp, tail_sp, 0u32, ni);
+            }
+            if is_def_eq(m8, m32, m64, maj_dom, exp_maj, 0u32) {
+                // Also verify index domains match `tdid`'s index domains!
+                let mut idx_ok: bool = true;
+                if t_app == 0u32 && ni > 0u32 {
+                    let mut tk_ty: u32 = decl_type(m32, tdid);
+                    p = 0u32;
+                    while p < np {
+                        tk_ty = whnf(m8, m32, m64, tk_ty, 0u32);
+                        tk_ty = instantiate_one(m8, m32, m64, expr_b(m32, tk_ty), m32[M32_STACK_OFF +% sp_pre +% (p as u64)]);
+                        p = p +% 1u32;
+                    }
+                    ii = 0u32;
+                    while ii < ni {
+                        tk_ty = whnf(m8, m32, m64, tk_ty, 0u32);
+                        let ifv: u32 = m32[M32_STACK_OFF +% tail_sp +% (ii as u64)];
+                        if expr_kind(m8, tk_ty) != EK_PI || !is_def_eq(m8, m32, m64, fvar_type(m32, expr_a(m32, ifv)), expr_a(m32, tk_ty), 0u32) {
+                            idx_ok = false; break;
+                        }
+                        tk_ty = instantiate_one(m8, m32, m64, expr_b(m32, tk_ty), ifv);
+                        ii = ii +% 1u32;
+                    }
+                }
+                if idx_ok { target_m = k; break; }
+            }
+        }
+        k = k +% 1u32;
+    }
+    if target_m == U32_NONE { m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false; }
+    let t_mot_fv: u32 = m32[M32_STACK_OFF +% sp_pre +% ((np +% target_m) as u64)];
+    let exp_cod: u32 = mk_app(m8, m32, m64, mk_app_range(m8, m32, m64, t_mot_fv, tail_sp, 0u32, ni), maj_fv);
+    if !is_def_eq(m8, m32, m64, final_cod, exp_cod, 0u32) {
+        m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false;
+    }
+    m64[HDR_STACK_TOP] = tail_sp;
+
+    // 7. K-recursor soundness gate (P0-1 + T14): `is_k == 1` ONLY for single non-nested Prop 1-ctor 0-field inductive!
+    let tmb: u64 = M64_AUX_OFF +% BLK_MOT_OFF +% (target_m as u64) *% 8u64;
+    let t_did: u32 = m64[tmb] as u32;
+    let t_meta: u64 = M32_LIST_POOL_OFF +% (decl_ex1(m32, t_did) as u64);
+    let t_coff: u32 = m32[t_meta +% 2u64];
+    let t_clen: u32 = m32[t_meta +% 3u64];
+    let t_min_start: u32 = m64[tmb +% 3u64] as u32;
+    let t_us_off: u32 = m64[tmb +% 4u64] as u32;
+    let t_us_len: u32 = m64[tmb +% 5u64] as u32;
+    let t_p_sp: u64 = m64[tmb +% 6u64];
+    let t_np: u32 = m64[tmb +% 7u64] as u32;
+
+    if is_k != 0u32 {
+        if n_ind != 1u32 || nmot != 1u32 || target_m != 0u32 || !i0_is_prop || t_clen != 1u32 {
+            m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false;
+        }
+        let c0: u32 = find_decl_by_name(m32, m32[M32_LIST_POOL_OFF +% (t_coff as u64)]);
+        if c0 == U32_NONE || decl_ex2(m32, c0) != 0u32 {
+            m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false;
+        }
+    }
+
+    // 8. Verify EXACT 1-to-1 ordered rule coverage + EXACT minor head + FULL subject-reduction for EVERY rule!
+    if rules_len != t_clen { m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false; }
+    let rbase: u64 = M32_LIST_POOL_OFF +% (rules_off as u64);
+    let mut ri: u32 = 0u32;
+    while ri < rules_len {
+        let cname: u32 = m32[rbase +% (ri as u64) *% 3u64];
+        let nf: u32 = m32[rbase +% (ri as u64) *% 3u64 +% 1u64];
+        let rhs: u32 = m32[rbase +% (ri as u64) *% 3u64 +% 2u64];
+        let exp_cname: u32 = m32[M32_LIST_POOL_OFF +% (t_coff as u64) +% (ri as u64)];
+        if cname != exp_cname { m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false; }
+        let cdid: u32 = find_decl_by_name(m32, cname);
+        if cdid == U32_NONE || decl_kind(m8, cdid) != DK_CTOR || decl_ex2(m32, cdid) != nf {
+            m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false;
+        }
+        if expr_lbr(m32, rhs) != 0u32 || expr_has_fvar(m8, rhs) {
+            m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_LOOSE_BVAR); return false;
+        }
+        let rhs_ty0: u32 = infer_type(m8, m32, m64, rhs, 0u32);
+        if rhs_ty0 == U32_NONE { m64[HDR_STACK_TOP] = sp_pre; return false; }
+
+        let mut rcur: u32 = rhs;
+        let mut j: u32 = 0u32;
+        while j < pre {
+            if expr_kind(m8, rcur) != EK_LAM { m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false; }
+            let fv: u32 = m32[M32_STACK_OFF +% sp_pre +% (j as u64)];
+            if !is_def_eq(m8, m32, m64, expr_a(m32, rcur), fvar_type(m32, expr_a(m32, fv)), 0u32) {
+                m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false;
+            }
+            rcur = instantiate_one(m8, m32, m64, expr_b(m32, rcur), fv);
+            j = j +% 1u32;
+        }
+
+        // Open `nf` field Lambdas and verify EVERY field domain matches `ctor`'s exact field domain!
+        let mut cty: u32 = subst_levels(m8, m32, m64, decl_type(m32, cdid), decl_up_off(m32, cdid), t_us_off, t_us_len, 0u32);
+        p = 0u32;
+        while p < t_np {
+            cty = whnf(m8, m32, m64, cty, 0u32);
+            cty = instantiate_one(m8, m32, m64, expr_b(m32, cty), m32[M32_STACK_OFF +% t_p_sp +% (p as u64)]);
+            p = p +% 1u32;
+        }
+        let f_sp: u64 = m64[HDR_STACK_TOP];
+        let mut fi: u32 = 0u32;
+        while fi < nf {
+            cty = whnf(m8, m32, m64, cty, 0u32);
+            if expr_kind(m8, rcur) != EK_LAM || expr_kind(m8, cty) != EK_PI
+                || !is_def_eq(m8, m32, m64, expr_a(m32, rcur), expr_a(m32, cty), 0u32)
+            { m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false; }
+            let ffid: u32 = fvar_alloc(m32, m64, expr_a(m32, cty), U32_NONE);
+            let ffv: u32 = mk_fvar(m8, m32, m64, ffid);
+            if !stack_push(m32, m64, ffv) { m64[HDR_STACK_TOP] = sp_pre; return false; }
+            rcur = instantiate_one(m8, m32, m64, expr_b(m32, rcur), ffv);
+            cty = instantiate_one(m8, m32, m64, expr_b(m32, cty), ffv);
+            fi = fi +% 1u32;
+        }
+
+        // Verify `rcur`'s head is the EXACT minor FVar `minor_{t_min_start + ri}`!
+        let exp_min_fid: u32 = expr_a(m32, m32[M32_STACK_OFF +% sp_pre +% ((np +% nmot +% t_min_start +% ri) as u64)]);
+        let mut hd: u32 = rcur;
+        while expr_kind(m8, hd) == EK_APP { hd = expr_a(m32, hd); }
+        if expr_kind(m8, hd) != EK_FVAR || expr_a(m32, hd) != exp_min_fid {
+            m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false;
+        }
+
+        // Full subject-reduction check for ALL rules (normal, mutual, AND nested)!
+        let ctor_c: u32 = mk_const(m8, m32, m64, cname, t_us_off, t_us_len);
+        let c1: u32 = mk_app_range(m8, m32, m64, ctor_c, t_p_sp, 0u32, t_np);
+        let ctor_app: u32 = mk_app_range(m8, m32, m64, c1, f_sp, 0u32, nf);
+        let c_ret: u32 = whnf(m8, m32, m64, cty, 0u32);
+        let mut croff: u64 = 0u64; let mut crn: u32 = 0u32;
+        let _chd: u32 = collect_app_spine(m8, m32, m64, c_ret, croff, crn);
+        if crn != t_np +% ni { m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false; }
+        let exp_ret: u32 = mk_app(m8, m32, m64, mk_app_range(m8, m32, m64, t_mot_fv, croff, t_np, t_np +% ni), ctor_app);
+        m64[HDR_STACK_TOP] = croff;
+        let rhs_body_ty: u32 = infer_type(m8, m32, m64, rcur, 0u32);
+        if rhs_body_ty == U32_NONE || !is_def_eq(m8, m32, m64, rhs_body_ty, exp_ret, 0u32) {
+            m64[HDR_STACK_TOP] = sp_pre; fail_err(m64, ERR_REC_INVALID); return false;
+        }
+        m64[HDR_STACK_TOP] = f_sp;
+        ri = ri +% 1u32;
+    }
+
+    m64[HDR_STACK_TOP] = sp_pre;
+    return true;
+}
+
+@verify(checked)
+fn ind_block_end(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+) -> bool effect(pure) {
+    if m64[HDR_IND_BLK_ACTIVE] == 0u64 { fail_err(m64, ERR_IND_INVALID); return false; }
+    let n_ind: u64 = m64[HDR_BLK_CUR_IND];
+    let n_ctor: u64 = m64[HDR_BLK_CUR_CTOR];
+    let n_rec: u64 = m64[HDR_BLK_CUR_REC];
+    if n_ind != m64[HDR_BLK_EXP_IND] || n_ctor != m64[HDR_BLK_EXP_CTOR] || n_rec != m64[HDR_BLK_EXP_REC] {
+        fail_err(m64, ERR_IND_INVALID); return false;
+    }
+
+    // Phase 1: Validate all #IND headers & verify exact `#IND.ctors` block bijection (P0-6) + mutual uniformity (P0-5)!
+    let mut tot_ctors: u64 = 0u64;
+    let mut i: u64 = 0u64;
+    while i < n_ind {
+        let idid: u32 = m64[M64_AUX_OFF +% BLK_IND_OFF +% i] as u32;
+        if !validate_ind_header(m8, m32, m64, idid) { return false; }
+        let imeta: u64 = M32_LIST_POOL_OFF +% (decl_ex1(m32, idid) as u64);
+        let coff: u32 = m32[imeta +% 2u64];
+        let clen: u32 = m32[imeta +% 3u64];
+        tot_ctors = tot_ctors +% (clen as u64);
+        let mut ci: u32 = 0u32;
+        while ci < clen {
+            let cnm: u32 = m32[M32_LIST_POOL_OFF +% (coff as u64) +% (ci as u64)];
+            let cdid: u32 = find_decl_by_name(m32, cnm);
+            if cdid == U32_NONE || decl_kind(m8, cdid) != DK_CTOR
+                || !is_block_ctor_or_rec_name(m32, m64, cnm)
+                || decl_val(m32, cdid) != decl_name(m32, idid)
+                || decl_ex0(m32, cdid) != ci
+            { fail_err(m64, ERR_IND_INVALID); return false; }
+            ci = ci +% 1u32;
+        }
+        i = i +% 1u64;
+    }
+    if tot_ctors != n_ctor { fail_err(m64, ERR_IND_INVALID); return false; }
+
+    // Mutual block uniformity: same levelParams, same numParams, same param domains, same result universe u_res!
+    if n_ind > 1u64 {
+        let i0: u32 = m64[M64_AUX_OFF +% BLK_IND_OFF] as u32;
+        let i0_np: u32 = decl_val(m32, i0);
+        let i0_uo: u32 = decl_up_off(m32, i0);
+        let i0_ul: u32 = decl_up_len(m32, i0);
+        let i0_ures: u32 = m32[M32_LIST_POOL_OFF +% (decl_ex1(m32, i0) as u64) +% 4u64];
+        m64[HDR_CUR_UP_OFF] = i0_uo as u64;
+        m64[HDR_CUR_UP_LEN] = i0_ul as u64;
+        bump_infer_gen(m32, m64);
+        i = 1u64;
+        while i < n_ind {
+            let ik: u32 = m64[M64_AUX_OFF +% BLK_IND_OFF +% i] as u32;
+            let ik_ures: u32 = m32[M32_LIST_POOL_OFF +% (decl_ex1(m32, ik) as u64) +% 4u64];
+            if decl_val(m32, ik) != i0_np
+                || decl_up_len(m32, ik) != i0_ul
+                || !u32_list_eq(m32, decl_up_off(m32, ik), i0_ul, i0_uo, i0_ul)
+                || !lvl_is_eq(m8, m32, m64, ik_ures, i0_ures)
+            { fail_err(m64, ERR_IND_INVALID); return false; }
+            let mut t0: u32 = decl_type(m32, i0);
+            let mut tk: u32 = decl_type(m32, ik);
+            let mut p: u32 = 0u32;
+            while p < i0_np {
+                t0 = whnf(m8, m32, m64, t0, 0u32);
+                tk = whnf(m8, m32, m64, tk, 0u32);
+                if expr_kind(m8, t0) != EK_PI || expr_kind(m8, tk) != EK_PI
+                    || !is_def_eq(m8, m32, m64, expr_a(m32, t0), expr_a(m32, tk), 0u32)
+                { fail_err(m64, ERR_IND_INVALID); return false; }
+                let fid: u32 = fvar_alloc(m32, m64, expr_a(m32, t0), U32_NONE);
+                let fv: u32 = mk_fvar(m8, m32, m64, fid);
+                t0 = instantiate_one(m8, m32, m64, expr_b(m32, t0), fv);
+                tk = instantiate_one(m8, m32, m64, expr_b(m32, tk), fv);
+                p = p +% 1u32;
+            }
+            i = i +% 1u64;
+        }
+    }
+
+    // Phase 2: Validate all #CTORs (computes IF_IS_REC and IF_IS_NESTED strictly!)
+    i = 0u64;
+    while i < n_ctor {
+        let cdid: u32 = m64[M64_AUX_OFF +% BLK_CTOR_OFF +% i] as u32;
+        if !validate_ctor(m8, m32, m64, cdid) { return false; }
+        i = i +% 1u64;
+    }
+    // P0-5 + R3-P0-1: Post-ctor clamp — mutual/nested Prop or Maybe-Prop inductive NEVER gets IF_LARGE_ELIM!
+    i = 0u64;
+    while i < n_ind {
+        let idid: u64 = m64[M64_AUX_OFF +% BLK_IND_OFF +% i];
+        let fl: u8 = m8[M8_DECL_FLAGS_OFF +% idid];
+        if (fl & IF_MAYBE_PROP) != 0u8 && (n_ind > 1u64 || (fl & IF_IS_NESTED) != 0u8) {
+            m8[M8_DECL_FLAGS_OFF +% idid] = fl & (255u8 ^ IF_LARGE_ELIM);
+        }
+        i = i +% 1u64;
+    }
+
+    // Phase 3: Validate all #RECs (complete deterministic check — P0-1!)
+    i = 0u64;
+    while i < n_rec {
+        let rdid: u32 = m64[M64_AUX_OFF +% BLK_REC_OFF +% i] as u32;
+        if !validate_rec(m8, m32, m64, rdid) { return false; }
+        i = i +% 1u64;
+    }
+
+    // Phase 4: Seal all inductives in this block and mark canonical core primitives!
+    i = 0u64;
+    while i < n_ind {
+        let idid: u32 = m64[M64_AUX_OFF +% BLK_IND_OFF +% i] as u32;
+        m8[M8_DECL_FLAGS_OFF +% (idid as u64)] = m8[M8_DECL_FLAGS_OFF +% (idid as u64)] | IF_SEALED;
+        maybe_mark_canon_ind(m8, m32, m64, idid);
+        i = i +% 1u64;
+    }
+    m64[HDR_IND_BLK_ACTIVE] = 0u64;
+    bump_cache_gen(m32, m64);
+    return true;
+}

@@ -1,5 +1,5 @@
 name = "RaisinFormal"
-defaultTargets = ["RaisinFormal", "V05Soundness", "V06Soundness", "V07Soundness"]
+defaultTargets = ["RaisinFormal", "V05Soundness", "V06Soundness", "V07Soundness", "V071Soundness"]
 
 [[lean_lib]]
 name = "RaisinFormal"
@@ -16,3 +16,7 @@ roots = ["Specs.V06Soundness"]
 [[lean_lib]]
 name = "V07Soundness"
 roots = ["Specs.V07Soundness"]
+
+[[lean_lib]]
+name = "V071Soundness"
+roots = ["Specs.V071Soundness"]

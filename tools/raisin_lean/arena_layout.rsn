@@ -1,0 +1,979 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin v0.7.1 — Pure-.rsn Independent Lean 4.29 Kernel Checker
+// Module 1/7: Zero-Alloc Flat Arena Layout, Hash-Consed Names/Levels/Exprs & Global Env
+module raisin_lean_arena;
+
+// ========================================================================= //
+// 512 MiB Demand-Paged Virtual Arena Partition (3 Disjoint Owned MutSlices)
+//   m8  : 128 MiB (134,217,728 bytes)
+//   m32 : 256 MiB ( 67,108,864 u32s)
+//   m64 : 128 MiB ( 16,777,216 u64s)
+// Zero heap allocations, zero libc, zero inout-struct copy overhead!
+// ========================================================================= //
+
+const M8_TOTAL:  u64 = 134217728u64;
+const M32_TOTAL: u64 = 75497472u64; // 288 MiB demand-paged u32 arena
+const M64_TOTAL: u64 = 16777216u64;
+
+// --- m8 regions ---
+const M8_FILE_OFF:       u64 = 0u64;
+const M8_FILE_CAP:       u64 = 67108864u64;  // 64 MiB max .export file
+const M8_STR_OFF:        u64 = 67108864u64;
+const M8_STR_CAP:        u64 = 16777216u64;  // 16 MiB UTF-8 string pool
+const M8_EXPR_META_OFF:  u64 = 83886080u64;  // 8,388,608 bytes: bits0..3=kind, bit4=has_fvar, bits5..6=bi
+const M8_NAME_KIND_OFF:  u64 = 92274688u64;  // 131,072 bytes
+const M8_NAME_TAG_OFF:   u64 = 92405760u64;  // 131,072 bytes (well-known kernel name tag!)
+const M8_LVL_KIND_OFF:   u64 = 92536832u64;  // 262,144 bytes: bits0..2=kind, bit3=has_param
+const M8_DECL_KIND_OFF:  u64 = 92798976u64;  // 32,768 bytes
+const M8_DECL_FLAGS_OFF: u64 = 92831744u64;  // 32,768 bytes
+const M8_OUT_OFF:        u64 = 92864512u64;  // 262,144 bytes stdout/stderr formatting buffer
+const M8_DECL_DIGEST_OFF:u64 = 93126656u64;  // 32,768 * 32 = 1,048,576 bytes SHA-256 Merkle decl digests
+const M8_DECL_HASHED_OFF:u64 = 94175232u64;  // 32,768 bytes (0=unhashed, 1=in-progress, 2=done)
+
+// --- Capacities (powers of 2 for bitmask hash tables) ---
+const MAX_EXPRS:       u64 = 8388608u64;
+const EXPR_HTAB_CAP:   u64 = 16777216u64;
+const EXPR_HTAB_MASK:  u64 = 16777215u64;
+const MAX_NAMES:       u64 = 131072u64;
+const NAME_HTAB_CAP:   u64 = 262144u64;
+const NAME_HTAB_MASK:  u64 = 262143u64;
+const MAX_LVLS:        u64 = 262144u64;
+const LVL_HTAB_CAP:    u64 = 524288u64;
+const LVL_HTAB_MASK:   u64 = 524287u64;
+const MAX_DECLS:       u64 = 32768u64;
+const MAX_FVARS:       u64 = 1048576u64;
+const MAX_LVL_LIST:    u64 = 4194304u64;
+const MAX_PARSE_EXPRS: u64 = 1048576u64;
+const WHNF_CACHE_CAP:  u64 = 524288u64;
+const WHNF_CACHE_MASK: u64 = 524287u64;
+const INFER_CACHE_CAP: u64 = 524288u64;
+const INFER_CACHE_MASK:u64 = 524287u64;
+const DEFEQ_CACHE_CAP: u64 = 1048576u64;
+const DEFEQ_CACHE_MASK:u64 = 1048575u64;
+const MAX_BIGNAT_LIMBS:u64 = 4194304u64;
+
+// --- m32 regions ---
+const M32_EXPR_DATA_OFF:  u64 = 0u64;         // 8M * 4 = 32M u32: [a, b, c, lbr]
+const M32_EXPR_HTAB_OFF:  u64 = 33554432u64;  // 16M u32: expr_id + 1
+const M32_LIST_POOL_OFF:  u64 = 50331648u64;  // 4M u32: level lists, uparams, ctors, rules
+const M32_NAME_DATA_OFF:  u64 = 54525952u64;  // 131K * 4 = 512K u32: [parent, str_off, str_len, decl_id+1]
+const M32_LVL_DATA_OFF:   u64 = 55050240u64;  // 262K * 2 = 512K u32: [a, b]
+const M32_LVL_HTAB_OFF:   u64 = 55574528u64;  // 512K u32: lvl_id + 1
+const M32_NAME_HTAB_OFF:  u64 = 56098816u64;  // 256K u32: name_id + 1
+const M32_DECL_DATA_OFF:  u64 = 56360960u64;  // 32K * 8 = 256K u32: [name, type, val_or_ind, up_off, up_len, ex0, ex1, ex2]
+const M32_FVAR_DATA_OFF:  u64 = 56623104u64;  // 1M * 2 = 2M u32: [type, val_or_U32_NONE]
+const M32_PMAP_EXPR_OFF:  u64 = 58720256u64;  // 1M u32: parse expr_id -> expr_id + 1
+const M32_PMAP_NAME_OFF:  u64 = 59768832u64;  // 131K u32: parse name_id -> name_id + 1
+const M32_PMAP_LVL_OFF:   u64 = 59899904u64;  // 131K u32: parse lvl_id -> lvl_id + 1
+const M32_WHNF_CACHE_OFF: u64 = 60030976u64;  // 512K * 2 = 1M u32: [key_expr+1, res_expr]
+const M32_INFER_CACHE_OFF:u64 = 61079552u64;  // 512K * 2 = 1M u32: [key_expr+1, res_type]
+const M32_DEFEQ_CACHE_OFF:u64 = 62128128u64;  // 1M * 2 = 2M u32: [e1+1, e2+1]
+const M32_STACK_OFF:      u64 = 64225280u64;  // 4M u32: general recursion/spine/ind-block work stacks
+const M32_STACK_CAP:      u64 = 4194304u64;
+const M32_WHNF_GEN_OFF:   u64 = 68419584u64;  // 512K u32: cache epoch tag per WHNF slot
+const M32_INFER_GEN_OFF:  u64 = 68943872u64;  // 512K u32: cache epoch tag per INFER slot
+const M32_DEFEQ_GEN_OFF:  u64 = 69468160u64;  // 1M u32: cache epoch tag per DEFEQ slot (ends at 70,516,736 < 75,497,472)
+
+// --- m64 regions ---
+const M64_HDR_OFF:        u64 = 0u64;         // 128 u64 global header slots
+const M64_EXPR_HASH_OFF:  u64 = 128u64;       // 8M u64
+const M64_NAME_HASH_OFF:  u64 = 8388736u64;   // 131K u64
+const M64_NAME_NUM_OFF:   u64 = 8519808u64;   // 131K u64 (#NI exact 64-bit numbers!)
+const M64_LVL_HASH_OFF:   u64 = 8650880u64;   // 262K u64
+const M64_BIGNAT_OFF:     u64 = 8913024u64;   // 4M u64 BigNat limb pool
+const M64_BN_SCRATCH_OFF: u64 = 13107328u64;  // 64K u64 scratch limbs for BigNat ops (up to 64 limbs/reg)
+const M64_AUX_OFF:        u64 = 13172864u64;  // 3M u64 spare
+
+// --- Header indices in m64[0..128) ---
+const HDR_STR_LEN:        u64 = 0u64;
+const HDR_NAME_CNT:       u64 = 1u64;
+const HDR_LVL_CNT:        u64 = 2u64;
+const HDR_EXPR_CNT:       u64 = 3u64;
+const HDR_LIST_LEN:       u64 = 4u64;
+const HDR_DECL_CNT:       u64 = 5u64;
+const HDR_NEXT_FVAR:      u64 = 6u64;  // Strictly monotonic FVarId (starts at 1, NEVER recycled!)
+const HDR_BIGNAT_LEN:     u64 = 7u64;
+const HDR_STACK_TOP:      u64 = 8u64;
+const HDR_CACHE_GEN:      u64 = 9u64;  // Bumped per decl / ind-block commit -> O(1) cache flush!
+const HDR_STRICT_AXIOMS:  u64 = 10u64; // 1 = enforce {propext, Classical.choice, Quot.sound} only
+const HDR_ERR_CODE:       u64 = 11u64;
+const HDR_ERR_LINE:       u64 = 12u64;
+const HDR_ERR_DECL_NAME:  u64 = 13u64;
+const HDR_CUR_UP_OFF:     u64 = 14u64; // Current decl's levelParams slice in M32_LIST_POOL
+const HDR_CUR_UP_LEN:     u64 = 15u64;
+const HDR_NAT_FAST_MASK:  u64 = 16u64; // Bitmask of semantically verified BigNat fast-path ops!
+const HDR_CANON_FLAGS:    u64 = 17u64; // Bitmask of verified canonical core inductives/quots!
+const HDR_FILE_LEN:       u64 = 18u64;
+const HDR_STAT_AX:        u64 = 20u64;
+const HDR_STAT_DEF:       u64 = 21u64;
+const HDR_STAT_THM:       u64 = 22u64;
+const HDR_STAT_OPQ:       u64 = 23u64;
+const HDR_STAT_QUOT:      u64 = 24u64;
+const HDR_STAT_IND:       u64 = 25u64;
+const HDR_STAT_CTOR:      u64 = 26u64;
+const HDR_STAT_REC:       u64 = 27u64;
+const HDR_WELL_NAT:       u64 = 30u64; // Name IDs of canonical core symbols (0 = not yet interned)
+const HDR_WELL_NAT_ZERO:  u64 = 31u64;
+const HDR_WELL_NAT_SUCC:  u64 = 32u64;
+const HDR_WELL_BOOL:      u64 = 33u64;
+const HDR_WELL_BOOL_FALSE:u64 = 34u64;
+const HDR_WELL_BOOL_TRUE: u64 = 35u64;
+const HDR_WELL_STRING:    u64 = 36u64;
+const HDR_WELL_STR_OFLIST:u64 = 37u64;
+const HDR_WELL_CHAR:      u64 = 38u64;
+const HDR_WELL_CHAR_OFNAT:u64 = 39u64;
+const HDR_WELL_LIST:      u64 = 40u64;
+const HDR_WELL_LIST_NIL:  u64 = 41u64;
+const HDR_WELL_LIST_CONS: u64 = 42u64;
+const HDR_WELL_EQ:        u64 = 43u64;
+const HDR_WELL_EQ_REFL:   u64 = 44u64;
+const HDR_WELL_IFF:       u64 = 45u64;
+const HDR_WELL_NONEMPTY:  u64 = 46u64;
+const HDR_WELL_QUOT:      u64 = 47u64;
+const HDR_WELL_QUOT_MK:   u64 = 48u64;
+const HDR_WELL_QUOT_LIFT: u64 = 49u64;
+const HDR_WELL_QUOT_IND:  u64 = 50u64;
+const HDR_VERIFY_NAT_OPS: u64 = 51u64; // 1 = currently probing a Nat op (disable fast-path during probe!)
+const HDR_IND_BLK_ACTIVE: u64 = 52u64; // 1 = inside #IND_BEGIN .. #IND_END
+const HDR_WELL_BYTEARR:   u64 = 53u64;
+const HDR_WELL_STR_OFBA:  u64 = 54u64;
+const HDR_WELL_NAT_PRED:  u64 = 66u64;
+const HDR_WELL_NAT_ADD:   u64 = 67u64;
+const HDR_WELL_NAT_MUL:   u64 = 68u64;
+const HDR_WELL_NAT_DIV:   u64 = 69u64;
+const HDR_MEMO_EPOCH:     u64 = 70u64; // O(1)-flush epoch counter for DAG traversal memo table
+const HDR_INFER_GEN:      u64 = 71u64; // Bumped per decl so lvl_check_params never leaks across decls!
+const HDR_AXIOM_CNT:      u64 = 55u64; // Recorded axiom name IDs stored in M64_AUX_OFF[0..HDR_AXIOM_CNT)
+const HDR_LINE_CUR:       u64 = 56u64; // Current 1-indexed parser line number
+const HDR_STRICT_FAIL_NM: u64 = 57u64; // Offending name ID on strict-axiom or error
+const HDR_QUIET:          u64 = 58u64;
+const HDR_SHOW_STATS:     u64 = 59u64;
+const LIST_ZERO_LVL_OFF:  u32 = 0u32;  // Pre-seeded 1-element list [0u32] = [Level.zero]
+
+// Canonical verification bits in HDR_CANON_FLAGS
+const CF_NAT_OK:           u64 = 1u64;
+const CF_BOOL_OK:          u64 = 2u64;
+const CF_STRING_IND_OK:    u64 = 4u64;
+const CF_EQ_OK:            u64 = 8u64;
+const CF_IFF_OK:           u64 = 16u64;
+const CF_NONEMPTY_OK:      u64 = 32u64;
+const CF_QUOT_OK:          u64 = 64u64;
+const CF_QUOT_MK_OK:       u64 = 128u64;
+const CF_QUOT_LIFT_OK:     u64 = 256u64;
+const CF_QUOT_IND_OK:      u64 = 512u64;
+const CF_LIST_OK:          u64 = 1024u64;
+const CF_CHAR_IND_OK:      u64 = 2048u64;
+const CF_CHAR_OFNAT_OK:    u64 = 4096u64;
+const CF_STRING_OFLIST_OK: u64 = 8192u64;
+const CF_STRING_ALL_MASK:  u64 = 15365u64; // CF_NAT_OK|CF_STRING_IND_OK|CF_LIST_OK|CF_CHAR_IND_OK|CF_CHAR_OFNAT_OK|CF_STRING_OFLIST_OK
+
+// Name kinds
+const NK_ANON: u8 = 0u8;
+const NK_STR:  u8 = 1u8;
+const NK_NUM:  u8 = 2u8;
+
+// Well-known Name tags (stored in M8_NAME_TAG_OFF[name_id] for O(1) dispatch!)
+const NT_NONE:          u8 = 0u8;
+const NT_NAT:           u8 = 1u8;
+const NT_NAT_ZERO:      u8 = 2u8;
+const NT_NAT_SUCC:      u8 = 3u8;
+const NT_NAT_PRED:      u8 = 4u8;
+const NT_NAT_ADD:       u8 = 5u8;
+const NT_NAT_SUB:       u8 = 6u8;
+const NT_NAT_MUL:       u8 = 7u8;
+const NT_NAT_POW:       u8 = 8u8;
+const NT_NAT_DIV:       u8 = 9u8;
+const NT_NAT_MOD:       u8 = 10u8;
+const NT_NAT_GCD:       u8 = 11u8;
+const NT_NAT_BEQ:       u8 = 12u8;
+const NT_NAT_BLE:       u8 = 13u8;
+const NT_NAT_LAND:      u8 = 14u8;
+const NT_NAT_LOR:       u8 = 15u8;
+const NT_NAT_XOR:       u8 = 16u8;
+const NT_NAT_SHL:       u8 = 17u8;
+const NT_NAT_SHR:       u8 = 18u8;
+const NT_BOOL:          u8 = 19u8;
+const NT_BOOL_FALSE:    u8 = 20u8;
+const NT_BOOL_TRUE:     u8 = 21u8;
+const NT_STRING:        u8 = 22u8;
+const NT_STRING_OFLIST: u8 = 23u8;
+const NT_STRING_OFBA:   u8 = 24u8;
+const NT_CHAR:          u8 = 25u8;
+const NT_CHAR_OFNAT:    u8 = 26u8;
+const NT_LIST:          u8 = 27u8;
+const NT_LIST_NIL:      u8 = 28u8;
+const NT_LIST_CONS:     u8 = 29u8;
+const NT_EQ:            u8 = 30u8;
+const NT_EQ_REFL:       u8 = 31u8;
+const NT_IFF:           u8 = 32u8;
+const NT_NONEMPTY:      u8 = 33u8;
+const NT_QUOT:          u8 = 34u8;
+const NT_QUOT_MK:       u8 = 35u8;
+const NT_QUOT_LIFT:     u8 = 36u8;
+const NT_QUOT_IND:      u8 = 37u8;
+const NT_PROPEXT:       u8 = 38u8;
+const NT_CHOICE:        u8 = 39u8;
+const NT_QUOT_SOUND:    u8 = 40u8;
+
+// Level kinds
+const LK_ZERO:  u8 = 0u8;
+const LK_SUCC:  u8 = 1u8;
+const LK_MAX:   u8 = 2u8;
+const LK_IMAX:  u8 = 3u8;
+const LK_PARAM: u8 = 4u8;
+
+// Expr kinds (packed into low 4 bits of M8_EXPR_META_OFF[eid])
+const EK_BVAR:   u8 = 0u8;
+const EK_SORT:   u8 = 1u8;
+const EK_CONST:  u8 = 2u8;
+const EK_APP:    u8 = 3u8;
+const EK_LAM:    u8 = 4u8;
+const EK_PI:     u8 = 5u8;
+const EK_LET:    u8 = 6u8;
+const EK_PROJ:   u8 = 7u8;
+const EK_NATLIT: u8 = 8u8;
+const EK_STRLIT: u8 = 9u8;
+const EK_FVAR:   u8 = 10u8;
+
+const EM_HAS_FVAR:      u8 = 16u8;
+const EM_HAS_LVL_PARAM: u8 = 32u8;
+
+// Decl kinds
+const DK_NONE:   u8 = 0u8;
+const DK_AXIOM:  u8 = 1u8;
+const DK_DEF:    u8 = 2u8;
+const DK_THM:    u8 = 3u8;
+const DK_OPAQUE: u8 = 4u8;
+const DK_QUOT:   u8 = 5u8;
+const DK_IND:    u8 = 6u8;
+const DK_CTOR:   u8 = 7u8;
+const DK_REC:    u8 = 8u8;
+
+// DEF reducibility hint kinds (stored in M8_DECL_FLAGS_OFF[did] low 2 bits)
+const HINT_OPAQUE:  u8 = 0u8;  // Lowest priority (still unfolds in Lean 4 kernel!)
+const HINT_ABBREV:  u8 = 1u8;  // Highest priority
+const HINT_REGULAR: u8 = 2u8;  // Ordered by height (higher height unfolds first!)
+
+// IND flags (M8_DECL_FLAGS_OFF[did])
+const IF_IS_REC:    u8 = 1u8;
+const IF_IS_NESTED: u8 = 2u8;
+const IF_IS_REFL:   u8 = 4u8;
+const IF_IS_PROP:   u8 = 8u8;
+const IF_LARGE_ELIM:u8 = 16u8;
+const IF_SEALED:    u8 = 32u8;
+const IF_MAYBE_PROP:u8 = 64u8;
+
+// Sentinel "invalid / error" u32
+const U32_NONE: u32 = 0xFFFFFFFFu32;
+const MAX_DEPTH: u32 = 1024u32;
+
+// Error codes (recorded in HDR_ERR_CODE)
+const ERR_OK:               u64 = 0u64;
+const ERR_IO:               u64 = 1u64;
+const ERR_FILE_TOO_LARGE:   u64 = 2u64;
+const ERR_PARSE:            u64 = 3u64;
+const ERR_CAPACITY:         u64 = 4u64;
+const ERR_DUPLICATE_DECL:   u64 = 5u64;
+const ERR_UNKNOWN_CONST:    u64 = 6u64;
+const ERR_LOOSE_BVAR:       u64 = 7u64;
+const ERR_LEVEL_PARAM:      u64 = 8u64;
+const ERR_LEVEL_ARITY:      u64 = 9u64;
+const ERR_TYPE_MISMATCH:    u64 = 10u64;
+const ERR_NOT_SORT:         u64 = 11u64;
+const ERR_NOT_PI:           u64 = 12u64;
+const ERR_THM_NOT_PROP:     u64 = 13u64;
+const ERR_PROJ_INVALID:     u64 = 14u64;
+const ERR_PROJ_PROP_LEAK:   u64 = 15u64;
+const ERR_STRICT_AXIOM:     u64 = 16u64;
+const ERR_QUOT_INVALID:     u64 = 17u64;
+const ERR_IND_INVALID:      u64 = 18u64;
+const ERR_IND_POSITIVITY:   u64 = 19u64;
+const ERR_IND_UNIVERSE:     u64 = 20u64;
+const ERR_REC_INVALID:      u64 = 21u64;
+const ERR_DEPTH_EXCEEDED:   u64 = 22u64;
+const ERR_LIT_NO_CANON:     u64 = 23u64;
+const ERR_UTF8_INVALID:     u64 = 24u64;
+
+@verify(checked)
+fn mix64(x: u64) -> u64 effect(pure) {
+    let mut z: u64 = x +% 0x9E3779B97F4A7C15u64;
+    z = (z ^ (z >> 30u64)) *% 0xBF58476D1CE4E5B9u64;
+    z = (z ^ (z >> 27u64)) *% 0x94D049BB133111EBu64;
+    return z ^ (z >> 31u64);
+}
+
+@verify(checked)
+fn hash_combine(h1: u64, h2: u64) -> u64 effect(pure) {
+    return mix64(h1 ^ (h2 *% 0x9E3779B97F4A7C15u64 +% 0x517CC1B727220A95u64));
+}
+
+@verify(checked)
+fn hash_bytes(m8: Slice<u8>, off: u64, len: u64) -> u64 effect(pure) {
+    let mut h: u64 = 0xCBF29CE484222325u64;
+    let mut i: u64 = 0u64;
+    while i < len {
+        h = (h ^ (m8[off +% i] as u64)) *% 0x100000001B3u64;
+        i = i +% 1u64;
+    }
+    return mix64(h ^ len);
+}
+
+@verify(checked)
+fn fail_err(m64: inout MutSlice<u64>, code: u64) -> void effect(pure) {
+    if m64[HDR_ERR_CODE] == ERR_OK {
+        m64[HDR_ERR_CODE] = code;
+    }
+}
+
+@verify(checked)
+fn arena_init_state(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>) -> void effect(pure) {
+    // Demand-paged mmap is already zero-initialized by Linux! Just seed canonical Name[0]=Anon and Level[0]=Zero.
+    m64[HDR_STR_LEN] = 0u64;
+    m64[HDR_NAME_CNT] = 1u64;   // 0 = Name.anonymous
+    m64[HDR_LVL_CNT] = 1u64;    // 0 = Level.zero
+    m64[HDR_EXPR_CNT] = 0u64;   // Expr IDs start at 0
+    m64[HDR_LIST_LEN] = 1u64;   // Slot 0 pre-seeded with [Level.zero]
+    m32[M32_LIST_POOL_OFF] = 0u32;
+    m64[HDR_DECL_CNT] = 0u64;
+    m64[HDR_NEXT_FVAR] = 1u64;  // Monotonic FVarId >= 1
+    m64[HDR_BIGNAT_LEN] = 0u64;
+    m64[HDR_STACK_TOP] = 0u64;
+    m64[HDR_CACHE_GEN] = 1u64;
+    m64[HDR_INFER_GEN] = 1u64;
+    m64[HDR_ERR_CODE] = ERR_OK;
+    m64[HDR_ERR_LINE] = 0u64;
+    m64[HDR_ERR_DECL_NAME] = 0u64;
+    m64[HDR_NAT_FAST_MASK] = 0u64;
+    m64[HDR_CANON_FLAGS] = 0u64;
+    m64[HDR_VERIFY_NAT_OPS] = 0u64;
+    m64[HDR_IND_BLK_ACTIVE] = 0u64;
+    m64[HDR_AXIOM_CNT] = 0u64;
+    m64[HDR_LINE_CUR] = 0u64;
+
+    m8[M8_NAME_KIND_OFF] = NK_ANON;
+    m8[M8_NAME_TAG_OFF] = NT_NONE;
+    m64[M64_NAME_HASH_OFF] = mix64(0x1111u64);
+
+    m8[M8_LVL_KIND_OFF] = LK_ZERO;
+    m64[M64_LVL_HASH_OFF] = mix64(0x2222u64);
+    m32[M32_LVL_DATA_OFF] = 0u32;
+    m32[M32_LVL_DATA_OFF +% 1u64] = 0u32;
+}
+
+@verify(checked)
+fn bump_cache_gen(m32: inout MutSlice<u32>, m64: inout MutSlice<u64>) -> void effect(pure) {
+    let ng: u64 = (m64[HDR_CACHE_GEN] +% 1u64) & 0x7FFFFFFFu64;
+    if ng == 0u64 {
+        for i in 0..WHNF_CACHE_CAP { m32[M32_WHNF_GEN_OFF +% i] = 0u32; }
+        for i in 0..INFER_CACHE_CAP { m32[M32_INFER_GEN_OFF +% i] = 0u32; }
+        for i in 0..DEFEQ_CACHE_CAP { m32[M32_DEFEQ_GEN_OFF +% i] = 0u32; }
+        m64[HDR_CACHE_GEN] = 1u64;
+    } else {
+        m64[HDR_CACHE_GEN] = ng;
+    }
+    bump_infer_gen(m32, m64);
+}
+
+@verify(checked)
+fn bump_infer_gen(m32: inout MutSlice<u32>, m64: inout MutSlice<u64>) -> void effect(pure) {
+    let ng: u64 = (m64[HDR_INFER_GEN] +% 1u64) & 0x7FFFFFFFu64;
+    if ng == 0u64 {
+        for i in 0..INFER_CACHE_CAP { m32[M32_INFER_GEN_OFF +% i] = 0u32; }
+        m64[HDR_INFER_GEN] = 1u64;
+    } else {
+        m64[HDR_INFER_GEN] = ng;
+    }
+}
+
+@verify(checked)
+fn canon_string_ready(cf: u64) -> bool effect(pure) {
+    return (cf & CF_STRING_ALL_MASK) == CF_STRING_ALL_MASK;
+}
+
+// ========================================================================= //
+// String Pool & Name Table (with O(1) well-known kernel symbol tagging!)
+// ========================================================================= //
+
+@verify(checked)
+fn str_eq_lit(m8: Slice<u8>, off: u64, len: u64, lit: Slice<u8>) -> bool effect(pure) {
+    if len != lit.len { return false; }
+    let mut i: u64 = 0u64;
+    while i < len {
+        if m8[off +% i] != lit[i] { return false; }
+        i = i +% 1u64;
+    }
+    return true;
+}
+
+@verify(checked)
+fn str_eq_pool(m8: Slice<u8>, o1: u64, l1: u64, o2: u64, l2: u64) -> bool effect(pure) {
+    if l1 != l2 { return false; }
+    let mut i: u64 = 0u64;
+    while i < l1 {
+        if m8[o1 +% i] != m8[o2 +% i] { return false; }
+        i = i +% 1u64;
+    }
+    return true;
+}
+
+@verify(checked)
+fn classify_well_known_name(
+    m8: Slice<u8>,
+    m32: Slice<u32>,
+    m64: inout MutSlice<u64>,
+    nid: u32,
+    parent: u32,
+    soff: u64,
+    slen: u64,
+) -> u8 effect(pure) {
+    let ptag: u8 = m8[M8_NAME_TAG_OFF +% (parent as u64)];
+    if parent == 0u32 {
+        if str_eq_lit(m8, soff, slen, "Nat") { m64[HDR_WELL_NAT] = nid as u64; return NT_NAT; }
+        if str_eq_lit(m8, soff, slen, "Bool") { m64[HDR_WELL_BOOL] = nid as u64; return NT_BOOL; }
+        if str_eq_lit(m8, soff, slen, "String") { m64[HDR_WELL_STRING] = nid as u64; return NT_STRING; }
+        if str_eq_lit(m8, soff, slen, "Char") { m64[HDR_WELL_CHAR] = nid as u64; return NT_CHAR; }
+        if str_eq_lit(m8, soff, slen, "List") { m64[HDR_WELL_LIST] = nid as u64; return NT_LIST; }
+        if str_eq_lit(m8, soff, slen, "Eq") { m64[HDR_WELL_EQ] = nid as u64; return NT_EQ; }
+        if str_eq_lit(m8, soff, slen, "Iff") { m64[HDR_WELL_IFF] = nid as u64; return NT_IFF; }
+        if str_eq_lit(m8, soff, slen, "Nonempty") { m64[HDR_WELL_NONEMPTY] = nid as u64; return NT_NONEMPTY; }
+        if str_eq_lit(m8, soff, slen, "Quot") { m64[HDR_WELL_QUOT] = nid as u64; return NT_QUOT; }
+        if str_eq_lit(m8, soff, slen, "propext") { return NT_PROPEXT; }
+        if str_eq_lit(m8, soff, slen, "ByteArray") { m64[HDR_WELL_BYTEARR] = nid as u64; return NT_NONE; }
+        return NT_NONE;
+    }
+    if ptag == NT_NAT {
+        if str_eq_lit(m8, soff, slen, "zero") { m64[HDR_WELL_NAT_ZERO] = nid as u64; return NT_NAT_ZERO; }
+        if str_eq_lit(m8, soff, slen, "succ") { m64[HDR_WELL_NAT_SUCC] = nid as u64; return NT_NAT_SUCC; }
+        if str_eq_lit(m8, soff, slen, "pred") { m64[HDR_WELL_NAT_PRED] = nid as u64; return NT_NAT_PRED; }
+        if str_eq_lit(m8, soff, slen, "add") { m64[HDR_WELL_NAT_ADD] = nid as u64; return NT_NAT_ADD; }
+        if str_eq_lit(m8, soff, slen, "sub") { return NT_NAT_SUB; }
+        if str_eq_lit(m8, soff, slen, "mul") { m64[HDR_WELL_NAT_MUL] = nid as u64; return NT_NAT_MUL; }
+        if str_eq_lit(m8, soff, slen, "pow") { return NT_NAT_POW; }
+        if str_eq_lit(m8, soff, slen, "div") { m64[HDR_WELL_NAT_DIV] = nid as u64; return NT_NAT_DIV; }
+        if str_eq_lit(m8, soff, slen, "mod") { return NT_NAT_MOD; }
+        if str_eq_lit(m8, soff, slen, "gcd") { return NT_NAT_GCD; }
+        if str_eq_lit(m8, soff, slen, "beq") { return NT_NAT_BEQ; }
+        if str_eq_lit(m8, soff, slen, "ble") { return NT_NAT_BLE; }
+        if str_eq_lit(m8, soff, slen, "land") { return NT_NAT_LAND; }
+        if str_eq_lit(m8, soff, slen, "lor") { return NT_NAT_LOR; }
+        if str_eq_lit(m8, soff, slen, "xor") { return NT_NAT_XOR; }
+        if str_eq_lit(m8, soff, slen, "shiftLeft") { return NT_NAT_SHL; }
+        if str_eq_lit(m8, soff, slen, "shiftRight") { return NT_NAT_SHR; }
+        return NT_NONE;
+    }
+    if ptag == NT_BOOL {
+        if str_eq_lit(m8, soff, slen, "false") { m64[HDR_WELL_BOOL_FALSE] = nid as u64; return NT_BOOL_FALSE; }
+        if str_eq_lit(m8, soff, slen, "true") { m64[HDR_WELL_BOOL_TRUE] = nid as u64; return NT_BOOL_TRUE; }
+        return NT_NONE;
+    }
+    if ptag == NT_STRING {
+        if str_eq_lit(m8, soff, slen, "ofList") { m64[HDR_WELL_STR_OFLIST] = nid as u64; return NT_STRING_OFLIST; }
+        if str_eq_lit(m8, soff, slen, "ofByteArray") { m64[HDR_WELL_STR_OFBA] = nid as u64; return NT_STRING_OFBA; }
+        return NT_NONE;
+    }
+    if ptag == NT_CHAR {
+        if str_eq_lit(m8, soff, slen, "ofNat") { m64[HDR_WELL_CHAR_OFNAT] = nid as u64; return NT_CHAR_OFNAT; }
+        return NT_NONE;
+    }
+    if ptag == NT_LIST {
+        if str_eq_lit(m8, soff, slen, "nil") { m64[HDR_WELL_LIST_NIL] = nid as u64; return NT_LIST_NIL; }
+        if str_eq_lit(m8, soff, slen, "cons") { m64[HDR_WELL_LIST_CONS] = nid as u64; return NT_LIST_CONS; }
+        return NT_NONE;
+    }
+    if ptag == NT_EQ {
+        if str_eq_lit(m8, soff, slen, "refl") { m64[HDR_WELL_EQ_REFL] = nid as u64; return NT_EQ_REFL; }
+        return NT_NONE;
+    }
+    if ptag == NT_QUOT {
+        if str_eq_lit(m8, soff, slen, "mk") { m64[HDR_WELL_QUOT_MK] = nid as u64; return NT_QUOT_MK; }
+        if str_eq_lit(m8, soff, slen, "lift") { m64[HDR_WELL_QUOT_LIFT] = nid as u64; return NT_QUOT_LIFT; }
+        if str_eq_lit(m8, soff, slen, "ind") { m64[HDR_WELL_QUOT_IND] = nid as u64; return NT_QUOT_IND; }
+        if str_eq_lit(m8, soff, slen, "sound") { return NT_QUOT_SOUND; }
+        return NT_NONE;
+    }
+    // Check `Classical.choice`
+    let nb: u64 = M32_NAME_DATA_OFF +% (parent as u64) *% 4u64;
+    if m8[M8_NAME_KIND_OFF +% (parent as u64)] == NK_STR && m32[nb] == 0u32 {
+        let psoff: u64 = M8_STR_OFF +% (m32[nb +% 1u64] as u64);
+        let pslen: u64 = m32[nb +% 2u64] as u64;
+        if str_eq_lit(m8, psoff, pslen, "Classical") && str_eq_lit(m8, soff, slen, "choice") {
+            return NT_CHOICE;
+        }
+    }
+    return NT_NONE;
+}
+
+@verify(checked)
+fn intern_name_str(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    parent: u32,
+    src_off: u64,
+    slen: u64,
+) -> u32 effect(pure) {
+    let sh: u64 = hash_bytes(m8, src_off, slen);
+    let h: u64 = hash_combine(m64[M64_NAME_HASH_OFF +% (parent as u64)], sh ^ 0xA1u64);
+    let mut slot: u64 = h & NAME_HTAB_MASK;
+    for _probe in 0..1024u64 {
+        let cur: u32 = m32[M32_NAME_HTAB_OFF +% slot];
+        if cur == 0u32 {
+            let nid: u64 = m64[HDR_NAME_CNT];
+            let str_pos: u64 = m64[HDR_STR_LEN];
+            if nid >= MAX_NAMES || str_pos +% slen > M8_STR_CAP {
+                fail_err(m64, ERR_CAPACITY);
+                return 0u32;
+            }
+            if slen > 0u64 {
+                let _cp: i64 = mem::copy(m8, M8_STR_OFF +% str_pos, m8, src_off, slen);
+            }
+            m64[HDR_STR_LEN] = str_pos +% slen;
+            m64[HDR_NAME_CNT] = nid +% 1u64;
+            m8[M8_NAME_KIND_OFF +% nid] = NK_STR;
+            m64[M64_NAME_HASH_OFF +% nid] = h;
+            let nb: u64 = M32_NAME_DATA_OFF +% nid *% 4u64;
+            m32[nb] = parent;
+            m32[nb +% 1u64] = str_pos as u32;
+            m32[nb +% 2u64] = slen as u32;
+            m32[nb +% 3u64] = 0u32; // no decl yet
+            let tag: u8 = classify_well_known_name(m8, m32, m64, nid as u32, parent, M8_STR_OFF +% str_pos, slen);
+            m8[M8_NAME_TAG_OFF +% nid] = tag;
+            m32[M32_NAME_HTAB_OFF +% slot] = (nid as u32) +% 1u32;
+            return nid as u32;
+        }
+        let eid: u64 = (cur -% 1u32) as u64;
+        if m8[M8_NAME_KIND_OFF +% eid] == NK_STR && m64[M64_NAME_HASH_OFF +% eid] == h {
+            let nb: u64 = M32_NAME_DATA_OFF +% eid *% 4u64;
+            if m32[nb] == parent && str_eq_pool(m8, M8_STR_OFF +% (m32[nb +% 1u64] as u64), m32[nb +% 2u64] as u64, src_off, slen) {
+                return eid as u32;
+            }
+        }
+        slot = (slot +% 1u64) & NAME_HTAB_MASK;
+    }
+    fail_err(m64, ERR_CAPACITY);
+    return 0u32;
+}
+
+@verify(checked)
+fn intern_name_num(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    parent: u32,
+    num: u64,
+) -> u32 effect(pure) {
+    let h: u64 = hash_combine(m64[M64_NAME_HASH_OFF +% (parent as u64)], mix64(num) ^ 0xB2u64);
+    let mut slot: u64 = h & NAME_HTAB_MASK;
+    for _probe in 0..1024u64 {
+        let cur: u32 = m32[M32_NAME_HTAB_OFF +% slot];
+        if cur == 0u32 {
+            let nid: u64 = m64[HDR_NAME_CNT];
+            if nid >= MAX_NAMES { fail_err(m64, ERR_CAPACITY); return 0u32; }
+            m64[HDR_NAME_CNT] = nid +% 1u64;
+            m8[M8_NAME_KIND_OFF +% nid] = NK_NUM;
+            m8[M8_NAME_TAG_OFF +% nid] = NT_NONE;
+            m64[M64_NAME_HASH_OFF +% nid] = h;
+            m64[M64_NAME_NUM_OFF +% nid] = num;
+            let nb: u64 = M32_NAME_DATA_OFF +% nid *% 4u64;
+            m32[nb] = parent;
+            m32[nb +% 1u64] = 0u32;
+            m32[nb +% 2u64] = 0u32;
+            m32[nb +% 3u64] = 0u32;
+            m32[M32_NAME_HTAB_OFF +% slot] = (nid as u32) +% 1u32;
+            return nid as u32;
+        }
+        let eid: u64 = (cur -% 1u32) as u64;
+        if m8[M8_NAME_KIND_OFF +% eid] == NK_NUM && m64[M64_NAME_HASH_OFF +% eid] == h {
+            let nb: u64 = M32_NAME_DATA_OFF +% eid *% 4u64;
+            if m32[nb] == parent && m64[M64_NAME_NUM_OFF +% eid] == num {
+                return eid as u32;
+            }
+        }
+        slot = (slot +% 1u64) & NAME_HTAB_MASK;
+    }
+    fail_err(m64, ERR_CAPACITY);
+    return 0u32;
+}
+
+// ========================================================================= //
+// List Pool (for Const levels, Decl uparams, Ind ctors/all, Rec rules)
+// ========================================================================= //
+
+@verify(checked)
+fn list_alloc(m64: inout MutSlice<u64>, n: u64) -> u32 effect(pure) {
+    let pos: u64 = m64[HDR_LIST_LEN];
+    if pos +% n > MAX_LVL_LIST {
+        fail_err(m64, ERR_CAPACITY);
+        return 0u32;
+    }
+    m64[HDR_LIST_LEN] = pos +% n;
+    return pos as u32;
+}
+
+// ========================================================================= //
+// Hash-Consed Expr Construction (`mk_expr_raw` + exact `e_lbr` & `has_fvar`!)
+// ========================================================================= //
+
+@verify(checked)
+fn expr_kind(m8: Slice<u8>, eid: u32) -> u8 effect(pure) {
+    return m8[M8_EXPR_META_OFF +% (eid as u64)] & 15u8;
+}
+
+@verify(checked)
+fn expr_has_fvar(m8: Slice<u8>, eid: u32) -> bool effect(pure) {
+    return (m8[M8_EXPR_META_OFF +% (eid as u64)] & EM_HAS_FVAR) != 0u8;
+}
+
+@verify(checked)
+fn expr_has_lvl_param(m8: Slice<u8>, eid: u32) -> bool effect(pure) {
+    return (m8[M8_EXPR_META_OFF +% (eid as u64)] & EM_HAS_LVL_PARAM) != 0u8;
+}
+
+@verify(checked)
+fn expr_a(m32: Slice<u32>, eid: u32) -> u32 effect(pure) {
+    return m32[M32_EXPR_DATA_OFF +% (eid as u64) *% 4u64];
+}
+
+@verify(checked)
+fn expr_b(m32: Slice<u32>, eid: u32) -> u32 effect(pure) {
+    return m32[M32_EXPR_DATA_OFF +% (eid as u64) *% 4u64 +% 1u64];
+}
+
+@verify(checked)
+fn expr_c(m32: Slice<u32>, eid: u32) -> u32 effect(pure) {
+    return m32[M32_EXPR_DATA_OFF +% (eid as u64) *% 4u64 +% 2u64];
+}
+
+@verify(checked)
+fn expr_lbr(m32: Slice<u32>, eid: u32) -> u32 effect(pure) {
+    return m32[M32_EXPR_DATA_OFF +% (eid as u64) *% 4u64 +% 3u64];
+}
+
+@verify(checked)
+fn u32_max(x: u32, y: u32) -> u32 effect(pure) {
+    if x >= y { return x; }
+    return y;
+}
+
+@verify(checked)
+fn bignat_eq_pool(m64: Slice<u64>, o1: u32, l1: u32, o2: u32, l2: u32) -> bool effect(pure) {
+    if l1 != l2 { return false; }
+    let mut i: u64 = 0u64;
+    let lu: u64 = l1 as u64;
+    while i < lu {
+        if m64[M64_BIGNAT_OFF +% (o1 as u64) +% i] != m64[M64_BIGNAT_OFF +% (o2 as u64) +% i] { return false; }
+        i = i +% 1u64;
+    }
+    return true;
+}
+
+@verify(checked)
+fn u32_list_eq(m32: Slice<u32>, o1: u32, l1: u32, o2: u32, l2: u32) -> bool effect(pure) {
+    if l1 != l2 { return false; }
+    let mut i: u64 = 0u64;
+    let lu: u64 = l1 as u64;
+    while i < lu {
+        if m32[M32_LIST_POOL_OFF +% (o1 as u64) +% i] != m32[M32_LIST_POOL_OFF +% (o2 as u64) +% i] { return false; }
+        i = i +% 1u64;
+    }
+    return true;
+}
+
+// Hash-cons any Expr node with binder-name-agnostic structural equality on Lam/Pi/Let?
+// NOTE: Binder names are stored only for printing/errors; equality for Lam/Pi/Let ignores binder name & bi
+// so alpha-identical terms share the EXACT SAME Expr ID (O(1) structural def-eq)!
+@verify(checked)
+fn mk_expr_hc(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    kind: u8,
+    has_fv: bool,
+    has_lp: bool,
+    a: u32,
+    b: u32,
+    c: u32,
+    lbr: u32,
+    h: u64,
+) -> u32 effect(pure) {
+    let mut slot: u64 = h & EXPR_HTAB_MASK;
+    for _probe in 0..2048u64 {
+        let cur: u32 = m32[M32_EXPR_HTAB_OFF +% slot];
+        if cur == 0u32 {
+            let eid: u64 = m64[HDR_EXPR_CNT];
+            if eid >= MAX_EXPRS { fail_err(m64, ERR_CAPACITY); return 0u32; }
+            m64[HDR_EXPR_CNT] = eid +% 1u64;
+            let mut meta: u8 = kind;
+            if has_fv { meta = meta | EM_HAS_FVAR; }
+            if has_lp { meta = meta | EM_HAS_LVL_PARAM; }
+            m8[M8_EXPR_META_OFF +% eid] = meta;
+            let eb: u64 = M32_EXPR_DATA_OFF +% eid *% 4u64;
+            m32[eb] = a;
+            m32[eb +% 1u64] = b;
+            m32[eb +% 2u64] = c;
+            m32[eb +% 3u64] = lbr;
+            m64[M64_EXPR_HASH_OFF +% eid] = h;
+            m32[M32_EXPR_HTAB_OFF +% slot] = (eid as u32) +% 1u32;
+            return eid as u32;
+        }
+        let cid: u32 = cur -% 1u32;
+        if m64[M64_EXPR_HASH_OFF +% (cid as u64)] == h && expr_kind(m8, cid) == kind {
+            let cb: u64 = M32_EXPR_DATA_OFF +% (cid as u64) *% 4u64;
+            let ca: u32 = m32[cb];
+            let cbv: u32 = m32[cb +% 1u64];
+            let cc: u32 = m32[cb +% 2u64];
+            if kind == EK_CONST {
+                if ca == a && u32_list_eq(m32, cbv, cc, b, c) { return cid; }
+            } else if kind == EK_NATLIT {
+                if bignat_eq_pool(m64, ca, cbv, a, b) { return cid; }
+            } else if kind == EK_STRLIT {
+                if str_eq_pool(m8, M8_STR_OFF +% (ca as u64), cbv as u64, M8_STR_OFF +% (a as u64), b as u64) { return cid; }
+            } else {
+                if ca == a && cbv == b && cc == c { return cid; }
+            }
+        }
+        slot = (slot +% 1u64) & EXPR_HTAB_MASK;
+    }
+    fail_err(m64, ERR_CAPACITY);
+    return 0u32;
+}
+
+@verify(checked)
+fn mk_bvar(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, idx: u32) -> u32 effect(pure) {
+    if idx >= 0x7FFFFFFFu32 { fail_err(m64, ERR_CAPACITY); return 0u32; }
+    let h: u64 = mix64(((EK_BVAR as u64) << 40u64) ^ (idx as u64));
+    return mk_expr_hc(m8, m32, m64, EK_BVAR, false, false, idx, 0u32, 0u32, idx +% 1u32, h);
+}
+
+@verify(checked)
+fn mk_fvar(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, fid: u32) -> u32 effect(pure) {
+    let h: u64 = mix64(((EK_FVAR as u64) << 40u64) ^ (fid as u64));
+    return mk_expr_hc(m8, m32, m64, EK_FVAR, true, false, fid, 0u32, 0u32, 0u32, h);
+}
+
+@verify(checked)
+fn mk_sort(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, lvl: u32) -> u32 effect(pure) {
+    let hlp: bool = (m8[M8_LVL_KIND_OFF +% (lvl as u64)] & 8u8) != 0u8;
+    let h: u64 = mix64(((EK_SORT as u64) << 40u64) ^ (lvl as u64));
+    return mk_expr_hc(m8, m32, m64, EK_SORT, false, hlp, lvl, 0u32, 0u32, 0u32, h);
+}
+
+@verify(checked)
+fn mk_const(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, nid: u32, loff: u32, llen: u32) -> u32 effect(pure) {
+    let mut h: u64 = hash_combine(mix64((EK_CONST as u64) ^ 0x33u64), nid as u64);
+    let mut hlp: bool = false;
+    let mut i: u64 = 0u64;
+    let lu: u64 = llen as u64;
+    while i < lu {
+        let lid: u32 = m32[M32_LIST_POOL_OFF +% (loff as u64) +% i];
+        if (m8[M8_LVL_KIND_OFF +% (lid as u64)] & 8u8) != 0u8 { hlp = true; }
+        h = hash_combine(h, lid as u64);
+        i = i +% 1u64;
+    }
+    return mk_expr_hc(m8, m32, m64, EK_CONST, false, hlp, nid, loff, llen, 0u32, h);
+}
+
+@verify(checked)
+fn mk_app(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, f: u32, a: u32) -> u32 effect(pure) {
+    let lbr: u32 = u32_max(expr_lbr(m32, f), expr_lbr(m32, a));
+    let hfv: bool = expr_has_fvar(m8, f) || expr_has_fvar(m8, a);
+    let hlp: bool = expr_has_lvl_param(m8, f) || expr_has_lvl_param(m8, a);
+    let h: u64 = hash_combine(m64[M64_EXPR_HASH_OFF +% (f as u64)] ^ 0x44u64, m64[M64_EXPR_HASH_OFF +% (a as u64)]);
+    return mk_expr_hc(m8, m32, m64, EK_APP, hfv, hlp, f, a, 0u32, lbr, h);
+}
+
+@verify(checked)
+fn mk_lam(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, dom: u32, body: u32) -> u32 effect(pure) {
+    let blbr: u32 = expr_lbr(m32, body);
+    let mut blbr1: u32 = 0u32;
+    if blbr > 0u32 { blbr1 = blbr -% 1u32; }
+    let lbr: u32 = u32_max(expr_lbr(m32, dom), blbr1);
+    let hfv: bool = expr_has_fvar(m8, dom) || expr_has_fvar(m8, body);
+    let hlp: bool = expr_has_lvl_param(m8, dom) || expr_has_lvl_param(m8, body);
+    let h: u64 = hash_combine(m64[M64_EXPR_HASH_OFF +% (dom as u64)] ^ 0x55u64, m64[M64_EXPR_HASH_OFF +% (body as u64)]);
+    return mk_expr_hc(m8, m32, m64, EK_LAM, hfv, hlp, dom, body, 0u32, lbr, h);
+}
+
+@verify(checked)
+fn mk_pi(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, dom: u32, body: u32) -> u32 effect(pure) {
+    let blbr: u32 = expr_lbr(m32, body);
+    let mut blbr1: u32 = 0u32;
+    if blbr > 0u32 { blbr1 = blbr -% 1u32; }
+    let lbr: u32 = u32_max(expr_lbr(m32, dom), blbr1);
+    let hfv: bool = expr_has_fvar(m8, dom) || expr_has_fvar(m8, body);
+    let hlp: bool = expr_has_lvl_param(m8, dom) || expr_has_lvl_param(m8, body);
+    let h: u64 = hash_combine(m64[M64_EXPR_HASH_OFF +% (dom as u64)] ^ 0x66u64, m64[M64_EXPR_HASH_OFF +% (body as u64)]);
+    return mk_expr_hc(m8, m32, m64, EK_PI, hfv, hlp, dom, body, 0u32, lbr, h);
+}
+
+@verify(checked)
+fn mk_let(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, ty: u32, val: u32, body: u32) -> u32 effect(pure) {
+    let blbr: u32 = expr_lbr(m32, body);
+    let mut blbr1: u32 = 0u32;
+    if blbr > 0u32 { blbr1 = blbr -% 1u32; }
+    let lbr: u32 = u32_max(u32_max(expr_lbr(m32, ty), expr_lbr(m32, val)), blbr1);
+    let hfv: bool = expr_has_fvar(m8, ty) || expr_has_fvar(m8, val) || expr_has_fvar(m8, body);
+    let hlp: bool = expr_has_lvl_param(m8, ty) || expr_has_lvl_param(m8, val) || expr_has_lvl_param(m8, body);
+    let h0: u64 = hash_combine(m64[M64_EXPR_HASH_OFF +% (ty as u64)] ^ 0x77u64, m64[M64_EXPR_HASH_OFF +% (val as u64)]);
+    let h: u64 = hash_combine(h0, m64[M64_EXPR_HASH_OFF +% (body as u64)]);
+    return mk_expr_hc(m8, m32, m64, EK_LET, hfv, hlp, ty, val, body, lbr, h);
+}
+
+@verify(checked)
+fn mk_proj(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, sname: u32, idx: u32, inner: u32) -> u32 effect(pure) {
+    let lbr: u32 = expr_lbr(m32, inner);
+    let hfv: bool = expr_has_fvar(m8, inner);
+    let hlp: bool = expr_has_lvl_param(m8, inner);
+    let h0: u64 = hash_combine(mix64(((EK_PROJ as u64) << 40u64) ^ (sname as u64)), idx as u64);
+    let h: u64 = hash_combine(h0, m64[M64_EXPR_HASH_OFF +% (inner as u64)]);
+    return mk_expr_hc(m8, m32, m64, EK_PROJ, hfv, hlp, sname, idx, inner, lbr, h);
+}
+
+@verify(checked)
+fn mk_natlit(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, bn_off: u32, bn_len: u32) -> u32 effect(pure) {
+    let mut h: u64 = mix64(((EK_NATLIT as u64) << 40u64) ^ (bn_len as u64));
+    let mut i: u64 = 0u64;
+    let lu: u64 = bn_len as u64;
+    while i < lu {
+        h = hash_combine(h, m64[M64_BIGNAT_OFF +% (bn_off as u64) +% i]);
+        i = i +% 1u64;
+    }
+    return mk_expr_hc(m8, m32, m64, EK_NATLIT, false, false, bn_off, bn_len, 0u32, 0u32, h);
+}
+
+@verify(checked)
+fn mk_strlit(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, str_off: u32, str_len: u32) -> u32 effect(pure) {
+    let h: u64 = hash_combine(mix64((EK_STRLIT as u64) << 40u64), hash_bytes(m8, M8_STR_OFF +% (str_off as u64), str_len as u64));
+    return mk_expr_hc(m8, m32, m64, EK_STRLIT, false, false, str_off, str_len, 0u32, 0u32, h);
+}
+
+// ========================================================================= //
+// Decl Lookup & Monotonic FVar Allocation
+// ========================================================================= //
+
+@verify(checked)
+fn find_decl_by_name(m32: Slice<u32>, nid: u32) -> u32 effect(pure) {
+    let v: u32 = m32[M32_NAME_DATA_OFF +% (nid as u64) *% 4u64 +% 3u64];
+    if v == 0u32 { return U32_NONE; }
+    return v -% 1u32;
+}
+
+@verify(checked)
+fn decl_alloc(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, nid: u32, kind: u8) -> u32 effect(pure) {
+    if find_decl_by_name(m32, nid) != U32_NONE {
+        fail_err(m64, ERR_DUPLICATE_DECL);
+        return U32_NONE;
+    }
+    let did: u64 = m64[HDR_DECL_CNT];
+    if did >= MAX_DECLS { fail_err(m64, ERR_CAPACITY); return U32_NONE; }
+    m64[HDR_DECL_CNT] = did +% 1u64;
+    m8[M8_DECL_KIND_OFF +% did] = kind;
+    m8[M8_DECL_FLAGS_OFF +% did] = 0u8;
+    let db: u64 = M32_DECL_DATA_OFF +% did *% 8u64;
+    m32[db] = nid;
+    m32[db +% 1u64] = 0u32;
+    m32[db +% 2u64] = 0u32;
+    m32[db +% 3u64] = 0u32;
+    m32[db +% 4u64] = 0u32;
+    m32[db +% 5u64] = 0u32;
+    m32[db +% 6u64] = 0u32;
+    m32[db +% 7u64] = 0u32;
+    m32[M32_NAME_DATA_OFF +% (nid as u64) *% 4u64 +% 3u64] = (did as u32) +% 1u32;
+    return did as u32;
+}
+
+@verify(checked)
+fn fvar_alloc(m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, ty: u32, val_or_0: u32) -> u32 effect(pure) {
+    let fid: u64 = m64[HDR_NEXT_FVAR];
+    if fid >= MAX_FVARS {
+        fail_err(m64, ERR_CAPACITY);
+        return 0u32;
+    }
+    m64[HDR_NEXT_FVAR] = fid +% 1u64;
+    let fb: u64 = M32_FVAR_DATA_OFF +% fid *% 2u64;
+    m32[fb] = ty;
+    m32[fb +% 1u64] = val_or_0;
+    return fid as u32;
+}
+
+@verify(checked)
+fn fvar_type(m32: Slice<u32>, fid: u32) -> u32 effect(pure) {
+    return m32[M32_FVAR_DATA_OFF +% (fid as u64) *% 2u64];
+}
+
+@verify(checked)
+fn fvar_val(m32: Slice<u32>, fid: u32) -> u32 effect(pure) {
+    return m32[M32_FVAR_DATA_OFF +% (fid as u64) *% 2u64 +% 1u64];
+}
+
+// Decl field accessors (8 u32s per decl in M32_DECL_DATA_OFF)
+@verify(checked)
+fn decl_kind(m8: Slice<u8>, did: u32) -> u8 effect(pure) {
+    return m8[M8_DECL_KIND_OFF +% (did as u64)];
+}
+
+@verify(checked)
+fn decl_flags(m8: Slice<u8>, did: u32) -> u8 effect(pure) {
+    return m8[M8_DECL_FLAGS_OFF +% (did as u64)];
+}
+
+@verify(checked)
+fn decl_name(m32: Slice<u32>, did: u32) -> u32 effect(pure) {
+    return m32[M32_DECL_DATA_OFF +% (did as u64) *% 8u64];
+}
+
+@verify(checked)
+fn decl_type(m32: Slice<u32>, did: u32) -> u32 effect(pure) {
+    return m32[M32_DECL_DATA_OFF +% (did as u64) *% 8u64 +% 1u64];
+}
+
+@verify(checked)
+fn decl_val(m32: Slice<u32>, did: u32) -> u32 effect(pure) {
+    return m32[M32_DECL_DATA_OFF +% (did as u64) *% 8u64 +% 2u64];
+}
+
+@verify(checked)
+fn decl_up_off(m32: Slice<u32>, did: u32) -> u32 effect(pure) {
+    return m32[M32_DECL_DATA_OFF +% (did as u64) *% 8u64 +% 3u64];
+}
+
+@verify(checked)
+fn decl_up_len(m32: Slice<u32>, did: u32) -> u32 effect(pure) {
+    return m32[M32_DECL_DATA_OFF +% (did as u64) *% 8u64 +% 4u64];
+}
+
+@verify(checked)
+fn decl_ex0(m32: Slice<u32>, did: u32) -> u32 effect(pure) {
+    return m32[M32_DECL_DATA_OFF +% (did as u64) *% 8u64 +% 5u64];
+}
+
+@verify(checked)
+fn decl_ex1(m32: Slice<u32>, did: u32) -> u32 effect(pure) {
+    return m32[M32_DECL_DATA_OFF +% (did as u64) *% 8u64 +% 6u64];
+}
+
+@verify(checked)
+fn decl_ex2(m32: Slice<u32>, did: u32) -> u32 effect(pure) {
+    return m32[M32_DECL_DATA_OFF +% (did as u64) *% 8u64 +% 7u64];
+}
+
+@verify(checked)
+fn stack_push(m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, v: u32) -> bool effect(pure) {
+    let sp: u64 = m64[HDR_STACK_TOP];
+    if sp >= M32_STACK_CAP {
+        fail_err(m64, ERR_CAPACITY);
+        return false;
+    }
+    m32[M32_STACK_OFF +% sp] = v;
+    m64[HDR_STACK_TOP] = sp +% 1u64;
+    return true;
+}
+
+@verify(checked)
+fn record_axiom_name(m64: inout MutSlice<u64>, nid: u32) -> void effect(pure) {
+    let cnt: u64 = m64[HDR_AXIOM_CNT];
+    if cnt < 1024u64 {
+        m64[M64_AUX_OFF +% cnt] = nid as u64;
+    }
+    m64[HDR_AXIOM_CNT] = cnt +% 1u64;
+}

@@ -29,7 +29,8 @@
     "L20",
     "L21",
     "L22",
-    "L23"
+    "L23",
+    "L24"
   ],
   "blueprints": [
     {
@@ -76,7 +77,8 @@
     "raisin_v04_hygiene_inout_tui_patterns",
     "raisin_v05_native_net_mem_rot",
     "raisin_v06_inline_regcrypto_fastprover",
-    "raisin_v07_crypto_simd_dce_disp32"
+    "raisin_v07_crypto_simd_dce_disp32",
+    "raisin_v071_native_lean4_kernel"
   ],
   "boundaries": {
     "platform_root": "platform",

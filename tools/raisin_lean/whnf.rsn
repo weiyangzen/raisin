@@ -1,0 +1,1961 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin v0.7.1 — Pure-.rsn Independent Lean 4.29 Kernel Checker
+// Module 4/7: Substitution, Caches, UTF-8/Nat/Quot/Proj/Iota/K WHNF, Lazy-Delta DefEq & Type Inference
+module raisin_lean_whnf;
+import ./arena_layout;
+import ./bignat;
+import ./level;
+
+// ========================================================================= //
+// Strict RFC-3629 UTF-8 Decoder (shared by StrLit expansion & #ELS parser)
+// ========================================================================= //
+
+// Decodes one UTF-8 scalar value starting at `m8[pos .. end)`.
+// Writes decoded codepoint to `out_cp` and next byte offset to `out_next`.
+// Rejects overlong sequences, UTF-16 surrogates (0xD800..0xDFFF), > 0x10FFFF, and truncation!
+@verify(checked)
+fn utf8_decode_next(
+    m8: Slice<u8>,
+    pos: u64,
+    end: u64,
+    out_cp: inout u32,
+    out_next: inout u64,
+) -> bool effect(pure) {
+    if pos >= end { return false; }
+    let b0: u32 = m8[pos] as u32;
+    if b0 < 0x80u32 {
+        out_cp = b0;
+        out_next = pos +% 1u64;
+        return true;
+    }
+    if b0 >= 0xC2u32 && b0 <= 0xDFu32 {
+        if pos +% 2u64 > end { return false; }
+        let b1: u32 = m8[pos +% 1u64] as u32;
+        if (b1 & 0xC0u32) != 0x80u32 { return false; }
+        out_cp = ((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32);
+        out_next = pos +% 2u64;
+        return true;
+    }
+    if b0 >= 0xE0u32 && b0 <= 0xEFu32 {
+        if pos +% 3u64 > end { return false; }
+        let b1: u32 = m8[pos +% 1u64] as u32;
+        let b2: u32 = m8[pos +% 2u64] as u32;
+        if (b1 & 0xC0u32) != 0x80u32 || (b2 & 0xC0u32) != 0x80u32 { return false; }
+        if b0 == 0xE0u32 && b1 < 0xA0u32 { return false; } // overlong
+        if b0 == 0xEDu32 && b1 >= 0xA0u32 { return false; } // UTF-16 surrogate
+        out_cp = ((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32);
+        out_next = pos +% 3u64;
+        return true;
+    }
+    if b0 >= 0xF0u32 && b0 <= 0xF4u32 {
+        if pos +% 4u64 > end { return false; }
+        let b1: u32 = m8[pos +% 1u64] as u32;
+        let b2: u32 = m8[pos +% 2u64] as u32;
+        let b3: u32 = m8[pos +% 3u64] as u32;
+        if (b1 & 0xC0u32) != 0x80u32 || (b2 & 0xC0u32) != 0x80u32 || (b3 & 0xC0u32) != 0x80u32 { return false; }
+        if b0 == 0xF0u32 && b1 < 0x90u32 { return false; } // overlong
+        if b0 == 0xF4u32 && b1 > 0x8Fu32 { return false; } // > U+10FFFF
+        out_cp = ((b0 & 0x07u32) << 18u32) | ((b1 & 0x3Fu32) << 12u32) | ((b2 & 0x3Fu32) << 6u32) | (b3 & 0x3Fu32);
+        out_next = pos +% 4u64;
+        return true;
+    }
+    return false;
+}
+
+@verify(checked)
+fn utf8_validate_slice(m8: Slice<u8>, start: u64, len: u64) -> bool effect(pure) {
+    let mut pos: u64 = start;
+    let end: u64 = start +% len;
+    let mut cp: u32 = 0u32;
+    let mut nxt: u64 = 0u64;
+    while pos < end {
+        if !utf8_decode_next(m8, pos, end, cp, nxt) { return false; }
+        pos = nxt;
+    }
+    return true;
+}
+
+// ========================================================================= //
+// Epoch-Tagged Direct-Mapped Kernel Caches (WHNF, InferType, DefEq)
+// ========================================================================= //
+
+@verify(checked)
+fn whnf_cache_get(m32: Slice<u32>, m64: Slice<u64>, e: u32) -> u32 effect(pure) {
+    let slot: u64 = m64[M64_EXPR_HASH_OFF +% (e as u64)] & WHNF_CACHE_MASK;
+    let gen: u32 = m64[HDR_CACHE_GEN] as u32;
+    if m32[M32_WHNF_GEN_OFF +% slot] == gen && m32[M32_WHNF_CACHE_OFF +% slot *% 2u64] == e +% 1u32 {
+        return m32[M32_WHNF_CACHE_OFF +% slot *% 2u64 +% 1u64];
+    }
+    return U32_NONE;
+}
+
+@verify(checked)
+fn whnf_cache_set(m32: inout MutSlice<u32>, m64: Slice<u64>, e: u32, res: u32) -> void effect(pure) {
+    let slot: u64 = m64[M64_EXPR_HASH_OFF +% (e as u64)] & WHNF_CACHE_MASK;
+    m32[M32_WHNF_GEN_OFF +% slot] = m64[HDR_CACHE_GEN] as u32;
+    m32[M32_WHNF_CACHE_OFF +% slot *% 2u64] = e +% 1u32;
+    m32[M32_WHNF_CACHE_OFF +% slot *% 2u64 +% 1u64] = res;
+}
+
+@verify(checked)
+fn infer_cache_get(m8: Slice<u8>, m32: Slice<u32>, m64: Slice<u64>, e: u32) -> u32 effect(pure) {
+    let slot: u64 = m64[M64_EXPR_HASH_OFF +% (e as u64)] & INFER_CACHE_MASK;
+    let mut gen: u32 = (m64[HDR_CACHE_GEN] as u32) & 0x7FFFFFFFu32;
+    if expr_has_lvl_param(m8, e) {
+        gen = (m64[HDR_INFER_GEN] as u32) | 0x80000000u32;
+    }
+    if m32[M32_INFER_GEN_OFF +% slot] == gen && m32[M32_INFER_CACHE_OFF +% slot *% 2u64] == e +% 1u32 {
+        return m32[M32_INFER_CACHE_OFF +% slot *% 2u64 +% 1u64];
+    }
+    return U32_NONE;
+}
+
+@verify(checked)
+fn infer_cache_set(m8: Slice<u8>, m32: inout MutSlice<u32>, m64: Slice<u64>, e: u32, ty: u32) -> void effect(pure) {
+    let slot: u64 = m64[M64_EXPR_HASH_OFF +% (e as u64)] & INFER_CACHE_MASK;
+    let mut gen: u32 = (m64[HDR_CACHE_GEN] as u32) & 0x7FFFFFFFu32;
+    if expr_has_lvl_param(m8, e) {
+        gen = (m64[HDR_INFER_GEN] as u32) | 0x80000000u32;
+    }
+    m32[M32_INFER_GEN_OFF +% slot] = gen;
+    m32[M32_INFER_CACHE_OFF +% slot *% 2u64] = e +% 1u32;
+    m32[M32_INFER_CACHE_OFF +% slot *% 2u64 +% 1u64] = ty;
+}
+
+@verify(checked)
+fn defeq_cache_has(m32: Slice<u32>, m64: Slice<u64>, t: u32, s: u32) -> bool effect(pure) {
+    let mut a: u32 = t;
+    let mut b: u32 = s;
+    if a > b { a = s; b = t; }
+    let h: u64 = hash_combine(m64[M64_EXPR_HASH_OFF +% (a as u64)], m64[M64_EXPR_HASH_OFF +% (b as u64)]);
+    let slot: u64 = h & DEFEQ_CACHE_MASK;
+    let gen: u32 = m64[HDR_CACHE_GEN] as u32;
+    return m32[M32_DEFEQ_GEN_OFF +% slot] == gen
+        && m32[M32_DEFEQ_CACHE_OFF +% slot *% 2u64] == a +% 1u32
+        && m32[M32_DEFEQ_CACHE_OFF +% slot *% 2u64 +% 1u64] == b +% 1u32;
+}
+
+@verify(checked)
+fn defeq_cache_set(m32: inout MutSlice<u32>, m64: Slice<u64>, t: u32, s: u32) -> void effect(pure) {
+    let mut a: u32 = t;
+    let mut b: u32 = s;
+    if a > b { a = s; b = t; }
+    let h: u64 = hash_combine(m64[M64_EXPR_HASH_OFF +% (a as u64)], m64[M64_EXPR_HASH_OFF +% (b as u64)]);
+    let slot: u64 = h & DEFEQ_CACHE_MASK;
+    m32[M32_DEFEQ_GEN_OFF +% slot] = m64[HDR_CACHE_GEN] as u32;
+    m32[M32_DEFEQ_CACHE_OFF +% slot *% 2u64] = a +% 1u32;
+    m32[M32_DEFEQ_CACHE_OFF +% slot *% 2u64 +% 1u64] = b +% 1u32;
+}
+
+// ========================================================================= //
+// Core AST Operations: subst_levels, instantiate_rev, abstract_fvars, spines
+// (With O(1)-flush 64K DAG Memo Table in M64_AUX_OFF + 8192 -> prevents 3^N DAG blowup!)
+// ========================================================================= //
+
+const DAG_MEMO_OFF:  u64 = M64_AUX_OFF +% 8192u64; // 65,536 * 2 u64s = 1 MiB demand-paged
+const DAG_MEMO_MASK: u64 = 65535u64;
+
+@verify(checked)
+fn dag_memo_bump(m64: inout MutSlice<u64>) -> u64 effect(pure) {
+    let ep: u64 = (m64[HDR_MEMO_EPOCH] +% 1u64) & 0xFFFFFFFFu64;
+    if ep == 0u64 {
+        for i in 0..65536u64 { m64[DAG_MEMO_OFF +% i *% 2u64] = 0u64; }
+        m64[HDR_MEMO_EPOCH] = 1u64;
+        return 1u64;
+    }
+    m64[HDR_MEMO_EPOCH] = ep;
+    return ep;
+}
+
+@verify(checked)
+fn dag_memo_get(m64: Slice<u64>, ep: u64, e: u32, bdepth: u32) -> u32 effect(pure) {
+    let slot: u64 = (((e as u64) *% 2654435761u64) ^ ((bdepth as u64) *% 40503u64)) & DAG_MEMO_MASK;
+    let base: u64 = DAG_MEMO_OFF +% slot *% 2u64;
+    let tag: u64 = (ep << 32u64) | (bdepth as u64);
+    if m64[base] == tag {
+        let val: u64 = m64[base +% 1u64];
+        if (val >> 32u64) == (e as u64) {
+            return (val & 0xFFFFFFFFu64) as u32;
+        }
+    }
+    return U32_NONE;
+}
+
+@verify(checked)
+fn dag_memo_set(m64: inout MutSlice<u64>, ep: u64, e: u32, bdepth: u32, res: u32) -> void effect(pure) {
+    let slot: u64 = (((e as u64) *% 2654435761u64) ^ ((bdepth as u64) *% 40503u64)) & DAG_MEMO_MASK;
+    let base: u64 = DAG_MEMO_OFF +% slot *% 2u64;
+    m64[base] = (ep << 32u64) | (bdepth as u64);
+    m64[base +% 1u64] = ((e as u64) << 32u64) | (res as u64);
+}
+
+@verify(checked)
+fn subst_levels_rec(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    e: u32,
+    up_off: u32,
+    val_off: u32,
+    n: u32,
+    depth: u32,
+    ep: u64,
+) -> u32 effect(pure) {
+    if !expr_has_lvl_param(m8, e) { return e; }
+    if depth >= MAX_DEPTH { fail_err(m64, ERR_DEPTH_EXCEEDED); return e; }
+    let cached: u32 = dag_memo_get(m64, ep, e, 0u32);
+    if cached != U32_NONE { return cached; }
+    let k: u8 = expr_kind(m8, e);
+    let mut out: u32 = e;
+    if k == EK_SORT {
+        let u: u32 = expr_a(m32, e);
+        let u2: u32 = lvl_subst(m8, m32, m64, u, up_off, val_off, n);
+        if u2 != u { out = mk_sort(m8, m32, m64, u2); }
+    } else if k == EK_CONST {
+        let nid: u32 = expr_a(m32, e);
+        let loff: u32 = expr_b(m32, e);
+        let llen: u32 = expr_c(m32, e);
+        if llen > 0u32 {
+            let sp0: u64 = m64[HDR_STACK_TOP];
+            let mut changed: bool = false;
+            let mut i: u64 = 0u64;
+            let lu: u64 = llen as u64;
+            while i < lu {
+                let old_l: u32 = m32[M32_LIST_POOL_OFF +% (loff as u64) +% i];
+                let new_l: u32 = lvl_subst(m8, m32, m64, old_l, up_off, val_off, n);
+                if new_l != old_l { changed = true; }
+                let _ok: bool = stack_push(m32, m64, new_l);
+                i = i +% 1u64;
+            }
+            if !changed {
+                m64[HDR_STACK_TOP] = sp0;
+            } else {
+                let prev_exprs: u64 = m64[HDR_EXPR_CNT];
+                let prev_list: u64 = m64[HDR_LIST_LEN];
+                let nloff: u32 = list_alloc(m64, lu);
+                if m64[HDR_ERR_CODE] != ERR_OK { m64[HDR_STACK_TOP] = sp0; return e; }
+                i = 0u64;
+                while i < lu {
+                    m32[M32_LIST_POOL_OFF +% (nloff as u64) +% i] = m32[M32_STACK_OFF +% sp0 +% i];
+                    i = i +% 1u64;
+                }
+                m64[HDR_STACK_TOP] = sp0;
+                out = mk_const(m8, m32, m64, nid, nloff, llen);
+                if m64[HDR_EXPR_CNT] == prev_exprs {
+                    m64[HDR_LIST_LEN] = prev_list;
+                }
+            }
+        }
+    } else if k == EK_APP {
+        let f: u32 = expr_a(m32, e);
+        let a: u32 = expr_b(m32, e);
+        let f2: u32 = subst_levels_rec(m8, m32, m64, f, up_off, val_off, n, depth +% 1u32, ep);
+        let a2: u32 = subst_levels_rec(m8, m32, m64, a, up_off, val_off, n, depth +% 1u32, ep);
+        if f2 != f || a2 != a { out = mk_app(m8, m32, m64, f2, a2); }
+    } else if k == EK_LAM || k == EK_PI {
+        let d: u32 = expr_a(m32, e);
+        let b: u32 = expr_b(m32, e);
+        let d2: u32 = subst_levels_rec(m8, m32, m64, d, up_off, val_off, n, depth +% 1u32, ep);
+        let b2: u32 = subst_levels_rec(m8, m32, m64, b, up_off, val_off, n, depth +% 1u32, ep);
+        if d2 != d || b2 != b {
+            if k == EK_LAM { out = mk_lam(m8, m32, m64, d2, b2); }
+            else { out = mk_pi(m8, m32, m64, d2, b2); }
+        }
+    } else if k == EK_LET {
+        let t: u32 = expr_a(m32, e);
+        let v: u32 = expr_b(m32, e);
+        let b: u32 = expr_c(m32, e);
+        let t2: u32 = subst_levels_rec(m8, m32, m64, t, up_off, val_off, n, depth +% 1u32, ep);
+        let v2: u32 = subst_levels_rec(m8, m32, m64, v, up_off, val_off, n, depth +% 1u32, ep);
+        let b2: u32 = subst_levels_rec(m8, m32, m64, b, up_off, val_off, n, depth +% 1u32, ep);
+        if t2 != t || v2 != v || b2 != b { out = mk_let(m8, m32, m64, t2, v2, b2); }
+    } else if k == EK_PROJ {
+        let inner: u32 = expr_c(m32, e);
+        let inner2: u32 = subst_levels_rec(m8, m32, m64, inner, up_off, val_off, n, depth +% 1u32, ep);
+        if inner2 != inner { out = mk_proj(m8, m32, m64, expr_a(m32, e), expr_b(m32, e), inner2); }
+    }
+    dag_memo_set(m64, ep, e, 0u32, out);
+    return out;
+}
+
+@verify(checked)
+fn subst_levels(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    e: u32,
+    up_off: u32,
+    val_off: u32,
+    n: u32,
+    depth: u32,
+) -> u32 effect(pure) {
+    if n == 0u32 || !expr_has_lvl_param(m8, e) { return e; }
+    let ep: u64 = dag_memo_bump(m64);
+    return subst_levels_rec(m8, m32, m64, e, up_off, val_off, n, depth, ep);
+}
+
+// `args_off` points into M32_STACK_OFF: [a_0, ..., a_{n-1}] where a_{n-1} replaces bvar(depth) and a_0 replaces bvar(depth+n-1).
+@verify(checked)
+fn instantiate_rev_rec(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    e: u32,
+    args_off: u64,
+    n: u32,
+    bdepth: u32,
+    rdepth: u32,
+    ep: u64,
+) -> u32 effect(pure) {
+    if expr_lbr(m32, e) <= bdepth { return e; }
+    if rdepth >= MAX_DEPTH { fail_err(m64, ERR_DEPTH_EXCEEDED); return e; }
+    let k: u8 = expr_kind(m8, e);
+    if k == EK_BVAR {
+        let idx: u32 = expr_a(m32, e);
+        if idx < bdepth { return e; }
+        let rel: u32 = idx -% bdepth;
+        if rel < n {
+            return m32[M32_STACK_OFF +% args_off +% ((n -% 1u32 -% rel) as u64)];
+        }
+        return mk_bvar(m8, m32, m64, idx -% n);
+    }
+    let cached: u32 = dag_memo_get(m64, ep, e, bdepth);
+    if cached != U32_NONE { return cached; }
+    let mut out: u32 = e;
+    if k == EK_APP {
+        let f: u32 = expr_a(m32, e);
+        let a: u32 = expr_b(m32, e);
+        let f2: u32 = instantiate_rev_rec(m8, m32, m64, f, args_off, n, bdepth, rdepth +% 1u32, ep);
+        let a2: u32 = instantiate_rev_rec(m8, m32, m64, a, args_off, n, bdepth, rdepth +% 1u32, ep);
+        if f2 != f || a2 != a { out = mk_app(m8, m32, m64, f2, a2); }
+    } else if k == EK_LAM || k == EK_PI {
+        let d: u32 = expr_a(m32, e);
+        let b: u32 = expr_b(m32, e);
+        let d2: u32 = instantiate_rev_rec(m8, m32, m64, d, args_off, n, bdepth, rdepth +% 1u32, ep);
+        let b2: u32 = instantiate_rev_rec(m8, m32, m64, b, args_off, n, bdepth +% 1u32, rdepth +% 1u32, ep);
+        if d2 != d || b2 != b {
+            if k == EK_LAM { out = mk_lam(m8, m32, m64, d2, b2); }
+            else { out = mk_pi(m8, m32, m64, d2, b2); }
+        }
+    } else if k == EK_LET {
+        let t: u32 = expr_a(m32, e);
+        let v: u32 = expr_b(m32, e);
+        let b: u32 = expr_c(m32, e);
+        let t2: u32 = instantiate_rev_rec(m8, m32, m64, t, args_off, n, bdepth, rdepth +% 1u32, ep);
+        let v2: u32 = instantiate_rev_rec(m8, m32, m64, v, args_off, n, bdepth, rdepth +% 1u32, ep);
+        let b2: u32 = instantiate_rev_rec(m8, m32, m64, b, args_off, n, bdepth +% 1u32, rdepth +% 1u32, ep);
+        if t2 != t || v2 != v || b2 != b { out = mk_let(m8, m32, m64, t2, v2, b2); }
+    } else if k == EK_PROJ {
+        let inner: u32 = expr_c(m32, e);
+        let inner2: u32 = instantiate_rev_rec(m8, m32, m64, inner, args_off, n, bdepth, rdepth +% 1u32, ep);
+        if inner2 != inner { out = mk_proj(m8, m32, m64, expr_a(m32, e), expr_b(m32, e), inner2); }
+    }
+    dag_memo_set(m64, ep, e, bdepth, out);
+    return out;
+}
+
+@verify(checked)
+fn instantiate_rev(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    e: u32,
+    args_off: u64,
+    n: u32,
+    bdepth: u32,
+    rdepth: u32,
+) -> u32 effect(pure) {
+    if n == 0u32 || expr_lbr(m32, e) <= bdepth { return e; }
+    let ep: u64 = dag_memo_bump(m64);
+    return instantiate_rev_rec(m8, m32, m64, e, args_off, n, bdepth, rdepth, ep);
+}
+
+@verify(checked)
+fn instantiate_one(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, e: u32, arg: u32) -> u32 effect(pure) {
+    if expr_lbr(m32, e) == 0u32 { return e; }
+    let sp0: u64 = m64[HDR_STACK_TOP];
+    if !stack_push(m32, m64, arg) { return e; }
+    let res: u32 = instantiate_rev(m8, m32, m64, e, sp0, 1u32, 0u32, 0u32);
+    m64[HDR_STACK_TOP] = sp0;
+    return res;
+}
+
+// `fids_off` points into M32_STACK_OFF holding FVar IDs [f_0, ..., f_{n-1}] (outermost to innermost).
+@verify(checked)
+fn abstract_fvars_rec(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    e: u32,
+    fids_off: u64,
+    n: u32,
+    bdepth: u32,
+    rdepth: u32,
+    ep: u64,
+) -> u32 effect(pure) {
+    if !expr_has_fvar(m8, e) { return e; }
+    if rdepth >= MAX_DEPTH { fail_err(m64, ERR_DEPTH_EXCEEDED); return e; }
+    let k: u8 = expr_kind(m8, e);
+    if k == EK_FVAR {
+        let fid: u32 = expr_a(m32, e);
+        let mut i: u32 = n;
+        while i > 0u32 {
+            i = i -% 1u32;
+            if m32[M32_STACK_OFF +% fids_off +% (i as u64)] == fid {
+                return mk_bvar(m8, m32, m64, bdepth +% (n -% 1u32 -% i));
+            }
+        }
+        return e;
+    }
+    if k == EK_BVAR {
+        let idx: u32 = expr_a(m32, e);
+        if idx >= bdepth { return mk_bvar(m8, m32, m64, idx +% n); }
+        return e;
+    }
+    let cached: u32 = dag_memo_get(m64, ep, e, bdepth);
+    if cached != U32_NONE { return cached; }
+    let mut out: u32 = e;
+    if k == EK_APP {
+        let f: u32 = expr_a(m32, e);
+        let a: u32 = expr_b(m32, e);
+        let f2: u32 = abstract_fvars_rec(m8, m32, m64, f, fids_off, n, bdepth, rdepth +% 1u32, ep);
+        let a2: u32 = abstract_fvars_rec(m8, m32, m64, a, fids_off, n, bdepth, rdepth +% 1u32, ep);
+        if f2 != f || a2 != a { out = mk_app(m8, m32, m64, f2, a2); }
+    } else if k == EK_LAM || k == EK_PI {
+        let d: u32 = expr_a(m32, e);
+        let b: u32 = expr_b(m32, e);
+        let d2: u32 = abstract_fvars_rec(m8, m32, m64, d, fids_off, n, bdepth, rdepth +% 1u32, ep);
+        let b2: u32 = abstract_fvars_rec(m8, m32, m64, b, fids_off, n, bdepth +% 1u32, rdepth +% 1u32, ep);
+        if d2 != d || b2 != b {
+            if k == EK_LAM { out = mk_lam(m8, m32, m64, d2, b2); }
+            else { out = mk_pi(m8, m32, m64, d2, b2); }
+        }
+    } else if k == EK_LET {
+        let t: u32 = expr_a(m32, e);
+        let v: u32 = expr_b(m32, e);
+        let b: u32 = expr_c(m32, e);
+        let t2: u32 = abstract_fvars_rec(m8, m32, m64, t, fids_off, n, bdepth, rdepth +% 1u32, ep);
+        let v2: u32 = abstract_fvars_rec(m8, m32, m64, v, fids_off, n, bdepth, rdepth +% 1u32, ep);
+        let b2: u32 = abstract_fvars_rec(m8, m32, m64, b, fids_off, n, bdepth +% 1u32, rdepth +% 1u32, ep);
+        if t2 != t || v2 != v || b2 != b { out = mk_let(m8, m32, m64, t2, v2, b2); }
+    } else if k == EK_PROJ {
+        let inner: u32 = expr_c(m32, e);
+        let inner2: u32 = abstract_fvars_rec(m8, m32, m64, inner, fids_off, n, bdepth, rdepth +% 1u32, ep);
+        if inner2 != inner { out = mk_proj(m8, m32, m64, expr_a(m32, e), expr_b(m32, e), inner2); }
+    }
+    dag_memo_set(m64, ep, e, bdepth, out);
+    return out;
+}
+
+@verify(checked)
+fn abstract_fvars(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    e: u32,
+    fids_off: u64,
+    n: u32,
+    bdepth: u32,
+    rdepth: u32,
+) -> u32 effect(pure) {
+    if n == 0u32 || !expr_has_fvar(m8, e) { return e; }
+    let ep: u64 = dag_memo_bump(m64);
+    return abstract_fvars_rec(m8, m32, m64, e, fids_off, n, bdepth, rdepth, ep);
+}
+
+@verify(checked)
+fn replace_fvar(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, e: u32, fid: u32, repl: u32) -> u32 effect(pure) {
+    if !expr_has_fvar(m8, e) { return e; }
+    let sp0: u64 = m64[HDR_STACK_TOP];
+    if !stack_push(m32, m64, fid) { return e; }
+    let abs_e: u32 = abstract_fvars(m8, m32, m64, e, sp0, 1u32, 0u32, 0u32);
+    m64[HDR_STACK_TOP] = sp0;
+    if abs_e == e { return e; }
+    return instantiate_one(m8, m32, m64, abs_e, repl);
+}
+
+// Collect `App` spine of `e` onto `M32_STACK_OFF` in left-to-right order `[a_0, ..., a_{k-1}]`.
+// Returns the non-`App` head expression. Caller MUST restore `HDR_STACK_TOP = out_off`!
+@verify(checked)
+fn collect_app_spine(
+    m8: Slice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    e: u32,
+    out_off: inout u64,
+    out_n: inout u32,
+) -> u32 effect(pure) {
+    let sp0: u64 = m64[HDR_STACK_TOP];
+    let mut cur: u32 = e;
+    let mut cnt: u64 = 0u64;
+    while expr_kind(m8, cur) == EK_APP {
+        if !stack_push(m32, m64, expr_b(m32, cur)) {
+            out_off = sp0; out_n = 0u32; return cur;
+        }
+        cur = expr_a(m32, cur);
+        cnt = cnt +% 1u64;
+    }
+    // Reverse in-place so args[0] is outermost left arg!
+    let mut lo: u64 = 0u64;
+    let mut hi: u64 = cnt;
+    while lo +% 1u64 < hi {
+        hi = hi -% 1u64;
+        let tmp: u32 = m32[M32_STACK_OFF +% sp0 +% lo];
+        m32[M32_STACK_OFF +% sp0 +% lo] = m32[M32_STACK_OFF +% sp0 +% hi];
+        m32[M32_STACK_OFF +% sp0 +% hi] = tmp;
+        lo = lo +% 1u64;
+    }
+    out_off = sp0;
+    out_n = cnt as u32;
+    return cur;
+}
+
+@verify(checked)
+fn mk_app_range(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    head: u32,
+    args_off: u64,
+    start: u32,
+    end: u32,
+) -> u32 effect(pure) {
+    let mut cur: u32 = head;
+    let mut i: u32 = start;
+    while i < end {
+        let a: u32 = m32[M32_STACK_OFF +% args_off +% (i as u64)];
+        cur = mk_app(m8, m32, m64, cur, a);
+        i = i +% 1u32;
+    }
+    return cur;
+}
+
+// ========================================================================= //
+// Literal Expansions (`nat_lit_to_ctor`, `str_lit_to_ctor`) & Kernel BigNat
+// ========================================================================= //
+
+@verify(checked)
+fn nat_lit_to_ctor(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, e: u32) -> u32 effect(pure) {
+    let bo: u32 = expr_a(m32, e);
+    let bl: u32 = expr_b(m32, e);
+    if bl == 0u32 {
+        return mk_const(m8, m32, m64, m64[HDR_WELL_NAT_ZERO] as u32, 0u32, 0u32);
+    }
+    let mut one_o: u32 = 0u32; let mut one_l: u32 = 0u32;
+    let _ok1: bool = bn_from_u64(m64, 1u64, one_o, one_l);
+    let mut po: u32 = 0u32; let mut pl: u32 = 0u32;
+    let _ok2: bool = bn_sub(m64, bo, bl, one_o, one_l, po, pl);
+    let pred_e: u32 = mk_natlit(m8, m32, m64, po, pl);
+    let succ_c: u32 = mk_const(m8, m32, m64, m64[HDR_WELL_NAT_SUCC] as u32, 0u32, 0u32);
+    return mk_app(m8, m32, m64, succ_c, pred_e);
+}
+
+// Lean 4.29 String literal expansion: `String.ofList (List.cons.{0} Char (Char.ofNat cp) ... List.nil.{0} Char)`
+// Note: Caller MUST continue `whnf` because in Lean 4.29 `String.ofList` is a `#DEF`, NOT a `#CTOR`!
+@verify(checked)
+fn str_lit_to_ctor(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, e: u32) -> u32 effect(pure) {
+    let soff: u64 = M8_STR_OFF +% (expr_a(m32, e) as u64);
+    let slen: u64 = expr_b(m32, e) as u64;
+    let end: u64 = soff +% slen;
+    let sp0: u64 = m64[HDR_STACK_TOP];
+    let mut pos: u64 = soff;
+    let mut cp: u32 = 0u32;
+    let mut nxt: u64 = 0u64;
+    let mut cnt: u64 = 0u64;
+    while pos < end {
+        if !utf8_decode_next(m8, pos, end, cp, nxt) {
+            m64[HDR_STACK_TOP] = sp0;
+            fail_err(m64, ERR_UTF8_INVALID);
+            return e;
+        }
+        if !stack_push(m32, m64, cp) {
+            m64[HDR_STACK_TOP] = sp0;
+            return e;
+        }
+        pos = nxt;
+        cnt = cnt +% 1u64;
+    }
+    let char_c: u32 = mk_const(m8, m32, m64, m64[HDR_WELL_CHAR] as u32, 0u32, 0u32);
+    let char_ofnat: u32 = mk_const(m8, m32, m64, m64[HDR_WELL_CHAR_OFNAT] as u32, 0u32, 0u32);
+    let nil_c: u32 = mk_const(m8, m32, m64, m64[HDR_WELL_LIST_NIL] as u32, LIST_ZERO_LVL_OFF, 1u32);
+    let cons_c: u32 = mk_const(m8, m32, m64, m64[HDR_WELL_LIST_CONS] as u32, LIST_ZERO_LVL_OFF, 1u32);
+    let cons_char: u32 = mk_app(m8, m32, m64, cons_c, char_c);
+    let mut acc: u32 = mk_app(m8, m32, m64, nil_c, char_c);
+    let mut i: u64 = cnt;
+    while i > 0u64 {
+        i = i -% 1u64;
+        let cpi: u32 = m32[M32_STACK_OFF +% sp0 +% i];
+        let mut bo: u32 = 0u32; let mut bl: u32 = 0u32;
+        let _ok: bool = bn_from_u64(m64, cpi as u64, bo, bl);
+        let nl: u32 = mk_natlit(m8, m32, m64, bo, bl);
+        let ch: u32 = mk_app(m8, m32, m64, char_ofnat, nl);
+        let step: u32 = mk_app(m8, m32, m64, cons_char, ch);
+        acc = mk_app(m8, m32, m64, step, acc);
+    }
+    m64[HDR_STACK_TOP] = sp0;
+    let oflist: u32 = mk_const(m8, m32, m64, m64[HDR_WELL_STR_OFLIST] as u32, 0u32, 0u32);
+    return mk_app(m8, m32, m64, oflist, acc);
+}
+
+// Convert a WHNF expression to BigNat limbs if it is `NatLit`, `Nat.zero`, or `Nat.succ^k(NatLit/Nat.zero)`!
+@verify(checked)
+fn expr_eval_nat_val(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    e_in: u32,
+    depth: u32,
+    out_o: inout u32,
+    out_l: inout u32,
+) -> bool effect(pure) {
+    let mut cur: u32 = whnf(m8, m32, m64, e_in, depth +% 1u32);
+    let mut succs: u64 = 0u64;
+    for _step in 0..4096u64 {
+        let k: u8 = expr_kind(m8, cur);
+        if k == EK_NATLIT {
+            return bn_add_u64(m64, expr_a(m32, cur), expr_b(m32, cur), succs, out_o, out_l);
+        }
+        if k == EK_CONST && m8[M8_NAME_TAG_OFF +% (expr_a(m32, cur) as u64)] == NT_NAT_ZERO {
+            return bn_from_u64(m64, succs, out_o, out_l);
+        }
+        if k == EK_APP {
+            let f: u32 = expr_a(m32, cur);
+            if expr_kind(m8, f) == EK_CONST && m8[M8_NAME_TAG_OFF +% (expr_a(m32, f) as u64)] == NT_NAT_SUCC {
+                succs = succs +% 1u64;
+                cur = whnf(m8, m32, m64, expr_b(m32, cur), depth +% 1u32);
+                continue;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+@verify(checked)
+fn mk_bool_const(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, b: bool) -> u32 effect(pure) {
+    if b { return mk_const(m8, m32, m64, m64[HDR_WELL_BOOL_TRUE] as u32, 0u32, 0u32); }
+    return mk_const(m8, m32, m64, m64[HDR_WELL_BOOL_FALSE] as u32, 0u32, 0u32);
+}
+
+// Kernel BigNat fast-path reduction (strictly gated on verified `HDR_NAT_FAST_MASK` && `HDR_VERIFY_NAT_OPS == 0`!)
+// Returns `U32_NONE` if not reducible (caller falls back to normal delta/iota!).
+@verify(checked)
+fn whnf_nat_reduce(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    e: u32,
+    depth: u32,
+) -> u32 effect(pure) {
+    if m64[HDR_VERIFY_NAT_OPS] != 0u64 { return U32_NONE; }
+    if expr_kind(m8, e) != EK_APP { return U32_NONE; }
+    // Unary: `Nat.pred x` or `Nat.succ x`? (Only `Nat.pred` is a DEF; `Nat.succ` is a CTOR!)
+    let f1: u32 = expr_a(m32, e);
+    if expr_kind(m8, f1) == EK_CONST {
+        let tag1: u8 = m8[M8_NAME_TAG_OFF +% (expr_a(m32, f1) as u64)];
+        if tag1 == NT_NAT_PRED && (m64[HDR_NAT_FAST_MASK] & 1u64) != 0u64 {
+            let mut ao: u32 = 0u32; let mut al: u32 = 0u32;
+            if !expr_eval_nat_val(m8, m32, m64, expr_b(m32, e), depth, ao, al) { return U32_NONE; }
+            if al == 0u32 { return mk_natlit(m8, m32, m64, 0u32, 0u32); }
+            let mut o1: u32 = 0u32; let mut l1: u32 = 0u32;
+            let _ok1: bool = bn_from_u64(m64, 1u64, o1, l1);
+            let mut ro: u32 = 0u32; let mut rl: u32 = 0u32;
+            if !bn_sub(m64, ao, al, o1, l1, ro, rl) { return U32_NONE; }
+            return mk_natlit(m8, m32, m64, ro, rl);
+        }
+        return U32_NONE;
+    }
+    // Binary: `Nat.<op> a b`
+    if expr_kind(m8, f1) != EK_APP { return U32_NONE; }
+    let f2: u32 = expr_a(m32, f1);
+    if expr_kind(m8, f2) != EK_CONST { return U32_NONE; }
+    let tag: u8 = m8[M8_NAME_TAG_OFF +% (expr_a(m32, f2) as u64)];
+    if tag < NT_NAT_ADD || tag > NT_NAT_SHR { return U32_NONE; }
+    let bit: u64 = 1u64 << ((tag -% NT_NAT_PRED) as u64);
+    if (m64[HDR_NAT_FAST_MASK] & bit) == 0u64 { return U32_NONE; }
+
+    let mut ao: u32 = 0u32; let mut al: u32 = 0u32;
+    let mut bo: u32 = 0u32; let mut bl: u32 = 0u32;
+    if tag == NT_NAT_ADD || tag == NT_NAT_SUB {
+        // Check arg1 first (accumulator-recursion argument): prevents `Nat.add (Nat.mul x (N-1)) x`
+        // from forcing symbolic `Nat.mul x (N-1)` when `arg1 = x` is already non-ground!
+        if !expr_eval_nat_val(m8, m32, m64, expr_b(m32, e), depth, bo, bl) { return U32_NONE; }
+        if !expr_eval_nat_val(m8, m32, m64, expr_b(m32, f1), depth, ao, al) { return U32_NONE; }
+    } else {
+        if !expr_eval_nat_val(m8, m32, m64, expr_b(m32, f1), depth, ao, al) { return U32_NONE; }
+        if !expr_eval_nat_val(m8, m32, m64, expr_b(m32, e), depth, bo, bl) { return U32_NONE; }
+    }
+
+    if tag == NT_NAT_BEQ {
+        if (m64[HDR_CANON_FLAGS] & CF_BOOL_OK) == 0u64 { return U32_NONE; }
+        return mk_bool_const(m8, m32, m64, bn_cmp(m64, ao, al, bo, bl) == 0i64);
+    }
+    if tag == NT_NAT_BLE {
+        if (m64[HDR_CANON_FLAGS] & CF_BOOL_OK) == 0u64 { return U32_NONE; }
+        return mk_bool_const(m8, m32, m64, bn_cmp(m64, ao, al, bo, bl) <= 0i64);
+    }
+    let mut ro: u32 = 0u32; let mut rl: u32 = 0u32;
+    let mut ok: bool = false;
+    if tag == NT_NAT_ADD { ok = bn_add(m64, ao, al, bo, bl, ro, rl); }
+    else if tag == NT_NAT_SUB { ok = bn_sub(m64, ao, al, bo, bl, ro, rl); }
+    else if tag == NT_NAT_MUL { ok = bn_mul(m64, ao, al, bo, bl, ro, rl); }
+    else if tag == NT_NAT_POW { ok = bn_pow(m64, ao, al, bo, bl, ro, rl); }
+    else if tag == NT_NAT_DIV {
+        let mut mo: u32 = 0u32; let mut ml: u32 = 0u32;
+        ok = bn_divmod(m64, ao, al, bo, bl, ro, rl, mo, ml);
+    } else if tag == NT_NAT_MOD {
+        let mut qo: u32 = 0u32; let mut ql: u32 = 0u32;
+        ok = bn_divmod(m64, ao, al, bo, bl, qo, ql, ro, rl);
+    } else if tag == NT_NAT_GCD { ok = bn_gcd(m64, ao, al, bo, bl, ro, rl); }
+    else if tag == NT_NAT_LAND { ok = bn_bitwise(m64, 0u8, ao, al, bo, bl, ro, rl); }
+    else if tag == NT_NAT_LOR { ok = bn_bitwise(m64, 1u8, ao, al, bo, bl, ro, rl); }
+    else if tag == NT_NAT_XOR { ok = bn_bitwise(m64, 2u8, ao, al, bo, bl, ro, rl); }
+    else if tag == NT_NAT_SHL { ok = bn_shl(m64, ao, al, bo, bl, ro, rl); }
+    else if tag == NT_NAT_SHR { ok = bn_shr(m64, ao, al, bo, bl, ro, rl); }
+    if !ok { return U32_NONE; }
+    return mk_natlit(m8, m32, m64, ro, rl);
+}
+
+// ========================================================================= //
+// WHNF Sub-Reducers: Proj, Quot, Iota + K-Recursor, Delta
+// ========================================================================= //
+
+@verify(checked)
+fn whnf_proj_step(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    sname: u32,
+    idx: u32,
+    inner: u32,
+    depth: u32,
+) -> u32 effect(pure) {
+    let sdid: u32 = find_decl_by_name(m32, sname);
+    if sdid == U32_NONE || decl_kind(m8, sdid) != DK_IND || (decl_flags(m8, sdid) & IF_SEALED) == 0u8 {
+        return U32_NONE;
+    }
+    let mut v: u32 = whnf(m8, m32, m64, inner, depth +% 1u32);
+    let vk: u8 = expr_kind(m8, v);
+    if vk == EK_STRLIT {
+        if !canon_string_ready(m64[HDR_CANON_FLAGS]) { return U32_NONE; }
+        // Lean 4.29: `String.ofList` is a DEF -> must run `whnf` to unfold to `String.ofByteArray`!
+        let exp: u32 = str_lit_to_ctor(m8, m32, m64, v);
+        v = whnf(m8, m32, m64, exp, depth +% 1u32);
+    } else if vk == EK_NATLIT {
+        v = nat_lit_to_ctor(m8, m32, m64, v);
+    }
+    let mut aoff: u64 = 0u64;
+    let mut nargs: u32 = 0u32;
+    let hd: u32 = collect_app_spine(m8, m32, m64, v, aoff, nargs);
+    if expr_kind(m8, hd) != EK_CONST {
+        m64[HDR_STACK_TOP] = aoff;
+        return U32_NONE;
+    }
+    let cdid: u32 = find_decl_by_name(m32, expr_a(m32, hd));
+    if cdid == U32_NONE || decl_kind(m8, cdid) != DK_CTOR || decl_val(m32, cdid) != sname {
+        m64[HDR_STACK_TOP] = aoff;
+        return U32_NONE;
+    }
+    let c_nparams: u32 = decl_ex1(m32, cdid);
+    let fi: u32 = c_nparams +% idx;
+    if fi >= nargs {
+        m64[HDR_STACK_TOP] = aoff;
+        return U32_NONE;
+    }
+    let res: u32 = m32[M32_STACK_OFF +% aoff +% (fi as u64)];
+    m64[HDR_STACK_TOP] = aoff;
+    return res;
+}
+
+@verify(checked)
+fn whnf_quot_step(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    qk: u32,
+    args_off: u64,
+    nargs: u32,
+    depth: u32,
+) -> u32 effect(pure) {
+    let mut major_pos: u32 = 0u32;
+    if qk == 2u32 { major_pos = 5u32; }      // Quot.lift: α r β f h q (6 args)
+    else if qk == 3u32 { major_pos = 4u32; } // Quot.ind:  α r β f q   (5 args)
+    else { return U32_NONE; }
+    if nargs <= major_pos { return U32_NONE; }
+    let maj_raw: u32 = m32[M32_STACK_OFF +% args_off +% (major_pos as u64)];
+    let maj: u32 = whnf(m8, m32, m64, maj_raw, depth +% 1u32);
+    let mut moff: u64 = 0u64;
+    let mut mn: u32 = 0u32;
+    let mhd: u32 = collect_app_spine(m8, m32, m64, maj, moff, mn);
+    if expr_kind(m8, mhd) != EK_CONST || mn != 3u32 {
+        m64[HDR_STACK_TOP] = moff;
+        return U32_NONE;
+    }
+    let mdid: u32 = find_decl_by_name(m32, expr_a(m32, mhd));
+    if mdid == U32_NONE || decl_kind(m8, mdid) != DK_QUOT || decl_val(m32, mdid) != 1u32 {
+        m64[HDR_STACK_TOP] = moff;
+        return U32_NONE;
+    }
+    let a_val: u32 = m32[M32_STACK_OFF +% moff +% 2u64];
+    m64[HDR_STACK_TOP] = moff;
+    let f_fn: u32 = m32[M32_STACK_OFF +% args_off +% 3u64];
+    let base: u32 = mk_app(m8, m32, m64, f_fn, a_val);
+    return mk_app_range(m8, m32, m64, base, args_off, major_pos +% 1u32, nargs);
+}
+
+// Exact Lean 4 `to_ctor_when_k`: fires whenever `rv.k == 1` (EVEN when `numIndices == 0`, e.g. `True.rec`!)
+@verify(checked)
+fn try_k_ctor(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    rec_did: u32,
+    major: u32,
+    depth: u32,
+) -> u32 effect(pure) {
+    let rmeta: u64 = M32_LIST_POOL_OFF +% (decl_ex0(m32, rec_did) as u64);
+    let all_off: u32 = m32[rmeta +% 3u64];
+    let all_len: u32 = m32[rmeta +% 4u64];
+    if all_len == 0u32 { return U32_NONE; }
+    let ind_name: u32 = m32[M32_LIST_POOL_OFF +% (all_off as u64)];
+    let idid: u32 = find_decl_by_name(m32, ind_name);
+    if idid == U32_NONE || decl_kind(m8, idid) != DK_IND { return U32_NONE; }
+    let imeta: u64 = M32_LIST_POOL_OFF +% (decl_ex1(m32, idid) as u64);
+    let ctors_off: u32 = m32[imeta +% 2u64];
+    let ctors_len: u32 = m32[imeta +% 3u64];
+    if ctors_len != 1u32 { return U32_NONE; }
+    let ctor_name: u32 = m32[M32_LIST_POOL_OFF +% (ctors_off as u64)];
+    let cdid: u32 = find_decl_by_name(m32, ctor_name);
+    if cdid == U32_NONE || decl_ex2(m32, cdid) != 0u32 { return U32_NONE; }
+
+    let mty0: u32 = infer_type_only(m8, m32, m64, major, depth +% 1u32);
+    if mty0 == U32_NONE { return U32_NONE; }
+    let mty: u32 = whnf(m8, m32, m64, mty0, depth +% 1u32);
+    let mut toff: u64 = 0u64;
+    let mut tn: u32 = 0u32;
+    let thd: u32 = collect_app_spine(m8, m32, m64, mty, toff, tn);
+    let np: u32 = decl_val(m32, idid);
+    let ni: u32 = decl_ex0(m32, idid);
+    if expr_kind(m8, thd) != EK_CONST || expr_a(m32, thd) != ind_name || tn != np +% ni {
+        m64[HDR_STACK_TOP] = toff;
+        return U32_NONE;
+    }
+    let ctor_c: u32 = mk_const(m8, m32, m64, ctor_name, expr_b(m32, thd), expr_c(m32, thd));
+    let ctor_app: u32 = mk_app_range(m8, m32, m64, ctor_c, toff, 0u32, np);
+    m64[HDR_STACK_TOP] = toff;
+    let cty: u32 = infer_type_only(m8, m32, m64, ctor_app, depth +% 1u32);
+    if cty == U32_NONE { return U32_NONE; }
+    if !is_def_eq(m8, m32, m64, mty, cty, depth +% 1u32) { return U32_NONE; }
+    return ctor_app;
+}
+
+// Lean 4 `to_ctor_when_structure`: eta-expand non-Prop, non-recursive, 0-index, 1-ctor structure `major` in Iota!
+@verify(checked)
+fn try_struct_ctor(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    rec_did: u32,
+    major: u32,
+    depth: u32,
+) -> u32 effect(pure) {
+    let rmeta: u64 = M32_LIST_POOL_OFF +% (decl_ex0(m32, rec_did) as u64);
+    if m32[rmeta +% 4u64] == 0u32 { return U32_NONE; }
+    let ind_name: u32 = m32[M32_LIST_POOL_OFF +% (m32[rmeta +% 3u64] as u64)];
+    let idid: u32 = find_decl_by_name(m32, ind_name);
+    let mut cdid: u32 = 0u32;
+    if !is_eta_struct(m8, m32, idid, cdid) { return U32_NONE; }
+    let mty0: u32 = infer_type_only(m8, m32, m64, major, depth +% 1u32);
+    if mty0 == U32_NONE { return U32_NONE; }
+    let mty: u32 = whnf(m8, m32, m64, mty0, depth +% 1u32);
+    // Soundness: NEVER eta-expand a `Prop` structure in Iota (blocks Prop-field projection leaks!)
+    if is_prop_expr(m8, m32, m64, mty, depth +% 1u32) { return U32_NONE; }
+    let mut toff: u64 = 0u64; let mut tn: u32 = 0u32;
+    let thd: u32 = collect_app_spine(m8, m32, m64, mty, toff, tn);
+    let np: u32 = decl_val(m32, idid);
+    if expr_kind(m8, thd) != EK_CONST || expr_a(m32, thd) != ind_name || tn != np {
+        m64[HDR_STACK_TOP] = toff;
+        return U32_NONE;
+    }
+    let cname: u32 = decl_name(m32, cdid);
+    let nf: u32 = decl_ex2(m32, cdid);
+    let ctor_c: u32 = mk_const(m8, m32, m64, cname, expr_b(m32, thd), expr_c(m32, thd));
+    let mut res: u32 = mk_app_range(m8, m32, m64, ctor_c, toff, 0u32, np);
+    m64[HDR_STACK_TOP] = toff;
+    let mut i: u32 = 0u32;
+    while i < nf {
+        let pj: u32 = mk_proj(m8, m32, m64, ind_name, i, major);
+        res = mk_app(m8, m32, m64, res, pj);
+        i = i +% 1u32;
+    }
+    return res;
+}
+
+@verify(checked)
+fn whnf_iota_step(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    rec_did: u32,
+    us_off: u32,
+    us_len: u32,
+    args_off: u64,
+    nargs: u32,
+    depth: u32,
+) -> u32 effect(pure) {
+    if us_len != decl_up_len(m32, rec_did) { return U32_NONE; }
+    let np: u32 = decl_val(m32, rec_did);
+    let rmeta: u64 = M32_LIST_POOL_OFF +% (decl_ex0(m32, rec_did) as u64);
+    let ni: u32 = m32[rmeta];
+    let nmot: u32 = m32[rmeta +% 1u64];
+    let nmin: u32 = m32[rmeta +% 2u64];
+    let rules_off: u32 = m32[rmeta +% 5u64];
+    let rules_len: u32 = m32[rmeta +% 6u64];
+    let pre_major: u32 = np +% nmot +% nmin;
+    let major_idx: u32 = pre_major +% ni;
+    if nargs <= major_idx { return U32_NONE; }
+
+    let maj_raw: u32 = m32[M32_STACK_OFF +% args_off +% (major_idx as u64)];
+    let mut maj: u32 = whnf(m8, m32, m64, maj_raw, depth +% 1u32);
+    if decl_ex1(m32, rec_did) != 0u32 {
+        let kc: u32 = try_k_ctor(m8, m32, m64, rec_did, maj, depth);
+        if kc != U32_NONE { maj = kc; }
+    }
+    let mk: u8 = expr_kind(m8, maj);
+    if mk == EK_NATLIT {
+        maj = nat_lit_to_ctor(m8, m32, m64, maj);
+    } else if mk == EK_STRLIT {
+        if !canon_string_ready(m64[HDR_CANON_FLAGS]) { return U32_NONE; }
+        let exp: u32 = str_lit_to_ctor(m8, m32, m64, maj);
+        maj = whnf(m8, m32, m64, exp, depth +% 1u32);
+    }
+    let mut moff: u64 = 0u64;
+    let mut mn: u32 = 0u32;
+    let mut mhd: u32 = collect_app_spine(m8, m32, m64, maj, moff, mn);
+    let mut need_struct_eta: bool = true;
+    if expr_kind(m8, mhd) == EK_CONST {
+        let mdid: u32 = find_decl_by_name(m32, expr_a(m32, mhd));
+        if mdid != U32_NONE && decl_kind(m8, mdid) == DK_CTOR {
+            need_struct_eta = false;
+        }
+    }
+    if need_struct_eta {
+        m64[HDR_STACK_TOP] = moff;
+        let sc: u32 = try_struct_ctor(m8, m32, m64, rec_did, maj, depth);
+        if sc == U32_NONE { return U32_NONE; }
+        maj = sc;
+        mhd = collect_app_spine(m8, m32, m64, maj, moff, mn);
+    }
+    if expr_kind(m8, mhd) != EK_CONST {
+        m64[HDR_STACK_TOP] = moff;
+        return U32_NONE;
+    }
+    let cname: u32 = expr_a(m32, mhd);
+    let mut r_idx: u64 = 0u64;
+    let r_lim: u64 = rules_len as u64;
+    let rbase: u64 = M32_LIST_POOL_OFF +% (rules_off as u64);
+    let mut found_nf: u32 = 0u32;
+    let mut found_rhs: u32 = U32_NONE;
+    while r_idx < r_lim {
+        if m32[rbase +% r_idx *% 3u64] == cname {
+            found_nf = m32[rbase +% r_idx *% 3u64 +% 1u64];
+            found_rhs = m32[rbase +% r_idx *% 3u64 +% 2u64];
+            break;
+        }
+        r_idx = r_idx +% 1u64;
+    }
+    if found_rhs == U32_NONE {
+        m64[HDR_STACK_TOP] = moff;
+        return U32_NONE;
+    }
+    // CRITICAL (Nested inductives like Lean.Syntax.rec_1/_2):
+    // Slice constructor fields starting at `ctor.numParams`, NEVER `rec.numParams`!
+    let cdid: u32 = find_decl_by_name(m32, cname);
+    if cdid == U32_NONE || decl_kind(m8, cdid) != DK_CTOR {
+        m64[HDR_STACK_TOP] = moff;
+        return U32_NONE;
+    }
+    let c_nparams: u32 = decl_ex1(m32, cdid);
+    if mn != c_nparams +% found_nf {
+        m64[HDR_STACK_TOP] = moff;
+        return U32_NONE;
+    }
+    let rhs: u32 = subst_levels(m8, m32, m64, found_rhs, decl_up_off(m32, rec_did), us_off, decl_up_len(m32, rec_did), 0u32);
+    let t1: u32 = mk_app_range(m8, m32, m64, rhs, args_off, 0u32, pre_major);
+    let t2: u32 = mk_app_range(m8, m32, m64, t1, moff, c_nparams, c_nparams +% found_nf);
+    m64[HDR_STACK_TOP] = moff;
+    return mk_app_range(m8, m32, m64, t2, args_off, major_idx +% 1u32, nargs);
+}
+
+// Unfold ONE global `#DEF` at the head of `e` (ALL 3 hints unfold in Lean 4 kernel: Abbrev, Regular, Opaque! NEVER THM/OPQ!).
+@verify(checked)
+fn whnf_unfold_def(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    e: u32,
+) -> u32 effect(pure) {
+    let mut aoff: u64 = 0u64;
+    let mut nargs: u32 = 0u32;
+    let hd: u32 = collect_app_spine(m8, m32, m64, e, aoff, nargs);
+    if expr_kind(m8, hd) != EK_CONST {
+        m64[HDR_STACK_TOP] = aoff;
+        return U32_NONE;
+    }
+    let did: u32 = find_decl_by_name(m32, expr_a(m32, hd));
+    if did == U32_NONE || decl_kind(m8, did) != DK_DEF || expr_c(m32, hd) != decl_up_len(m32, did) {
+        m64[HDR_STACK_TOP] = aoff;
+        return U32_NONE;
+    }
+    let body: u32 = subst_levels(m8, m32, m64, decl_val(m32, did), decl_up_off(m32, did), expr_b(m32, hd), decl_up_len(m32, did), 0u32);
+    let res: u32 = mk_app_range(m8, m32, m64, body, aoff, 0u32, nargs);
+    m64[HDR_STACK_TOP] = aoff;
+    return res;
+}
+
+// ========================================================================= //
+// Core Weak Head Normal Form (`whnf_core` = no global delta; `whnf` = full)
+// ========================================================================= //
+
+@verify(checked)
+fn whnf_core(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    e_in: u32,
+    depth: u32,
+) -> u32 effect(pure) {
+    if depth >= MAX_DEPTH { fail_err(m64, ERR_DEPTH_EXCEEDED); return e_in; }
+    let mut e: u32 = e_in;
+    for _iter in 0..65536u64 {
+        if m64[HDR_ERR_CODE] != ERR_OK { return e; }
+        let k: u8 = expr_kind(m8, e);
+        if k == EK_BVAR || k == EK_SORT || k == EK_CONST || k == EK_LAM || k == EK_PI || k == EK_NATLIT || k == EK_STRLIT {
+            return e;
+        }
+        if k == EK_FVAR {
+            let fv: u32 = fvar_val(m32, expr_a(m32, e));
+            if fv == U32_NONE { return e; }
+            e = fv;
+            continue;
+        }
+        if k == EK_LET {
+            e = instantiate_one(m8, m32, m64, expr_c(m32, e), expr_b(m32, e));
+            continue;
+        }
+        if k == EK_PROJ {
+            let pr: u32 = whnf_proj_step(m8, m32, m64, expr_a(m32, e), expr_b(m32, e), expr_c(m32, e), depth);
+            if pr == U32_NONE { return e; }
+            e = pr;
+            continue;
+        }
+        // k == EK_APP: collect full spine
+        let mut aoff: u64 = 0u64;
+        let mut nargs: u32 = 0u32;
+        let hd: u32 = collect_app_spine(m8, m32, m64, e, aoff, nargs);
+        let hk: u8 = expr_kind(m8, hd);
+        if hk == EK_LAM {
+            // Batch beta reduction across consecutive Lambdas!
+            let mut body: u32 = hd;
+            let mut m: u32 = 0u32;
+            while m < nargs && expr_kind(m8, body) == EK_LAM {
+                body = expr_b(m32, body);
+                m = m +% 1u32;
+            }
+            let inst: u32 = instantiate_rev(m8, m32, m64, body, aoff, m, 0u32, 0u32);
+            e = mk_app_range(m8, m32, m64, inst, aoff, m, nargs);
+            m64[HDR_STACK_TOP] = aoff;
+            continue;
+        }
+        if hk == EK_LET || hk == EK_FVAR || hk == EK_PROJ {
+            let hd2: u32 = whnf_core(m8, m32, m64, hd, depth +% 1u32);
+            if hd2 != hd {
+                e = mk_app_range(m8, m32, m64, hd2, aoff, 0u32, nargs);
+                m64[HDR_STACK_TOP] = aoff;
+                continue;
+            }
+            m64[HDR_STACK_TOP] = aoff;
+            return e;
+        }
+        if hk == EK_CONST {
+            let did: u32 = find_decl_by_name(m32, expr_a(m32, hd));
+            if did != U32_NONE {
+                let dk: u8 = decl_kind(m8, did);
+                if dk == DK_REC {
+                    let r: u32 = whnf_iota_step(m8, m32, m64, did, expr_b(m32, hd), expr_c(m32, hd), aoff, nargs, depth);
+                    m64[HDR_STACK_TOP] = aoff;
+                    if r != U32_NONE { e = r; continue; }
+                    return e;
+                }
+                if dk == DK_QUOT {
+                    let r: u32 = whnf_quot_step(m8, m32, m64, decl_val(m32, did), aoff, nargs, depth);
+                    m64[HDR_STACK_TOP] = aoff;
+                    if r != U32_NONE { e = r; continue; }
+                    return e;
+                }
+            }
+        }
+        m64[HDR_STACK_TOP] = aoff;
+        return e;
+    }
+    fail_err(m64, ERR_DEPTH_EXCEEDED);
+    return e;
+}
+
+@verify(checked)
+fn whnf(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    e_in: u32,
+    depth: u32,
+) -> u32 effect(pure) {
+    let k0: u8 = expr_kind(m8, e_in);
+    if k0 == EK_SORT || k0 == EK_LAM || k0 == EK_PI || k0 == EK_NATLIT || k0 == EK_STRLIT || k0 == EK_BVAR {
+        return e_in;
+    }
+    if depth >= MAX_DEPTH { fail_err(m64, ERR_DEPTH_EXCEEDED); return e_in; }
+    let cached: u32 = whnf_cache_get(m32, m64, e_in);
+    if cached != U32_NONE { return cached; }
+
+    let mut e: u32 = e_in;
+    for _iter in 0..65536u64 {
+        if m64[HDR_ERR_CODE] != ERR_OK { return e; }
+        e = whnf_core(m8, m32, m64, e, depth +% 1u32);
+        let nr: u32 = whnf_nat_reduce(m8, m32, m64, e, depth);
+        if nr != U32_NONE { e = nr; continue; }
+        let unf: u32 = whnf_unfold_def(m8, m32, m64, e);
+        if unf != U32_NONE { e = unf; continue; }
+        if m64[HDR_ERR_CODE] == ERR_OK {
+            whnf_cache_set(m32, m64, e_in, e);
+        }
+        return e;
+    }
+    fail_err(m64, ERR_DEPTH_EXCEEDED);
+    return e;
+}
+
+// ========================================================================= //
+// Definitional Equality (`is_def_eq`) — Lazy Height-Ordered Delta + Eta + PI
+// ========================================================================= //
+
+@verify(checked)
+fn is_def_eq_lvl_list(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    o1: u32, l1: u32,
+    o2: u32, l2: u32,
+) -> bool effect(pure) {
+    if l1 != l2 { return false; }
+    let mut i: u64 = 0u64;
+    let lu: u64 = l1 as u64;
+    while i < lu {
+        let u1: u32 = m32[M32_LIST_POOL_OFF +% (o1 as u64) +% i];
+        let u2: u32 = m32[M32_LIST_POOL_OFF +% (o2 as u64) +% i];
+        if !lvl_is_eq(m8, m32, m64, u1, u2) { return false; }
+        i = i +% 1u64;
+    }
+    return true;
+}
+
+// Unfold priority for lazy delta: 0 = non-unfoldable, 1 = HINT_OPAQUE, 2+h = HINT_REGULAR(h), 0xFFFFFFFF = HINT_ABBREV
+@verify(checked)
+fn head_unfold_info(m8: Slice<u8>, m32: Slice<u32>, e: u32, out_did: inout u32) -> u64 effect(pure) {
+    let mut cur: u32 = e;
+    while expr_kind(m8, cur) == EK_APP { cur = expr_a(m32, cur); }
+    if expr_kind(m8, cur) != EK_CONST { out_did = U32_NONE; return 0u64; }
+    let did: u32 = find_decl_by_name(m32, expr_a(m32, cur));
+    if did == U32_NONE || decl_kind(m8, did) != DK_DEF { out_did = U32_NONE; return 0u64; }
+    out_did = did;
+    let hkind: u8 = decl_flags(m8, did) & 3u8;
+    if hkind == HINT_ABBREV { return 1u64 << 33u64; }
+    if hkind == HINT_REGULAR { return 2u64 +% (decl_ex0(m32, did) as u64); }
+    return 1u64; // HINT_OPAQUE
+}
+
+@verify(checked)
+fn is_prop_expr(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, ty: u32, depth: u32) -> bool effect(pure) {
+    let s0: u32 = infer_type_only(m8, m32, m64, ty, depth +% 1u32);
+    if s0 == U32_NONE { return false; }
+    let s: u32 = whnf(m8, m32, m64, s0, depth +% 1u32);
+    if expr_kind(m8, s) != EK_SORT { return false; }
+    return lvl_is_zero(m8, m32, m64, expr_a(m32, s));
+}
+
+@verify(checked)
+fn head_is_ind(m8: Slice<u8>, m32: Slice<u32>, e: u32) -> bool effect(pure) {
+    let mut cur: u32 = e;
+    while expr_kind(m8, cur) == EK_APP { cur = expr_a(m32, cur); }
+    if expr_kind(m8, cur) != EK_CONST { return false; }
+    let did: u32 = find_decl_by_name(m32, expr_a(m32, cur));
+    return did != U32_NONE && decl_kind(m8, did) == DK_IND;
+}
+
+// Proof irrelevance: if `t : P` where `P : Prop`, returns `1` if `is_def_eq(P, infer_type_only(s))`, `2` if NOT def-eq, `0` if not a proof!
+@verify(checked)
+fn try_proof_irrel(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    t: u32,
+    s: u32,
+    depth: u32,
+) -> u8 effect(pure) {
+    let kt: u8 = expr_kind(m8, t);
+    let ks: u8 = expr_kind(m8, s);
+    if kt == EK_SORT || kt == EK_PI || ks == EK_SORT || ks == EK_PI
+        || kt == EK_NATLIT || ks == EK_NATLIT || kt == EK_STRLIT || ks == EK_STRLIT
+    { return 0u8; }
+    if head_is_ind(m8, m32, t) || head_is_ind(m8, m32, s) { return 0u8; }
+    let tty: u32 = infer_type_only(m8, m32, m64, t, depth +% 1u32);
+    if tty == U32_NONE { return 0u8; }
+    if !is_prop_expr(m8, m32, m64, tty, depth +% 1u32) { return 0u8; }
+    let sty: u32 = infer_type_only(m8, m32, m64, s, depth +% 1u32);
+    if sty == U32_NONE { return 2u8; }
+    if is_def_eq(m8, m32, m64, tty, sty, depth +% 1u32) { return 1u8; }
+    return 2u8;
+}
+
+@verify(checked)
+fn is_def_eq_binding(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    t_in: u32,
+    s_in: u32,
+    kind: u8,
+    depth: u32,
+) -> bool effect(pure) {
+    let sp0: u64 = m64[HDR_STACK_TOP];
+    let mut t: u32 = t_in;
+    let mut s: u32 = s_in;
+    let mut cnt: u32 = 0u32;
+    while expr_kind(m8, t) == kind && expr_kind(m8, s) == kind {
+        let dt: u32 = instantiate_rev(m8, m32, m64, expr_a(m32, t), sp0, cnt, 0u32, 0u32);
+        let ds: u32 = instantiate_rev(m8, m32, m64, expr_a(m32, s), sp0, cnt, 0u32, 0u32);
+        if !is_def_eq(m8, m32, m64, dt, ds, depth +% 1u32) {
+            m64[HDR_STACK_TOP] = sp0;
+            return false;
+        }
+        let fid: u32 = fvar_alloc(m32, m64, dt, U32_NONE);
+        if m64[HDR_ERR_CODE] != ERR_OK { m64[HDR_STACK_TOP] = sp0; return false; }
+        let fv: u32 = mk_fvar(m8, m32, m64, fid);
+        if !stack_push(m32, m64, fv) { m64[HDR_STACK_TOP] = sp0; return false; }
+        t = expr_b(m32, t);
+        s = expr_b(m32, s);
+        cnt = cnt +% 1u32;
+    }
+    let bt: u32 = instantiate_rev(m8, m32, m64, t, sp0, cnt, 0u32, 0u32);
+    let bs: u32 = instantiate_rev(m8, m32, m64, s, sp0, cnt, 0u32, 0u32);
+    m64[HDR_STACK_TOP] = sp0;
+    return is_def_eq(m8, m32, m64, bt, bs, depth +% 1u32);
+}
+
+@verify(checked)
+fn is_def_eq_spine(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    tn: u32,
+    sn: u32,
+    depth: u32,
+) -> bool effect(pure) {
+    let mut o1: u64 = 0u64; let mut n1: u32 = 0u32;
+    let h1: u32 = collect_app_spine(m8, m32, m64, tn, o1, n1);
+    let mut o2: u64 = 0u64; let mut n2: u32 = 0u32;
+    let h2: u32 = collect_app_spine(m8, m32, m64, sn, o2, n2);
+    if n1 != n2 { m64[HDR_STACK_TOP] = o1; return false; }
+
+    let mut head_ok: bool = false;
+    let hk1: u8 = expr_kind(m8, h1);
+    let hk2: u8 = expr_kind(m8, h2);
+    if h1 == h2 {
+        head_ok = true;
+    } else if hk1 == EK_CONST && hk2 == EK_CONST {
+        if expr_a(m32, h1) == expr_a(m32, h2) {
+            head_ok = is_def_eq_lvl_list(m8, m32, m64, expr_b(m32, h1), expr_c(m32, h1), expr_b(m32, h2), expr_c(m32, h2));
+        }
+    } else if hk1 == EK_PROJ && hk2 == EK_PROJ {
+        if expr_a(m32, h1) == expr_a(m32, h2) && expr_b(m32, h1) == expr_b(m32, h2) {
+            head_ok = is_def_eq(m8, m32, m64, expr_c(m32, h1), expr_c(m32, h2), depth +% 1u32);
+        }
+    } else if n1 > 0u32 {
+        head_ok = is_def_eq(m8, m32, m64, h1, h2, depth +% 1u32);
+    }
+    if !head_ok { m64[HDR_STACK_TOP] = o1; return false; }
+    let mut i: u64 = 0u64;
+    let nu: u64 = n1 as u64;
+    while i < nu {
+        let a1: u32 = m32[M32_STACK_OFF +% o1 +% i];
+        let a2: u32 = m32[M32_STACK_OFF +% o2 +% i];
+        if !is_def_eq(m8, m32, m64, a1, a2, depth +% 1u32) {
+            m64[HDR_STACK_TOP] = o1;
+            return false;
+        }
+        i = i +% 1u64;
+    }
+    m64[HDR_STACK_TOP] = o1;
+    return true;
+}
+
+@verify(checked)
+fn is_def_eq_lambda_eta(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    lam_e: u32,
+    other: u32,
+    depth: u32,
+) -> bool effect(pure) {
+    let oty0: u32 = infer_type_only(m8, m32, m64, other, depth +% 1u32);
+    if oty0 == U32_NONE { return false; }
+    let oty: u32 = whnf(m8, m32, m64, oty0, depth +% 1u32);
+    if expr_kind(m8, oty) != EK_PI { return false; }
+    let dom: u32 = expr_a(m32, lam_e);
+    let odom: u32 = expr_a(m32, oty);
+    if !is_def_eq(m8, m32, m64, dom, odom, depth +% 1u32) { return false; }
+    let fid: u32 = fvar_alloc(m32, m64, dom, U32_NONE);
+    if m64[HDR_ERR_CODE] != ERR_OK { return false; }
+    let fv: u32 = mk_fvar(m8, m32, m64, fid);
+    let lhs: u32 = instantiate_one(m8, m32, m64, expr_b(m32, lam_e), fv);
+    let rhs: u32 = mk_app(m8, m32, m64, other, fv);
+    return is_def_eq(m8, m32, m64, lhs, rhs, depth +% 1u32);
+}
+
+// Check if `idid` is a sealed, single-inductive, non-recursive, non-nested structure (1 ctor, 0 indices) eligible for eta!
+@verify(checked)
+fn is_eta_struct(m8: Slice<u8>, m32: Slice<u32>, idid: u32, out_ctor_did: inout u32) -> bool effect(pure) {
+    if idid == U32_NONE || decl_kind(m8, idid) != DK_IND { return false; }
+    if (decl_flags(m8, idid) & (IF_SEALED | IF_IS_REC | IF_IS_NESTED)) != IF_SEALED { return false; }
+    if decl_ex0(m32, idid) != 0u32 { return false; } // numIndices == 0
+    let imeta: u64 = M32_LIST_POOL_OFF +% (decl_ex1(m32, idid) as u64);
+    if m32[imeta +% 1u64] != 1u32 || m32[imeta +% 3u64] != 1u32 { return false; } // all_len == 1 && ctors_len == 1
+    let cname: u32 = m32[M32_LIST_POOL_OFF +% (m32[imeta +% 2u64] as u64)];
+    let cdid: u32 = find_decl_by_name(m32, cname);
+    if cdid == U32_NONE || decl_kind(m8, cdid) != DK_CTOR || decl_val(m32, cdid) != decl_name(m32, idid) {
+        return false;
+    }
+    out_ctor_did = cdid;
+    return true;
+}
+
+@verify(checked)
+fn try_struct_eta_one(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    ctor_e: u32,
+    other: u32,
+    depth: u32,
+) -> bool effect(pure) {
+    let mut coff: u64 = 0u64; let mut cn: u32 = 0u32;
+    let chd: u32 = collect_app_spine(m8, m32, m64, ctor_e, coff, cn);
+    if expr_kind(m8, chd) != EK_CONST { m64[HDR_STACK_TOP] = coff; return false; }
+    let cdid: u32 = find_decl_by_name(m32, expr_a(m32, chd));
+    if cdid == U32_NONE || decl_kind(m8, cdid) != DK_CTOR { m64[HDR_STACK_TOP] = coff; return false; }
+    let sname: u32 = decl_val(m32, cdid);
+    let sdid: u32 = find_decl_by_name(m32, sname);
+    let mut chk_cdid: u32 = 0u32;
+    if !is_eta_struct(m8, m32, sdid, chk_cdid) { m64[HDR_STACK_TOP] = coff; return false; }
+    let np: u32 = decl_ex1(m32, cdid);
+    let nf: u32 = decl_ex2(m32, cdid);
+    if cn != np +% nf { m64[HDR_STACK_TOP] = coff; return false; }
+
+    let ty1: u32 = infer_type_only(m8, m32, m64, ctor_e, depth +% 1u32);
+    let ty2: u32 = infer_type_only(m8, m32, m64, other, depth +% 1u32);
+    if ty1 == U32_NONE || ty2 == U32_NONE
+        || is_prop_expr(m8, m32, m64, ty1, depth +% 1u32)
+        || !is_def_eq(m8, m32, m64, ty1, ty2, depth +% 1u32)
+    {
+        m64[HDR_STACK_TOP] = coff;
+        return false;
+    }
+    let mut i: u32 = 0u32;
+    while i < nf {
+        let fi: u32 = m32[M32_STACK_OFF +% coff +% ((np +% i) as u64)];
+        let pj: u32 = mk_proj(m8, m32, m64, sname, i, other);
+        if !is_def_eq(m8, m32, m64, fi, pj, depth +% 1u32) {
+            m64[HDR_STACK_TOP] = coff;
+            return false;
+        }
+        i = i +% 1u32;
+    }
+    m64[HDR_STACK_TOP] = coff;
+    return true;
+}
+
+@verify(checked)
+fn try_unit_like_eta(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    tn: u32,
+    sn: u32,
+    depth: u32,
+) -> bool effect(pure) {
+    let t_ty0: u32 = infer_type_only(m8, m32, m64, tn, depth +% 1u32);
+    if t_ty0 == U32_NONE { return false; }
+    let t_ty: u32 = whnf(m8, m32, m64, t_ty0, depth +% 1u32);
+    let mut cur: u32 = t_ty;
+    while expr_kind(m8, cur) == EK_APP { cur = expr_a(m32, cur); }
+    if expr_kind(m8, cur) != EK_CONST { return false; }
+    let sdid: u32 = find_decl_by_name(m32, expr_a(m32, cur));
+    let mut cdid: u32 = 0u32;
+    if !is_eta_struct(m8, m32, sdid, cdid) { return false; }
+    if decl_ex2(m32, cdid) != 0u32 { return false; } // unit-like ONLY when numFields == 0!
+    let s_ty0: u32 = infer_type_only(m8, m32, m64, sn, depth +% 1u32);
+    if s_ty0 == U32_NONE { return false; }
+    return is_def_eq(m8, m32, m64, t_ty, s_ty0, depth +% 1u32);
+}
+
+@verify(checked)
+fn is_nat_ctor_head(m8: Slice<u8>, m32: Slice<u32>, e: u32) -> bool effect(pure) {
+    let k: u8 = expr_kind(m8, e);
+    if k == EK_CONST {
+        return m8[M8_NAME_TAG_OFF +% (expr_a(m32, e) as u64)] == NT_NAT_ZERO;
+    }
+    if k == EK_APP {
+        let f: u32 = expr_a(m32, e);
+        if expr_kind(m8, f) == EK_CONST {
+            return m8[M8_NAME_TAG_OFF +% (expr_a(m32, f) as u64)] == NT_NAT_SUCC;
+        }
+    }
+    return false;
+}
+
+@verify(checked)
+fn is_def_eq_core(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    t: u32,
+    s: u32,
+    depth: u32,
+) -> bool effect(pure) {
+    // 1. Quick same-kind checks before WHNF (Sort, Pi)
+    let kt0: u8 = expr_kind(m8, t);
+    let ks0: u8 = expr_kind(m8, s);
+    if kt0 == EK_SORT && ks0 == EK_SORT {
+        return lvl_is_eq(m8, m32, m64, expr_a(m32, t), expr_a(m32, s));
+    }
+    if kt0 == EK_PI && ks0 == EK_PI {
+        return is_def_eq_binding(m8, m32, m64, t, s, EK_PI, depth);
+    }
+    // 2. Proof irrelevance BEFORE unfolding huge proofs!
+    let pi_res: u8 = try_proof_irrel(m8, m32, m64, t, s, depth);
+    if pi_res == 1u8 { return true; }
+    if pi_res == 2u8 { return false; }
+
+    // 3. Initial whnf_core on both sides
+    let mut tn: u32 = whnf_core(m8, m32, m64, t, depth +% 1u32);
+    let mut sn: u32 = whnf_core(m8, m32, m64, s, depth +% 1u32);
+    if tn == sn { return true; }
+
+    // 4. Lazy Height-Ordered Delta Loop (`Abbrev` > `Regular(h)` > `Opaque`; congruence BEFORE nat-reduce & unfolding!)
+    for _step in 0..32768u64 {
+        if m64[HDR_ERR_CODE] != ERR_OK { return false; }
+        if tn == sn { return true; }
+
+        let mut d1: u32 = U32_NONE;
+        let mut d2: u32 = U32_NONE;
+        let p1: u64 = head_unfold_info(m8, m32, tn, d1);
+        let p2: u64 = head_unfold_info(m8, m32, sn, d2);
+        if p1 == p2 && d1 != U32_NONE && d1 == d2 {
+            // Same head DEF: try fast congruence FIRST (saves unfolding / nat-reducing identical symbolic subterms!)
+            if is_def_eq_spine(m8, m32, m64, tn, sn, depth) { return true; }
+        }
+        let nr1: u32 = whnf_nat_reduce(m8, m32, m64, tn, depth);
+        if nr1 != U32_NONE { tn = whnf_core(m8, m32, m64, nr1, depth +% 1u32); continue; }
+        let nr2: u32 = whnf_nat_reduce(m8, m32, m64, sn, depth);
+        if nr2 != U32_NONE { sn = whnf_core(m8, m32, m64, nr2, depth +% 1u32); continue; }
+
+        if p1 == 0u64 && p2 == 0u64 { break; }
+        if p1 == p2 && d1 == d2 {
+            let u1: u32 = whnf_unfold_def(m8, m32, m64, tn);
+            let u2: u32 = whnf_unfold_def(m8, m32, m64, sn);
+            if u1 == U32_NONE && u2 == U32_NONE { break; }
+            if u1 != U32_NONE { tn = whnf_core(m8, m32, m64, u1, depth +% 1u32); }
+            if u2 != U32_NONE { sn = whnf_core(m8, m32, m64, u2, depth +% 1u32); }
+            continue;
+        }
+        if p1 >= p2 {
+            let u1: u32 = whnf_unfold_def(m8, m32, m64, tn);
+            if u1 == U32_NONE { break; }
+            tn = whnf_core(m8, m32, m64, u1, depth +% 1u32);
+        } else {
+            let u2: u32 = whnf_unfold_def(m8, m32, m64, sn);
+            if u2 == U32_NONE { break; }
+            sn = whnf_core(m8, m32, m64, u2, depth +% 1u32);
+        }
+    }
+    if tn == sn { return true; }
+
+    // 5. Post-WHNF structural, literal, lambda-eta, struct-eta & unit-like-eta checks
+    let kt: u8 = expr_kind(m8, tn);
+    let ks: u8 = expr_kind(m8, sn);
+    if kt == EK_SORT && ks == EK_SORT {
+        return lvl_is_eq(m8, m32, m64, expr_a(m32, tn), expr_a(m32, sn));
+    }
+    if kt == EK_PI && ks == EK_PI {
+        return is_def_eq_binding(m8, m32, m64, tn, sn, EK_PI, depth);
+    }
+    if kt == EK_LAM && ks == EK_LAM {
+        return is_def_eq_binding(m8, m32, m64, tn, sn, EK_LAM, depth);
+    }
+    if kt == EK_LAM && ks != EK_LAM {
+        return is_def_eq_lambda_eta(m8, m32, m64, tn, sn, depth);
+    }
+    if ks == EK_LAM && kt != EK_LAM {
+        return is_def_eq_lambda_eta(m8, m32, m64, sn, tn, depth);
+    }
+    // NatLit vs Nat.zero / Nat.succ
+    if kt == EK_NATLIT && is_nat_ctor_head(m8, m32, sn) {
+        let te: u32 = nat_lit_to_ctor(m8, m32, m64, tn);
+        return is_def_eq(m8, m32, m64, te, sn, depth +% 1u32);
+    }
+    if ks == EK_NATLIT && is_nat_ctor_head(m8, m32, tn) {
+        let se: u32 = nat_lit_to_ctor(m8, m32, m64, sn);
+        return is_def_eq(m8, m32, m64, tn, se, depth +% 1u32);
+    }
+    // StrLit vs String.ofByteArray / String.ofList (Lean 4.29!)
+    if kt == EK_STRLIT && ks != EK_STRLIT && ks != EK_FVAR && canon_string_ready(m64[HDR_CANON_FLAGS]) {
+        let te: u32 = whnf(m8, m32, m64, str_lit_to_ctor(m8, m32, m64, tn), depth +% 1u32);
+        return is_def_eq(m8, m32, m64, te, sn, depth +% 1u32);
+    }
+    if ks == EK_STRLIT && kt != EK_STRLIT && kt != EK_FVAR && canon_string_ready(m64[HDR_CANON_FLAGS]) {
+        let se: u32 = whnf(m8, m32, m64, str_lit_to_ctor(m8, m32, m64, sn), depth +% 1u32);
+        return is_def_eq(m8, m32, m64, tn, se, depth +% 1u32);
+    }
+    // Spine congruence (`Const`, `App`, `Proj`)
+    if (kt == EK_APP || kt == EK_CONST || kt == EK_PROJ) && (ks == EK_APP || ks == EK_CONST || ks == EK_PROJ) {
+        if is_def_eq_spine(m8, m32, m64, tn, sn, depth) { return true; }
+    }
+    // Structure eta (`C a_0..a_{p-1} f_0..f_{nf-1} ≡ other`)
+    if try_struct_eta_one(m8, m32, m64, tn, sn, depth) { return true; }
+    if try_struct_eta_one(m8, m32, m64, sn, tn, depth) { return true; }
+    // Unit-like eta (`a ≡ b` for 0-field non-recursive 0-index structure like `PUnit`)
+    if try_unit_like_eta(m8, m32, m64, tn, sn, depth) { return true; }
+    return false;
+}
+
+@verify(checked)
+fn is_def_eq(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    t: u32,
+    s: u32,
+    depth: u32,
+) -> bool effect(pure) {
+    if t == s { return true; }
+    if m64[HDR_ERR_CODE] != ERR_OK { return false; }
+    if depth >= MAX_DEPTH { fail_err(m64, ERR_DEPTH_EXCEEDED); return false; }
+    if defeq_cache_has(m32, m64, t, s) { return true; }
+    let ok: bool = is_def_eq_core(m8, m32, m64, t, s, depth);
+    if ok && m64[HDR_ERR_CODE] == ERR_OK {
+        defeq_cache_set(m32, m64, t, s);
+    }
+    return ok;
+}
+
+// ========================================================================= //
+// Core Type Inference (`infer_type` + `infer_proj` with Indirect Prop-Leak Guard!)
+// ========================================================================= //
+
+@verify(checked)
+fn infer_proj(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    sname: u32,
+    idx: u32,
+    inner: u32,
+    depth: u32,
+    infer_only: bool,
+) -> u32 effect(pure) {
+    let sdid: u32 = find_decl_by_name(m32, sname);
+    if sdid == U32_NONE || decl_kind(m8, sdid) != DK_IND || (decl_flags(m8, sdid) & IF_SEALED) == 0u8 {
+        fail_err(m64, ERR_PROJ_INVALID); return U32_NONE;
+    }
+    if decl_ex0(m32, sdid) != 0u32 { // numIndices must be 0
+        fail_err(m64, ERR_PROJ_INVALID); return U32_NONE;
+    }
+    let imeta: u64 = M32_LIST_POOL_OFF +% (decl_ex1(m32, sdid) as u64);
+    if m32[imeta +% 3u64] != 1u32 { // exactly 1 constructor
+        fail_err(m64, ERR_PROJ_INVALID); return U32_NONE;
+    }
+    let cname: u32 = m32[M32_LIST_POOL_OFF +% (m32[imeta +% 2u64] as u64)];
+    let cdid: u32 = find_decl_by_name(m32, cname);
+    if cdid == U32_NONE || decl_kind(m8, cdid) != DK_CTOR || decl_val(m32, cdid) != sname {
+        fail_err(m64, ERR_PROJ_INVALID); return U32_NONE;
+    }
+    if idx >= decl_ex2(m32, cdid) {
+        fail_err(m64, ERR_PROJ_INVALID); return U32_NONE;
+    }
+
+    let inner_ty0: u32 = infer_type_core(m8, m32, m64, inner, depth +% 1u32, infer_only);
+    if inner_ty0 == U32_NONE { return U32_NONE; }
+    let inner_ty: u32 = whnf(m8, m32, m64, inner_ty0, depth +% 1u32);
+    let mut aoff: u64 = 0u64; let mut nargs: u32 = 0u32;
+    let hd: u32 = collect_app_spine(m8, m32, m64, inner_ty, aoff, nargs);
+    let np: u32 = decl_val(m32, sdid);
+    if expr_kind(m8, hd) != EK_CONST || expr_a(m32, hd) != sname || nargs != np
+        || expr_c(m32, hd) != decl_up_len(m32, cdid)
+    {
+        m64[HDR_STACK_TOP] = aoff;
+        fail_err(m64, ERR_PROJ_INVALID);
+        return U32_NONE;
+    }
+    let mut cty: u32 = subst_levels(m8, m32, m64, decl_type(m32, cdid), decl_up_off(m32, cdid), expr_b(m32, hd), decl_up_len(m32, cdid), 0u32);
+    // Instantiate the `np` inductive parameters in `cty`
+    let mut p: u32 = 0u32;
+    while p < np {
+        cty = whnf(m8, m32, m64, cty, depth +% 1u32);
+        if expr_kind(m8, cty) != EK_PI {
+            m64[HDR_STACK_TOP] = aoff;
+            fail_err(m64, ERR_PROJ_INVALID);
+            return U32_NONE;
+        }
+        let pa: u32 = m32[M32_STACK_OFF +% aoff +% (p as u64)];
+        cty = instantiate_one(m8, m32, m64, expr_b(m32, cty), pa);
+        p = p +% 1u32;
+    }
+    m64[HDR_STACK_TOP] = aoff;
+
+    // Check whether this specific instance `inner_ty` lives in `Prop` (handles both fixed Prop AND poly PProd.{0,0}!)
+    let is_prop: bool = !infer_only && is_prop_expr(m8, m32, m64, inner_ty, depth);
+    let mut i: u32 = 0u32;
+    while i <= idx {
+        cty = whnf(m8, m32, m64, cty, depth +% 1u32);
+        if expr_kind(m8, cty) != EK_PI {
+            fail_err(m64, ERR_PROJ_INVALID);
+            return U32_NONE;
+        }
+        let dom_i: u32 = expr_a(m32, cty);
+        let body_i: u32 = expr_b(m32, cty);
+        if i == idx {
+            if is_prop && !is_prop_expr(m8, m32, m64, dom_i, depth) {
+                fail_err(m64, ERR_PROJ_PROP_LEAK);
+                return U32_NONE;
+            }
+            return dom_i;
+        }
+        if expr_lbr(m32, body_i) > 0u32 {
+            // CRITICAL (T11 Indirect Prop-Leak Gate):
+            // A dependent preceding field `i < idx` referenced via `Proj(S, i, inner)` MUST ALSO live in Prop!
+            if is_prop && !is_prop_expr(m8, m32, m64, dom_i, depth) {
+                fail_err(m64, ERR_PROJ_PROP_LEAK);
+                return U32_NONE;
+            }
+            let pji: u32 = mk_proj(m8, m32, m64, sname, i, inner);
+            cty = instantiate_one(m8, m32, m64, body_i, pji);
+        } else {
+            cty = body_i;
+        }
+        i = i +% 1u32;
+    }
+    fail_err(m64, ERR_PROJ_INVALID);
+    return U32_NONE;
+}
+
+@verify(checked)
+fn infer_lam(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    e_in: u32,
+    depth: u32,
+    infer_only: bool,
+) -> u32 effect(pure) {
+    let sp0: u64 = m64[HDR_STACK_TOP];
+    let mut cur: u32 = e_in;
+    let mut m: u32 = 0u32;
+    while expr_kind(m8, cur) == EK_LAM {
+        if !stack_push(m32, m64, expr_a(m32, cur)) { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+        cur = expr_b(m32, cur);
+        m = m +% 1u32;
+    }
+    let body_raw: u32 = cur;
+    let fv_off: u64 = m64[HDR_STACK_TOP];
+    let mut i: u32 = 0u32;
+    while i < m {
+        let raw_d: u32 = m32[M32_STACK_OFF +% sp0 +% (i as u64)];
+        let d: u32 = instantiate_rev(m8, m32, m64, raw_d, fv_off, i, 0u32, 0u32);
+        if !infer_only {
+            let ds0: u32 = infer_type_core(m8, m32, m64, d, depth +% 1u32, false);
+            if ds0 == U32_NONE { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+            let ds: u32 = whnf(m8, m32, m64, ds0, depth +% 1u32);
+            if expr_kind(m8, ds) != EK_SORT {
+                m64[HDR_STACK_TOP] = sp0; fail_err(m64, ERR_NOT_SORT); return U32_NONE;
+            }
+        }
+        let fid: u32 = fvar_alloc(m32, m64, d, U32_NONE);
+        if m64[HDR_ERR_CODE] != ERR_OK { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+        let fv: u32 = mk_fvar(m8, m32, m64, fid);
+        if !stack_push(m32, m64, fv) { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+        i = i +% 1u32;
+    }
+    let body: u32 = instantiate_rev(m8, m32, m64, body_raw, fv_off, m, 0u32, 0u32);
+    let bty: u32 = infer_type_core(m8, m32, m64, body, depth +% 1u32, infer_only);
+    if bty == U32_NONE { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+
+    let fid_off: u64 = m64[HDR_STACK_TOP];
+    i = 0u32;
+    while i < m {
+        let fv: u32 = m32[M32_STACK_OFF +% fv_off +% (i as u64)];
+        if !stack_push(m32, m64, expr_a(m32, fv)) { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+        i = i +% 1u32;
+    }
+    let mut res: u32 = abstract_fvars(m8, m32, m64, bty, fid_off, m, 0u32, 0u32);
+    let mut j: u32 = m;
+    while j > 0u32 {
+        j = j -% 1u32;
+        let raw_d: u32 = m32[M32_STACK_OFF +% sp0 +% (j as u64)];
+        res = mk_pi(m8, m32, m64, raw_d, res);
+    }
+    m64[HDR_STACK_TOP] = sp0;
+    return res;
+}
+
+@verify(checked)
+fn infer_pi(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    e_in: u32,
+    depth: u32,
+    infer_only: bool,
+) -> u32 effect(pure) {
+    let sp0: u64 = m64[HDR_STACK_TOP];
+    let mut cur: u32 = e_in;
+    let mut m: u32 = 0u32;
+    while expr_kind(m8, cur) == EK_PI {
+        if !stack_push(m32, m64, expr_a(m32, cur)) { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+        cur = expr_b(m32, cur);
+        m = m +% 1u32;
+    }
+    let body_raw: u32 = cur;
+    let fv_off: u64 = m64[HDR_STACK_TOP];
+    let mut i: u32 = 0u32;
+    while i < m {
+        let raw_d: u32 = m32[M32_STACK_OFF +% sp0 +% (i as u64)];
+        let d: u32 = instantiate_rev(m8, m32, m64, raw_d, fv_off, i, 0u32, 0u32);
+        let ds0: u32 = infer_type_core(m8, m32, m64, d, depth +% 1u32, infer_only);
+        if ds0 == U32_NONE { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+        let ds: u32 = whnf(m8, m32, m64, ds0, depth +% 1u32);
+        if expr_kind(m8, ds) != EK_SORT {
+            m64[HDR_STACK_TOP] = sp0; fail_err(m64, ERR_NOT_SORT); return U32_NONE;
+        }
+        m32[M32_STACK_OFF +% sp0 +% (i as u64)] = expr_a(m32, ds);
+        let fid: u32 = fvar_alloc(m32, m64, d, U32_NONE);
+        if m64[HDR_ERR_CODE] != ERR_OK { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+        let fv: u32 = mk_fvar(m8, m32, m64, fid);
+        if !stack_push(m32, m64, fv) { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+        i = i +% 1u32;
+    }
+    let body: u32 = instantiate_rev(m8, m32, m64, body_raw, fv_off, m, 0u32, 0u32);
+    let bs0: u32 = infer_type_core(m8, m32, m64, body, depth +% 1u32, infer_only);
+    if bs0 == U32_NONE { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+    let bs: u32 = whnf(m8, m32, m64, bs0, depth +% 1u32);
+    if expr_kind(m8, bs) != EK_SORT {
+        m64[HDR_STACK_TOP] = sp0; fail_err(m64, ERR_NOT_SORT); return U32_NONE;
+    }
+    let mut u_acc: u32 = expr_a(m32, bs);
+    let mut j: u32 = m;
+    while j > 0u32 {
+        j = j -% 1u32;
+        let uj: u32 = m32[M32_STACK_OFF +% sp0 +% (j as u64)];
+        u_acc = mk_lvl_imax(m8, m32, m64, uj, u_acc);
+    }
+    m64[HDR_STACK_TOP] = sp0;
+    return mk_sort(m8, m32, m64, u_acc);
+}
+
+@verify(checked)
+fn infer_let(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    e_in: u32,
+    depth: u32,
+    infer_only: bool,
+) -> u32 effect(pure) {
+    let sp0: u64 = m64[HDR_STACK_TOP];
+    let mut cur: u32 = e_in;
+    let mut m: u32 = 0u32;
+    while expr_kind(m8, cur) == EK_LET {
+        if !stack_push(m32, m64, expr_a(m32, cur)) { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+        if !stack_push(m32, m64, expr_b(m32, cur)) { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+        cur = expr_c(m32, cur);
+        m = m +% 1u32;
+    }
+    let body_raw: u32 = cur;
+    let fv_off: u64 = m64[HDR_STACK_TOP];
+    let mut i: u32 = 0u32;
+    while i < m {
+        let raw_t: u32 = m32[M32_STACK_OFF +% sp0 +% (i as u64) *% 2u64];
+        let raw_v: u32 = m32[M32_STACK_OFF +% sp0 +% (i as u64) *% 2u64 +% 1u64];
+        let ty: u32 = instantiate_rev(m8, m32, m64, raw_t, fv_off, i, 0u32, 0u32);
+        let val: u32 = instantiate_rev(m8, m32, m64, raw_v, fv_off, i, 0u32, 0u32);
+        if !infer_only {
+            let ts0: u32 = infer_type_core(m8, m32, m64, ty, depth +% 1u32, false);
+            if ts0 == U32_NONE { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+            let ts: u32 = whnf(m8, m32, m64, ts0, depth +% 1u32);
+            if expr_kind(m8, ts) != EK_SORT {
+                m64[HDR_STACK_TOP] = sp0; fail_err(m64, ERR_NOT_SORT); return U32_NONE;
+            }
+            let vty: u32 = infer_type_core(m8, m32, m64, val, depth +% 1u32, false);
+            if vty == U32_NONE { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+            if !is_def_eq(m8, m32, m64, ty, vty, depth +% 1u32) {
+                m64[HDR_STACK_TOP] = sp0; fail_err(m64, ERR_TYPE_MISMATCH); return U32_NONE;
+            }
+        }
+        m32[M32_STACK_OFF +% sp0 +% (i as u64) *% 2u64 +% 1u64] = val;
+        let fid: u32 = fvar_alloc(m32, m64, ty, val);
+        if m64[HDR_ERR_CODE] != ERR_OK { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+        let fv: u32 = mk_fvar(m8, m32, m64, fid);
+        if !stack_push(m32, m64, fv) { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+        i = i +% 1u32;
+    }
+    let body: u32 = instantiate_rev(m8, m32, m64, body_raw, fv_off, m, 0u32, 0u32);
+    let mut bty: u32 = infer_type_core(m8, m32, m64, body, depth +% 1u32, infer_only);
+    if bty == U32_NONE { m64[HDR_STACK_TOP] = sp0; return U32_NONE; }
+    if expr_has_fvar(m8, bty) {
+        let mut j: u32 = m;
+        while j > 0u32 && expr_has_fvar(m8, bty) {
+            j = j -% 1u32;
+            let fid: u32 = expr_a(m32, m32[M32_STACK_OFF +% fv_off +% (j as u64)]);
+            let val_j: u32 = m32[M32_STACK_OFF +% sp0 +% (j as u64) *% 2u64 +% 1u64];
+            bty = replace_fvar(m8, m32, m64, bty, fid, val_j);
+        }
+    }
+    m64[HDR_STACK_TOP] = sp0;
+    return bty;
+}
+
+@verify(checked)
+fn infer_app(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    e_in: u32,
+    depth: u32,
+    infer_only: bool,
+) -> u32 effect(pure) {
+    let mut aoff: u64 = 0u64; let mut nargs: u32 = 0u32;
+    let hd: u32 = collect_app_spine(m8, m32, m64, e_in, aoff, nargs);
+    let mut fty: u32 = infer_type_core(m8, m32, m64, hd, depth +% 1u32, infer_only);
+    if fty == U32_NONE { m64[HDR_STACK_TOP] = aoff; return U32_NONE; }
+    let mut i: u32 = 0u32;
+    while i < nargs {
+        if expr_kind(m8, fty) != EK_PI {
+            fty = whnf(m8, m32, m64, fty, depth +% 1u32);
+            if expr_kind(m8, fty) != EK_PI {
+                m64[HDR_STACK_TOP] = aoff; fail_err(m64, ERR_NOT_PI); return U32_NONE;
+            }
+        }
+        let dom: u32 = expr_a(m32, fty);
+        let body: u32 = expr_b(m32, fty);
+        let arg: u32 = m32[M32_STACK_OFF +% aoff +% (i as u64)];
+        if !infer_only {
+            let aty: u32 = infer_type_core(m8, m32, m64, arg, depth +% 1u32, false);
+            if aty == U32_NONE { m64[HDR_STACK_TOP] = aoff; return U32_NONE; }
+            if !is_def_eq(m8, m32, m64, dom, aty, depth +% 1u32) {
+                m64[HDR_STACK_TOP] = aoff; fail_err(m64, ERR_TYPE_MISMATCH); return U32_NONE;
+            }
+        }
+        fty = instantiate_one(m8, m32, m64, body, arg);
+        i = i +% 1u32;
+    }
+    m64[HDR_STACK_TOP] = aoff;
+    return fty;
+}
+
+@verify(checked)
+fn infer_type_core(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    e: u32,
+    depth: u32,
+    infer_only: bool,
+) -> u32 effect(pure) {
+    if m64[HDR_ERR_CODE] != ERR_OK { return U32_NONE; }
+    if depth >= MAX_DEPTH { fail_err(m64, ERR_DEPTH_EXCEEDED); return U32_NONE; }
+    let cached: u32 = infer_cache_get(m8, m32, m64, e);
+    if cached != U32_NONE { return cached; }
+
+    let k: u8 = expr_kind(m8, e);
+    let mut res: u32 = U32_NONE;
+    if k == EK_BVAR {
+        fail_err(m64, ERR_LOOSE_BVAR);
+        return U32_NONE;
+    } else if k == EK_FVAR {
+        res = fvar_type(m32, expr_a(m32, e));
+    } else if k == EK_SORT {
+        let u: u32 = expr_a(m32, e);
+        if !infer_only && !lvl_check_params(m8, m32, u, m64[HDR_CUR_UP_OFF] as u32, m64[HDR_CUR_UP_LEN] as u32) {
+            fail_err(m64, ERR_LEVEL_PARAM);
+            return U32_NONE;
+        }
+        res = mk_sort(m8, m32, m64, mk_lvl_succ(m8, m32, m64, u));
+    } else if k == EK_CONST {
+        let nid: u32 = expr_a(m32, e);
+        let loff: u32 = expr_b(m32, e);
+        let llen: u32 = expr_c(m32, e);
+        let did: u32 = find_decl_by_name(m32, nid);
+        if did == U32_NONE { fail_err(m64, ERR_UNKNOWN_CONST); return U32_NONE; }
+        if llen != decl_up_len(m32, did) { fail_err(m64, ERR_LEVEL_ARITY); return U32_NONE; }
+        if !infer_only {
+            let cur_uo: u32 = m64[HDR_CUR_UP_OFF] as u32;
+            let cur_ul: u32 = m64[HDR_CUR_UP_LEN] as u32;
+            let mut i: u64 = 0u64;
+            let lu: u64 = llen as u64;
+            while i < lu {
+                let ui: u32 = m32[M32_LIST_POOL_OFF +% (loff as u64) +% i];
+                if !lvl_check_params(m8, m32, ui, cur_uo, cur_ul) {
+                    fail_err(m64, ERR_LEVEL_PARAM);
+                    return U32_NONE;
+                }
+                i = i +% 1u64;
+            }
+        }
+        res = subst_levels(m8, m32, m64, decl_type(m32, did), decl_up_off(m32, did), loff, llen, 0u32);
+    } else if k == EK_APP {
+        res = infer_app(m8, m32, m64, e, depth, infer_only);
+    } else if k == EK_LAM {
+        res = infer_lam(m8, m32, m64, e, depth, infer_only);
+    } else if k == EK_PI {
+        res = infer_pi(m8, m32, m64, e, depth, infer_only);
+    } else if k == EK_LET {
+        res = infer_let(m8, m32, m64, e, depth, infer_only);
+    } else if k == EK_PROJ {
+        res = infer_proj(m8, m32, m64, expr_a(m32, e), expr_b(m32, e), expr_c(m32, e), depth, infer_only);
+    } else if k == EK_NATLIT {
+        if (m64[HDR_CANON_FLAGS] & CF_NAT_OK) == 0u64 {
+            fail_err(m64, ERR_LIT_NO_CANON); return U32_NONE;
+        }
+        res = mk_const(m8, m32, m64, m64[HDR_WELL_NAT] as u32, 0u32, 0u32);
+    } else if k == EK_STRLIT {
+        if !canon_string_ready(m64[HDR_CANON_FLAGS]) {
+            fail_err(m64, ERR_LIT_NO_CANON); return U32_NONE;
+        }
+        res = mk_const(m8, m32, m64, m64[HDR_WELL_STRING] as u32, 0u32, 0u32);
+    }
+    // Soundness: ONLY fully checked results (`!infer_only`) populate the checked `infer_cache`!
+    if !infer_only && res != U32_NONE && m64[HDR_ERR_CODE] == ERR_OK {
+        infer_cache_set(m8, m32, m64, e, res);
+    }
+    return res;
+}
+
+@verify(checked)
+fn infer_type(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, e: u32, depth: u32) -> u32 effect(pure) {
+    return infer_type_core(m8, m32, m64, e, depth, false);
+}
+
+@verify(checked)
+fn infer_type_only(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, e: u32, depth: u32) -> u32 effect(pure) {
+    return infer_type_core(m8, m32, m64, e, depth, true);
+}

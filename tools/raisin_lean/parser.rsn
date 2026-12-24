@@ -1,0 +1,640 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin v0.7.1 — Pure-.rsn Independent Lean 4.29 Kernel Checker
+// Module 6/7: Fail-Closed Streaming `.export` (0.1.0) DAG Parser
+module raisin_lean_parser;
+import ./arena_layout;
+import ./bignat;
+import ./level;
+import ./whnf;
+import ./checker;
+
+const MAX_PARSE_LVLS: u64 = 131072u64;
+
+// ========================================================================= //
+// Low-Level Token Scanners on `m8[pos .. line_end)`
+// ========================================================================= //
+
+@verify(checked)
+fn skip_spaces(m8: Slice<u8>, pos: inout u64, end: u64) -> void effect(pure) {
+    while pos < end && (m8[pos] == b' ' || m8[pos] == b'\t') {
+        pos = pos +% 1u64;
+    }
+}
+
+@verify(checked)
+fn next_token(m8: Slice<u8>, pos: inout u64, end: u64, out_off: inout u64, out_len: inout u64) -> bool effect(pure) {
+    skip_spaces(m8, pos, end);
+    if pos >= end { return false; }
+    let s: u64 = pos;
+    while pos < end && m8[pos] != b' ' && m8[pos] != b'\t' {
+        pos = pos +% 1u64;
+    }
+    out_off = s;
+    out_len = pos -% s;
+    return true;
+}
+
+@verify(checked)
+fn parse_u64_tok(m8: Slice<u8>, off: u64, len: u64, out: inout u64) -> bool effect(pure) {
+    if len == 0u64 || len > 20u64 { return false; }
+    let mut v: u64 = 0u64;
+    let mut i: u64 = 0u64;
+    while i < len {
+        let ch: u8 = m8[off +% i];
+        if ch < b'0' || ch > b'9' { return false; }
+        let d: u64 = (ch -% b'0') as u64;
+        if v > 1844674407370955161u64 { return false; }
+        let v10: u64 = v *% 10u64;
+        if v10 > 0xFFFFFFFFFFFFFFFFu64 -% d { return false; }
+        v = v10 +% d;
+        i = i +% 1u64;
+    }
+    out = v;
+    return true;
+}
+
+@verify(checked)
+fn next_u64(m8: Slice<u8>, pos: inout u64, end: u64, out: inout u64) -> bool effect(pure) {
+    let mut to: u64 = 0u64; let mut tl: u64 = 0u64;
+    if !next_token(m8, pos, end, to, tl) { return false; }
+    return parse_u64_tok(m8, to, tl, out);
+}
+
+@verify(checked)
+fn next_u32(m8: Slice<u8>, pos: inout u64, end: u64, out: inout u32) -> bool effect(pure) {
+    let mut v: u64 = 0u64;
+    if !next_u64(m8, pos, end, v) || v > 0xFFFFFFFFu64 { return false; }
+    out = v as u32;
+    return true;
+}
+
+@verify(checked)
+fn hex_nibble(ch: u8) -> u8 effect(pure) {
+    if ch >= b'0' && ch <= b'9' { return ch -% b'0'; }
+    if ch >= b'a' && ch <= b'f' { return ch -% b'a' +% 10u8; }
+    if ch >= b'A' && ch <= b'F' { return ch -% b'A' +% 10u8; }
+    return 255u8;
+}
+
+@verify(checked)
+fn map_name_id(m32: Slice<u32>, pid: u64, out: inout u32) -> bool effect(pure) {
+    if pid >= MAX_NAMES { return false; }
+    let v: u32 = m32[M32_PMAP_NAME_OFF +% pid];
+    if v == 0u32 { return false; }
+    out = v -% 1u32;
+    return true;
+}
+
+@verify(checked)
+fn map_lvl_id(m32: Slice<u32>, pid: u64, out: inout u32) -> bool effect(pure) {
+    if pid >= MAX_PARSE_LVLS { return false; }
+    let v: u32 = m32[M32_PMAP_LVL_OFF +% pid];
+    if v == 0u32 { return false; }
+    out = v -% 1u32;
+    return true;
+}
+
+@verify(checked)
+fn map_expr_id(m32: Slice<u32>, pid: u64, out: inout u32) -> bool effect(pure) {
+    if pid >= MAX_PARSE_EXPRS { return false; }
+    let v: u32 = m32[M32_PMAP_EXPR_OFF +% pid];
+    if v == 0u32 { return false; }
+    out = v -% 1u32;
+    return true;
+}
+
+@verify(checked)
+fn next_mapped_name(m8: Slice<u8>, m32: Slice<u32>, pos: inout u64, end: u64, out: inout u32) -> bool effect(pure) {
+    let mut pid: u64 = 0u64;
+    if !next_u64(m8, pos, end, pid) { return false; }
+    return map_name_id(m32, pid, out);
+}
+
+@verify(checked)
+fn next_mapped_lvl(m8: Slice<u8>, m32: Slice<u32>, pos: inout u64, end: u64, out: inout u32) -> bool effect(pure) {
+    let mut pid: u64 = 0u64;
+    if !next_u64(m8, pos, end, pid) { return false; }
+    return map_lvl_id(m32, pid, out);
+}
+
+@verify(checked)
+fn next_mapped_expr(m8: Slice<u8>, m32: Slice<u32>, pos: inout u64, end: u64, out: inout u32) -> bool effect(pure) {
+    let mut pid: u64 = 0u64;
+    if !next_u64(m8, pos, end, pid) { return false; }
+    return map_expr_id(m32, pid, out);
+}
+
+// Parse remaining tokens on line as Name IDs (e.g. `levelParams` suffix!) into `M32_LIST_POOL_OFF`.
+@verify(checked)
+fn parse_rest_names(
+    m8: Slice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    pos: inout u64,
+    end: u64,
+    out_off: inout u32,
+    out_len: inout u32,
+) -> bool effect(pure) {
+    let sp0: u64 = m64[HDR_STACK_TOP];
+    let mut cnt: u64 = 0u64;
+    while true {
+        skip_spaces(m8, pos, end);
+        if pos >= end { break; }
+        let mut nm: u32 = 0u32;
+        if !next_mapped_name(m8, m32, pos, end, nm) { m64[HDR_STACK_TOP] = sp0; return false; }
+        if !stack_push(m32, m64, nm) { m64[HDR_STACK_TOP] = sp0; return false; }
+        cnt = cnt +% 1u64;
+    }
+    let loff: u32 = list_alloc(m64, cnt);
+    if m64[HDR_ERR_CODE] != ERR_OK { m64[HDR_STACK_TOP] = sp0; return false; }
+    let mut i: u64 = 0u64;
+    while i < cnt {
+        m32[M32_LIST_POOL_OFF +% (loff as u64) +% i] = m32[M32_STACK_OFF +% sp0 +% i];
+        i = i +% 1u64;
+    }
+    m64[HDR_STACK_TOP] = sp0;
+    out_off = loff;
+    out_len = cnt as u32;
+    return true;
+}
+
+@verify(checked)
+fn parse_counted_names(
+    m8: Slice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    pos: inout u64,
+    end: u64,
+    out_off: inout u32,
+    out_len: inout u32,
+) -> bool effect(pure) {
+    let mut cnt: u64 = 0u64;
+    if !next_u64(m8, pos, end, cnt) || cnt > 65536u64 { return false; }
+    let loff: u32 = list_alloc(m64, cnt);
+    if m64[HDR_ERR_CODE] != ERR_OK { return false; }
+    let mut i: u64 = 0u64;
+    while i < cnt {
+        let mut nm: u32 = 0u32;
+        if !next_mapped_name(m8, m32, pos, end, nm) { return false; }
+        m32[M32_LIST_POOL_OFF +% (loff as u64) +% i] = nm;
+        i = i +% 1u64;
+    }
+    out_off = loff;
+    out_len = cnt as u32;
+    return true;
+}
+
+@verify(checked)
+fn parse_rest_lvls(
+    m8: Slice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    pos: inout u64,
+    end: u64,
+    out_off: inout u32,
+    out_len: inout u32,
+) -> bool effect(pure) {
+    let sp0: u64 = m64[HDR_STACK_TOP];
+    let mut cnt: u64 = 0u64;
+    while true {
+        skip_spaces(m8, pos, end);
+        if pos >= end { break; }
+        let mut lv: u32 = 0u32;
+        if !next_mapped_lvl(m8, m32, pos, end, lv) { m64[HDR_STACK_TOP] = sp0; return false; }
+        if !stack_push(m32, m64, lv) { m64[HDR_STACK_TOP] = sp0; return false; }
+        cnt = cnt +% 1u64;
+    }
+    let loff: u32 = list_alloc(m64, cnt);
+    if m64[HDR_ERR_CODE] != ERR_OK { m64[HDR_STACK_TOP] = sp0; return false; }
+    let mut i: u64 = 0u64;
+    while i < cnt {
+        m32[M32_LIST_POOL_OFF +% (loff as u64) +% i] = m32[M32_STACK_OFF +% sp0 +% i];
+        i = i +% 1u64;
+    }
+    m64[HDR_STACK_TOP] = sp0;
+    out_off = loff;
+    out_len = cnt as u32;
+    return true;
+}
+
+@verify(checked)
+fn expect_eol(m8: Slice<u8>, pos: inout u64, end: u64) -> bool effect(pure) {
+    skip_spaces(m8, pos, end);
+    return pos >= end;
+}
+
+// ========================================================================= //
+// Indexed DAG Line Parser (`<id> #N* | #U* | #E*`)
+// ========================================================================= //
+
+@verify(checked)
+fn parse_dag_line(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    id: u64,
+    pos: inout u64,
+    end: u64,
+) -> bool effect(pure) {
+    let mut tag_off: u64 = 0u64; let mut tag_len: u64 = 0u64;
+    if !next_token(m8, pos, end, tag_off, tag_len) { return false; }
+
+    // --- Names: #NS, #NI ---
+    if str_eq_lit(m8, tag_off, tag_len, "#NS") {
+        if id == 0u64 || id >= MAX_NAMES || m32[M32_PMAP_NAME_OFF +% id] != 0u32 { return false; }
+        let mut parent: u32 = 0u32;
+        if !next_mapped_name(m8, m32, pos, end, parent) { return false; }
+        // Single space separator before string payload up to EOL
+        if pos < end && m8[pos] == b' ' { pos = pos +% 1u64; }
+        let slen: u64 = end -% pos;
+        let nid: u32 = intern_name_str(m8, m32, m64, parent, pos, slen);
+        if m64[HDR_ERR_CODE] != ERR_OK { return false; }
+        m32[M32_PMAP_NAME_OFF +% id] = nid +% 1u32;
+        return true;
+    }
+    if str_eq_lit(m8, tag_off, tag_len, "#NI") {
+        if id == 0u64 || id >= MAX_NAMES || m32[M32_PMAP_NAME_OFF +% id] != 0u32 { return false; }
+        let mut parent: u32 = 0u32; let mut num: u64 = 0u64;
+        if !next_mapped_name(m8, m32, pos, end, parent) || !next_u64(m8, pos, end, num) || !expect_eol(m8, pos, end) {
+            return false;
+        }
+        let nid: u32 = intern_name_num(m8, m32, m64, parent, num);
+        if m64[HDR_ERR_CODE] != ERR_OK { return false; }
+        m32[M32_PMAP_NAME_OFF +% id] = nid +% 1u32;
+        return true;
+    }
+
+    // --- Levels: #US, #UM, #UIM, #UP ---
+    if str_eq_lit(m8, tag_off, tag_len, "#US") {
+        if id == 0u64 || id >= MAX_PARSE_LVLS || m32[M32_PMAP_LVL_OFF +% id] != 0u32 { return false; }
+        let mut u: u32 = 0u32;
+        if !next_mapped_lvl(m8, m32, pos, end, u) || !expect_eol(m8, pos, end) { return false; }
+        let lid: u32 = mk_lvl_succ(m8, m32, m64, u);
+        m32[M32_PMAP_LVL_OFF +% id] = lid +% 1u32;
+        return m64[HDR_ERR_CODE] == ERR_OK;
+    }
+    if str_eq_lit(m8, tag_off, tag_len, "#UM") {
+        if id == 0u64 || id >= MAX_PARSE_LVLS || m32[M32_PMAP_LVL_OFF +% id] != 0u32 { return false; }
+        let mut u: u32 = 0u32; let mut v: u32 = 0u32;
+        if !next_mapped_lvl(m8, m32, pos, end, u) || !next_mapped_lvl(m8, m32, pos, end, v) || !expect_eol(m8, pos, end) {
+            return false;
+        }
+        let lid: u32 = mk_lvl_max(m8, m32, m64, u, v);
+        m32[M32_PMAP_LVL_OFF +% id] = lid +% 1u32;
+        return m64[HDR_ERR_CODE] == ERR_OK;
+    }
+    if str_eq_lit(m8, tag_off, tag_len, "#UIM") {
+        if id == 0u64 || id >= MAX_PARSE_LVLS || m32[M32_PMAP_LVL_OFF +% id] != 0u32 { return false; }
+        let mut u: u32 = 0u32; let mut v: u32 = 0u32;
+        if !next_mapped_lvl(m8, m32, pos, end, u) || !next_mapped_lvl(m8, m32, pos, end, v) || !expect_eol(m8, pos, end) {
+            return false;
+        }
+        let lid: u32 = mk_lvl_imax(m8, m32, m64, u, v);
+        m32[M32_PMAP_LVL_OFF +% id] = lid +% 1u32;
+        return m64[HDR_ERR_CODE] == ERR_OK;
+    }
+    if str_eq_lit(m8, tag_off, tag_len, "#UP") {
+        if id == 0u64 || id >= MAX_PARSE_LVLS || m32[M32_PMAP_LVL_OFF +% id] != 0u32 { return false; }
+        let mut nm: u32 = 0u32;
+        if !next_mapped_name(m8, m32, pos, end, nm) || !expect_eol(m8, pos, end) { return false; }
+        let lid: u32 = mk_lvl_param(m8, m32, m64, nm);
+        m32[M32_PMAP_LVL_OFF +% id] = lid +% 1u32;
+        return m64[HDR_ERR_CODE] == ERR_OK;
+    }
+
+    // --- Expressions: #EV, #ES, #EC, #EA, #EL, #EP, #EZ, #EJ, #ELN, #ELS, #EM ---
+    if id >= MAX_PARSE_EXPRS || m32[M32_PMAP_EXPR_OFF +% id] != 0u32 { return false; }
+    let mut eid: u32 = U32_NONE;
+    if str_eq_lit(m8, tag_off, tag_len, "#EV") {
+        let mut idx: u32 = 0u32;
+        if !next_u32(m8, pos, end, idx) || idx > 1048576u32 || !expect_eol(m8, pos, end) { return false; }
+        eid = mk_bvar(m8, m32, m64, idx);
+    } else if str_eq_lit(m8, tag_off, tag_len, "#ES") {
+        let mut lv: u32 = 0u32;
+        if !next_mapped_lvl(m8, m32, pos, end, lv) || !expect_eol(m8, pos, end) { return false; }
+        eid = mk_sort(m8, m32, m64, lv);
+    } else if str_eq_lit(m8, tag_off, tag_len, "#EC") {
+        let mut nm: u32 = 0u32;
+        let mut loff: u32 = 0u32; let mut llen: u32 = 0u32;
+        if !next_mapped_name(m8, m32, pos, end, nm) || !parse_rest_lvls(m8, m32, m64, pos, end, loff, llen) {
+            return false;
+        }
+        eid = mk_const(m8, m32, m64, nm, loff, llen);
+    } else if str_eq_lit(m8, tag_off, tag_len, "#EA") {
+        let mut f: u32 = 0u32; let mut a: u32 = 0u32;
+        if !next_mapped_expr(m8, m32, pos, end, f) || !next_mapped_expr(m8, m32, pos, end, a) || !expect_eol(m8, pos, end) {
+            return false;
+        }
+        eid = mk_app(m8, m32, m64, f, a);
+    } else if str_eq_lit(m8, tag_off, tag_len, "#EL") || str_eq_lit(m8, tag_off, tag_len, "#EP") {
+        let is_lam: bool = m8[tag_off +% 2u64] == b'L';
+        let mut bio: u64 = 0u64; let mut bil: u64 = 0u64;
+        if !next_token(m8, pos, end, bio, bil) { return false; }
+        if !(str_eq_lit(m8, bio, bil, "#BD") || str_eq_lit(m8, bio, bil, "#BI")
+          || str_eq_lit(m8, bio, bil, "#BS") || str_eq_lit(m8, bio, bil, "#BC")) { return false; }
+        let mut bnm: u32 = 0u32; let mut d: u32 = 0u32; let mut b: u32 = 0u32;
+        if !next_mapped_name(m8, m32, pos, end, bnm)
+            || !next_mapped_expr(m8, m32, pos, end, d)
+            || !next_mapped_expr(m8, m32, pos, end, b)
+            || !expect_eol(m8, pos, end)
+        { return false; }
+        let _ignore_bnm: u32 = bnm;
+        if is_lam { eid = mk_lam(m8, m32, m64, d, b); }
+        else { eid = mk_pi(m8, m32, m64, d, b); }
+    } else if str_eq_lit(m8, tag_off, tag_len, "#EZ") {
+        let mut bnm: u32 = 0u32; let mut t: u32 = 0u32; let mut v: u32 = 0u32; let mut b: u32 = 0u32;
+        if !next_mapped_name(m8, m32, pos, end, bnm)
+            || !next_mapped_expr(m8, m32, pos, end, t)
+            || !next_mapped_expr(m8, m32, pos, end, v)
+            || !next_mapped_expr(m8, m32, pos, end, b)
+            || !expect_eol(m8, pos, end)
+        { return false; }
+        let _ignore_bnm: u32 = bnm;
+        eid = mk_let(m8, m32, m64, t, v, b);
+    } else if str_eq_lit(m8, tag_off, tag_len, "#EJ") {
+        let mut snm: u32 = 0u32; let mut idx: u32 = 0u32; let mut inner: u32 = 0u32;
+        if !next_mapped_name(m8, m32, pos, end, snm)
+            || !next_u32(m8, pos, end, idx) || idx > 65536u32
+            || !next_mapped_expr(m8, m32, pos, end, inner)
+            || !expect_eol(m8, pos, end)
+        { return false; }
+        eid = mk_proj(m8, m32, m64, snm, idx, inner);
+    } else if str_eq_lit(m8, tag_off, tag_len, "#ELN") {
+        let mut noff: u64 = 0u64; let mut nlen: u64 = 0u64;
+        if !next_token(m8, pos, end, noff, nlen) || !expect_eol(m8, pos, end) { return false; }
+        let mut bo: u32 = 0u32; let mut bl: u32 = 0u32;
+        if !bn_from_dec(m8, m64, noff, nlen, bo, bl) { return false; }
+        eid = mk_natlit(m8, m32, m64, bo, bl);
+    } else if str_eq_lit(m8, tag_off, tag_len, "#ELS") {
+        let str_start: u64 = m64[HDR_STR_LEN];
+        let mut slen: u64 = 0u64;
+        while true {
+            let mut ho: u64 = 0u64; let mut hl: u64 = 0u64;
+            if !next_token(m8, pos, end, ho, hl) { break; }
+            if hl != 2u64 { return false; }
+            let hi: u8 = hex_nibble(m8[ho]);
+            let lo: u8 = hex_nibble(m8[ho +% 1u64]);
+            if hi == 255u8 || lo == 255u8 { return false; }
+            if str_start +% slen >= M8_STR_CAP { fail_err(m64, ERR_CAPACITY); return false; }
+            m8[M8_STR_OFF +% str_start +% slen] = (hi << 4u8) | lo;
+            slen = slen +% 1u64;
+        }
+        if !utf8_validate_slice(m8, M8_STR_OFF +% str_start, slen) {
+            fail_err(m64, ERR_UTF8_INVALID);
+            return false;
+        }
+        m64[HDR_STR_LEN] = str_start +% slen;
+        eid = mk_strlit(m8, m32, m64, str_start as u32, slen as u32);
+    } else if str_eq_lit(m8, tag_off, tag_len, "#EM") {
+        // Transparent metadata alias (`#EM <inner_eid>`)
+        let mut inner: u32 = 0u32;
+        if !next_mapped_expr(m8, m32, pos, end, inner) || !expect_eol(m8, pos, end) { return false; }
+        eid = inner;
+    } else {
+        return false;
+    }
+    if m64[HDR_ERR_CODE] != ERR_OK { return false; }
+    m32[M32_PMAP_EXPR_OFF +% id] = eid +% 1u32;
+    return true;
+}
+
+// ========================================================================= //
+// Declaration Line Parser (`#AX/#DEF/#THM/#OPQ/#QUOT/#IND_BEGIN..#IND_END`)
+// ========================================================================= //
+
+@verify(checked)
+fn parse_decl_line(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    tok_off: u64,
+    tok_len: u64,
+    pos: inout u64,
+    end: u64,
+) -> bool effect(pure) {
+    if str_eq_lit(m8, tok_off, tok_len, "#AX") {
+        let mut nm: u32 = 0u32; let mut ty: u32 = 0u32;
+        let mut uo: u32 = 0u32; let mut ul: u32 = 0u32;
+        if !next_mapped_name(m8, m32, pos, end, nm)
+            || !next_mapped_expr(m8, m32, pos, end, ty)
+            || !parse_rest_names(m8, m32, m64, pos, end, uo, ul)
+        { fail_err(m64, ERR_PARSE); return false; }
+        return check_axiom(m8, m32, m64, nm, ty, uo, ul);
+    }
+    if str_eq_lit(m8, tok_off, tok_len, "#DEF") {
+        let mut nm: u32 = 0u32; let mut ty: u32 = 0u32; let mut val: u32 = 0u32;
+        if !next_mapped_name(m8, m32, pos, end, nm)
+            || !next_mapped_expr(m8, m32, pos, end, ty)
+            || !next_mapped_expr(m8, m32, pos, end, val)
+        { fail_err(m64, ERR_PARSE); return false; }
+        let mut ho: u64 = 0u64; let mut hl: u64 = 0u64;
+        if !next_token(m8, pos, end, ho, hl) { fail_err(m64, ERR_PARSE); return false; }
+        let mut hkind: u8 = HINT_OPAQUE;
+        let mut height: u32 = 0u32;
+        if str_eq_lit(m8, ho, hl, "O") {
+            hkind = HINT_OPAQUE;
+        } else if str_eq_lit(m8, ho, hl, "A") {
+            hkind = HINT_ABBREV;
+        } else if str_eq_lit(m8, ho, hl, "R") {
+            hkind = HINT_REGULAR;
+            if !next_u32(m8, pos, end, height) { fail_err(m64, ERR_PARSE); return false; }
+        } else {
+            fail_err(m64, ERR_PARSE); return false;
+        }
+        let mut uo: u32 = 0u32; let mut ul: u32 = 0u32;
+        if !parse_rest_names(m8, m32, m64, pos, end, uo, ul) { fail_err(m64, ERR_PARSE); return false; }
+        return check_def(m8, m32, m64, nm, ty, val, hkind, height, uo, ul);
+    }
+    if str_eq_lit(m8, tok_off, tok_len, "#THM") {
+        let mut nm: u32 = 0u32; let mut ty: u32 = 0u32; let mut val: u32 = 0u32;
+        let mut uo: u32 = 0u32; let mut ul: u32 = 0u32;
+        if !next_mapped_name(m8, m32, pos, end, nm)
+            || !next_mapped_expr(m8, m32, pos, end, ty)
+            || !next_mapped_expr(m8, m32, pos, end, val)
+            || !parse_rest_names(m8, m32, m64, pos, end, uo, ul)
+        { fail_err(m64, ERR_PARSE); return false; }
+        return check_thm(m8, m32, m64, nm, ty, val, uo, ul);
+    }
+    if str_eq_lit(m8, tok_off, tok_len, "#OPQ") {
+        let mut nm: u32 = 0u32; let mut ty: u32 = 0u32; let mut val: u32 = 0u32;
+        let mut uo: u32 = 0u32; let mut ul: u32 = 0u32;
+        if !next_mapped_name(m8, m32, pos, end, nm)
+            || !next_mapped_expr(m8, m32, pos, end, ty)
+            || !next_mapped_expr(m8, m32, pos, end, val)
+            || !parse_rest_names(m8, m32, m64, pos, end, uo, ul)
+        { fail_err(m64, ERR_PARSE); return false; }
+        return check_opaque(m8, m32, m64, nm, ty, val, uo, ul);
+    }
+    if str_eq_lit(m8, tok_off, tok_len, "#QUOT") {
+        let mut nm: u32 = 0u32; let mut ty: u32 = 0u32; let mut qk: u32 = 0u32;
+        let mut uo: u32 = 0u32; let mut ul: u32 = 0u32;
+        if !next_mapped_name(m8, m32, pos, end, nm)
+            || !next_mapped_expr(m8, m32, pos, end, ty)
+            || !next_u32(m8, pos, end, qk)
+            || !parse_rest_names(m8, m32, m64, pos, end, uo, ul)
+        { fail_err(m64, ERR_PARSE); return false; }
+        return check_quot(m8, m32, m64, nm, ty, qk, uo, ul);
+    }
+    if str_eq_lit(m8, tok_off, tok_len, "#IND_BEGIN") {
+        let mut ni: u64 = 0u64; let mut nc: u64 = 0u64; let mut nr: u64 = 0u64;
+        if !next_u64(m8, pos, end, ni) || !next_u64(m8, pos, end, nc) || !next_u64(m8, pos, end, nr)
+            || !expect_eol(m8, pos, end)
+        { fail_err(m64, ERR_PARSE); return false; }
+        return ind_block_begin(m64, ni, nc, nr);
+    }
+    if str_eq_lit(m8, tok_off, tok_len, "#IND") {
+        let mut nm: u32 = 0u32; let mut ty: u32 = 0u32;
+        let mut np: u32 = 0u32; let mut ni: u32 = 0u32;
+        let mut f_rec: u32 = 0u32; let mut f_nest: u32 = 0u32; let mut f_refl: u32 = 0u32;
+        let mut ao: u32 = 0u32; let mut al: u32 = 0u32;
+        let mut co: u32 = 0u32; let mut cl: u32 = 0u32;
+        let mut uo: u32 = 0u32; let mut ul: u32 = 0u32;
+        if !next_mapped_name(m8, m32, pos, end, nm)
+            || !next_mapped_expr(m8, m32, pos, end, ty)
+            || !next_u32(m8, pos, end, np) || np > 65536u32
+            || !next_u32(m8, pos, end, ni) || ni > 65536u32
+            || !next_u32(m8, pos, end, f_rec)
+            || !next_u32(m8, pos, end, f_nest)
+            || !next_u32(m8, pos, end, f_refl)
+            || !parse_counted_names(m8, m32, m64, pos, end, ao, al)
+            || !parse_counted_names(m8, m32, m64, pos, end, co, cl)
+            || !parse_rest_names(m8, m32, m64, pos, end, uo, ul)
+        { fail_err(m64, ERR_PARSE); return false; }
+        // Soundness (P0-6): NEVER trust f_rec or f_nest from untrusted file; computed strictly in validate_ctor!
+        let mut flags: u8 = 0u8;
+        if f_refl != 0u32 { flags = flags | IF_IS_REFL; }
+        return ind_block_add_ind(m8, m32, m64, nm, ty, np, ni, flags, ao, al, co, cl, uo, ul);
+    }
+    if str_eq_lit(m8, tok_off, tok_len, "#CTOR") {
+        let mut nm: u32 = 0u32; let mut ty: u32 = 0u32; let mut ind_nm: u32 = 0u32;
+        let mut cidx: u32 = 0u32; let mut np: u32 = 0u32; let mut nf: u32 = 0u32;
+        let mut uo: u32 = 0u32; let mut ul: u32 = 0u32;
+        if !next_mapped_name(m8, m32, pos, end, nm)
+            || !next_mapped_expr(m8, m32, pos, end, ty)
+            || !next_mapped_name(m8, m32, pos, end, ind_nm)
+            || !next_u32(m8, pos, end, cidx) || cidx > 65536u32
+            || !next_u32(m8, pos, end, np) || np > 65536u32
+            || !next_u32(m8, pos, end, nf) || nf > 65536u32
+            || !parse_rest_names(m8, m32, m64, pos, end, uo, ul)
+        { fail_err(m64, ERR_PARSE); return false; }
+        return ind_block_add_ctor(m8, m32, m64, nm, ty, ind_nm, cidx, np, nf, uo, ul);
+    }
+    if str_eq_lit(m8, tok_off, tok_len, "#REC") {
+        let mut nm: u32 = 0u32; let mut ty: u32 = 0u32;
+        let mut np: u32 = 0u32; let mut ni: u32 = 0u32;
+        let mut nmot: u32 = 0u32; let mut nmin: u32 = 0u32; let mut is_k: u32 = 0u32;
+        let mut ao: u32 = 0u32; let mut al: u32 = 0u32;
+        let mut nrules: u64 = 0u64;
+        if !next_mapped_name(m8, m32, pos, end, nm)
+            || !next_mapped_expr(m8, m32, pos, end, ty)
+            || !next_u32(m8, pos, end, np) || np > 65536u32
+            || !next_u32(m8, pos, end, ni) || ni > 65536u32
+            || !next_u32(m8, pos, end, nmot) || nmot > 65536u32
+            || !next_u32(m8, pos, end, nmin) || nmin > 65536u32
+            || !next_u32(m8, pos, end, is_k)
+            || !parse_counted_names(m8, m32, m64, pos, end, ao, al)
+            || !next_u64(m8, pos, end, nrules) || nrules > 65536u64
+        { fail_err(m64, ERR_PARSE); return false; }
+        let roff: u32 = list_alloc(m64, nrules *% 3u64);
+        if m64[HDR_ERR_CODE] != ERR_OK { return false; }
+        let mut r: u64 = 0u64;
+        while r < nrules {
+            let mut cn: u32 = 0u32; let mut nf: u32 = 0u32; let mut rhs: u32 = 0u32;
+            if !next_mapped_name(m8, m32, pos, end, cn)
+                || !next_u32(m8, pos, end, nf) || nf > 65536u32
+                || !next_mapped_expr(m8, m32, pos, end, rhs)
+            { fail_err(m64, ERR_PARSE); return false; }
+            m32[M32_LIST_POOL_OFF +% (roff as u64) +% r *% 3u64] = cn;
+            m32[M32_LIST_POOL_OFF +% (roff as u64) +% r *% 3u64 +% 1u64] = nf;
+            m32[M32_LIST_POOL_OFF +% (roff as u64) +% r *% 3u64 +% 2u64] = rhs;
+            r = r +% 1u64;
+        }
+        let mut uo: u32 = 0u32; let mut ul: u32 = 0u32;
+        if !parse_rest_names(m8, m32, m64, pos, end, uo, ul) { fail_err(m64, ERR_PARSE); return false; }
+        return ind_block_add_rec(m8, m32, m64, nm, ty, np, ni, nmot, nmin, is_k, ao, al, roff, nrules as u32, uo, ul);
+    }
+    if str_eq_lit(m8, tok_off, tok_len, "#IND_END") {
+        if !expect_eol(m8, pos, end) { fail_err(m64, ERR_PARSE); return false; }
+        return ind_block_end(m8, m32, m64);
+    }
+    fail_err(m64, ERR_PARSE);
+    return false;
+}
+
+// ========================================================================= //
+// Top-Level Streaming Export Verifier (`parse_and_verify_export`)
+// ========================================================================= //
+
+@verify(checked)
+fn parse_and_verify_export(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    file_len: u64,
+) -> bool effect(pure) {
+    // Seed canonical IDs 0: Name.anonymous -> 0 (+1), Level.zero -> 0 (+1)
+    m32[M32_PMAP_NAME_OFF] = 1u32;
+    m32[M32_PMAP_LVL_OFF] = 1u32;
+
+    let mut cursor: u64 = M8_FILE_OFF;
+    let f_end: u64 = M8_FILE_OFF +% file_len;
+    let mut line_no: u64 = 0u64;
+    let mut got_header: bool = false;
+
+    while cursor < f_end {
+        let lstart: u64 = cursor;
+        while cursor < f_end && m8[cursor] != b'\n' {
+            cursor = cursor +% 1u64;
+        }
+        let mut lend: u64 = cursor;
+        if cursor < f_end && m8[cursor] == b'\n' { cursor = cursor +% 1u64; }
+        if lend > lstart && m8[lend -% 1u64] == b'\r' { lend = lend -% 1u64; }
+        line_no = line_no +% 1u64;
+        m64[HDR_LINE_CUR] = line_no;
+
+        let mut pos: u64 = lstart;
+        skip_spaces(m8, pos, lend);
+        if pos >= lend { continue; }
+
+        if !got_header {
+            let mut ho: u64 = 0u64; let mut hl: u64 = 0u64;
+            if !next_token(m8, pos, lend, ho, hl) || !str_eq_lit(m8, ho, hl, "0.1.0") || !expect_eol(m8, pos, lend) {
+                m64[HDR_ERR_LINE] = line_no;
+                fail_err(m64, ERR_PARSE);
+                return false;
+            }
+            got_header = true;
+            continue;
+        }
+
+        let mut t0_off: u64 = 0u64; let mut t0_len: u64 = 0u64;
+        if !next_token(m8, pos, lend, t0_off, t0_len) { continue; }
+        let mut ok: bool = false;
+        if m8[t0_off] == b'#' {
+            ok = parse_decl_line(m8, m32, m64, t0_off, t0_len, pos, lend);
+        } else {
+            let mut id: u64 = 0u64;
+            if parse_u64_tok(m8, t0_off, t0_len, id) {
+                ok = parse_dag_line(m8, m32, m64, id, pos, lend);
+            }
+            if !ok && m64[HDR_ERR_CODE] == ERR_OK {
+                fail_err(m64, ERR_PARSE);
+            }
+        }
+        if !ok || m64[HDR_ERR_CODE] != ERR_OK {
+            if m64[HDR_ERR_LINE] == 0u64 { m64[HDR_ERR_LINE] = line_no; }
+            return false;
+        }
+    }
+
+    if !got_header {
+        fail_err(m64, ERR_PARSE);
+        return false;
+    }
+    if m64[HDR_IND_BLK_ACTIVE] != 0u64 {
+        m64[HDR_ERR_LINE] = line_no;
+        fail_err(m64, ERR_IND_INVALID);
+        return false;
+    }
+    return m64[HDR_ERR_CODE] == ERR_OK;
+}

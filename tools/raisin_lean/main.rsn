@@ -1,0 +1,344 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin v0.7.1 — Pure-.rsn Independent Lean 4.29 Kernel Checker
+// Module 7/7: Freestanding Zero-Libc CLI Entrypoint (`raisin-lean`)
+module raisin_lean_main;
+import stdlib::os;
+import ./arena_layout;
+import ./bignat;
+import ./level;
+import ./whnf;
+import ./checker;
+import ./parser;
+
+// ========================================================================= //
+// Output Formatting Helpers (into M8_OUT_OFF[0..131072), zero libc!)
+// ========================================================================= //
+
+const OUT_CAP: u64 = 131072u64;
+const STATM_OFF: u64 = M8_OUT_OFF +% 131072u64;
+
+@verify(checked)
+fn out_push_byte(m8: inout MutSlice<u8>, pos: inout u64, b: u8) -> void effect(pure) {
+    if pos < OUT_CAP {
+        m8[M8_OUT_OFF +% pos] = b;
+        pos = pos +% 1u64;
+    }
+}
+
+@verify(checked)
+fn out_push_str(m8: inout MutSlice<u8>, pos: inout u64, s: Slice<u8>) -> void effect(pure) {
+    let mut i: u64 = 0u64;
+    while i < s.len {
+        out_push_byte(m8, pos, s[i]);
+        i = i +% 1u64;
+    }
+}
+
+@verify(checked)
+fn out_push_u64(m8: inout MutSlice<u8>, pos: inout u64, v_in: u64) -> void effect(pure) {
+    if v_in == 0u64 {
+        out_push_byte(m8, pos, b'0');
+        return;
+    }
+    let start: u64 = pos;
+    let mut v: u64 = v_in;
+    while v > 0u64 {
+        let d: u8 = ((v % 10u64) as u8) +% b'0';
+        out_push_byte(m8, pos, d);
+        v = v / 10u64;
+    }
+    let mut lo: u64 = start;
+    let mut hi: u64 = pos;
+    while lo +% 1u64 < hi {
+        hi = hi -% 1u64;
+        let t: u8 = m8[M8_OUT_OFF +% lo];
+        m8[M8_OUT_OFF +% lo] = m8[M8_OUT_OFF +% hi];
+        m8[M8_OUT_OFF +% hi] = t;
+        lo = lo +% 1u64;
+    }
+}
+
+@verify(checked)
+fn out_push_hex(m8: inout MutSlice<u8>, pos: inout u64, v: u64) -> void effect(pure) {
+    out_push_str(m8, pos, "0x");
+    let mut shift: u64 = 16u64;
+    while shift > 0u64 {
+        shift = shift -% 4u64;
+        let nib: u8 = ((v >> shift) & 15u64) as u8;
+        if nib < 10u8 { out_push_byte(m8, pos, b'0' +% nib); }
+        else { out_push_byte(m8, pos, b'a' +% (nib -% 10u8)); }
+    }
+}
+
+@verify(checked)
+fn out_push_name(m8: inout MutSlice<u8>, m32: Slice<u32>, m64: Slice<u64>, pos: inout u64, nid: u32, depth: u32) -> void effect(pure) {
+    if nid == 0u32 || depth >= 64u32 { return; }
+    let nk: u8 = m8[M8_NAME_KIND_OFF +% (nid as u64)];
+    let nb: u64 = M32_NAME_DATA_OFF +% (nid as u64) *% 4u64;
+    let parent: u32 = m32[nb];
+    if parent != 0u32 {
+        out_push_name(m8, m32, m64, pos, parent, depth +% 1u32);
+        out_push_byte(m8, pos, b'.');
+    }
+    if nk == NK_STR {
+        let soff: u64 = M8_STR_OFF +% (m32[nb +% 1u64] as u64);
+        let slen: u64 = m32[nb +% 2u64] as u64;
+        let mut i: u64 = 0u64;
+        while i < slen {
+            out_push_byte(m8, pos, m8[soff +% i]);
+            i = i +% 1u64;
+        }
+    } else if nk == NK_NUM {
+        out_push_u64(m8, pos, m64[M64_NAME_NUM_OFF +% (nid as u64)]);
+    }
+}
+
+@verify(checked)
+fn out_push_err_name(m8: inout MutSlice<u8>, pos: inout u64, code: u64) -> void effect(pure) {
+    if code == ERR_IO { out_push_str(m8, pos, "ERR_IO"); }
+    else if code == ERR_FILE_TOO_LARGE { out_push_str(m8, pos, "ERR_FILE_TOO_LARGE"); }
+    else if code == ERR_PARSE { out_push_str(m8, pos, "ERR_PARSE"); }
+    else if code == ERR_CAPACITY { out_push_str(m8, pos, "ERR_CAPACITY"); }
+    else if code == ERR_DUPLICATE_DECL { out_push_str(m8, pos, "ERR_DUPLICATE_DECL"); }
+    else if code == ERR_UNKNOWN_CONST { out_push_str(m8, pos, "ERR_UNKNOWN_CONST"); }
+    else if code == ERR_LOOSE_BVAR { out_push_str(m8, pos, "ERR_LOOSE_BVAR"); }
+    else if code == ERR_LEVEL_PARAM { out_push_str(m8, pos, "ERR_LEVEL_PARAM"); }
+    else if code == ERR_LEVEL_ARITY { out_push_str(m8, pos, "ERR_LEVEL_ARITY"); }
+    else if code == ERR_TYPE_MISMATCH { out_push_str(m8, pos, "ERR_TYPE_MISMATCH"); }
+    else if code == ERR_NOT_SORT { out_push_str(m8, pos, "ERR_NOT_SORT"); }
+    else if code == ERR_NOT_PI { out_push_str(m8, pos, "ERR_NOT_PI"); }
+    else if code == ERR_THM_NOT_PROP { out_push_str(m8, pos, "ERR_THM_NOT_PROP"); }
+    else if code == ERR_PROJ_INVALID { out_push_str(m8, pos, "ERR_PROJ_INVALID"); }
+    else if code == ERR_PROJ_PROP_LEAK { out_push_str(m8, pos, "ERR_PROJ_PROP_LEAK"); }
+    else if code == ERR_STRICT_AXIOM { out_push_str(m8, pos, "ERR_STRICT_AXIOM"); }
+    else if code == ERR_QUOT_INVALID { out_push_str(m8, pos, "ERR_QUOT_INVALID"); }
+    else if code == ERR_IND_INVALID { out_push_str(m8, pos, "ERR_IND_INVALID"); }
+    else if code == ERR_IND_POSITIVITY { out_push_str(m8, pos, "ERR_IND_POSITIVITY"); }
+    else if code == ERR_IND_UNIVERSE { out_push_str(m8, pos, "ERR_IND_UNIVERSE"); }
+    else if code == ERR_REC_INVALID { out_push_str(m8, pos, "ERR_REC_INVALID"); }
+    else if code == ERR_DEPTH_EXCEEDED { out_push_str(m8, pos, "ERR_DEPTH_EXCEEDED"); }
+    else if code == ERR_LIT_NO_CANON { out_push_str(m8, pos, "ERR_LIT_NO_CANON"); }
+    else if code == ERR_UTF8_INVALID { out_push_str(m8, pos, "ERR_UTF8_INVALID"); }
+    else { out_push_str(m8, pos, "ERR_UNKNOWN"); }
+}
+
+@verify(checked)
+fn read_rss_kib() -> u64 effect(io) {
+    let mut rss: u64 = 0u64;
+    arena a(1024u64) {
+        let mut sbuf: MutSlice<u8> = a.alloc_slice::<u8>(256u64);
+        let n: i64 = os::read_file("/proc/self/statm", sbuf);
+        if n > 0i64 {
+            let mut pos: u64 = 0u64;
+            let end: u64 = n as u64;
+            let mut pages_tot: u64 = 0u64;
+            let mut pages_rss: u64 = 0u64;
+            if next_u64(sbuf, pos, end, pages_tot) && next_u64(sbuf, pos, end, pages_rss) {
+                let _unused: u64 = pages_tot;
+                rss = pages_rss *% 4u64;
+            }
+        }
+    }
+    return rss;
+}
+
+@verify(checked)
+fn slice_eq_lit(s: Slice<u8>, n: u64, lit: Slice<u8>) -> bool effect(pure) {
+    if n != lit.len { return false; }
+    let mut i: u64 = 0u64;
+    while i < n {
+        if s[i] != lit[i] { return false; }
+        i = i +% 1u64;
+    }
+    return true;
+}
+
+@verify(checked)
+fn out_push_digest32(m8: inout MutSlice<u8>, pos: inout u64, off: u64) -> void effect(pure) {
+    for i in 0..32u64 {
+        let b: u8 = m8[off +% i];
+        let hi: u8 = (b >> 4u8) & 15u8;
+        let lo: u8 = b & 15u8;
+        if hi < 10u8 { out_push_byte(m8, pos, b'0' +% hi); } else { out_push_byte(m8, pos, b'a' +% (hi -% 10u8)); }
+        if lo < 10u8 { out_push_byte(m8, pos, b'0' +% lo); } else { out_push_byte(m8, pos, b'a' +% (lo -% 10u8)); }
+    }
+}
+
+@verify(checked)
+fn main() -> i32 effect(io) {
+    let argc: u64 = os::arg_count();
+    if argc < 2u64 {
+        let _w: i64 = os::stderr_write("Usage: raisin-lean <file.export> [--strict-axioms] [--quiet] [--stats]\n");
+        return 2i32;
+    }
+
+    let mut strict_axioms: u64 = 0u64;
+    let mut quiet: u64 = 0u64;
+    let mut show_stats: u64 = 0u64;
+    let mut show_merkle: u64 = 0u64;
+    let mut path_arg_idx: u64 = 0u64;
+
+    arena arg_a(8192u64) {
+        let mut arg_buf: MutSlice<u8> = arg_a.alloc_slice::<u8>(4096u64);
+        let mut ai: u64 = 1u64;
+        while ai < argc {
+            let alen: i64 = os::arg_copy(ai, arg_buf);
+            if alen <= 0i64 || (alen as u64) >= 4096u64 {
+                let _w: i64 = os::stderr_write("RAISIN_LEAN_ERR invalid argument\n");
+                return 2i32;
+            }
+            let n: u64 = alen as u64;
+            if slice_eq_lit(arg_buf, n, "--strict-axioms") {
+                strict_axioms = 1u64;
+            } else if slice_eq_lit(arg_buf, n, "--quiet") {
+                quiet = 1u64;
+            } else if slice_eq_lit(arg_buf, n, "--stats") {
+                show_stats = 1u64;
+            } else if slice_eq_lit(arg_buf, n, "--print-merkle") {
+                show_merkle = 1u64;
+            } else if arg_buf[0] == b'-' {
+                let _w: i64 = os::stderr_write("RAISIN_LEAN_ERR unknown flag\n");
+                return 2i32;
+            } else {
+                if path_arg_idx != 0u64 {
+                    let _w: i64 = os::stderr_write("RAISIN_LEAN_ERR multiple input files\n");
+                    return 2i32;
+                }
+                path_arg_idx = ai;
+            }
+            ai = ai +% 1u64;
+        }
+    }
+
+    if path_arg_idx == 0u64 {
+        let _w: i64 = os::stderr_write("RAISIN_LEAN_ERR missing <file.export>\n");
+        return 2i32;
+    }
+
+    let mut exit_code: i32 = 0i32;
+    // Allocate 576 MiB demand-paged virtual arena (Linux only faults pages actually touched!)
+    arena main_arena(603979776u64) {
+        let mut path_buf: MutSlice<u8> = main_arena.alloc_slice::<u8>(4096u64);
+        let plen: i64 = os::arg_copy(path_arg_idx, path_buf);
+        if plen <= 0i64 || (plen as u64) >= 4096u64 {
+            let _w: i64 = os::stderr_write("RAISIN_LEAN_ERR bad path\n");
+            return 2i32;
+        }
+        let mut m8: MutSlice<u8> = main_arena.alloc_slice::<u8>(M8_TOTAL);
+        let mut m32: MutSlice<u32> = main_arena.alloc_slice::<u32>(M32_TOTAL);
+        let mut m64: MutSlice<u64> = main_arena.alloc_slice::<u64>(M64_TOTAL);
+
+        arena_init_state(m8, m32, m64);
+        m64[HDR_STRICT_AXIOMS] = strict_axioms;
+        m64[HDR_QUIET] = quiet;
+        m64[HDR_SHOW_STATS] = show_stats;
+
+        let t0: u64 = os::monotonic_ns();
+        let nread: i64 = os::read_file(path_buf[0..(plen as u64)], m8[M8_FILE_OFF..(M8_FILE_OFF +% M8_FILE_CAP)]);
+        if nread < 0i64 {
+            let _w: i64 = os::stderr_write("RAISIN_LEAN_ERR code=1 name=ERR_IO\n");
+            return 1i32;
+        }
+        // Fail closed if file filled entire 64 MiB buffer (possible silent truncation!)
+        if (nread as u64) >= M8_FILE_CAP {
+            let _w: i64 = os::stderr_write("RAISIN_LEAN_ERR code=2 name=ERR_FILE_TOO_LARGE\n");
+            return 2i32;
+        }
+        m64[HDR_FILE_LEN] = nread as u64;
+
+        let ok: bool = parse_and_verify_export(m8, m32, m64, nread as u64);
+        let t1: u64 = os::monotonic_ns();
+        let elapsed_us: u64 = (t1 -% t0) / 1000u64;
+        let rss_kib: u64 = read_rss_kib();
+
+        if ok && m64[HDR_ERR_CODE] == ERR_OK {
+            if quiet == 0u64 {
+                let mut pos: u64 = 0u64;
+                out_push_str(m8, pos, "RAISIN_LEAN_OK decls=");
+                out_push_u64(m8, pos, m64[HDR_DECL_CNT]);
+                out_push_str(m8, pos, " ax=");
+                out_push_u64(m8, pos, m64[HDR_STAT_AX]);
+                out_push_str(m8, pos, " def=");
+                out_push_u64(m8, pos, m64[HDR_STAT_DEF]);
+                out_push_str(m8, pos, " thm=");
+                out_push_u64(m8, pos, m64[HDR_STAT_THM]);
+                out_push_str(m8, pos, " opq=");
+                out_push_u64(m8, pos, m64[HDR_STAT_OPQ]);
+                out_push_str(m8, pos, " quot=");
+                out_push_u64(m8, pos, m64[HDR_STAT_QUOT]);
+                out_push_str(m8, pos, " ind=");
+                out_push_u64(m8, pos, m64[HDR_STAT_IND]);
+                out_push_str(m8, pos, " ctor=");
+                out_push_u64(m8, pos, m64[HDR_STAT_CTOR]);
+                out_push_str(m8, pos, " rec=");
+                out_push_u64(m8, pos, m64[HDR_STAT_REC]);
+                out_push_str(m8, pos, " exprs=");
+                out_push_u64(m8, pos, m64[HDR_EXPR_CNT]);
+                out_push_str(m8, pos, " nat_fast=");
+                out_push_hex(m8, pos, m64[HDR_NAT_FAST_MASK]);
+                out_push_str(m8, pos, " axioms=[");
+                let acnt: u64 = m64[HDR_AXIOM_CNT];
+                let mut ai: u64 = 0u64;
+                while ai < acnt && ai < 32u64 {
+                    if ai > 0u64 { out_push_byte(m8, pos, b','); }
+                    out_push_name(m8, m32, m64, pos, m64[M64_AUX_OFF +% ai] as u32, 0u32);
+                    ai = ai +% 1u64;
+                }
+                out_push_str(m8, pos, "]");
+                if show_stats != 0u64 {
+                    out_push_str(m8, pos, " elapsed_us=");
+                    out_push_u64(m8, pos, elapsed_us);
+                    out_push_str(m8, pos, " rss_kib=");
+                    out_push_u64(m8, pos, rss_kib);
+                    out_push_str(m8, pos, " names=");
+                    out_push_u64(m8, pos, m64[HDR_NAME_CNT]);
+                    out_push_str(m8, pos, " lvls=");
+                    out_push_u64(m8, pos, m64[HDR_LVL_CNT]);
+                    out_push_str(m8, pos, " fvars=");
+                    out_push_u64(m8, pos, m64[HDR_NEXT_FVAR]);
+                }
+                out_push_byte(m8, pos, b'\n');
+                if show_merkle != 0u64 {
+                    let dcnt: u64 = m64[HDR_DECL_CNT];
+                    let mut di: u64 = 0u64;
+                    while di < dcnt {
+                        let dnm: u32 = decl_name(m32, di as u32);
+                        let dtg: u8 = m8[M8_NAME_TAG_OFF +% (dnm as u64)];
+                        if m8[M8_DECL_HASHED_OFF +% di] == 2u8
+                            && (dtg == NT_NAT_DIV || dtg == NT_NAT_MOD || dtg == NT_NAT_GCD
+                             || dtg == NT_NAT_LAND || dtg == NT_NAT_LOR || dtg == NT_NAT_XOR)
+                        {
+                            out_push_str(m8, pos, "MERKLE ");
+                            out_push_name(m8, m32, m64, pos, dnm, 0u32);
+                            out_push_byte(m8, pos, b' ');
+                            out_push_digest32(m8, pos, M8_DECL_DIGEST_OFF +% di *% 32u64);
+                            out_push_byte(m8, pos, b'\n');
+                        }
+                        di = di +% 1u64;
+                    }
+                }
+                let _w: i64 = os::stdout_write(m8[M8_OUT_OFF..(M8_OUT_OFF +% pos)]);
+            }
+            exit_code = 0i32;
+        } else {
+            let code: u64 = m64[HDR_ERR_CODE];
+            let mut pos: u64 = 0u64;
+            out_push_str(m8, pos, "RAISIN_LEAN_ERR code=");
+            out_push_u64(m8, pos, code);
+            out_push_str(m8, pos, " name=");
+            out_push_err_name(m8, pos, code);
+            out_push_str(m8, pos, " line=");
+            out_push_u64(m8, pos, m64[HDR_ERR_LINE]);
+            let dn: u32 = m64[HDR_ERR_DECL_NAME] as u32;
+            if dn != 0u32 {
+                out_push_str(m8, pos, " decl=");
+                out_push_name(m8, m32, m64, pos, dn, 0u32);
+            }
+            out_push_byte(m8, pos, b'\n');
+            let _w: i64 = os::stderr_write(m8[M8_OUT_OFF..(M8_OUT_OFF +% pos)]);
+            if code > 0u64 && code < 126u64 { exit_code = code as i32; }
+            else { exit_code = 1i32; }
+        }
+    }
+    return exit_code;
+}

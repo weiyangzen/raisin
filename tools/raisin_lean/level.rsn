@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin v0.7.1 — Pure-.rsn Independent Lean 4.29 Kernel Checker
+// Module 3/7: Complete Lean 4 Universe Level Algebra (Hash-Consed + Exact `imax` Case-Splitting)
+module raisin_lean_level;
+import ./arena_layout;
+
+const LM_HAS_PARAM: u8 = 8u8;
+const MAX_LVL_SPLIT_DEPTH: u32 = 16u32;
+
+@verify(checked)
+fn lvl_kind(m8: Slice<u8>, lid: u32) -> u8 effect(pure) {
+    return m8[M8_LVL_KIND_OFF +% (lid as u64)] & 7u8;
+}
+
+@verify(checked)
+fn lvl_has_param(m8: Slice<u8>, lid: u32) -> bool effect(pure) {
+    return (m8[M8_LVL_KIND_OFF +% (lid as u64)] & LM_HAS_PARAM) != 0u8;
+}
+
+@verify(checked)
+fn lvl_a(m32: Slice<u32>, lid: u32) -> u32 effect(pure) {
+    return m32[M32_LVL_DATA_OFF +% (lid as u64) *% 2u64];
+}
+
+@verify(checked)
+fn lvl_b(m32: Slice<u32>, lid: u32) -> u32 effect(pure) {
+    return m32[M32_LVL_DATA_OFF +% (lid as u64) *% 2u64 +% 1u64];
+}
+
+@verify(checked)
+fn mk_lvl_hc(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    kind: u8,
+    hp: bool,
+    a: u32,
+    b: u32,
+) -> u32 effect(pure) {
+    if kind == LK_ZERO { return 0u32; }
+    let h: u64 = hash_combine(mix64(((kind as u64) << 40u64) ^ (a as u64)), b as u64);
+    let mut slot: u64 = h & LVL_HTAB_MASK;
+    for _p in 0..1024u64 {
+        let cur: u32 = m32[M32_LVL_HTAB_OFF +% slot];
+        if cur == 0u32 {
+            let lid: u64 = m64[HDR_LVL_CNT];
+            if lid >= MAX_LVLS { fail_err(m64, ERR_CAPACITY); return 0u32; }
+            m64[HDR_LVL_CNT] = lid +% 1u64;
+            let mut mk: u8 = kind;
+            if hp { mk = mk | LM_HAS_PARAM; }
+            m8[M8_LVL_KIND_OFF +% lid] = mk;
+            m32[M32_LVL_DATA_OFF +% lid *% 2u64] = a;
+            m32[M32_LVL_DATA_OFF +% lid *% 2u64 +% 1u64] = b;
+            m64[M64_LVL_HASH_OFF +% lid] = h;
+            m32[M32_LVL_HTAB_OFF +% slot] = (lid as u32) +% 1u32;
+            return lid as u32;
+        }
+        let cid: u32 = cur -% 1u32;
+        if m64[M64_LVL_HASH_OFF +% (cid as u64)] == h
+            && lvl_kind(m8, cid) == kind
+            && lvl_a(m32, cid) == a
+            && lvl_b(m32, cid) == b
+        {
+            return cid;
+        }
+        slot = (slot +% 1u64) & LVL_HTAB_MASK;
+    }
+    fail_err(m64, ERR_CAPACITY);
+    return 0u32;
+}
+
+@verify(checked)
+fn mk_lvl_param(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, nid: u32) -> u32 effect(pure) {
+    return mk_lvl_hc(m8, m32, m64, LK_PARAM, true, nid, 0u32);
+}
+
+@verify(checked)
+fn mk_lvl_succ(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, u: u32) -> u32 effect(pure) {
+    return mk_lvl_hc(m8, m32, m64, LK_SUCC, lvl_has_param(m8, u), u, 0u32);
+}
+
+@verify(checked)
+fn lvl_is_explicit(m8: Slice<u8>, u: u32) -> bool effect(pure) {
+    return !lvl_has_param(m8, u);
+}
+
+@verify(checked)
+fn lvl_to_offset(m8: Slice<u8>, m32: Slice<u32>, u: u32, out_base: inout u32, out_k: inout u32) -> void effect(pure) {
+    let mut cur: u32 = u;
+    let mut k: u32 = 0u32;
+    while lvl_kind(m8, cur) == LK_SUCC {
+        cur = lvl_a(m32, cur);
+        k = k +% 1u32;
+    }
+    out_base = cur;
+    out_k = k;
+}
+
+@verify(checked)
+fn mk_lvl_add_offset(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, base: u32, k: u32) -> u32 effect(pure) {
+    let mut cur: u32 = base;
+    let mut i: u32 = 0u32;
+    while i < k {
+        cur = mk_lvl_succ(m8, m32, m64, cur);
+        i = i +% 1u32;
+    }
+    return cur;
+}
+
+// Lean 4 canonical `mk_max` (src/kernel/level.cpp)
+@verify(checked)
+fn mk_lvl_max(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, l1: u32, l2: u32) -> u32 effect(pure) {
+    if l1 == l2 { return l1; }
+    if l1 == 0u32 { return l2; }
+    if l2 == 0u32 { return l1; }
+    if lvl_is_explicit(m8, l1) && lvl_is_explicit(m8, l2) {
+        let mut b1: u32 = 0u32; let mut k1: u32 = 0u32;
+        let mut b2: u32 = 0u32; let mut k2: u32 = 0u32;
+        lvl_to_offset(m8, m32, l1, b1, k1);
+        lvl_to_offset(m8, m32, l2, b2, k2);
+        if k1 >= k2 { return l1; }
+        return l2;
+    }
+    let mut b1: u32 = 0u32; let mut k1: u32 = 0u32;
+    let mut b2: u32 = 0u32; let mut k2: u32 = 0u32;
+    lvl_to_offset(m8, m32, l1, b1, k1);
+    lvl_to_offset(m8, m32, l2, b2, k2);
+    if b1 == b2 {
+        if k1 >= k2 { return l1; }
+        return l2;
+    }
+    if k1 > 0u32 && k2 > 0u32 {
+        let mut m: u32 = k1;
+        if k2 < m { m = k2; }
+        let s1: u32 = mk_lvl_add_offset(m8, m32, m64, b1, k1 -% m);
+        let s2: u32 = mk_lvl_add_offset(m8, m32, m64, b2, k2 -% m);
+        let inner: u32 = mk_lvl_max(m8, m32, m64, s1, s2);
+        return mk_lvl_add_offset(m8, m32, m64, inner, m);
+    }
+    let hp: bool = lvl_has_param(m8, l1) || lvl_has_param(m8, l2);
+    return mk_lvl_hc(m8, m32, m64, LK_MAX, hp, l1, l2);
+}
+
+// Lean 4 canonical `mk_imax` (src/kernel/level.cpp):
+//   imax u 0 = 0, imax u (succ v) = max u (succ v), imax 0 u = u, imax 1 u = u, imax u u = u,
+//   imax u (max a b) = max (imax u a) (imax u b), imax u (imax a b) = max (imax u b) (imax a b)!
+@verify(checked)
+fn mk_lvl_imax(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, l1: u32, l2: u32) -> u32 effect(pure) {
+    if l2 == 0u32 { return 0u32; }
+    if lvl_kind(m8, l2) == LK_SUCC { return mk_lvl_max(m8, m32, m64, l1, l2); }
+    if l1 == 0u32 || l1 == l2 { return l2; }
+    // imax 1 u = u
+    if lvl_kind(m8, l1) == LK_SUCC && lvl_a(m32, l1) == 0u32 { return l2; }
+    if lvl_kind(m8, l2) == LK_MAX {
+        let r1: u32 = mk_lvl_imax(m8, m32, m64, l1, lvl_a(m32, l2));
+        let r2: u32 = mk_lvl_imax(m8, m32, m64, l1, lvl_b(m32, l2));
+        return mk_lvl_max(m8, m32, m64, r1, r2);
+    }
+    if lvl_kind(m8, l2) == LK_IMAX {
+        let lb: u32 = lvl_b(m32, l2);
+        let r1: u32 = mk_lvl_imax(m8, m32, m64, l1, lb);
+        let r2: u32 = mk_lvl_imax(m8, m32, m64, lvl_a(m32, l2), lb);
+        return mk_lvl_max(m8, m32, m64, r1, r2);
+    }
+    let hp: bool = lvl_has_param(m8, l1) || lvl_has_param(m8, l2);
+    return mk_lvl_hc(m8, m32, m64, LK_IMAX, hp, l1, l2);
+}
+
+// Substitute universe parameters `up_names[0..up_len)` with `up_vals[0..up_len)`
+@verify(checked)
+fn lvl_subst(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    u: u32,
+    up_off: u32,
+    val_off: u32,
+    n: u32,
+) -> u32 effect(pure) {
+    if n == 0u32 || !lvl_has_param(m8, u) { return u; }
+    let k: u8 = lvl_kind(m8, u);
+    if k == LK_ZERO { return 0u32; }
+    if k == LK_PARAM {
+        let p: u32 = lvl_a(m32, u);
+        let mut i: u64 = 0u64;
+        let nu: u64 = n as u64;
+        while i < nu {
+            if m32[M32_LIST_POOL_OFF +% (up_off as u64) +% i] == p {
+                return m32[M32_LIST_POOL_OFF +% (val_off as u64) +% i];
+            }
+            i = i +% 1u64;
+        }
+        return u;
+    }
+    if k == LK_SUCC {
+        let s: u32 = lvl_subst(m8, m32, m64, lvl_a(m32, u), up_off, val_off, n);
+        return mk_lvl_succ(m8, m32, m64, s);
+    }
+    let s1: u32 = lvl_subst(m8, m32, m64, lvl_a(m32, u), up_off, val_off, n);
+    let s2: u32 = lvl_subst(m8, m32, m64, lvl_b(m32, u), up_off, val_off, n);
+    if k == LK_MAX { return mk_lvl_max(m8, m32, m64, s1, s2); }
+    return mk_lvl_imax(m8, m32, m64, s1, s2);
+}
+
+// Replace single param `p_name` with level `repl` (for `imax` semantic case-splitting!)
+@verify(checked)
+fn lvl_replace_param(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    u: u32,
+    p_name: u32,
+    repl: u32,
+) -> u32 effect(pure) {
+    if !lvl_has_param(m8, u) { return u; }
+    let k: u8 = lvl_kind(m8, u);
+    if k == LK_PARAM {
+        if lvl_a(m32, u) == p_name { return repl; }
+        return u;
+    }
+    if k == LK_SUCC {
+        let s: u32 = lvl_replace_param(m8, m32, m64, lvl_a(m32, u), p_name, repl);
+        return mk_lvl_succ(m8, m32, m64, s);
+    }
+    let s1: u32 = lvl_replace_param(m8, m32, m64, lvl_a(m32, u), p_name, repl);
+    let s2: u32 = lvl_replace_param(m8, m32, m64, lvl_b(m32, u), p_name, repl);
+    if k == LK_MAX { return mk_lvl_max(m8, m32, m64, s1, s2); }
+    return mk_lvl_imax(m8, m32, m64, s1, s2);
+}
+
+// Find a `Param` appearing as the right argument of an `IMax` inside `u`, or `U32_NONE`.
+@verify(checked)
+fn lvl_find_imax_param(m8: Slice<u8>, m32: Slice<u32>, u: u32) -> u32 effect(pure) {
+    if !lvl_has_param(m8, u) { return U32_NONE; }
+    let k: u8 = lvl_kind(m8, u);
+    if k == LK_SUCC { return lvl_find_imax_param(m8, m32, lvl_a(m32, u)); }
+    if k == LK_IMAX {
+        let rb: u32 = lvl_b(m32, u);
+        if lvl_kind(m8, rb) == LK_PARAM { return lvl_a(m32, rb); }
+        let f1: u32 = lvl_find_imax_param(m8, m32, lvl_a(m32, u));
+        if f1 != U32_NONE { return f1; }
+        return lvl_find_imax_param(m8, m32, rb);
+    }
+    if k == LK_MAX {
+        let f1: u32 = lvl_find_imax_param(m8, m32, lvl_a(m32, u));
+        if f1 != U32_NONE { return f1; }
+        return lvl_find_imax_param(m8, m32, lvl_b(m32, u));
+    }
+    return U32_NONE;
+}
+
+// Core structural `is_geq` on `imax`-free (or already-split) levels: `l1 >= l2`
+@verify(checked)
+fn lvl_is_geq_core(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    l1: u32,
+    l2: u32,
+    depth: u32,
+) -> bool effect(pure) {
+    if l1 == l2 || l2 == 0u32 { return true; }
+    if depth >= 128u32 { return false; }
+
+    let mut b1: u32 = 0u32; let mut k1: u32 = 0u32;
+    let mut b2: u32 = 0u32; let mut k2: u32 = 0u32;
+    lvl_to_offset(m8, m32, l1, b1, k1);
+    lvl_to_offset(m8, m32, l2, b2, k2);
+    if b1 == b2 { return k1 >= k2; }
+    if b2 == 0u32 && k1 >= k2 { return true; }
+
+    // Decompose `max` on RHS first (`l1 >= max a b  <=>  l1 >= a && l1 >= b`)
+    if lvl_kind(m8, b2) == LK_MAX {
+        let r1: u32 = mk_lvl_add_offset(m8, m32, m64, lvl_a(m32, b2), k2);
+        let r2: u32 = mk_lvl_add_offset(m8, m32, m64, lvl_b(m32, b2), k2);
+        return lvl_is_geq_core(m8, m32, m64, l1, r1, depth +% 1u32)
+            && lvl_is_geq_core(m8, m32, m64, l1, r2, depth +% 1u32);
+    }
+    // Decompose `max` on LHS (`max a b >= l2` if `a >= l2 || b >= l2`)
+    if lvl_kind(m8, b1) == LK_MAX {
+        let a1: u32 = mk_lvl_add_offset(m8, m32, m64, lvl_a(m32, b1), k1);
+        if lvl_is_geq_core(m8, m32, m64, a1, l2, depth +% 1u32) { return true; }
+        let a2: u32 = mk_lvl_add_offset(m8, m32, m64, lvl_b(m32, b1), k1);
+        return lvl_is_geq_core(m8, m32, m64, a2, l2, depth +% 1u32);
+    }
+    if k1 > 0u32 && k2 > 0u32 {
+        let mut m: u32 = k1;
+        if k2 < m { m = k2; }
+        let s1: u32 = mk_lvl_add_offset(m8, m32, m64, b1, k1 -% m);
+        let s2: u32 = mk_lvl_add_offset(m8, m32, m64, b2, k2 -% m);
+        return lvl_is_geq_core(m8, m32, m64, s1, s2, depth +% 1u32);
+    }
+    return false;
+}
+
+// Exact Lean 4 semantic `lvl_is_geq(l1, l2)`:
+// Case-splits any `imax(..., p)` parameter on `p = 0` AND `p = succ(p)` (capped at 16 splits to block DoS)!
+@verify(checked)
+fn lvl_is_geq_split(
+    m8: inout MutSlice<u8>,
+    m32: inout MutSlice<u32>,
+    m64: inout MutSlice<u64>,
+    l1: u32,
+    l2: u32,
+    splits: u32,
+) -> bool effect(pure) {
+    if l1 == l2 || l2 == 0u32 { return true; }
+    let mut p: u32 = lvl_find_imax_param(m8, m32, l1);
+    if p == U32_NONE { p = lvl_find_imax_param(m8, m32, l2); }
+    if p == U32_NONE {
+        return lvl_is_geq_core(m8, m32, m64, l1, l2, 0u32);
+    }
+    if splits >= MAX_LVL_SPLIT_DEPTH { return false; }
+    // Branch 1: p = 0
+    let a0: u32 = lvl_replace_param(m8, m32, m64, l1, p, 0u32);
+    let b0: u32 = lvl_replace_param(m8, m32, m64, l2, p, 0u32);
+    if !lvl_is_geq_split(m8, m32, m64, a0, b0, splits +% 1u32) { return false; }
+    // Branch 2: p = succ(p)
+    let p_lvl: u32 = mk_lvl_param(m8, m32, m64, p);
+    let sp: u32 = mk_lvl_succ(m8, m32, m64, p_lvl);
+    let a1: u32 = lvl_replace_param(m8, m32, m64, l1, p, sp);
+    let b1: u32 = lvl_replace_param(m8, m32, m64, l2, p, sp);
+    return lvl_is_geq_split(m8, m32, m64, a1, b1, splits +% 1u32);
+}
+
+@verify(checked)
+fn lvl_is_geq(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, l1: u32, l2: u32) -> bool effect(pure) {
+    return lvl_is_geq_split(m8, m32, m64, l1, l2, 0u32);
+}
+
+@verify(checked)
+fn lvl_is_eq(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, l1: u32, l2: u32) -> bool effect(pure) {
+    if l1 == l2 { return true; }
+    return lvl_is_geq(m8, m32, m64, l1, l2) && lvl_is_geq(m8, m32, m64, l2, l1);
+}
+
+@verify(checked)
+fn lvl_is_zero(m8: inout MutSlice<u8>, m32: inout MutSlice<u32>, m64: inout MutSlice<u64>, u: u32) -> bool effect(pure) {
+    return lvl_is_geq(m8, m32, m64, 0u32, u);
+}
+
+// Check that every `Level.param(p)` inside `u` is declared in `m32[M32_LIST_POOL_OFF + up_off .. + up_len]`!
+@verify(checked)
+fn lvl_check_params(m8: Slice<u8>, m32: Slice<u32>, u: u32, up_off: u32, up_len: u32) -> bool effect(pure) {
+    if !lvl_has_param(m8, u) { return true; }
+    let k: u8 = lvl_kind(m8, u);
+    if k == LK_PARAM {
+        let p: u32 = lvl_a(m32, u);
+        let mut i: u64 = 0u64;
+        let nu: u64 = up_len as u64;
+        while i < nu {
+            if m32[M32_LIST_POOL_OFF +% (up_off as u64) +% i] == p { return true; }
+            i = i +% 1u64;
+        }
+        return false;
+    }
+    if k == LK_SUCC { return lvl_check_params(m8, m32, lvl_a(m32, u), up_off, up_len); }
+    return lvl_check_params(m8, m32, lvl_a(m32, u), up_off, up_len)
+        && lvl_check_params(m8, m32, lvl_b(m32, u), up_off, up_len);
+}
+
+@verify(checked)
+fn uparams_are_unique(m32: Slice<u32>, up_off: u32, up_len: u32) -> bool effect(pure) {
+    let n: u64 = up_len as u64;
+    let base: u64 = M32_LIST_POOL_OFF +% (up_off as u64);
+    let mut i: u64 = 0u64;
+    while i < n {
+        let pi: u32 = m32[base +% i];
+        let mut j: u64 = i +% 1u64;
+        while j < n {
+            if m32[base +% j] == pi { return false; }
+            j = j +% 1u64;
+        }
+        i = i +% 1u64;
+    }
+    return true;
+}
