@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use raisin_core::*;
 use raisin_prove_opt::OptLevel;
 use crate::asm_x86::*;
+use crate::crc_fold;
 use crate::crc_fold::emit_crc32c_u64_fast_loop;
 use crate::regalloc::{
     allocate_registers, emit_parallel_moves, for_each_mir_def, for_each_mir_use, mir_inst_dst,
@@ -128,6 +129,7 @@ fn agg_field_byte_offset(agg_ty: &MirType, field_idx: usize, module: &MirModule)
 struct CryptoRodata {
     sha256_ro_id: Option<u32>,
     chacha20_ro_id: Option<u32>,
+    crc32_ieee_ro_id: Option<u32>,
 }
 
 const SHA256_K_U32: [u32; 64] = [
@@ -153,15 +155,17 @@ pub fn compile_module_x86(module: &MirModule, cpu: CpuTarget, opt: OptLevel) -> 
         rodata.extend_from_slice(blob);
     }
 
-    // Lazily append static `.rodata` constant tables ONLY when the module uses hardware crypto kernels
+    // Lazily append static `.rodata` constant tables ONLY when the module uses hardware crypto/CRC kernels
     let mut uses_sha256 = false;
     let mut uses_chacha20 = false;
+    let mut uses_crc32_ieee = false;
     for f in &module.funcs {
         for b in &f.blocks {
             for inst in &b.insts {
                 match inst {
                     MirInst::Sha256Compress { .. } => uses_sha256 = true,
-                    MirInst::ChaCha20Xor { .. } => uses_chacha20 = true,
+                    MirInst::ChaCha20Xor { .. } | MirInst::AeadChaCha20Poly1305 { .. } => uses_chacha20 = true,
+                    MirInst::Crc32Slice { is_ieee: true, .. } => uses_crc32_ieee = true,
                     _ => {}
                 }
             }
@@ -199,6 +203,15 @@ pub fn compile_module_x86(module: &MirModule, cpu: CpuTarget, opt: OptLevel) -> 
         // Offset +96 (16B): CTR_STEP_16 = [16, 0, 0, 0]
         rodata.extend_from_slice(&16u32.to_le_bytes());
         rodata.extend_from_slice(&[0u8; 12]);
+    }
+    if uses_crc32_ieee {
+        while rodata.len() % 16 != 0 { rodata.push(0); }
+        crypto_ro.crc32_ieee_ro_id = Some(rodata_offsets.len() as u32);
+        rodata_offsets.push(rodata.len());
+        let lut = crc_fold::build_crc32_ieee_lut();
+        for &v in &lut {
+            rodata.extend_from_slice(&v.to_le_bytes());
+        }
     }
 
     let mut asm = X86Asm::new();
@@ -2777,11 +2790,29 @@ fn lower_inst(
                 asm.mov_ri64(Reg::Rdx, cap_val);
                 asm.mov_store64(Reg::Rbp, hdr_off + 16, Reg::Rdx); // header.cap = exact cap_val
                 if cap_val > 0 {
-                    let qwords = (cap_val + 7) / 8;
-                    asm.xor_rr32(Reg::Rax, Reg::Rax);
-                    asm.mov_ri64(Reg::Rcx, qwords);
-                    asm.cld_flag();
-                    asm.rep_stosq();
+                    if cpu == CpuTarget::Avx512 && cap_val <= 512 {
+                        // v0.8: Zero-microcode ZMM stores for small stack arenas (eliminates ~25-cycle rep stosq startup!)
+                        *used_avx = true;
+                        asm.vpxorq_zmm(0, 0, 0);
+                        let n64 = (cap_val / 64) as i32;
+                        for k in 0..n64 {
+                            asm.vmovdqu64_store_disp_zmm(Reg::Rdi, k * 64, 0);
+                        }
+                        let rem = cap_val % 64;
+                        if rem > 0 {
+                            let rem_q = ((rem + 7) / 8) as i32;
+                            asm.xor_rr32(Reg::Rax, Reg::Rax);
+                            for q in 0..rem_q {
+                                asm.mov_store64(Reg::Rdi, n64 * 64 + q * 8, Reg::Rax);
+                            }
+                        }
+                    } else {
+                        let qwords = (cap_val + 7) / 8;
+                        asm.xor_rr32(Reg::Rax, Reg::Rax);
+                        asm.mov_ri64(Reg::Rcx, qwords);
+                        asm.cld_flag();
+                        asm.rep_stosq();
+                    }
                 }
                 asm.lea_disp(Reg::Rax, Reg::Rbp, hdr_off);
                 layout.write_gpr(asm, *dst, Reg::Rax);
@@ -3423,6 +3454,43 @@ fn lower_inst(
             let const_blocks = layout.const_imm.get(*blocks as usize).copied().flatten();
             emit_poly1305_blocks(asm, layout, *dst, *st, st_loff, *data, data_loff, *off, *blocks, *hibit, const_blocks, cpu, used_avx);
         }
+        MirInst::Crc32Slice { dst, seed, data, off, len, is_ieee, .. } => {
+            let &data_loff = layout.len_slot.get(data)
+                .ok_or_else(|| "Crc32Slice missing data len_slot".to_string())?;
+            emit_crc32_slice(
+                asm, layout, *dst, *seed, *data, data_loff, *off, *len, *is_ieee,
+                crypto_ro.crc32_ieee_ro_id, cpu, used_avx,
+            )?;
+        }
+        MirInst::AeadChaCha20Poly1305 {
+            dst, key, key_off, nonce, nonce_off, aad, aad_off, aad_len,
+            inp, in_off, len, out, out_off, tag, tag_off, is_open, ..
+        } => {
+            let &k_loff = layout.len_slot.get(key)
+                .ok_or_else(|| "AeadChaCha20Poly1305 missing key len_slot".to_string())?;
+            let &n_loff = layout.len_slot.get(nonce)
+                .ok_or_else(|| "AeadChaCha20Poly1305 missing nonce len_slot".to_string())?;
+            let &a_loff = layout.len_slot.get(aad)
+                .ok_or_else(|| "AeadChaCha20Poly1305 missing aad len_slot".to_string())?;
+            let &in_loff = layout.len_slot.get(inp)
+                .ok_or_else(|| "AeadChaCha20Poly1305 missing inp len_slot".to_string())?;
+            let &out_loff = layout.len_slot.get(out)
+                .ok_or_else(|| "AeadChaCha20Poly1305 missing out len_slot".to_string())?;
+            let &t_loff = layout.len_slot.get(tag)
+                .ok_or_else(|| "AeadChaCha20Poly1305 missing tag len_slot".to_string())?;
+            let ro_id = crypto_ro.chacha20_ro_id
+                .ok_or_else(|| "AeadChaCha20Poly1305 missing static rodata table".to_string())?;
+            emit_aead_chacha20_poly1305(
+                asm, layout, *dst,
+                *key, k_loff, *key_off,
+                *nonce, n_loff, *nonce_off,
+                *aad, a_loff, *aad_off, *aad_len,
+                *inp, in_loff, *in_off, *len,
+                *out, out_loff, *out_off,
+                *tag, t_loff, *tag_off,
+                *is_open, ro_id, cpu, used_avx,
+            );
+        }
         MirInst::LeaseEnter { .. } | MirInst::LeaseExit { .. }
         | MirInst::LoopHint { .. } => {}
     }
@@ -4013,12 +4081,12 @@ fn emit_sha256_compress(
     asm.lea_rip_rodata(Reg::R10, ro_id); // [r10+0..256] = K256[0..64] LE, [r10+256..272] = BSWAP_MASK
 
     if cpu == CpuTarget::Avx512 {
-        // Intel/AMD SHA-NI kernel (xmm0..xmm10, ZERO stack traffic, ZERO 0x66 on sha256*!)
-        // xmm0=WK(implicit), xmm1=STATE1([F,E,B,A]), xmm2=STATE0([H,G,D,C]),
-        // xmm3..xmm6=MSG0..MSG3, xmm7=TMP, xmm8=SAVE1, xmm9=SAVE0, xmm10=BSWAP_MASK
+        // R3-3: Exact 8-byte load/store on st[0..32] and msg[0..64] eliminates all 8B->16B STLF aborts!
         asm.movdqu_load_disp_xmm(10, Reg::R10, 256);
-        asm.movdqu_load_disp_xmm(1, Reg::Rdi, 0);  // [A, B, C, D]
-        asm.movdqu_load_disp_xmm(2, Reg::Rdi, 16); // [E, F, G, H]
+        asm.movq_load_xmm(1, Reg::Rdi, 0);
+        asm.pinsrq_load_xmm(1, Reg::Rdi, 8, 1);  // [A, B, C, D]
+        asm.movq_load_xmm(2, Reg::Rdi, 16);
+        asm.pinsrq_load_xmm(2, Reg::Rdi, 24, 1); // [E, F, G, H]
         asm.movdqa_rr_xmm(7, 2);
         asm.punpcklqdq_xmm(7, 1);                  // [E, F, A, B]
         asm.punpckhqdq_xmm(2, 1);                  // [G, H, C, D]
@@ -4031,7 +4099,9 @@ fn emit_sha256_compress(
         asm.movdqa_rr_xmm(9, 2); // SAVE0
 
         for i in 0..4u8 {
-            asm.movdqu_load_disp_xmm(3 + i, Reg::Rsi, (i as i32) * 16);
+            let disp = (i as i32) * 16;
+            asm.movq_load_xmm(3 + i, Reg::Rsi, disp);
+            asm.pinsrq_load_xmm(3 + i, Reg::Rsi, disp + 8, 1);
             asm.pshufb_xmm(3 + i, 10);
         }
 
@@ -4071,8 +4141,10 @@ fn emit_sha256_compress(
         asm.movdqa_rr_xmm(1, 7);
         asm.punpcklqdq_xmm(1, 0);   // [A, B, C, D]
         asm.punpckhqdq_xmm(7, 0);   // [E, F, G, H]
-        asm.movdqu_store_disp_xmm(Reg::Rdi, 0, 1);
-        asm.movdqu_store_disp_xmm(Reg::Rdi, 16, 7);
+        asm.movq_store_xmm(Reg::Rdi, 0, 1);
+        asm.pextrq_store_xmm(Reg::Rdi, 8, 1, 1);
+        asm.movq_store_xmm(Reg::Rdi, 16, 7);
+        asm.pextrq_store_xmm(Reg::Rdi, 24, 7, 1);
         asm.mov_rr(Reg::Rax, Reg::R9);
         asm.jmp(done);
     } else {
@@ -4366,10 +4438,6 @@ fn emit_chacha20_xor(
         let loop4 = asm.new_label();
         let dr4 = asm.new_label();
         let tail_lt256 = asm.new_label();
-        let tail8_chk = asm.new_label();
-        let tail8_lp = asm.new_label();
-        let tail1_chk = asm.new_label();
-        let tail1_lp = asm.new_label();
         let avx_done = asm.new_label();
 
         // Main 16-block (1,024B/iter) loop
@@ -4489,38 +4557,9 @@ fn emit_chacha20_xor(
         asm.jcc(Cond::Ne, loop4);
         asm.jmp(avx_done);
 
-        // < 256B final tail: spill 256B keystream to [rsp+0..256], XOR 8B then 1B
+        // v0.8: Zero-STLF AVX-512BW masked < 256B final tail (0 stack spills, 0 scalar loops!)
         asm.bind_label(tail_lt256);
-        asm.vmovdqu64_store_disp_zmm(Reg::Rsp, 0, 0);
-        asm.vmovdqu64_store_disp_zmm(Reg::Rsp, 64, 1);
-        asm.vmovdqu64_store_disp_zmm(Reg::Rsp, 128, 2);
-        asm.vmovdqu64_store_disp_zmm(Reg::Rsp, 192, 3);
-        asm.xor_rr32(Reg::R11, Reg::R11);
-
-        asm.bind_label(tail8_chk);
-        asm.cmp_ri32(Reg::Rcx, 8);
-        asm.jcc(Cond::B, tail1_chk);
-        asm.bind_label(tail8_lp);
-        asm.mov_load64_sib_disp(Reg::Rax, Reg::Rsi, Reg::R11, 0);
-        asm.mov_load64_sib_disp(Reg::Rdx, Reg::Rsp, Reg::R11, 0);
-        asm.xor_rr(Reg::Rax, Reg::Rdx);
-        asm.mov_store64_sib_disp(Reg::Rdi, Reg::R11, 0, Reg::Rax);
-        asm.add_ri32(Reg::R11, 8);
-        asm.sub_ri32(Reg::Rcx, 8);
-        asm.cmp_ri32(Reg::Rcx, 8);
-        asm.jcc(Cond::Ae, tail8_lp);
-
-        asm.bind_label(tail1_chk);
-        asm.test_rr(Reg::Rcx, Reg::Rcx);
-        asm.jcc(Cond::E, avx_done);
-        asm.bind_label(tail1_lp);
-        asm.mov_load_sib(Reg::Rax, Reg::Rsi, Reg::R11, 1, 1);
-        asm.mov_load_sib(Reg::Rdx, Reg::Rsp, Reg::R11, 1, 1);
-        asm.xor_rr32(Reg::Rax, Reg::Rdx);
-        asm.mov_store_sib(Reg::Rdi, Reg::R11, 1, Reg::Rax, 1);
-        asm.add_ri32(Reg::R11, 1);
-        asm.dec_r64(Reg::Rcx);
-        asm.jcc(Cond::Ne, tail1_lp);
+        emit_chacha_tail_lt256_avx512(asm, 0, 4, avx_done);
 
         asm.bind_label(avx_done);
         asm.mov_load64(Reg::Rax, Reg::Rsp, 256);
@@ -4765,6 +4804,7 @@ fn emit_poly1305_blocks(
     asm.adc_ri32(Reg::R10, 0);
 
     let blk2_check = asm.new_label();
+    let blk2_r2_ready = asm.new_label();
     let blk1_check = asm.new_label();
     let blk1_loop = asm.new_label();
     let poly_store = asm.new_label();
@@ -4772,7 +4812,82 @@ fn emit_poly1305_blocks(
     // When `blocks` is statically known to be `1` (e.g. AAD/tail/lengths block in AEAD), skip emitting
     // 6.5 KiB of unreachable 8-way AVX-512 + 2-way MUL+ADC code and fall straight into `blk1_loop`!
     let skip_multi = matches!(const_blocks, Some(1));
+    emit_poly1305_core(asm, cpu, skip_multi, used_avx, blk2_check, blk2_r2_ready, blk1_check, blk1_loop, poly_store);
 
+    // Store updated (h0, h1, h2) back to st[0..24]
+    asm.bind_label(poly_store);
+    asm.mov_load64(Reg::Rdi, Reg::Rsp, 24);
+    asm.mov_store64(Reg::Rdi, 0, Reg::R8);
+    asm.mov_store64(Reg::Rdi, 8, Reg::R9);
+    asm.mov_store64(Reg::Rdi, 16, Reg::R10);
+    asm.mov_load64(Reg::Rax, Reg::Rsp, 32);
+    asm.add_ri32(Reg::Rsp, 128);
+    asm.jmp(done);
+
+    asm.bind_label(ret_zero);
+    asm.xor_rr32(Reg::Rax, Reg::Rax);
+    asm.jmp(done);
+
+    asm.bind_label(ret_einval);
+    asm.mov_ri64(Reg::Rax, (-22i64) as u64);
+
+    asm.bind_label(done);
+    layout.write_gpr(asm, dst, Reg::Rax);
+}
+
+/// Zero-STLF AVX-512BW masked `< 256B` ChaCha20 XOR tail (`first_zmm .. first_zmm + n_blocks`).
+/// Preconditions: `1 <= rcx < n_blocks * 64`, `rsi = inp`, `rdi = out`. Clobbers `rax, rcx, zmm25, k1`.
+fn emit_chacha_tail_lt256_avx512(asm: &mut X86Asm, first_zmm: u8, n_blocks: u8, done_lbl: usize) {
+    for idx in 0..n_blocks {
+        let z = first_zmm + idx;
+        let disp = (idx as i32) * 64;
+        let partial = asm.new_label();
+        let next_chunk = if idx + 1 < n_blocks { Some(asm.new_label()) } else { None };
+        asm.cmp_ri32(Reg::Rcx, 64);
+        asm.jcc(Cond::B, partial);
+        asm.vmovdqu64_load_disp_zmm(25, Reg::Rsi, disp);
+        asm.vpxorq_zmm(z, z, 25);
+        asm.vmovdqu64_store_disp_zmm(Reg::Rdi, disp, z);
+        asm.sub_ri32(Reg::Rcx, 64);
+        asm.jcc(Cond::E, done_lbl);
+        if let Some(nc) = next_chunk {
+            asm.jmp(nc);
+        } else {
+            asm.jmp(done_lbl);
+        }
+        asm.bind_label(partial);
+        // 1 <= rcx <= 63 => mask = (1u64 << rcx) - 1 (exact 64-bit byte mask without overflow!)
+        asm.mov_ri64(Reg::Rax, 1);
+        asm.shift_cl(4, Reg::Rax, true);
+        asm.sub_ri32(Reg::Rax, 1);
+        asm.kmovq_kr(1, Reg::Rax);
+        asm.vmovdqu8_load_disp_zmm_k(25, Reg::Rsi, disp, 1, true);
+        asm.vpxorq_zmm(z, z, 25);
+        asm.vmovdqu8_store_disp_zmm_k(Reg::Rdi, disp, z, 1);
+        asm.jmp(done_lbl);
+        if let Some(nc) = next_chunk {
+            asm.bind_label(nc);
+        }
+    }
+}
+
+/// Shared Poly1305 multi-block core operating on the standard `[rsp+0..112]` base frame:
+/// `[rsp+0]=r0, [rsp+8]=r1, [rsp+16]=s1, [rsp+40]=hibit, [rsp+48..88]=R^2(p0,p1,p2,q1,b1), [rsp+88..112]=A(a0,a1,a2)`.
+/// Inputs: `(r8, r9, r10) = H`, `rsi = data_ptr`, `rcx = blocks`.
+/// Outputs: updated `(r8, r9, r10) = H`, `rsi += blocks*16`, `rcx = 0`, jumping to `poly_done`.
+/// v0.8: Captures exact `R^2` during `p == 2` of AVX-512 power setup so 2-way tail NEVER recomputes `R^2`!
+#[allow(clippy::too_many_arguments)]
+fn emit_poly1305_core(
+    asm: &mut X86Asm,
+    cpu: CpuTarget,
+    skip_multi: bool,
+    used_avx: &mut bool,
+    blk2_check: usize,
+    blk2_r2_ready: usize,
+    blk1_check: usize,
+    blk1_loop: usize,
+    poly_done: usize,
+) {
     // AVX-512 8-way parallel `vpmuludq` radix-2^26 fast path (128B/iter) when blocks >= 16 && hibit == 1
     if cpu == CpuTarget::Avx512 && !skip_multi {
         *used_avx = true;
@@ -4782,9 +4897,6 @@ fn emit_poly1305_blocks(
         asm.cmp_ri32(Reg::Rax, 1);
         asm.jcc(Cond::Ne, blk1_loop);
 
-        // Nested 640B scratch frame (16B-aligned):
-        // [rsp+0..320]=PW0..PW4, [rsp+320..576]=PS1..PS4, [rsp+576..640]=H_init/tmp;
-        // Original base frame sits at [rsp+640+off] (r0=+640, r1=+648, s1=+656).
         const B: i32 = 640;
         asm.sub_ri32(Reg::Rsp, B);
         asm.mov_store64(Reg::Rsp, 576, Reg::R8);  // h0
@@ -4793,31 +4905,54 @@ fn emit_poly1305_blocks(
         asm.mov_store64(Reg::Rsp, 600, Reg::Rcx); // blocks
         asm.mov_store64(Reg::Rsp, 608, Reg::Rsi); // data ptr
 
-        // Precompute powers R^1..R^8 into lane q(p) matching vpunpck{l,h}qdq permutation [0,4,1,5,2,6,3,7]
         asm.mov_load64(Reg::R8, Reg::Rsp, B + 0); // cur0 = r0
         asm.mov_load64(Reg::R9, Reg::Rsp, B + 8); // cur1 = r1
         asm.xor_rr32(Reg::R10, Reg::R10);         // cur2 = 0
 
-        for p in 1..=8usize {
-            let q = if p <= 4 { 9 - 2 * p } else { 16 - 2 * p } as i32;
-            let qoff = q * 8;
+        // R3-4: Compute R^1..R^4 in scalar (capturing exact R^2 at p=2!), then compute R^5..R^8 in 1 vectorized
+        // AVX-512 5x5 multiply and interleave `[R^8, R^4, R^7, R^3, R^6, R^2, R^5, R^1]` via 9 aligned 64B stores!
+        for p in 1..=4usize {
+            if p == 2 {
+                asm.mov_store64(Reg::Rsp, B + 48, Reg::R8);  // p0
+                asm.mov_store64(Reg::Rsp, B + 56, Reg::R9);  // p1
+                asm.mov_store64(Reg::Rsp, B + 64, Reg::R10); // p2
+                asm.mov_rr(Reg::Rax, Reg::R9);
+                asm.shift_imm(5, Reg::Rax, 2, true);
+                asm.mov_rr(Reg::Rdx, Reg::R10);
+                asm.shift_imm(4, Reg::Rdx, 62, true);
+                asm.or_rr(Reg::Rax, Reg::Rdx);
+                asm.mov_store64(Reg::Rsp, B + 72, Reg::Rax); // q1
+                asm.mov_rr(Reg::Rax, Reg::R9);
+                asm.and_ri32(Reg::Rax, 3);
+                asm.mov_store64(Reg::Rsp, B + 80, Reg::Rax); // b1
+            }
+
+            let store_limb = |asm: &mut X86Asm, l: u8| {
+                match p {
+                    1 => { asm.vmovq_x_r(0, Reg::Rax); asm.vmovdqa64_rr_zmm(20 + l, 0); }
+                    2 => { asm.vmovq_x_r(0, Reg::Rax); asm.vmovdqa64_rr_zmm(25 + l, 0); }
+                    3 => { asm.vmovq_x_r(5 + l, Reg::Rax); }
+                    _ => {
+                        asm.vmovq_x_r(l, Reg::Rax);
+                        asm.vpbroadcastq_zmm_r64(10 + l, Reg::Rax);
+                        if l > 0 {
+                            asm.lea_mul5(Reg::Rdx, Reg::Rax);
+                            asm.vpbroadcastq_zmm_r64(14 + l, Reg::Rdx);
+                        }
+                    }
+                }
+            };
+
             // c0 = cur0 & 0x3ffffff
             asm.mov_rr(Reg::Rax, Reg::R8);
             asm.and_ri32(Reg::Rax, 0x3ff_ffff);
-            asm.mov_store64(Reg::Rsp, 0 + qoff, Reg::Rax);
-            if p == 8 { asm.vpbroadcastq_zmm_r64(10, Reg::Rax); }
+            store_limb(asm, 0);
 
             // c1 = (cur0 >> 26) & 0x3ffffff
             asm.mov_rr(Reg::Rax, Reg::R8);
             asm.shift_imm(5, Reg::Rax, 26, true);
             asm.and_ri32(Reg::Rax, 0x3ff_ffff);
-            asm.mov_store64(Reg::Rsp, 64 + qoff, Reg::Rax);
-            asm.lea_mul5(Reg::Rdx, Reg::Rax);
-            asm.mov_store64(Reg::Rsp, 320 + qoff, Reg::Rdx);
-            if p == 8 {
-                asm.vpbroadcastq_zmm_r64(11, Reg::Rax);
-                asm.vpbroadcastq_zmm_r64(15, Reg::Rdx);
-            }
+            store_limb(asm, 1);
 
             // c2 = ((cur0 >> 52) | (cur1 << 12)) & 0x3ffffff
             asm.mov_rr(Reg::Rax, Reg::R8);
@@ -4826,69 +4961,50 @@ fn emit_poly1305_blocks(
             asm.shift_imm(4, Reg::Rdx, 12, true);
             asm.or_rr(Reg::Rax, Reg::Rdx);
             asm.and_ri32(Reg::Rax, 0x3ff_ffff);
-            asm.mov_store64(Reg::Rsp, 128 + qoff, Reg::Rax);
-            asm.lea_mul5(Reg::Rdx, Reg::Rax);
-            asm.mov_store64(Reg::Rsp, 384 + qoff, Reg::Rdx);
-            if p == 8 {
-                asm.vpbroadcastq_zmm_r64(12, Reg::Rax);
-                asm.vpbroadcastq_zmm_r64(16, Reg::Rdx);
-            }
+            store_limb(asm, 2);
 
             // c3 = (cur1 >> 14) & 0x3ffffff
             asm.mov_rr(Reg::Rax, Reg::R9);
             asm.shift_imm(5, Reg::Rax, 14, true);
             asm.and_ri32(Reg::Rax, 0x3ff_ffff);
-            asm.mov_store64(Reg::Rsp, 192 + qoff, Reg::Rax);
-            asm.lea_mul5(Reg::Rdx, Reg::Rax);
-            asm.mov_store64(Reg::Rsp, 448 + qoff, Reg::Rdx);
-            if p == 8 {
-                asm.vpbroadcastq_zmm_r64(13, Reg::Rax);
-                asm.vpbroadcastq_zmm_r64(17, Reg::Rdx);
-            }
+            store_limb(asm, 3);
 
-            // c4 = (cur1 >> 40) | (cur2 << 24)  (cur2 <= 3 => c4 < 2^26!)
+            // c4 = (cur1 >> 40) | (cur2 << 24)
             asm.mov_rr(Reg::Rax, Reg::R9);
             asm.shift_imm(5, Reg::Rax, 40, true);
             asm.mov_rr(Reg::Rdx, Reg::R10);
             asm.shift_imm(4, Reg::Rdx, 24, true);
             asm.or_rr(Reg::Rax, Reg::Rdx);
-            asm.mov_store64(Reg::Rsp, 256 + qoff, Reg::Rax);
-            asm.lea_mul5(Reg::Rdx, Reg::Rax);
-            asm.mov_store64(Reg::Rsp, 512 + qoff, Reg::Rdx);
-            if p == 8 {
-                asm.vpbroadcastq_zmm_r64(14, Reg::Rax);
-                asm.vpbroadcastq_zmm_r64(18, Reg::Rdx);
-            }
+            store_limb(asm, 4);
 
-            if p < 8 {
-                // cur = cur * R mod (2^130 - 5), double-reduced so cur2 <= 3 strictly!
-                asm.mov_load64(Reg::Rax, Reg::Rsp, B + 0); // r0
+            if p < 4 {
+                asm.mov_load64(Reg::Rax, Reg::Rsp, B + 0);
                 asm.mul_r(Reg::R8);
                 asm.mov_rr(Reg::R11, Reg::Rax);
                 asm.mov_rr(Reg::Rdi, Reg::Rdx);
-                asm.mov_load64(Reg::Rax, Reg::Rsp, B + 16); // s1
+                asm.mov_load64(Reg::Rax, Reg::Rsp, B + 16);
                 asm.mul_r(Reg::R9);
                 asm.add_rr(Reg::R11, Reg::Rax);
                 asm.adc_rr(Reg::Rdi, Reg::Rdx);
 
-                asm.mov_load64(Reg::Rax, Reg::Rsp, B + 8); // r1
+                asm.mov_load64(Reg::Rax, Reg::Rsp, B + 8);
                 asm.mul_r(Reg::R8);
                 asm.mov_rr(Reg::R8, Reg::Rax);
                 asm.add_rr(Reg::R8, Reg::Rdi);
                 asm.adc_ri32(Reg::Rdx, 0);
                 asm.mov_rr(Reg::Rdi, Reg::Rdx);
 
-                asm.mov_load64(Reg::Rax, Reg::Rsp, B + 0); // r0
+                asm.mov_load64(Reg::Rax, Reg::Rsp, B + 0);
                 asm.mul_r(Reg::R9);
                 asm.add_rr(Reg::R8, Reg::Rax);
                 asm.adc_rr(Reg::Rdi, Reg::Rdx);
 
-                asm.mov_load64(Reg::Rax, Reg::Rsp, B + 16); // s1
+                asm.mov_load64(Reg::Rax, Reg::Rsp, B + 16);
                 asm.mul_r(Reg::R10);
                 asm.add_rr(Reg::R8, Reg::Rax);
                 asm.adc_rr(Reg::Rdi, Reg::Rdx);
 
-                asm.mov_load64(Reg::Rax, Reg::Rsp, B + 0); // r0
+                asm.mov_load64(Reg::Rax, Reg::Rsp, B + 0);
                 asm.mul_r(Reg::R10);
                 asm.add_rr(Reg::Rax, Reg::Rdi);
 
@@ -4901,7 +5017,7 @@ fn emit_poly1305_blocks(
                 asm.add_rr(Reg::R8, Reg::Rdx);
                 asm.adc_ri32(Reg::R9, 0);
                 asm.adc_ri32(Reg::R10, 0);
-                // Second partial reduce guarantees cur2 <= 3
+
                 asm.mov_rr(Reg::Rax, Reg::R10);
                 asm.and_ri32(Reg::R10, 3);
                 asm.shift_imm(5, Reg::Rax, 2, true);
@@ -4912,24 +5028,58 @@ fn emit_poly1305_blocks(
             }
         }
 
-        // Broadcast mask = 0x3ffffff (zmm5) and hibit = 1<<24 (zmm6)
+        // Pack b_l = [R^4, 0, R^3, 0, R^2, 0, R^1, 0] into z0..z4 and multiply by R^4 (z10..z18) -> a = [R^8,0,R^7,0,R^6,0,R^5,0]!
+        for l in 0..5u8 {
+            asm.vshufi32x4_zmm(25 + l, 25 + l, 20 + l, 0x00); // [R^2,0, R^2,0, R^1,0, R^1,0]
+            asm.vshufi32x4_zmm(l, l, 5 + l, 0x00);             // [R^4,0, R^4,0, R^3,0, R^3,0]
+            asm.vshufi32x4_zmm(l, l, 25 + l, 0x88);            // [R^4,0, R^3,0, R^2,0, R^1,0]
+        }
+        emit_poly_avx512_5x5_mul(asm); // z19..z23 = [R^8,0, R^7,0, R^6,0, R^5,0] (unreduced), preserves z0..z4!
+
         asm.mov_ri64(Reg::Rax, 0x3ff_ffff);
         asm.vpbroadcastq_zmm_r64(5, Reg::Rax);
         asm.mov_ri64(Reg::Rax, 1u64 << 24);
         asm.vpbroadcastq_zmm_r64(6, Reg::Rax);
 
-        // Restore H_init -> (r8, r9, r10), blocks -> rcx, data ptr -> rsi
+        // Vector carry-reduce z19..z23 strictly < 2^26
+        asm.vpsrlq_imm_zmm(28, 19, 26); asm.vpandq_zmm(19, 19, 5); asm.vpaddq_zmm(20, 20, 28);
+        asm.vpsrlq_imm_zmm(28, 20, 26); asm.vpandq_zmm(20, 20, 5); asm.vpaddq_zmm(21, 21, 28);
+        asm.vpsrlq_imm_zmm(28, 21, 26); asm.vpandq_zmm(21, 21, 5); asm.vpaddq_zmm(22, 22, 28);
+        asm.vpsrlq_imm_zmm(28, 22, 26); asm.vpandq_zmm(22, 22, 5); asm.vpaddq_zmm(23, 23, 28);
+        asm.vpsrlq_imm_zmm(28, 23, 26); asm.vpandq_zmm(23, 23, 5);
+        asm.vpaddq_zmm(19, 19, 28); asm.vpsllq_imm_zmm(28, 28, 2); asm.vpaddq_zmm(19, 19, 28);
+        asm.vpsrlq_imm_zmm(28, 19, 26); asm.vpandq_zmm(19, 19, 5); asm.vpaddq_zmm(20, 20, 28);
+        asm.vpsrlq_imm_zmm(28, 20, 26); asm.vpandq_zmm(20, 20, 5); asm.vpaddq_zmm(21, 21, 28);
+        asm.vpsrlq_imm_zmm(28, 21, 26); asm.vpandq_zmm(21, 21, 5); asm.vpaddq_zmm(22, 22, 28);
+
+        // Interleave a (z19..z23) & b (z0..z4) -> z10..z14 = [R^8, R^4, R^7, R^3, R^6, R^2, R^5, R^1]!
+        for l in 0..5u8 {
+            asm.vpunpcklqdq_zmm(10 + l, 19 + l, l);
+        }
+        for k in 0..4u8 {
+            asm.vpsllq_imm_zmm(15 + k, 11 + k, 2);
+            asm.vpaddq_zmm(15 + k, 15 + k, 11 + k);
+        }
+        // Save all 9 power vectors via aligned 64B stores (100% 64B->64B match on combine reload, 0 STLF!)
+        for r in 0..9u8 {
+            asm.vmovdqu64_store_disp_zmm(Reg::Rsp, (r as i32) * 64, 10 + r);
+        }
+        // Broadcast lane 0 (R^8) of z10..z18 across all 8 lanes for main 8-way loop!
+        for r in 10..=18u8 {
+            asm.vpshufd_zmm(r, r, 0x44);
+            asm.vshufi32x4_zmm(r, r, r, 0x00);
+        }
+
         asm.mov_load64(Reg::R8, Reg::Rsp, 576);
         asm.mov_load64(Reg::R9, Reg::Rsp, 584);
         asm.mov_load64(Reg::R10, Reg::Rsp, 592);
         asm.mov_load64(Reg::Rcx, Reg::Rsp, 600);
         asm.mov_load64(Reg::Rsi, Reg::Rsp, 608);
 
-        // Load & unpack first 8 blocks [rsi..rsi+128] into z0..z4
         asm.vmovdqu64_load_disp_zmm(24, Reg::Rsi, 0);
         asm.vmovdqu64_load_disp_zmm(25, Reg::Rsi, 64);
-        asm.vpunpcklqdq_zmm(26, 24, 25); // lo64 per lane
-        asm.vpunpckhqdq_zmm(27, 24, 25); // hi64 per lane
+        asm.vpunpcklqdq_zmm(26, 24, 25);
+        asm.vpunpckhqdq_zmm(27, 24, 25);
         asm.vpandq_zmm(0, 26, 5);
         asm.vpsrlq_imm_zmm(1, 26, 26);
         asm.vpandq_zmm(1, 1, 5);
@@ -4942,22 +5092,17 @@ fn emit_poly1305_blocks(
         asm.vpsrlq_imm_zmm(4, 27, 40);
         asm.vporq_zmm(4, 4, 6);
 
-        // Add H_init limbs into lane 0 of z0..z4 using zeroed 64B slot [rsp+576]
-        asm.vpi32_bin_zmm(0xEF, 28, 28, 28); // vpxord zmm28, zmm28, zmm28
-        asm.vmovdqu64_store_disp_zmm(Reg::Rsp, 576, 28);
-
+        // R3-4: Zero-STLF register H_init injection via zero-upper `vmovq xmm7, rax` (0 stack ops!)
         asm.mov_rr(Reg::Rax, Reg::R8);
         asm.and_ri32(Reg::Rax, 0x3ff_ffff);
-        asm.mov_store64(Reg::Rsp, 576, Reg::Rax);
-        asm.vmovdqu64_load_disp_zmm(29, Reg::Rsp, 576);
-        asm.vpaddq_zmm(0, 0, 29);
+        asm.vmovq_x_r(7, Reg::Rax);
+        asm.vpaddq_zmm(0, 0, 7);
 
         asm.mov_rr(Reg::Rax, Reg::R8);
         asm.shift_imm(5, Reg::Rax, 26, true);
         asm.and_ri32(Reg::Rax, 0x3ff_ffff);
-        asm.mov_store64(Reg::Rsp, 576, Reg::Rax);
-        asm.vmovdqu64_load_disp_zmm(29, Reg::Rsp, 576);
-        asm.vpaddq_zmm(1, 1, 29);
+        asm.vmovq_x_r(7, Reg::Rax);
+        asm.vpaddq_zmm(1, 1, 7);
 
         asm.mov_rr(Reg::Rax, Reg::R8);
         asm.shift_imm(5, Reg::Rax, 52, true);
@@ -4965,35 +5110,30 @@ fn emit_poly1305_blocks(
         asm.shift_imm(4, Reg::Rdx, 12, true);
         asm.or_rr(Reg::Rax, Reg::Rdx);
         asm.and_ri32(Reg::Rax, 0x3ff_ffff);
-        asm.mov_store64(Reg::Rsp, 576, Reg::Rax);
-        asm.vmovdqu64_load_disp_zmm(29, Reg::Rsp, 576);
-        asm.vpaddq_zmm(2, 2, 29);
+        asm.vmovq_x_r(7, Reg::Rax);
+        asm.vpaddq_zmm(2, 2, 7);
 
         asm.mov_rr(Reg::Rax, Reg::R9);
         asm.shift_imm(5, Reg::Rax, 14, true);
         asm.and_ri32(Reg::Rax, 0x3ff_ffff);
-        asm.mov_store64(Reg::Rsp, 576, Reg::Rax);
-        asm.vmovdqu64_load_disp_zmm(29, Reg::Rsp, 576);
-        asm.vpaddq_zmm(3, 3, 29);
+        asm.vmovq_x_r(7, Reg::Rax);
+        asm.vpaddq_zmm(3, 3, 7);
 
         asm.mov_rr(Reg::Rax, Reg::R9);
         asm.shift_imm(5, Reg::Rax, 40, true);
         asm.mov_rr(Reg::Rdx, Reg::R10);
         asm.shift_imm(4, Reg::Rdx, 24, true);
         asm.or_rr(Reg::Rax, Reg::Rdx);
-        asm.mov_store64(Reg::Rsp, 576, Reg::Rax);
-        asm.vmovdqu64_load_disp_zmm(29, Reg::Rsp, 576);
-        asm.vpaddq_zmm(4, 4, 29);
+        asm.vmovq_x_r(7, Reg::Rax);
+        asm.vpaddq_zmm(4, 4, 7);
 
         asm.add_ri32(Reg::Rsi, 128);
         asm.sub_ri32(Reg::Rcx, 8);
 
-        // Main 8-way loop: 128 bytes per iteration (ZERO memory spills!)
         let avx8_loop = asm.new_label();
         asm.bind_label(avx8_loop);
         emit_poly_avx512_5x5_mul(asm);
 
-        // Load next 8 blocks, unpack into radix-2^26, and add directly into d0..d4 (z19..z23)
         asm.vmovdqu64_load_disp_zmm(24, Reg::Rsi, 0);
         asm.vmovdqu64_load_disp_zmm(25, Reg::Rsi, 64);
         asm.vpunpcklqdq_zmm(26, 24, 25);
@@ -5020,7 +5160,6 @@ fn emit_poly1305_blocks(
         asm.vporq_zmm(28, 28, 6);
         asm.vpaddq_zmm(23, 23, 28);
 
-        // Carry-propagate d0..d4 -> z0..z4
         asm.vpsrlq_imm_zmm(28, 19, 26);
         asm.vpandq_zmm(0, 19, 5);
         asm.vpaddq_zmm(20, 20, 28);
@@ -5052,7 +5191,6 @@ fn emit_poly1305_blocks(
         asm.cmp_ri32(Reg::Rcx, 8);
         asm.jcc(Cond::Ae, avx8_loop);
 
-        // Final horizontal combine: multiply lane q by R^{8 - l(q)} using PW0..PW4, PS1..PS4
         asm.vmovdqu64_load_disp_zmm(10, Reg::Rsp, 0);
         asm.vmovdqu64_load_disp_zmm(11, Reg::Rsp, 64);
         asm.vmovdqu64_load_disp_zmm(12, Reg::Rsp, 128);
@@ -5064,23 +5202,20 @@ fn emit_poly1305_blocks(
         asm.vmovdqu64_load_disp_zmm(18, Reg::Rsp, 512);
         emit_poly_avx512_5x5_mul(asm);
 
-        // Store 5 combined ZMMs to [rsp+0..320] and sum 8 lanes per limb into r8=S0, r9=S1, r10=S2, r11=S3, rdi=S4
-        asm.vmovdqu64_store_disp_zmm(Reg::Rsp, 0, 19);
-        asm.vmovdqu64_store_disp_zmm(Reg::Rsp, 64, 20);
-        asm.vmovdqu64_store_disp_zmm(Reg::Rsp, 128, 21);
-        asm.vmovdqu64_store_disp_zmm(Reg::Rsp, 192, 22);
-        asm.vmovdqu64_store_disp_zmm(Reg::Rsp, 256, 23);
-
+        // R3-4: Zero-STLF 3-step in-register SIMD horizontal sum of z19..z23 -> (r8, r9, r10, r11, rdi)!
         let sum_regs = [Reg::R8, Reg::R9, Reg::R10, Reg::R11, Reg::Rdi];
         for (li, &sr) in sum_regs.iter().enumerate() {
-            let base_off = (li as i32) * 64;
-            asm.mov_load64(sr, Reg::Rsp, base_off);
-            for lane in 1..8i32 {
-                asm.add_rm64(sr, Reg::Rsp, base_off + lane * 8);
-            }
+            let z = 19u8 + (li as u8);
+            let dst_lo = li as u8; // z0..z4 (< 16 so VEX `vmovq` extracts cleanly!)
+            asm.vshufi32x4_zmm(28, z, z, 0xEE); // [l2, l3, ...]
+            asm.vpaddq_zmm(z, z, 28);
+            asm.vshufi32x4_zmm(28, z, z, 0x55); // [l1, ...]
+            asm.vpaddq_zmm(z, z, 28);
+            asm.vpshufd_zmm(28, z, 0x4E);       // swap low64 <-> hi64
+            asm.vpaddq_zmm(dst_lo, z, 28);
+            asm.vmovq_r_x(sr, dst_lo);
         }
 
-        // Scalar radix-2^26 carry propagation (S0..S3 < 2^26, S4 <= 2^26)
         let carry_step = |asm: &mut X86Asm, lo: Reg, hi: Reg| {
             asm.mov_rr(Reg::Rax, lo);
             asm.shift_imm(5, Reg::Rax, 26, true);
@@ -5101,15 +5236,12 @@ fn emit_poly1305_blocks(
         carry_step(asm, Reg::R10, Reg::R11);
         carry_step(asm, Reg::R11, Reg::Rdi);
 
-        // Pack (r8=S0, r9=S1, r10=S2, r11=S3, rdi=S4) -> (h0=r8, h1=r9, h2=r10)
-        // h0 = S0 | (S1 << 26) | (S2 << 52) -> rax
         asm.mov_rr(Reg::Rax, Reg::R9);
         asm.shift_imm(4, Reg::Rax, 26, true);
         asm.or_rr(Reg::Rax, Reg::R8);
         asm.mov_rr(Reg::Rdx, Reg::R10);
         asm.shift_imm(4, Reg::Rdx, 52, true);
         asm.or_rr(Reg::Rax, Reg::Rdx);
-        // h1 = (S2 >> 12) | (S3 << 14) | (S4 << 40) -> rdx
         asm.mov_rr(Reg::Rdx, Reg::R10);
         asm.shift_imm(5, Reg::Rdx, 12, true);
         asm.shift_imm(4, Reg::R11, 14, true);
@@ -5117,238 +5249,237 @@ fn emit_poly1305_blocks(
         asm.mov_rr(Reg::R10, Reg::Rdi);
         asm.shift_imm(4, Reg::R10, 40, true);
         asm.or_rr(Reg::Rdx, Reg::R10);
-        // h2 = S4 >> 24 -> r10
         asm.mov_rr(Reg::R10, Reg::Rdi);
         asm.shift_imm(5, Reg::R10, 24, true);
         asm.mov_rr(Reg::R8, Reg::Rax);
         asm.mov_rr(Reg::R9, Reg::Rdx);
 
         asm.add_ri32(Reg::Rsp, B);
-        asm.jmp(blk2_check);
+        // R^2 is ALREADY populated in [rsp+48..88]! Skip recomputation!
+        asm.jmp(blk2_r2_ready);
     }
 
     asm.bind_label(blk2_check);
     if !skip_multi {
-    // 2-way parallel MUL+ADC loop (32B/iter) when blocks >= 2 && hibit == 1
-    asm.cmp_ri32(Reg::Rcx, 2);
-    asm.jcc(Cond::B, blk1_check);
-    asm.mov_load64(Reg::Rax, Reg::Rsp, 40);
-    asm.cmp_ri32(Reg::Rax, 1);
-    asm.jcc(Cond::Ne, blk1_check);
+        asm.cmp_ri32(Reg::Rcx, 2);
+        asm.jcc(Cond::B, blk1_check);
+        asm.mov_load64(Reg::Rax, Reg::Rsp, 40);
+        asm.cmp_ri32(Reg::Rax, 1);
+        asm.jcc(Cond::Ne, blk1_check);
 
-    // Precompute exact normalized R^2 = (p0, p1, p2) with p2 <= 3, q1 = (p1>>2)|(p2<<62), b1 = p1 & 3
-    asm.mov_store64(Reg::Rsp, 88, Reg::R8);  // temp save h0, h1, h2 during R^2 setup
-    asm.mov_store64(Reg::Rsp, 96, Reg::R9);
-    asm.mov_store64(Reg::Rsp, 104, Reg::R10);
-    asm.mov_load64(Reg::R8, Reg::Rsp, 0);    // r0
-    asm.mov_load64(Reg::R9, Reg::Rsp, 8);    // r1
-    // d0 = r0*r0 + r1*s1 -> rdi:r11
-    asm.mov_rr(Reg::Rax, Reg::R8);
-    asm.mul_r(Reg::R8);
-    asm.mov_rr(Reg::R11, Reg::Rax);
-    asm.mov_rr(Reg::Rdi, Reg::Rdx);
-    asm.mov_load64(Reg::Rax, Reg::Rsp, 16);
-    asm.mul_r(Reg::R9);
-    asm.add_rr(Reg::R11, Reg::Rax);
-    asm.adc_rr(Reg::Rdi, Reg::Rdx);
-    // d1 = 2*r0*r1 + d0_hi -> rdi:r8
-    asm.mov_rr(Reg::Rax, Reg::R8);
-    asm.mul_r(Reg::R9);
-    asm.mov_rr(Reg::R8, Reg::Rax);
-    asm.mov_rr(Reg::R10, Reg::Rdx);
-    asm.add_rr(Reg::R8, Reg::Rax);
-    asm.adc_rr(Reg::R10, Reg::Rdx);
-    asm.add_rr(Reg::R8, Reg::Rdi);
-    asm.adc_ri32(Reg::R10, 0); // r10 = d2 = d1_hi
-    // Partial reduce #1 -> (r11=p0, r8=p1, r10=p2 <= 4)
-    asm.mov_rr(Reg::Rax, Reg::R10);
-    asm.and_ri32(Reg::R10, 3);
-    asm.shift_imm(5, Reg::Rax, 2, true);
-    asm.lea_mul5(Reg::Rdx, Reg::Rax);
-    asm.add_rr(Reg::R11, Reg::Rdx);
-    asm.adc_ri32(Reg::R8, 0);
-    asm.adc_ri32(Reg::R10, 0);
-    // Partial reduce #2 -> guarantees p2 <= 3 strictly (< 2^130)
-    asm.mov_rr(Reg::Rax, Reg::R10);
-    asm.and_ri32(Reg::R10, 3);
-    asm.shift_imm(5, Reg::Rax, 2, true);
-    asm.lea_mul5(Reg::Rdx, Reg::Rax);
-    asm.add_rr(Reg::R11, Reg::Rdx);
-    asm.adc_ri32(Reg::R8, 0);
-    asm.adc_ri32(Reg::R10, 0);
+        asm.mov_store64(Reg::Rsp, 88, Reg::R8);
+        asm.mov_store64(Reg::Rsp, 96, Reg::R9);
+        asm.mov_store64(Reg::Rsp, 104, Reg::R10);
+        asm.mov_load64(Reg::R8, Reg::Rsp, 0);
+        asm.mov_load64(Reg::R9, Reg::Rsp, 8);
+        asm.mov_rr(Reg::Rax, Reg::R8);
+        asm.mul_r(Reg::R8);
+        asm.mov_rr(Reg::R11, Reg::Rax);
+        asm.mov_rr(Reg::Rdi, Reg::Rdx);
+        asm.mov_load64(Reg::Rax, Reg::Rsp, 16);
+        asm.mul_r(Reg::R9);
+        asm.add_rr(Reg::R11, Reg::Rax);
+        asm.adc_rr(Reg::Rdi, Reg::Rdx);
+        asm.mov_rr(Reg::Rax, Reg::R8);
+        asm.mul_r(Reg::R9);
+        asm.mov_rr(Reg::R8, Reg::Rax);
+        asm.mov_rr(Reg::R10, Reg::Rdx);
+        asm.add_rr(Reg::R8, Reg::Rax);
+        asm.adc_rr(Reg::R10, Reg::Rdx);
+        asm.add_rr(Reg::R8, Reg::Rdi);
+        asm.adc_ri32(Reg::R10, 0);
+        asm.mov_rr(Reg::Rax, Reg::R10);
+        asm.and_ri32(Reg::R10, 3);
+        asm.shift_imm(5, Reg::Rax, 2, true);
+        asm.lea_mul5(Reg::Rdx, Reg::Rax);
+        asm.add_rr(Reg::R11, Reg::Rdx);
+        asm.adc_ri32(Reg::R8, 0);
+        asm.adc_ri32(Reg::R10, 0);
+        asm.mov_rr(Reg::Rax, Reg::R10);
+        asm.and_ri32(Reg::R10, 3);
+        asm.shift_imm(5, Reg::Rax, 2, true);
+        asm.lea_mul5(Reg::Rdx, Reg::Rax);
+        asm.add_rr(Reg::R11, Reg::Rdx);
+        asm.adc_ri32(Reg::R8, 0);
+        asm.adc_ri32(Reg::R10, 0);
 
-    asm.mov_store64(Reg::Rsp, 48, Reg::R11); // p0
-    asm.mov_store64(Reg::Rsp, 56, Reg::R8);  // p1
-    asm.mov_store64(Reg::Rsp, 64, Reg::R10); // p2
-    asm.mov_rr(Reg::Rax, Reg::R8);
-    asm.shift_imm(5, Reg::Rax, 2, true);     // p1 >> 2
-    asm.mov_rr(Reg::Rdx, Reg::R10);
-    asm.shift_imm(4, Reg::Rdx, 62, true);    // p2 << 62
-    asm.or_rr(Reg::Rax, Reg::Rdx);
-    asm.mov_store64(Reg::Rsp, 72, Reg::Rax); // q1 = (p1>>2) | (p2<<62)
-    asm.and_ri32(Reg::R8, 3);
-    asm.mov_store64(Reg::Rsp, 80, Reg::R8);  // b1 = p1 & 3
+        asm.mov_store64(Reg::Rsp, 48, Reg::R11);
+        asm.mov_store64(Reg::Rsp, 56, Reg::R8);
+        asm.mov_store64(Reg::Rsp, 64, Reg::R10);
+        asm.mov_rr(Reg::Rax, Reg::R8);
+        asm.shift_imm(5, Reg::Rax, 2, true);
+        asm.mov_rr(Reg::Rdx, Reg::R10);
+        asm.shift_imm(4, Reg::Rdx, 62, true);
+        asm.or_rr(Reg::Rax, Reg::Rdx);
+        asm.mov_store64(Reg::Rsp, 72, Reg::Rax);
+        asm.and_ri32(Reg::R8, 3);
+        asm.mov_store64(Reg::Rsp, 80, Reg::R8);
 
-    // Restore h0, h1, h2
-    asm.mov_load64(Reg::R8, Reg::Rsp, 88);
-    asm.mov_load64(Reg::R9, Reg::Rsp, 96);
-    asm.mov_load64(Reg::R10, Reg::Rsp, 104);
+        asm.mov_load64(Reg::R8, Reg::Rsp, 88);
+        asm.mov_load64(Reg::R9, Reg::Rsp, 96);
+        asm.mov_load64(Reg::R10, Reg::Rsp, 104);
 
-    let blk2_loop = asm.new_label();
-    asm.bind_label(blk2_loop);
-    // Step 1: A = H + M0 + 2^128 -> [rsp+88/96/104]
-    asm.add_rm64(Reg::R8, Reg::Rsi, 0);
-    asm.adc_rm64(Reg::R9, Reg::Rsi, 8);
-    asm.adc_ri32(Reg::R10, 1);
-    asm.mov_store64(Reg::Rsp, 88, Reg::R8);
-    asm.mov_store64(Reg::Rsp, 96, Reg::R9);
-    asm.mov_store64(Reg::Rsp, 104, Reg::R10);
+        let blk2_loop = asm.new_label();
+        asm.jmp(blk2_loop);
 
-    // Step 2: M1 * R -> (r8=d0, r9=d1, r10=d2, r11=d3) (independent of H!)
-    asm.mov_load64(Reg::Rdi, Reg::Rsi, 16); // m10
-    asm.mov_load64(Reg::Rax, Reg::Rsp, 0);  // r0
-    asm.mul_r(Reg::Rdi);
-    asm.mov_rr(Reg::R8, Reg::Rax);
-    asm.mov_rr(Reg::R9, Reg::Rdx);
-    asm.xor_rr32(Reg::R10, Reg::R10);
-    asm.xor_rr32(Reg::R11, Reg::R11);
+        asm.bind_label(blk2_r2_ready);
+        asm.cmp_ri32(Reg::Rcx, 2);
+        asm.jcc(Cond::B, blk1_check);
 
-    asm.mov_load64(Reg::Rax, Reg::Rsp, 8);  // r1
-    asm.mul_r(Reg::Rdi);
-    asm.add_rr(Reg::R9, Reg::Rax);
-    asm.adc_rr(Reg::R10, Reg::Rdx);
+        asm.bind_label(blk2_loop);
+        asm.add_rm64(Reg::R8, Reg::Rsi, 0);
+        asm.adc_rm64(Reg::R9, Reg::Rsi, 8);
+        asm.adc_ri32(Reg::R10, 1);
+        asm.mov_store64(Reg::Rsp, 88, Reg::R8);
+        asm.mov_store64(Reg::Rsp, 96, Reg::R9);
+        asm.mov_store64(Reg::Rsp, 104, Reg::R10);
 
-    asm.mov_load64(Reg::Rdi, Reg::Rsi, 24); // m11
-    asm.mov_load64(Reg::Rax, Reg::Rsp, 16); // s1
-    asm.mul_r(Reg::Rdi);
-    asm.add_rr(Reg::R8, Reg::Rax);
-    asm.adc_rr(Reg::R9, Reg::Rdx);
-    asm.adc_ri32(Reg::R10, 0);
+        asm.mov_load64(Reg::Rdi, Reg::Rsi, 16);
+        asm.mov_load64(Reg::Rax, Reg::Rsp, 0);
+        asm.mul_r(Reg::Rdi);
+        asm.mov_rr(Reg::R8, Reg::Rax);
+        asm.mov_rr(Reg::R9, Reg::Rdx);
+        asm.xor_rr32(Reg::R10, Reg::R10);
+        asm.xor_rr32(Reg::R11, Reg::R11);
 
-    asm.mov_load64(Reg::Rax, Reg::Rsp, 0);  // r0
-    asm.mul_r(Reg::Rdi);
-    asm.add_rr(Reg::R9, Reg::Rax);
-    asm.adc_rr(Reg::R10, Reg::Rdx);
+        asm.mov_load64(Reg::Rax, Reg::Rsp, 8);
+        asm.mul_r(Reg::Rdi);
+        asm.add_rr(Reg::R9, Reg::Rax);
+        asm.adc_rr(Reg::R10, Reg::Rdx);
 
-    // + hibit(1) * (s1*2^64 + r0*2^128)
-    asm.add_rm64(Reg::R9, Reg::Rsp, 16);
-    asm.adc_rm64(Reg::R10, Reg::Rsp, 0);
-    asm.adc_ri32(Reg::R11, 0);
+        asm.mov_load64(Reg::Rdi, Reg::Rsi, 24);
+        asm.mov_load64(Reg::Rax, Reg::Rsp, 16);
+        asm.mul_r(Reg::Rdi);
+        asm.add_rr(Reg::R8, Reg::Rax);
+        asm.adc_rr(Reg::R9, Reg::Rdx);
+        asm.adc_ri32(Reg::R10, 0);
 
-    // Step 3: Accumulate A * R^2 into (r8=d0, r9=d1, r10=d2, r11=d3)
-    // a0 * (p0 + p1*2^64 + p2*2^128)
-    asm.mov_load64(Reg::Rdi, Reg::Rsp, 88); // a0
-    asm.mov_load64(Reg::Rax, Reg::Rsp, 48); // p0
-    asm.mul_r(Reg::Rdi);
-    asm.add_rr(Reg::R8, Reg::Rax);
-    asm.adc_rr(Reg::R9, Reg::Rdx);
-    asm.adc_ri32(Reg::R10, 0);
-    asm.adc_ri32(Reg::R11, 0);
+        asm.mov_load64(Reg::Rax, Reg::Rsp, 0);
+        asm.mul_r(Reg::Rdi);
+        asm.add_rr(Reg::R9, Reg::Rax);
+        asm.adc_rr(Reg::R10, Reg::Rdx);
 
-    asm.mov_load64(Reg::Rax, Reg::Rsp, 56); // p1
-    asm.mul_r(Reg::Rdi);
-    asm.add_rr(Reg::R9, Reg::Rax);
-    asm.adc_rr(Reg::R10, Reg::Rdx);
-    asm.adc_ri32(Reg::R11, 0);
+        asm.add_rm64(Reg::R9, Reg::Rsp, 16);
+        asm.adc_rm64(Reg::R10, Reg::Rsp, 0);
+        asm.adc_ri32(Reg::R11, 0);
 
-    asm.mov_load64(Reg::Rax, Reg::Rsp, 64); // p2
-    asm.mul_r(Reg::Rdi);
-    asm.add_rr(Reg::R10, Reg::Rax);
-    asm.adc_rr(Reg::R11, Reg::Rdx);
+        asm.mov_load64(Reg::Rdi, Reg::Rsp, 88);
+        asm.mov_load64(Reg::Rax, Reg::Rsp, 48);
+        asm.mul_r(Reg::Rdi);
+        asm.add_rr(Reg::R8, Reg::Rax);
+        asm.adc_rr(Reg::R9, Reg::Rdx);
+        asm.adc_ri32(Reg::R10, 0);
+        asm.adc_ri32(Reg::R11, 0);
 
-    // a1 * (p0*2^64 + b1*2^128 + 5*q1)
-    asm.mov_load64(Reg::Rdi, Reg::Rsp, 96); // a1
-    asm.mov_load64(Reg::Rax, Reg::Rsp, 48); // p0
-    asm.mul_r(Reg::Rdi);
-    asm.add_rr(Reg::R9, Reg::Rax);
-    asm.adc_rr(Reg::R10, Reg::Rdx);
-    asm.adc_ri32(Reg::R11, 0);
+        asm.mov_load64(Reg::Rax, Reg::Rsp, 56);
+        asm.mul_r(Reg::Rdi);
+        asm.add_rr(Reg::R9, Reg::Rax);
+        asm.adc_rr(Reg::R10, Reg::Rdx);
+        asm.adc_ri32(Reg::R11, 0);
 
-    asm.mov_load64(Reg::Rax, Reg::Rsp, 80); // b1
-    asm.mul_r(Reg::Rdi);
-    asm.add_rr(Reg::R10, Reg::Rax);
-    asm.adc_rr(Reg::R11, Reg::Rdx);
+        asm.mov_load64(Reg::Rax, Reg::Rsp, 64);
+        asm.mul_r(Reg::Rdi);
+        asm.add_rr(Reg::R10, Reg::Rax);
+        asm.adc_rr(Reg::R11, Reg::Rdx);
 
-    // + 5 * (a1 * q1) = 1*(rdx:rax) + 4*(rdx:rax)
-    asm.mov_load64(Reg::Rax, Reg::Rsp, 72); // q1
-    asm.mul_r(Reg::Rdi);
-    asm.add_rr(Reg::R8, Reg::Rax);
-    asm.adc_rr(Reg::R9, Reg::Rdx);
-    asm.adc_ri32(Reg::R10, 0);
-    asm.adc_ri32(Reg::R11, 0);
-    asm.xor_rr32(Reg::Rdi, Reg::Rdi);
-    asm.add_rr(Reg::Rax, Reg::Rax);
-    asm.adc_rr(Reg::Rdx, Reg::Rdx);
-    asm.adc_ri32(Reg::Rdi, 0);
-    asm.add_rr(Reg::Rax, Reg::Rax);
-    asm.adc_rr(Reg::Rdx, Reg::Rdx);
-    asm.adc_rr(Reg::Rdi, Reg::Rdi); // 2*rdi + CF => exact bits 128..129 of 4*(a1*q1)!
-    asm.add_rr(Reg::R8, Reg::Rax);
-    asm.adc_rr(Reg::R9, Reg::Rdx);
-    asm.adc_rr(Reg::R10, Reg::Rdi);
-    asm.adc_ri32(Reg::R11, 0);
+        asm.mov_load64(Reg::Rdi, Reg::Rsp, 96);
+        asm.mov_load64(Reg::Rax, Reg::Rsp, 48);
+        asm.mul_r(Reg::Rdi);
+        asm.add_rr(Reg::R9, Reg::Rax);
+        asm.adc_rr(Reg::R10, Reg::Rdx);
+        asm.adc_ri32(Reg::R11, 0);
 
-    // a2 * (p0*2^128 + b1*2^192 + 5*q1*2^64)  (a2 <= 6!)
-    asm.mov_load64(Reg::Rdi, Reg::Rsp, 104); // a2
-    asm.mov_load64(Reg::Rax, Reg::Rsp, 48);  // p0
-    asm.mul_r(Reg::Rdi);
-    asm.add_rr(Reg::R10, Reg::Rax);
-    asm.adc_rr(Reg::R11, Reg::Rdx);
+        asm.mov_load64(Reg::Rax, Reg::Rsp, 80);
+        asm.mul_r(Reg::Rdi);
+        asm.add_rr(Reg::R10, Reg::Rax);
+        asm.adc_rr(Reg::R11, Reg::Rdx);
 
-    asm.mov_load64(Reg::Rax, Reg::Rsp, 80);  // b1
-    asm.imul_rr(Reg::Rax, Reg::Rdi, true);
-    asm.add_rr(Reg::R11, Reg::Rax);
+        asm.mov_load64(Reg::Rax, Reg::Rsp, 72);
+        asm.mul_r(Reg::Rdi);
+        asm.add_rr(Reg::R8, Reg::Rax);
+        asm.adc_rr(Reg::R9, Reg::Rdx);
+        asm.adc_ri32(Reg::R10, 0);
+        asm.adc_ri32(Reg::R11, 0);
+        asm.xor_rr32(Reg::Rdi, Reg::Rdi);
+        asm.add_rr(Reg::Rax, Reg::Rax);
+        asm.adc_rr(Reg::Rdx, Reg::Rdx);
+        asm.adc_ri32(Reg::Rdi, 0);
+        asm.add_rr(Reg::Rax, Reg::Rax);
+        asm.adc_rr(Reg::Rdx, Reg::Rdx);
+        asm.adc_rr(Reg::Rdi, Reg::Rdi);
+        asm.add_rr(Reg::R8, Reg::Rax);
+        asm.adc_rr(Reg::R9, Reg::Rdx);
+        asm.adc_rr(Reg::R10, Reg::Rdi);
+        asm.adc_ri32(Reg::R11, 0);
 
-    asm.lea_mul5(Reg::Rdi, Reg::Rdi);        // 5 * a2 <= 30
-    asm.mov_load64(Reg::Rax, Reg::Rsp, 72);  // q1
-    asm.mul_r(Reg::Rdi);
-    asm.add_rr(Reg::R9, Reg::Rax);
-    asm.adc_rr(Reg::R10, Reg::Rdx);
-    asm.adc_ri32(Reg::R11, 0);
+        asm.mov_load64(Reg::Rdi, Reg::Rsp, 104);
+        asm.mov_load64(Reg::Rax, Reg::Rsp, 48);
+        asm.mul_r(Reg::Rdi);
+        asm.add_rr(Reg::R10, Reg::Rax);
+        asm.adc_rr(Reg::R11, Reg::Rdx);
 
-    // Step 4: Exact 4-limb reduction (r8, r9, r10, r11) -> (h0=r8, h1=r9, h2=r10 <= 4)
-    asm.mov_rr(Reg::Rax, Reg::R10);
-    asm.shift_imm(5, Reg::Rax, 2, true);     // q2 = d2 >> 2
-    asm.and_ri32(Reg::R10, 3);               // h2 = d2 & 3
-    asm.mov_ri64(Reg::Rdx, 5);
-    asm.mul_r(Reg::Rdx);                     // rdx:rax = 5 * q2
-    asm.add_rr(Reg::R8, Reg::Rax);
-    asm.adc_rr(Reg::R9, Reg::Rdx);
-    asm.adc_ri32(Reg::R10, 0);
+        asm.mov_load64(Reg::Rax, Reg::Rsp, 80);
+        asm.imul_rr(Reg::Rax, Reg::Rdi, true);
+        asm.add_rr(Reg::R11, Reg::Rax);
 
-    asm.lea_mul5(Reg::R11, Reg::R11);        // f3 = 5 * d3
-    asm.mov_rr(Reg::Rax, Reg::R11);
-    asm.shift_imm(4, Reg::Rax, 62, true);    // f3 << 62
-    asm.shift_imm(5, Reg::R11, 2, true);     // f3 >> 2
-    asm.add_rr(Reg::R8, Reg::Rax);
-    asm.adc_rr(Reg::R9, Reg::R11);
-    asm.adc_ri32(Reg::R10, 0);
+        asm.lea_mul5(Reg::Rdi, Reg::Rdi);
+        asm.mov_load64(Reg::Rax, Reg::Rsp, 72);
+        asm.mul_r(Reg::Rdi);
+        asm.add_rr(Reg::R9, Reg::Rax);
+        asm.adc_rr(Reg::R10, Reg::Rdx);
+        asm.adc_ri32(Reg::R11, 0);
 
-    asm.mov_rr(Reg::Rax, Reg::R10);
-    asm.shift_imm(5, Reg::Rax, 2, true);
-    asm.and_ri32(Reg::R10, 3);
-    asm.lea_mul5(Reg::Rdx, Reg::Rax);
-    asm.add_rr(Reg::R8, Reg::Rdx);
-    asm.adc_ri32(Reg::R9, 0);
-    asm.adc_ri32(Reg::R10, 0);
+        asm.mov_rr(Reg::Rax, Reg::R10);
+        asm.shift_imm(5, Reg::Rax, 2, true);
+        asm.and_ri32(Reg::R10, 3);
+        asm.mov_ri64(Reg::Rdx, 5);
+        asm.mul_r(Reg::Rdx);
+        asm.add_rr(Reg::R8, Reg::Rax);
+        asm.adc_rr(Reg::R9, Reg::Rdx);
+        asm.adc_ri32(Reg::R10, 0);
 
-    asm.add_ri32(Reg::Rsi, 32);
-    asm.sub_ri32(Reg::Rcx, 2);
-    asm.cmp_ri32(Reg::Rcx, 2);
-    asm.jcc(Cond::Ae, blk2_loop);
+        asm.lea_mul5(Reg::R11, Reg::R11);
+        asm.mov_rr(Reg::Rax, Reg::R11);
+        asm.shift_imm(4, Reg::Rax, 62, true);
+        asm.shift_imm(5, Reg::R11, 2, true);
+        asm.add_rr(Reg::R8, Reg::Rax);
+        asm.adc_rr(Reg::R9, Reg::R11);
+        asm.adc_ri32(Reg::R10, 0);
+
+        asm.mov_rr(Reg::Rax, Reg::R10);
+        asm.shift_imm(5, Reg::Rax, 2, true);
+        asm.and_ri32(Reg::R10, 3);
+        asm.lea_mul5(Reg::Rdx, Reg::Rax);
+        asm.add_rr(Reg::R8, Reg::Rdx);
+        asm.adc_ri32(Reg::R9, 0);
+        asm.adc_ri32(Reg::R10, 0);
+
+        asm.add_ri32(Reg::Rsi, 32);
+        asm.sub_ri32(Reg::Rcx, 2);
+        asm.cmp_ri32(Reg::Rcx, 2);
+        asm.jcc(Cond::Ae, blk2_loop);
+    } else {
+        asm.bind_label(blk2_r2_ready);
     }
 
     asm.bind_label(blk1_check);
     asm.test_rr(Reg::Rcx, Reg::Rcx);
-    asm.jcc(Cond::E, poly_store);
+    asm.jcc(Cond::E, poly_done);
 
     asm.bind_label(blk1_loop);
-    // H += M + hibit*2^128
+    emit_poly1305_step1_inline(asm);
+    asm.add_ri32(Reg::Rsi, 16);
+    asm.dec_r64(Reg::Rcx);
+    asm.jcc(Cond::Ne, blk1_loop);
+}
+
+/// Single 16-byte Poly1305 step (`H = (H + [rsi..rsi+16] + hibit*2^128) * R mod 2^130-5`).
+/// Uses `[rsp+0]=r0, [rsp+8]=r1, [rsp+16]=s1, [rsp+40]=hibit`, updates `(r8, r9, r10)`. Clobbers `rax, rdx, rdi, r11`.
+fn emit_poly1305_step1_inline(asm: &mut X86Asm) {
     asm.add_rm64(Reg::R8, Reg::Rsi, 0);
     asm.adc_rm64(Reg::R9, Reg::Rsi, 8);
     asm.adc_rm64(Reg::R10, Reg::Rsp, 40);
 
-    // d0 = h0*r0 + h1*s1 -> rdi:r11
     asm.mov_load64(Reg::Rax, Reg::Rsp, 0);
     asm.mul_r(Reg::R8);
     asm.mov_rr(Reg::R11, Reg::Rax);
@@ -5358,7 +5489,6 @@ fn emit_poly1305_blocks(
     asm.add_rr(Reg::R11, Reg::Rax);
     asm.adc_rr(Reg::Rdi, Reg::Rdx);
 
-    // d1 = h0*r1 + h1*r0 + h2*s1 + d0_hi -> rdi:r8
     asm.mov_load64(Reg::Rax, Reg::Rsp, 8);
     asm.mul_r(Reg::R8);
     asm.mov_rr(Reg::R8, Reg::Rax);
@@ -5376,12 +5506,10 @@ fn emit_poly1305_blocks(
     asm.add_rr(Reg::R8, Reg::Rax);
     asm.adc_rr(Reg::Rdi, Reg::Rdx);
 
-    // d2 = h2*r0 + d1_hi -> rax
     asm.mov_load64(Reg::Rax, Reg::Rsp, 0);
     asm.mul_r(Reg::R10);
     asm.add_rr(Reg::Rax, Reg::Rdi);
 
-    // Partial reduction mod 2^130 - 5 into (h0=r8, h1=r9, h2=r10)
     asm.mov_rr(Reg::R9, Reg::R8);
     asm.mov_rr(Reg::R8, Reg::R11);
     asm.mov_rr(Reg::R10, Reg::Rax);
@@ -5391,29 +5519,963 @@ fn emit_poly1305_blocks(
     asm.add_rr(Reg::R8, Reg::Rdx);
     asm.adc_ri32(Reg::R9, 0);
     asm.adc_ri32(Reg::R10, 0);
+}
 
+/// v0.8: Hardware vectorized `crc::crc32c_slice` (AVX-512 256B+64B `vpclmulqdq` + 0..7B `crc32` tail)
+/// and `crc::crc32_ieee` (SSE2+`pclmulqdq` 16B fold + Barrett reduction + LUT tail). Fail-closed `ud2` on OOB!
+#[allow(clippy::too_many_arguments)]
+fn emit_crc32_slice(
+    asm: &mut X86Asm,
+    layout: &FnLayout,
+    dst: VReg,
+    seed: VReg,
+    data: VReg,
+    data_loff: i32,
+    off: VReg,
+    len: VReg,
+    is_ieee: bool,
+    ieee_ro_id: Option<u32>,
+    cpu: CpuTarget,
+    used_avx: &mut bool,
+) -> Result<(), String> {
+    let trap = asm.new_label();
+    let bounds_ok = asm.new_label();
+
+    let r_off = layout.read_gpr(asm, off, Reg::R8);
+    if r_off != Reg::R8 { asm.mov_rr(Reg::R8, r_off); }
+    let r_len = layout.read_gpr(asm, len, Reg::Rcx);
+    if r_len != Reg::Rcx { asm.mov_rr(Reg::Rcx, r_len); }
+
+    // Fail-closed bounds check: off <= data.len && data.len - off >= len
+    asm.mov_load64(Reg::Rdx, Reg::Rbp, data_loff);
+    asm.cmp_rr(Reg::R8, Reg::Rdx);
+    asm.jcc(Cond::A, trap);
+    asm.sub_rr(Reg::Rdx, Reg::R8);
+    asm.cmp_rr(Reg::Rdx, Reg::Rcx);
+    asm.jcc(Cond::Ae, bounds_ok);
+    asm.bind_label(trap);
+    asm.ud2();
+
+    asm.bind_label(bounds_ok);
+    let r_data = layout.read_gpr(asm, data, Reg::Rdi);
+    if r_data != Reg::Rdi { asm.mov_rr(Reg::Rdi, r_data); }
+    asm.add_rr(Reg::Rdi, Reg::R8);
+
+    let r_seed = layout.read_gpr(asm, seed, Reg::Rax);
+    if r_seed != Reg::Rax { asm.mov_rr32(Reg::Rax, r_seed); } else { asm.mov_rr32(Reg::Rax, Reg::Rax); }
+
+    if is_ieee {
+        let ro_id = ieee_ro_id.ok_or_else(|| "Crc32Slice(ieee) missing static LUT rodata".to_string())?;
+        asm.mov_rr(Reg::Rsi, Reg::Rcx);
+        asm.lea_rip_rodata(Reg::R11, ro_id);
+        crc_fold::emit_crc32_ieee_fast(asm, cpu);
+    } else {
+        if cpu == CpuTarget::Avx512 {
+            *used_avx = true;
+        }
+        // Save trailing 0..7 byte count across fast qword CRC loop
+        asm.sub_ri32(Reg::Rsp, 16);
+        asm.mov_rr(Reg::Rdx, Reg::Rcx);
+        asm.and_ri32(Reg::Rdx, 7);
+        asm.mov_store64(Reg::Rsp, 0, Reg::Rdx);
+        asm.mov_rr(Reg::Rsi, Reg::Rcx);
+        asm.shift_imm(5, Reg::Rsi, 3, true); // rsi = len >> 3 (n_qwords)
+
+        crc_fold::emit_crc32c_u64_fast_loop(asm, cpu);
+
+        // R3-2: Fast 4-byte `crc32` dword tail before 0..3 byte tail (eliminates 4-iter loop on 1,228B SCTP!)
+        let btail_no4 = asm.new_label();
+        let btail_lp = asm.new_label();
+        let btail_done = asm.new_label();
+        asm.mov_load64(Reg::Rcx, Reg::Rsp, 0);
+        asm.add_ri32(Reg::Rsp, 16);
+        asm.cmp_ri32(Reg::Rcx, 4);
+        asm.jcc(Cond::B, btail_no4);
+        asm.crc32c_u32_disp(Reg::Rax, Reg::Rdi, 0);
+        asm.add_ri32(Reg::Rdi, 4);
+        asm.sub_ri32(Reg::Rcx, 4);
+        asm.bind_label(btail_no4);
+        asm.bind_label(btail_lp);
+        asm.test_rr(Reg::Rcx, Reg::Rcx);
+        asm.jcc(Cond::E, btail_done);
+        asm.mov_load8_zero(Reg::Rdx, Reg::Rdi, 0);
+        asm.crc32c_u8(Reg::Rax, Reg::Rdx);
+        asm.add_ri32(Reg::Rdi, 1);
+        asm.dec_r64(Reg::Rcx);
+        asm.jmp(btail_lp);
+        asm.bind_label(btail_done);
+    }
+
+    layout.write_gpr(asm, dst, Reg::Rax);
+    Ok(())
+}
+
+/// v0.8: Fused Single-Pass Hardware RFC 8439 AEAD_CHACHA20_POLY1305 (`seal` & `open`).
+/// - Eliminates separate 4-block ChaCha20 call for Poly1305 OTK (extracts block 0 directly from `loop16`/`loop4`!)
+/// - Eliminates `<256B` STLF stalls via AVX-512BW masked `vmovdqu8`
+/// - Eliminates redundant Poly1305 `R^2` setup and `.rsn` stack arenas
+/// - 100% constant-time tag verification, in-place safe, zero plaintext leakage on `open` failure!
+#[allow(clippy::too_many_arguments)]
+fn emit_aead_chacha20_poly1305(
+    asm: &mut X86Asm,
+    layout: &FnLayout,
+    dst: VReg,
+    key: VReg,
+    k_loff: i32,
+    key_off: VReg,
+    nonce: VReg,
+    n_loff: i32,
+    nonce_off: VReg,
+    aad: VReg,
+    a_loff: i32,
+    aad_off: VReg,
+    aad_len: VReg,
+    inp: VReg,
+    in_loff: i32,
+    in_off: VReg,
+    len: VReg,
+    out: VReg,
+    out_loff: i32,
+    out_off: VReg,
+    tag: VReg,
+    t_loff: i32,
+    tag_off: VReg,
+    is_open: bool,
+    ro_id: u32,
+    cpu: CpuTarget,
+    used_avx: &mut bool,
+) {
+    let ret_einval = asm.new_label();
+    let done = asm.new_label();
+
+    // 256B 16B-aligned frame:
+    //   [rsp+0..112]  = Poly1305 core frame (r0, r1, s1, defer_decrypt_flag, len, hibit, p0, p1, p2, q1, b1, a0, a1, a2)
+    //   [rsp+112]     = key_ptr
+    //   [rsp+120]     = nonce_ptr
+    //   [rsp+128]     = aad_ptr
+    //   [rsp+136]     = aad_len
+    //   [rsp+144]     = inp_ptr
+    //   [rsp+152]     = out_ptr
+    //   [rsp+160]     = tag_ptr
+    //   [rsp+168]     = ct_ptr (out_ptr for seal, inp_ptr for open)
+    //   [rsp+176..240]= otk[64] (block 0 keystream: r=[176..192], s=[192..208])
+    //   [rsp+240..256]= tmp16[16] (padded partial AAD/CT tail & [aad_len, len] block)
+    asm.sub_ri32(Reg::Rsp, 256);
+
+    // Helper: validate slice[off..off+need] and store `base + off` into `[rsp + slot]`
+    // 1. key[key_off..+32]
+    let r_ko = layout.read_gpr(asm, key_off, Reg::R8);
+    if r_ko != Reg::R8 { asm.mov_rr(Reg::R8, r_ko); }
+    asm.mov_load64(Reg::Rdx, Reg::Rbp, k_loff);
+    asm.cmp_rr(Reg::R8, Reg::Rdx);
+    asm.jcc(Cond::A, ret_einval);
+    asm.sub_rr(Reg::Rdx, Reg::R8);
+    asm.cmp_ri32(Reg::Rdx, 32);
+    asm.jcc(Cond::B, ret_einval);
+    let r_k = layout.read_gpr(asm, key, Reg::Rax);
+    if r_k != Reg::Rax { asm.mov_rr(Reg::Rax, r_k); }
+    asm.add_rr(Reg::Rax, Reg::R8);
+    asm.mov_store64(Reg::Rsp, 112, Reg::Rax);
+
+    // 2. nonce[nonce_off..+12]
+    let r_no = layout.read_gpr(asm, nonce_off, Reg::R8);
+    if r_no != Reg::R8 { asm.mov_rr(Reg::R8, r_no); }
+    asm.mov_load64(Reg::Rdx, Reg::Rbp, n_loff);
+    asm.cmp_rr(Reg::R8, Reg::Rdx);
+    asm.jcc(Cond::A, ret_einval);
+    asm.sub_rr(Reg::Rdx, Reg::R8);
+    asm.cmp_ri32(Reg::Rdx, 12);
+    asm.jcc(Cond::B, ret_einval);
+    let r_n = layout.read_gpr(asm, nonce, Reg::Rax);
+    if r_n != Reg::Rax { asm.mov_rr(Reg::Rax, r_n); }
+    asm.add_rr(Reg::Rax, Reg::R8);
+    asm.mov_store64(Reg::Rsp, 120, Reg::Rax);
+
+    // 3. aad[aad_off..+aad_len]
+    let r_ao = layout.read_gpr(asm, aad_off, Reg::R8);
+    if r_ao != Reg::R8 { asm.mov_rr(Reg::R8, r_ao); }
+    let r_al = layout.read_gpr(asm, aad_len, Reg::Rcx);
+    if r_al != Reg::Rcx { asm.mov_rr(Reg::Rcx, r_al); }
+    asm.mov_load64(Reg::Rdx, Reg::Rbp, a_loff);
+    asm.cmp_rr(Reg::R8, Reg::Rdx);
+    asm.jcc(Cond::A, ret_einval);
+    asm.sub_rr(Reg::Rdx, Reg::R8);
+    asm.cmp_rr(Reg::Rdx, Reg::Rcx);
+    asm.jcc(Cond::B, ret_einval);
+    let r_a = layout.read_gpr(asm, aad, Reg::Rax);
+    if r_a != Reg::Rax { asm.mov_rr(Reg::Rax, r_a); }
+    asm.add_rr(Reg::Rax, Reg::R8);
+    asm.mov_store64(Reg::Rsp, 128, Reg::Rax);
+    asm.mov_store64(Reg::Rsp, 136, Reg::Rcx);
+
+    // 4. len <= i64::MAX, inp[in_off..+len], out[out_off..+len], tag[tag_off..+16]
+    let r_len = layout.read_gpr(asm, len, Reg::Rcx);
+    if r_len != Reg::Rcx { asm.mov_rr(Reg::Rcx, r_len); }
+    asm.test_rr(Reg::Rcx, Reg::Rcx);
+    asm.jcc(Cond::L, ret_einval);
+    asm.mov_store64(Reg::Rsp, 32, Reg::Rcx);
+
+    let r_io = layout.read_gpr(asm, in_off, Reg::R8);
+    if r_io != Reg::R8 { asm.mov_rr(Reg::R8, r_io); }
+    asm.mov_load64(Reg::Rdx, Reg::Rbp, in_loff);
+    asm.cmp_rr(Reg::R8, Reg::Rdx);
+    asm.jcc(Cond::A, ret_einval);
+    asm.sub_rr(Reg::Rdx, Reg::R8);
+    asm.cmp_rr(Reg::Rdx, Reg::Rcx);
+    asm.jcc(Cond::B, ret_einval);
+    let r_in = layout.read_gpr(asm, inp, Reg::Rax);
+    if r_in != Reg::Rax { asm.mov_rr(Reg::Rax, r_in); }
+    asm.add_rr(Reg::Rax, Reg::R8);
+    asm.mov_store64(Reg::Rsp, 144, Reg::Rax);
+
+    let r_oo = layout.read_gpr(asm, out_off, Reg::R8);
+    if r_oo != Reg::R8 { asm.mov_rr(Reg::R8, r_oo); }
+    asm.mov_load64(Reg::Rdx, Reg::Rbp, out_loff);
+    asm.cmp_rr(Reg::R8, Reg::Rdx);
+    asm.jcc(Cond::A, ret_einval);
+    asm.sub_rr(Reg::Rdx, Reg::R8);
+    asm.cmp_rr(Reg::Rdx, Reg::Rcx);
+    asm.jcc(Cond::B, ret_einval);
+    let r_out = layout.read_gpr(asm, out, Reg::Rax);
+    if r_out != Reg::Rax { asm.mov_rr(Reg::Rax, r_out); }
+    asm.add_rr(Reg::Rax, Reg::R8);
+    asm.mov_store64(Reg::Rsp, 152, Reg::Rax);
+
+    let r_to = layout.read_gpr(asm, tag_off, Reg::R8);
+    if r_to != Reg::R8 { asm.mov_rr(Reg::R8, r_to); }
+    asm.mov_load64(Reg::Rdx, Reg::Rbp, t_loff);
+    asm.cmp_rr(Reg::R8, Reg::Rdx);
+    asm.jcc(Cond::A, ret_einval);
+    asm.sub_rr(Reg::Rdx, Reg::R8);
+    asm.cmp_ri32(Reg::Rdx, 16);
+    asm.jcc(Cond::B, ret_einval);
+    let r_t = layout.read_gpr(asm, tag, Reg::Rax);
+    if r_t != Reg::Rax { asm.mov_rr(Reg::Rax, r_t); }
+    asm.add_rr(Reg::Rax, Reg::R8);
+    asm.mov_store64(Reg::Rsp, 160, Reg::Rax);
+
+    // ct_ptr = out_ptr for seal, inp_ptr for open
+    asm.mov_load64(Reg::Rax, Reg::Rsp, if is_open { 144 } else { 152 });
+    asm.mov_store64(Reg::Rsp, 168, Reg::Rax);
+    asm.xor_rr32(Reg::Rax, Reg::Rax);
+    asm.mov_store64(Reg::Rsp, 24, Reg::Rax); // defer_decrypt_flag = 0
+
+    let poly_start = asm.new_label();
+    let defer_decrypt_entry = asm.new_label();
+
+    if cpu == CpuTarget::Avx512 {
+        *used_avx = true;
+        let emit_qr_groups = |asm: &mut X86Asm, ng: u8| {
+            for g in 0..ng { let b = g * 4; asm.vpi32_bin_zmm(0xFE, b, b, b + 1); }
+            for g in 0..ng { let b = g * 4; asm.vpi32_bin_zmm(0xEF, b + 3, b + 3, b); }
+            for g in 0..ng { let b = g * 4; asm.vprold_zmm(b + 3, b + 3, 16); }
+            for g in 0..ng { let b = g * 4; asm.vpi32_bin_zmm(0xFE, b + 2, b + 2, b + 3); }
+            for g in 0..ng { let b = g * 4; asm.vpi32_bin_zmm(0xEF, b + 1, b + 1, b + 2); }
+            for g in 0..ng { let b = g * 4; asm.vprold_zmm(b + 1, b + 1, 12); }
+            for g in 0..ng { let b = g * 4; asm.vpi32_bin_zmm(0xFE, b, b, b + 1); }
+            for g in 0..ng { let b = g * 4; asm.vpi32_bin_zmm(0xEF, b + 3, b + 3, b); }
+            for g in 0..ng { let b = g * 4; asm.vprold_zmm(b + 3, b + 3, 8); }
+            for g in 0..ng { let b = g * 4; asm.vpi32_bin_zmm(0xFE, b + 2, b + 2, b + 3); }
+            for g in 0..ng { let b = g * 4; asm.vpi32_bin_zmm(0xEF, b + 1, b + 1, b + 2); }
+            for g in 0..ng { let b = g * 4; asm.vprold_zmm(b + 1, b + 1, 7); }
+        };
+        let emit_transpose_4x4 = |asm: &mut X86Asm, b: u8| {
+            asm.vshufi32x4_zmm(25, b, b + 1, 0x44);
+            asm.vshufi32x4_zmm(26, b + 2, b + 3, 0x44);
+            asm.vshufi32x4_zmm(27, b, b + 1, 0xEE);
+            asm.vshufi32x4_zmm(28, b + 2, b + 3, 0xEE);
+            asm.vshufi32x4_zmm(b, 25, 26, 0x88);
+            asm.vshufi32x4_zmm(b + 1, 25, 26, 0xDD);
+            asm.vshufi32x4_zmm(b + 2, 27, 28, 0x88);
+            asm.vshufi32x4_zmm(b + 3, 27, 28, 0xDD);
+        };
+        let emit_chacha_setup = |asm: &mut X86Asm, init_ctr: u32| {
+            asm.lea_rip_rodata(Reg::R11, ro_id);
+            asm.mov_load64(Reg::R8, Reg::Rsp, 112); // key_ptr
+            asm.mov_load64(Reg::R9, Reg::Rsp, 120); // nonce_ptr
+            asm.vbroadcasti32x4_zmm(16, Reg::R11, 0);
+            asm.vbroadcasti32x4_zmm(17, Reg::R8, 0);
+            asm.vbroadcasti32x4_zmm(18, Reg::R8, 16);
+            // R3-4: Zero-STLF register build of [ctr, n0, n1, n2] in xmm0 -> broadcast to zmm19!
+            asm.mov_load32(Reg::Rax, Reg::R9, 0); // n0 zero-extended
+            asm.shift_imm(4, Reg::Rax, 32, true); // n0 << 32
+            if init_ctr != 0 {
+                asm.or_ri32(Reg::Rax, init_ctr as i32);
+            }
+            asm.mov_load64(Reg::Rdx, Reg::R9, 4); // [n1, n2]
+            asm.vmovq_x_r(0, Reg::Rax);
+            asm.vpinsrq_r64(0, 0, Reg::Rdx, 1);
+            asm.vshufi32x4_zmm(19, 0, 0, 0x00);
+            asm.vmovdqu64_load_disp_zmm(25, Reg::R11, 16); // CTR_0123
+            asm.vpi32_bin_zmm(0xFE, 19, 19, 25);
+            asm.vbroadcasti32x4_zmm(23, Reg::R11, 80); // CTR_STEP_4
+            asm.vbroadcasti32x4_zmm(24, Reg::R11, 96); // CTR_STEP_16
+        };
+
+        emit_chacha_setup(asm, 0);
+        asm.mov_load64(Reg::Rsi, Reg::Rsp, 144); // inp_ptr
+        asm.mov_load64(Reg::Rdi, Reg::Rsp, 152); // out_ptr
+        asm.mov_load64(Reg::Rcx, Reg::Rsp, 32);  // len
+
+        let fast_1pass = asm.new_label();
+        let small_lt960 = asm.new_label();
+        let loop16_more = asm.new_label();
+        let dr16_more = asm.new_label();
+        let loop4_check = asm.new_label();
+        let loop4 = asm.new_label();
+        let dr4 = asm.new_label();
+        let tail_lt256 = asm.new_label();
+
+        if is_open {
+            // Overlap check: disjoint iff (inp + len <= out) || (out + len <= inp) || (len == 0)
+            asm.test_rr(Reg::Rcx, Reg::Rcx);
+            asm.jcc(Cond::E, fast_1pass);
+            asm.mov_rr(Reg::Rax, Reg::Rsi);
+            asm.add_rr(Reg::Rax, Reg::Rcx);
+            asm.cmp_rr(Reg::Rax, Reg::Rdi);
+            asm.jcc(Cond::Be, fast_1pass);
+            asm.mov_rr(Reg::Rax, Reg::Rdi);
+            asm.add_rr(Reg::Rax, Reg::Rcx);
+            asm.cmp_rr(Reg::Rax, Reg::Rsi);
+            asm.jcc(Cond::Be, fast_1pass);
+
+            // Overlapping / in-place open: generate block 0 ONLY for otk, defer decrypt until tag verified!
+            asm.mov_ri64(Reg::Rax, 1);
+            asm.mov_store64(Reg::Rsp, 24, Reg::Rax);
+            asm.vmovdqa64_rr_zmm(0, 16);
+            asm.vmovdqa64_rr_zmm(1, 17);
+            asm.vmovdqa64_rr_zmm(2, 18);
+            asm.vmovdqa64_rr_zmm(3, 19);
+            let dr_otk = asm.new_label();
+            asm.mov_ri64(Reg::R11, 10);
+            asm.bind_label(dr_otk);
+            emit_qr_groups(asm, 1);
+            asm.vpshufd_zmm(1, 1, 0x39);
+            asm.vpshufd_zmm(2, 2, 0x4E);
+            asm.vpshufd_zmm(3, 3, 0x93);
+            emit_qr_groups(asm, 1);
+            asm.vpshufd_zmm(1, 1, 0x93);
+            asm.vpshufd_zmm(2, 2, 0x4E);
+            asm.vpshufd_zmm(3, 3, 0x39);
+            asm.dec_r64(Reg::R11);
+            asm.jcc(Cond::Ne, dr_otk);
+            asm.vpi32_bin_zmm(0xFE, 0, 0, 16);
+            asm.vpi32_bin_zmm(0xFE, 1, 1, 17);
+            asm.vpi32_bin_zmm(0xFE, 2, 2, 18);
+            asm.vpi32_bin_zmm(0xFE, 3, 3, 19);
+            emit_transpose_4x4(asm, 0);
+            asm.vmovdqu64_store_disp_zmm(Reg::Rsp, 176, 0);
+            asm.jmp(poly_start);
+        }
+
+        // Fast 1-pass ChaCha20 starting at counter=0 (for seal and disjoint open!)
+        asm.bind_label(fast_1pass);
+        asm.cmp_ri32(Reg::Rcx, 960);
+        asm.jcc(Cond::B, small_lt960);
+
+        // >= 960B (hits 1,200B SRTP & 16 KiB TLS!): 16 blocks [0..15] -> zmm0 = otk, zmm1..15 = pt[0..960] XOR!
+        asm.vpi32_bin_zmm(0xFE, 20, 19, 23);
+        asm.vpi32_bin_zmm(0xFE, 21, 20, 23);
+        asm.vpi32_bin_zmm(0xFE, 22, 21, 23);
+        for g in 0..4u8 {
+            let b = g * 4;
+            asm.vmovdqa64_rr_zmm(b, 16);
+            asm.vmovdqa64_rr_zmm(b + 1, 17);
+            asm.vmovdqa64_rr_zmm(b + 2, 18);
+            asm.vmovdqa64_rr_zmm(b + 3, 19 + g);
+        }
+        let dr16_first = asm.new_label();
+        asm.mov_ri64(Reg::R11, 10);
+        asm.bind_label(dr16_first);
+        emit_qr_groups(asm, 4);
+        for g in 0..4u8 {
+            let b = g * 4;
+            asm.vpshufd_zmm(b + 1, b + 1, 0x39);
+            asm.vpshufd_zmm(b + 2, b + 2, 0x4E);
+            asm.vpshufd_zmm(b + 3, b + 3, 0x93);
+        }
+        emit_qr_groups(asm, 4);
+        for g in 0..4u8 {
+            let b = g * 4;
+            asm.vpshufd_zmm(b + 1, b + 1, 0x93);
+            asm.vpshufd_zmm(b + 2, b + 2, 0x4E);
+            asm.vpshufd_zmm(b + 3, b + 3, 0x39);
+        }
+        asm.dec_r64(Reg::R11);
+        asm.jcc(Cond::Ne, dr16_first);
+
+        // Group 0: zmm0 -> otk[0..64], zmm1..3 XOR pt[0..192] -> out[0..192]
+        asm.vpi32_bin_zmm(0xFE, 0, 0, 16);
+        asm.vpi32_bin_zmm(0xFE, 1, 1, 17);
+        asm.vpi32_bin_zmm(0xFE, 2, 2, 18);
+        asm.vpi32_bin_zmm(0xFE, 3, 3, 19);
+        emit_transpose_4x4(asm, 0);
+        asm.vmovdqu64_store_disp_zmm(Reg::Rsp, 176, 0);
+        asm.vmovdqu64_load_disp_zmm(26, Reg::Rsi, 0);
+        asm.vmovdqu64_load_disp_zmm(27, Reg::Rsi, 64);
+        asm.vmovdqu64_load_disp_zmm(28, Reg::Rsi, 128);
+        asm.vpxorq_zmm(1, 1, 26);
+        asm.vpxorq_zmm(2, 2, 27);
+        asm.vpxorq_zmm(3, 3, 28);
+        asm.vmovdqu64_store_disp_zmm(Reg::Rdi, 0, 1);
+        asm.vmovdqu64_store_disp_zmm(Reg::Rdi, 64, 2);
+        asm.vmovdqu64_store_disp_zmm(Reg::Rdi, 128, 3);
+
+        // Groups 1..3: XOR pt[192..960] -> out[192..960]
+        for g in 1..4u8 {
+            let b = g * 4;
+            let disp = (g as i32) * 256 - 64; // 192, 448, 704
+            asm.vpi32_bin_zmm(0xFE, b, b, 16);
+            asm.vpi32_bin_zmm(0xFE, b + 1, b + 1, 17);
+            asm.vpi32_bin_zmm(0xFE, b + 2, b + 2, 18);
+            asm.vpi32_bin_zmm(0xFE, b + 3, b + 3, 19 + g);
+            emit_transpose_4x4(asm, b);
+            asm.vmovdqu64_load_disp_zmm(25, Reg::Rsi, disp);
+            asm.vmovdqu64_load_disp_zmm(26, Reg::Rsi, disp + 64);
+            asm.vmovdqu64_load_disp_zmm(27, Reg::Rsi, disp + 128);
+            asm.vmovdqu64_load_disp_zmm(28, Reg::Rsi, disp + 192);
+            asm.vpxorq_zmm(b, b, 25);
+            asm.vpxorq_zmm(b + 1, b + 1, 26);
+            asm.vpxorq_zmm(b + 2, b + 2, 27);
+            asm.vpxorq_zmm(b + 3, b + 3, 28);
+            asm.vmovdqu64_store_disp_zmm(Reg::Rdi, disp, b);
+            asm.vmovdqu64_store_disp_zmm(Reg::Rdi, disp + 64, b + 1);
+            asm.vmovdqu64_store_disp_zmm(Reg::Rdi, disp + 128, b + 2);
+            asm.vmovdqu64_store_disp_zmm(Reg::Rdi, disp + 192, b + 3);
+        }
+        asm.vpi32_bin_zmm(0xFE, 19, 19, 24);
+        asm.vpi32_bin_zmm(0xFE, 20, 20, 24);
+        asm.vpi32_bin_zmm(0xFE, 21, 21, 24);
+        asm.vpi32_bin_zmm(0xFE, 22, 22, 24);
+        asm.add_ri32(Reg::Rsi, 960);
+        asm.add_ri32(Reg::Rdi, 960);
+        asm.sub_ri32(Reg::Rcx, 960);
+        asm.cmp_ri32(Reg::Rcx, 1024);
+        asm.jcc(Cond::B, loop4_check);
+
+        // Additional 16-block (1,024B/iter) loop (used for > 1,984B messages AND deferred in-place open!)
+        asm.bind_label(loop16_more);
+        for g in 0..4u8 {
+            let b = g * 4;
+            asm.vmovdqa64_rr_zmm(b, 16);
+            asm.vmovdqa64_rr_zmm(b + 1, 17);
+            asm.vmovdqa64_rr_zmm(b + 2, 18);
+            asm.vmovdqa64_rr_zmm(b + 3, 19 + g);
+        }
+        asm.mov_ri64(Reg::R11, 10);
+        asm.bind_label(dr16_more);
+        emit_qr_groups(asm, 4);
+        for g in 0..4u8 {
+            let b = g * 4;
+            asm.vpshufd_zmm(b + 1, b + 1, 0x39);
+            asm.vpshufd_zmm(b + 2, b + 2, 0x4E);
+            asm.vpshufd_zmm(b + 3, b + 3, 0x93);
+        }
+        emit_qr_groups(asm, 4);
+        for g in 0..4u8 {
+            let b = g * 4;
+            asm.vpshufd_zmm(b + 1, b + 1, 0x93);
+            asm.vpshufd_zmm(b + 2, b + 2, 0x4E);
+            asm.vpshufd_zmm(b + 3, b + 3, 0x39);
+        }
+        asm.dec_r64(Reg::R11);
+        asm.jcc(Cond::Ne, dr16_more);
+        for g in 0..4u8 {
+            let b = g * 4;
+            let disp = (g as i32) * 256;
+            asm.vpi32_bin_zmm(0xFE, b, b, 16);
+            asm.vpi32_bin_zmm(0xFE, b + 1, b + 1, 17);
+            asm.vpi32_bin_zmm(0xFE, b + 2, b + 2, 18);
+            asm.vpi32_bin_zmm(0xFE, b + 3, b + 3, 19 + g);
+            emit_transpose_4x4(asm, b);
+            asm.vmovdqu64_load_disp_zmm(25, Reg::Rsi, disp);
+            asm.vmovdqu64_load_disp_zmm(26, Reg::Rsi, disp + 64);
+            asm.vmovdqu64_load_disp_zmm(27, Reg::Rsi, disp + 128);
+            asm.vmovdqu64_load_disp_zmm(28, Reg::Rsi, disp + 192);
+            asm.vpxorq_zmm(b, b, 25);
+            asm.vpxorq_zmm(b + 1, b + 1, 26);
+            asm.vpxorq_zmm(b + 2, b + 2, 27);
+            asm.vpxorq_zmm(b + 3, b + 3, 28);
+            asm.vmovdqu64_store_disp_zmm(Reg::Rdi, disp, b);
+            asm.vmovdqu64_store_disp_zmm(Reg::Rdi, disp + 64, b + 1);
+            asm.vmovdqu64_store_disp_zmm(Reg::Rdi, disp + 128, b + 2);
+            asm.vmovdqu64_store_disp_zmm(Reg::Rdi, disp + 192, b + 3);
+        }
+        asm.vpi32_bin_zmm(0xFE, 19, 19, 24);
+        asm.vpi32_bin_zmm(0xFE, 20, 20, 24);
+        asm.vpi32_bin_zmm(0xFE, 21, 21, 24);
+        asm.vpi32_bin_zmm(0xFE, 22, 22, 24);
+        asm.add_ri32(Reg::Rsi, 1024);
+        asm.add_ri32(Reg::Rdi, 1024);
+        asm.sub_ri32(Reg::Rcx, 1024);
+        asm.cmp_ri32(Reg::Rcx, 1024);
+        asm.jcc(Cond::Ae, loop16_more);
+        asm.jmp(loop4_check);
+
+        // < 960B path: 4 blocks [0..3] -> zmm0 = otk, zmm1..3 = up to 192B XOR!
+        asm.bind_label(small_lt960);
+        asm.vmovdqa64_rr_zmm(0, 16);
+        asm.vmovdqa64_rr_zmm(1, 17);
+        asm.vmovdqa64_rr_zmm(2, 18);
+        asm.vmovdqa64_rr_zmm(3, 19);
+        let dr4_first = asm.new_label();
+        let small_lt192 = asm.new_label();
+        asm.mov_ri64(Reg::R11, 10);
+        asm.bind_label(dr4_first);
+        emit_qr_groups(asm, 1);
+        asm.vpshufd_zmm(1, 1, 0x39);
+        asm.vpshufd_zmm(2, 2, 0x4E);
+        asm.vpshufd_zmm(3, 3, 0x93);
+        emit_qr_groups(asm, 1);
+        asm.vpshufd_zmm(1, 1, 0x93);
+        asm.vpshufd_zmm(2, 2, 0x4E);
+        asm.vpshufd_zmm(3, 3, 0x39);
+        asm.dec_r64(Reg::R11);
+        asm.jcc(Cond::Ne, dr4_first);
+        asm.vpi32_bin_zmm(0xFE, 0, 0, 16);
+        asm.vpi32_bin_zmm(0xFE, 1, 1, 17);
+        asm.vpi32_bin_zmm(0xFE, 2, 2, 18);
+        asm.vpi32_bin_zmm(0xFE, 3, 3, 19);
+        emit_transpose_4x4(asm, 0);
+        asm.vmovdqu64_store_disp_zmm(Reg::Rsp, 176, 0);
+        asm.vpi32_bin_zmm(0xFE, 19, 19, 23);
+        asm.test_rr(Reg::Rcx, Reg::Rcx);
+        asm.jcc(Cond::E, poly_start);
+        asm.cmp_ri32(Reg::Rcx, 192);
+        asm.jcc(Cond::B, small_lt192);
+        asm.vmovdqu64_load_disp_zmm(26, Reg::Rsi, 0);
+        asm.vmovdqu64_load_disp_zmm(27, Reg::Rsi, 64);
+        asm.vmovdqu64_load_disp_zmm(28, Reg::Rsi, 128);
+        asm.vpxorq_zmm(1, 1, 26);
+        asm.vpxorq_zmm(2, 2, 27);
+        asm.vpxorq_zmm(3, 3, 28);
+        asm.vmovdqu64_store_disp_zmm(Reg::Rdi, 0, 1);
+        asm.vmovdqu64_store_disp_zmm(Reg::Rdi, 64, 2);
+        asm.vmovdqu64_store_disp_zmm(Reg::Rdi, 128, 3);
+        asm.add_ri32(Reg::Rsi, 192);
+        asm.add_ri32(Reg::Rdi, 192);
+        asm.sub_ri32(Reg::Rcx, 192);
+        asm.jmp(loop4_check);
+
+        asm.bind_label(small_lt192);
+        emit_chacha_tail_lt256_avx512(asm, 1, 3, poly_start);
+
+        // Shared 4-block + zero-STLF masked tail (reused by both 1-pass and deferred in-place open!)
+        let chacha_exit = asm.new_label();
+        asm.bind_label(loop4_check);
+        asm.test_rr(Reg::Rcx, Reg::Rcx);
+        asm.jcc(Cond::E, chacha_exit);
+
+        asm.bind_label(loop4);
+        asm.vmovdqa64_rr_zmm(0, 16);
+        asm.vmovdqa64_rr_zmm(1, 17);
+        asm.vmovdqa64_rr_zmm(2, 18);
+        asm.vmovdqa64_rr_zmm(3, 19);
+        asm.mov_ri64(Reg::R11, 10);
+        asm.bind_label(dr4);
+        emit_qr_groups(asm, 1);
+        asm.vpshufd_zmm(1, 1, 0x39);
+        asm.vpshufd_zmm(2, 2, 0x4E);
+        asm.vpshufd_zmm(3, 3, 0x93);
+        emit_qr_groups(asm, 1);
+        asm.vpshufd_zmm(1, 1, 0x93);
+        asm.vpshufd_zmm(2, 2, 0x4E);
+        asm.vpshufd_zmm(3, 3, 0x39);
+        asm.dec_r64(Reg::R11);
+        asm.jcc(Cond::Ne, dr4);
+        asm.vpi32_bin_zmm(0xFE, 0, 0, 16);
+        asm.vpi32_bin_zmm(0xFE, 1, 1, 17);
+        asm.vpi32_bin_zmm(0xFE, 2, 2, 18);
+        asm.vpi32_bin_zmm(0xFE, 3, 3, 19);
+        emit_transpose_4x4(asm, 0);
+        asm.vpi32_bin_zmm(0xFE, 19, 19, 23);
+
+        asm.cmp_ri32(Reg::Rcx, 256);
+        asm.jcc(Cond::B, tail_lt256);
+        asm.vmovdqu64_load_disp_zmm(25, Reg::Rsi, 0);
+        asm.vmovdqu64_load_disp_zmm(26, Reg::Rsi, 64);
+        asm.vmovdqu64_load_disp_zmm(27, Reg::Rsi, 128);
+        asm.vmovdqu64_load_disp_zmm(28, Reg::Rsi, 192);
+        asm.vpxorq_zmm(0, 0, 25);
+        asm.vpxorq_zmm(1, 1, 26);
+        asm.vpxorq_zmm(2, 2, 27);
+        asm.vpxorq_zmm(3, 3, 28);
+        asm.vmovdqu64_store_disp_zmm(Reg::Rdi, 0, 0);
+        asm.vmovdqu64_store_disp_zmm(Reg::Rdi, 64, 1);
+        asm.vmovdqu64_store_disp_zmm(Reg::Rdi, 128, 2);
+        asm.vmovdqu64_store_disp_zmm(Reg::Rdi, 192, 3);
+        asm.add_ri32(Reg::Rsi, 256);
+        asm.add_ri32(Reg::Rdi, 256);
+        asm.sub_ri32(Reg::Rcx, 256);
+        asm.test_rr(Reg::Rcx, Reg::Rcx);
+        asm.jcc(Cond::Ne, loop4);
+        asm.jmp(chacha_exit);
+
+        asm.bind_label(tail_lt256);
+        emit_chacha_tail_lt256_avx512(asm, 0, 4, chacha_exit);
+
+        asm.bind_label(chacha_exit);
+        if is_open {
+            // If we came from deferred in-place open (`[rsp+24] == 2`), return 1!
+            asm.mov_load64(Reg::Rax, Reg::Rsp, 24);
+            asm.cmp_ri32(Reg::Rax, 2);
+            asm.jcc(Cond::Ne, poly_start);
+            asm.mov_ri64(Reg::Rax, 1);
+            asm.jmp(done);
+
+            // Deferred in-place open entry (tag verified OK -> run counter=1..N decrypt!)
+            asm.bind_label(defer_decrypt_entry);
+            asm.mov_ri64(Reg::Rax, 2);
+            asm.mov_store64(Reg::Rsp, 24, Reg::Rax);
+            emit_chacha_setup(asm, 1);
+            asm.mov_load64(Reg::Rsi, Reg::Rsp, 144);
+            asm.mov_load64(Reg::Rdi, Reg::Rsp, 152);
+            asm.mov_load64(Reg::Rcx, Reg::Rsp, 32);
+            asm.cmp_ri32(Reg::Rcx, 1024);
+            asm.jcc(Cond::B, loop4_check);
+            asm.vpi32_bin_zmm(0xFE, 20, 19, 23);
+            asm.vpi32_bin_zmm(0xFE, 21, 20, 23);
+            asm.vpi32_bin_zmm(0xFE, 22, 21, 23);
+            asm.jmp(loop16_more);
+        }
+    } else {
+        // Compact scalar ChaCha20 fallback (`--cpu scalar | --cpu avx2`)
+        // Helper sub-frame `[rsp+0..128]` inside nested 144B stack frame:
+        //   [rsp+0..64] = init state, [rsp+64..128] = working state
+        let emit_scalar_chacha_call = |asm: &mut X86Asm, init_ctr: u32, only_otk: bool| {
+            // Stack offset +144 reaches parent frame
+            const S: i32 = 144;
+            asm.sub_ri32(Reg::Rsp, S);
+            asm.lea_rip_rodata(Reg::R11, ro_id);
+            asm.mov_load64(Reg::R8, Reg::Rsp, S + 112); // key
+            asm.mov_load64(Reg::R9, Reg::Rsp, S + 120); // nonce
+            asm.mov_load64(Reg::Rax, Reg::R11, 0); asm.mov_store64(Reg::Rsp, 0, Reg::Rax);
+            asm.mov_load64(Reg::Rax, Reg::R11, 8); asm.mov_store64(Reg::Rsp, 8, Reg::Rax);
+            for k in 0..4 {
+                asm.mov_load64(Reg::Rax, Reg::R8, k * 8);
+                asm.mov_store64(Reg::Rsp, 16 + k * 8, Reg::Rax);
+            }
+            asm.mov_ri64(Reg::Rax, init_ctr as u64);
+            asm.mov_store32(Reg::Rsp, 48, Reg::Rax);
+            asm.mov_load64(Reg::Rax, Reg::R9, 0); asm.mov_store64(Reg::Rsp, 52, Reg::Rax);
+            asm.mov_load32(Reg::Rax, Reg::R9, 8); asm.mov_store32(Reg::Rsp, 60, Reg::Rax);
+
+            let emit_qr = |asm: &mut X86Asm, a: i32, b: i32, c: i32, d: i32| {
+                let (oa, ob, oc, od) = (64 + a * 4, 64 + b * 4, 64 + c * 4, 64 + d * 4);
+                asm.mov_load32(Reg::Rax, Reg::Rsp, oa);
+                asm.mov_load32(Reg::Rdx, Reg::Rsp, ob);
+                asm.mov_load32(Reg::R8, Reg::Rsp, oc);
+                asm.mov_load32(Reg::R9, Reg::Rsp, od);
+                asm.add_rr32(Reg::Rax, Reg::Rdx); asm.xor_rr32(Reg::R9, Reg::Rax); asm.rol_imm(Reg::R9, 16, false);
+                asm.add_rr32(Reg::R8, Reg::R9);   asm.xor_rr32(Reg::Rdx, Reg::R8); asm.rol_imm(Reg::Rdx, 12, false);
+                asm.add_rr32(Reg::Rax, Reg::Rdx); asm.xor_rr32(Reg::R9, Reg::Rax); asm.rol_imm(Reg::R9, 8, false);
+                asm.add_rr32(Reg::R8, Reg::R9);   asm.xor_rr32(Reg::Rdx, Reg::R8); asm.rol_imm(Reg::Rdx, 7, false);
+                asm.mov_store32(Reg::Rsp, oa, Reg::Rax);
+                asm.mov_store32(Reg::Rsp, ob, Reg::Rdx);
+                asm.mov_store32(Reg::Rsp, oc, Reg::R8);
+                asm.mov_store32(Reg::Rsp, od, Reg::R9);
+            };
+
+            let blk_lp = asm.new_label();
+            let dr_lp = asm.new_label();
+            let done_sc = asm.new_label();
+            if !only_otk {
+                asm.mov_load64(Reg::Rsi, Reg::Rsp, S + 144);
+                asm.mov_load64(Reg::Rdi, Reg::Rsp, S + 152);
+                asm.mov_load64(Reg::Rcx, Reg::Rsp, S + 32);
+                asm.test_rr(Reg::Rcx, Reg::Rcx);
+                asm.jcc(Cond::E, done_sc);
+            }
+            asm.bind_label(blk_lp);
+            for k in 0..8 {
+                asm.mov_load64(Reg::Rax, Reg::Rsp, k * 8);
+                asm.mov_store64(Reg::Rsp, 64 + k * 8, Reg::Rax);
+            }
+            asm.mov_ri64(Reg::R11, 10);
+            asm.bind_label(dr_lp);
+            emit_qr(asm, 0, 4, 8, 12); emit_qr(asm, 1, 5, 9, 13); emit_qr(asm, 2, 6, 10, 14); emit_qr(asm, 3, 7, 11, 15);
+            emit_qr(asm, 0, 5, 10, 15); emit_qr(asm, 1, 6, 11, 12); emit_qr(asm, 2, 7, 8, 13); emit_qr(asm, 3, 4, 9, 14);
+            asm.dec_r64(Reg::R11);
+            asm.jcc(Cond::Ne, dr_lp);
+            for k in 0..16 {
+                asm.mov_load32(Reg::Rax, Reg::Rsp, 64 + k * 4);
+                asm.mov_load32(Reg::Rdx, Reg::Rsp, k * 4);
+                asm.add_rr32(Reg::Rax, Reg::Rdx);
+                asm.mov_store32(Reg::Rsp, 64 + k * 4, Reg::Rax);
+            }
+            if only_otk {
+                for k in 0..4 {
+                    asm.mov_load64(Reg::Rax, Reg::Rsp, 64 + k * 8);
+                    asm.mov_store64(Reg::Rsp, S + 176 + k * 8, Reg::Rax);
+                }
+            } else {
+                let take_ok = asm.new_label();
+                let xor_lp = asm.new_label();
+                asm.mov_rr(Reg::R8, Reg::Rcx);
+                asm.cmp_ri32(Reg::R8, 64);
+                asm.jcc(Cond::Be, take_ok);
+                asm.mov_ri64(Reg::R8, 64);
+                asm.bind_label(take_ok);
+                asm.lea_disp(Reg::R10, Reg::Rsp, 64);
+                asm.xor_rr32(Reg::R9, Reg::R9);
+                asm.bind_label(xor_lp);
+                asm.mov_load_sib(Reg::Rax, Reg::Rsi, Reg::R9, 1, 1);
+                asm.mov_load_sib(Reg::Rdx, Reg::R10, Reg::R9, 1, 1);
+                asm.xor_rr32(Reg::Rax, Reg::Rdx);
+                asm.mov_store_sib(Reg::Rdi, Reg::R9, 1, Reg::Rax, 1);
+                asm.add_ri32(Reg::R9, 1);
+                asm.cmp_rr(Reg::R9, Reg::R8);
+                asm.jcc(Cond::B, xor_lp);
+                asm.add_rr(Reg::Rsi, Reg::R8);
+                asm.add_rr(Reg::Rdi, Reg::R8);
+                asm.sub_rr(Reg::Rcx, Reg::R8);
+                asm.mov_load32(Reg::Rax, Reg::Rsp, 48);
+                asm.add_ri32_32(Reg::Rax, 1);
+                asm.mov_store32(Reg::Rsp, 48, Reg::Rax);
+                asm.test_rr(Reg::Rcx, Reg::Rcx);
+                asm.jcc(Cond::Ne, blk_lp);
+            }
+            asm.bind_label(done_sc);
+            asm.add_ri32(Reg::Rsp, S);
+        };
+
+        emit_scalar_chacha_call(asm, 0, true); // otk
+        if !is_open {
+            emit_scalar_chacha_call(asm, 1, false); // encrypt pt -> ct
+            asm.jmp(poly_start);
+        } else {
+            // Defer decrypt until tag is verified!
+            asm.mov_ri64(Reg::Rax, 1);
+            asm.mov_store64(Reg::Rsp, 24, Reg::Rax);
+            asm.jmp(poly_start);
+            asm.bind_label(defer_decrypt_entry);
+            emit_scalar_chacha_call(asm, 1, false);
+            asm.mov_ri64(Reg::Rax, 1);
+            asm.jmp(done);
+        }
+    }
+
+    // ---- Fused Single-Pass Poly1305 over `aad || pad16 || ct || pad16 || le64(aad_len) || le64(len)` ----
+    asm.bind_label(poly_start);
+    // Clamp r0, r1 from otk[0..16] ([rsp+176..192]) and compute s1 = r1 + (r1 >> 2)
+    asm.mov_load64(Reg::Rax, Reg::Rsp, 176);
+    asm.mov_ri64(Reg::Rdx, 0x0ffffffc0fffffffu64);
+    asm.and_rr(Reg::Rax, Reg::Rdx);
+    asm.mov_store64(Reg::Rsp, 0, Reg::Rax);
+
+    asm.mov_load64(Reg::Rax, Reg::Rsp, 184);
+    asm.mov_ri64(Reg::Rdx, 0x0ffffffc0ffffffcu64);
+    asm.and_rr(Reg::Rax, Reg::Rdx);
+    asm.mov_store64(Reg::Rsp, 8, Reg::Rax);
+    asm.mov_rr(Reg::Rdx, Reg::Rax);
+    asm.shift_imm(5, Reg::Rdx, 2, true);
+    asm.add_rr(Reg::Rax, Reg::Rdx);
+    asm.mov_store64(Reg::Rsp, 16, Reg::Rax);
+
+    asm.mov_ri64(Reg::Rax, 1);
+    asm.mov_store64(Reg::Rsp, 40, Reg::Rax); // hibit = 1
+
+    // H = (0, 0, 0)
+    asm.xor_rr32(Reg::R8, Reg::R8);
+    asm.xor_rr32(Reg::R9, Reg::R9);
+    asm.xor_rr32(Reg::R10, Reg::R10);
+
+    // 1. AAD full 16B blocks (1-way loop) + padded tail
+    let aad_lp = asm.new_label();
+    let aad_rem_chk = asm.new_label();
+    let aad_copy_lp = asm.new_label();
+    let aad_done = asm.new_label();
+    asm.mov_load64(Reg::Rsi, Reg::Rsp, 128);
+    asm.mov_load64(Reg::Rcx, Reg::Rsp, 136);
+    asm.shift_imm(5, Reg::Rcx, 4, true); // aad_len >> 4
+    asm.test_rr(Reg::Rcx, Reg::Rcx);
+    asm.jcc(Cond::E, aad_rem_chk);
+    asm.bind_label(aad_lp);
+    emit_poly1305_step1_inline(asm);
     asm.add_ri32(Reg::Rsi, 16);
     asm.dec_r64(Reg::Rcx);
-    asm.jcc(Cond::Ne, blk1_loop);
+    asm.jcc(Cond::Ne, aad_lp);
 
-    // Store updated (h0, h1, h2) back to st[0..24]
-    asm.bind_label(poly_store);
-    asm.mov_load64(Reg::Rdi, Reg::Rsp, 24);
-    asm.mov_store64(Reg::Rdi, 0, Reg::R8);
-    asm.mov_store64(Reg::Rdi, 8, Reg::R9);
-    asm.mov_store64(Reg::Rdi, 16, Reg::R10);
+    asm.bind_label(aad_rem_chk);
+    asm.mov_load64(Reg::Rcx, Reg::Rsp, 136);
+    asm.and_ri32(Reg::Rcx, 15);
+    asm.test_rr(Reg::Rcx, Reg::Rcx);
+    asm.jcc(Cond::E, aad_done);
+    if cpu == CpuTarget::Avx512 {
+        // R3-4: Branchless, zero-STLF masked load for 1..15B AAD (hits 100% of 12B RTP headers!)
+        asm.mov_ri64(Reg::Rax, 1);
+        asm.shift_cl(4, Reg::Rax, true);
+        asm.sub_ri32(Reg::Rax, 1);
+        asm.kmovw_kr(1, Reg::Rax);
+        asm.vmovdqu8_load_disp_zmm_k(0, Reg::Rsi, 0, 1, true);
+        asm.vmovq_r_x(Reg::Rax, 0);
+        asm.vpsrldq_xmm(0, 0, 8);
+        asm.vmovq_r_x(Reg::Rdx, 0);
+        asm.mov_store64(Reg::Rsp, 240, Reg::Rax);
+        asm.mov_store64(Reg::Rsp, 248, Reg::Rdx);
+    } else {
+        asm.xor_rr32(Reg::Rax, Reg::Rax);
+        asm.mov_store64(Reg::Rsp, 240, Reg::Rax);
+        asm.mov_store64(Reg::Rsp, 248, Reg::Rax);
+        asm.lea_disp(Reg::Rdi, Reg::Rsp, 240);
+        asm.xor_rr32(Reg::R11, Reg::R11);
+        asm.bind_label(aad_copy_lp);
+        asm.mov_load_sib(Reg::Rax, Reg::Rsi, Reg::R11, 1, 1);
+        asm.mov_store_sib(Reg::Rdi, Reg::R11, 1, Reg::Rax, 1);
+        asm.add_ri32(Reg::R11, 1);
+        asm.cmp_rr(Reg::R11, Reg::Rcx);
+        asm.jcc(Cond::B, aad_copy_lp);
+    }
+    asm.lea_disp(Reg::Rsi, Reg::Rsp, 240);
+    emit_poly1305_step1_inline(asm);
+
+    asm.bind_label(aad_done);
+
+    // 2. Ciphertext full 16B blocks via full AVX-512 8-way + 2-way (reusing R^2!) + 1-way core!
+    let ct_blk2 = asm.new_label();
+    let ct_blk2_ready = asm.new_label();
+    let ct_blk1_chk = asm.new_label();
+    let ct_blk1_lp = asm.new_label();
+    let ct_rem_chk = asm.new_label();
+    let ct_copy_lp = asm.new_label();
+    let ct_done = asm.new_label();
+    asm.mov_load64(Reg::Rsi, Reg::Rsp, 168); // ct_ptr
+    asm.mov_load64(Reg::Rcx, Reg::Rsp, 32);
+    asm.shift_imm(5, Reg::Rcx, 4, true); // len >> 4
+    asm.test_rr(Reg::Rcx, Reg::Rcx);
+    asm.jcc(Cond::E, ct_rem_chk);
+    emit_poly1305_core(asm, cpu, false, used_avx, ct_blk2, ct_blk2_ready, ct_blk1_chk, ct_blk1_lp, ct_rem_chk);
+
+    asm.bind_label(ct_rem_chk);
+    asm.mov_load64(Reg::Rcx, Reg::Rsp, 32);
+    asm.and_ri32(Reg::Rcx, 15);
+    asm.test_rr(Reg::Rcx, Reg::Rcx);
+    asm.jcc(Cond::E, ct_done);
+    if cpu == CpuTarget::Avx512 {
+        asm.mov_ri64(Reg::Rax, 1);
+        asm.shift_cl(4, Reg::Rax, true);
+        asm.sub_ri32(Reg::Rax, 1);
+        asm.kmovw_kr(1, Reg::Rax);
+        asm.vmovdqu8_load_disp_zmm_k(0, Reg::Rsi, 0, 1, true);
+        asm.vmovq_r_x(Reg::Rax, 0);
+        asm.vpsrldq_xmm(0, 0, 8);
+        asm.vmovq_r_x(Reg::Rdx, 0);
+        asm.mov_store64(Reg::Rsp, 240, Reg::Rax);
+        asm.mov_store64(Reg::Rsp, 248, Reg::Rdx);
+    } else {
+        asm.xor_rr32(Reg::Rax, Reg::Rax);
+        asm.mov_store64(Reg::Rsp, 240, Reg::Rax);
+        asm.mov_store64(Reg::Rsp, 248, Reg::Rax);
+        asm.lea_disp(Reg::Rdi, Reg::Rsp, 240);
+        asm.xor_rr32(Reg::R11, Reg::R11);
+        asm.bind_label(ct_copy_lp);
+        asm.mov_load_sib(Reg::Rax, Reg::Rsi, Reg::R11, 1, 1);
+        asm.mov_store_sib(Reg::Rdi, Reg::R11, 1, Reg::Rax, 1);
+        asm.add_ri32(Reg::R11, 1);
+        asm.cmp_rr(Reg::R11, Reg::Rcx);
+        asm.jcc(Cond::B, ct_copy_lp);
+    }
+    asm.lea_disp(Reg::Rsi, Reg::Rsp, 240);
+    emit_poly1305_step1_inline(asm);
+    asm.bind_label(ct_done);
+
+    // 3. Final lengths block: [le64(aad_len), le64(len)] with hibit=1
+    asm.mov_load64(Reg::Rax, Reg::Rsp, 136);
+    asm.mov_store64(Reg::Rsp, 240, Reg::Rax);
     asm.mov_load64(Reg::Rax, Reg::Rsp, 32);
-    asm.add_ri32(Reg::Rsp, 128);
-    asm.jmp(done);
+    asm.mov_store64(Reg::Rsp, 248, Reg::Rax);
+    asm.lea_disp(Reg::Rsi, Reg::Rsp, 240);
+    emit_poly1305_step1_inline(asm);
 
-    asm.bind_label(ret_zero);
-    asm.xor_rr32(Reg::Rax, Reg::Rax);
-    asm.jmp(done);
+    // 4. Inline Poly1305 finalize in registers: (r8=h0, r9=h1, r10=h2) + pad([rsp+192..208]) -> (r8=t0, r9=t1)
+    asm.mov_rr(Reg::Rax, Reg::R10);
+    asm.shift_imm(5, Reg::Rax, 2, true);
+    asm.and_ri32(Reg::R10, 3);
+    asm.lea_mul5(Reg::Rdx, Reg::Rax);
+    asm.add_rr(Reg::R8, Reg::Rdx);
+    asm.adc_ri32(Reg::R9, 0);
+    asm.adc_ri32(Reg::R10, 0);
+
+    // g = h + 5 - 2^130 -> (rax=g0, rdx=g1, rcx=g2)
+    asm.mov_rr(Reg::Rax, Reg::R8);
+    asm.mov_rr(Reg::Rdx, Reg::R9);
+    asm.mov_rr(Reg::Rcx, Reg::R10);
+    asm.add_ri32(Reg::Rax, 5);
+    asm.adc_ri32(Reg::Rdx, 0);
+    asm.adc_ri32(Reg::Rcx, 0);
+    asm.sub_ri32(Reg::Rcx, 4);
+
+    // Constant-time select: h_mask = sar(rcx, 63) (-1 if g < 0, 0 if g >= 0); g_mask = ~h_mask
+    asm.shift_imm(7, Reg::Rcx, 63, true); // sar rcx, 63
+    asm.mov_rr(Reg::R11, Reg::Rcx);
+    asm.not_r(Reg::R11, true);            // g_mask
+    asm.and_rr(Reg::R8, Reg::Rcx);
+    asm.and_rr(Reg::R9, Reg::Rcx);
+    asm.and_rr(Reg::Rax, Reg::R11);
+    asm.and_rr(Reg::Rdx, Reg::R11);
+    asm.or_rr(Reg::R8, Reg::Rax);
+    asm.or_rr(Reg::R9, Reg::Rdx);
+
+    // Add pad s = otk[16..32] at [rsp+192..208] mod 2^128
+    asm.add_rm64(Reg::R8, Reg::Rsp, 192);
+    asm.adc_rm64(Reg::R9, Reg::Rsp, 200);
+
+    if !is_open {
+        // Seal: store tag [t0, t1] -> [tag_ptr+0..16], return len
+        asm.mov_load64(Reg::Rdi, Reg::Rsp, 160);
+        asm.mov_store64(Reg::Rdi, 0, Reg::R8);
+        asm.mov_store64(Reg::Rdi, 8, Reg::R9);
+        asm.mov_load64(Reg::Rax, Reg::Rsp, 32);
+        asm.jmp(done);
+    } else {
+        // Open: constant-time compare (t0 ^ expected0) | (t1 ^ expected1) == 0
+        let tag_bad = asm.new_label();
+        let ret_zero_open = asm.new_label();
+        asm.mov_load64(Reg::Rdi, Reg::Rsp, 160);
+        asm.mov_load64(Reg::Rax, Reg::Rdi, 0);
+        asm.xor_rr(Reg::R8, Reg::Rax);
+        asm.mov_load64(Reg::Rdx, Reg::Rdi, 8);
+        asm.xor_rr(Reg::R9, Reg::Rdx);
+        asm.or_rr(Reg::R8, Reg::R9);
+        asm.jcc(Cond::Ne, tag_bad);
+
+        // Tag valid! If deferred (in-place or scalar), decrypt now; else already decrypted -> return 1!
+        asm.mov_load64(Reg::Rax, Reg::Rsp, 24);
+        asm.test_rr(Reg::Rax, Reg::Rax);
+        asm.jcc(Cond::Ne, defer_decrypt_entry);
+        asm.mov_ri64(Reg::Rax, 1);
+        asm.jmp(done);
+
+        // Tag invalid! Zero out_ptr[0..len] iff disjoint from inp_ptr (matches ref_eval & Avx512 bit-exact!)
+        asm.bind_label(tag_bad);
+        asm.mov_load64(Reg::Rcx, Reg::Rsp, 32);
+        asm.test_rr(Reg::Rcx, Reg::Rcx);
+        asm.jcc(Cond::E, ret_zero_open);
+        asm.mov_load64(Reg::Rsi, Reg::Rsp, 144); // inp_ptr
+        asm.mov_load64(Reg::Rdi, Reg::Rsp, 152); // out_ptr
+        let do_zero_bad = asm.new_label();
+        asm.mov_rr(Reg::Rax, Reg::Rsi);
+        asm.add_rr(Reg::Rax, Reg::Rcx);
+        asm.cmp_rr(Reg::Rax, Reg::Rdi);
+        asm.jcc(Cond::Be, do_zero_bad);
+        asm.mov_rr(Reg::Rax, Reg::Rdi);
+        asm.add_rr(Reg::Rax, Reg::Rcx);
+        asm.cmp_rr(Reg::Rax, Reg::Rsi);
+        asm.jcc(Cond::A, ret_zero_open);
+        asm.bind_label(do_zero_bad);
+        asm.xor_rr32(Reg::Rax, Reg::Rax);
+        asm.cld_flag();
+        asm.rep_stosb();
+        asm.bind_label(ret_zero_open);
+        asm.xor_rr32(Reg::Rax, Reg::Rax);
+        asm.jmp(done);
+    }
 
     asm.bind_label(ret_einval);
     asm.mov_ri64(Reg::Rax, (-22i64) as u64);
 
     asm.bind_label(done);
+    asm.add_ri32(Reg::Rsp, 256);
     layout.write_gpr(asm, dst, Reg::Rax);
 }
 /// Preserves all callee-saved registers (`rbx, rbp, r12..r15, rsp`) and maintains 16B stack alignment.
@@ -6333,8 +7395,6 @@ fn emit_os_call(
             asm.jcc(Cond::Ae, build_done);
 
             asm.xor_rr32(Reg::Rax, Reg::Rax);
-            asm.mov_store64(Reg::R9, 0, Reg::Rax);   // zero sockaddr_in[i]
-            asm.mov_store64(Reg::R9, 8, Reg::Rax);
 
             asm.mov_store64(Reg::R10, 0, Reg::Rdi);  // iov_base
             asm.mov_store64(Reg::R10, 8, Reg::Rsi);  // iov_len = stride
@@ -7661,6 +8721,46 @@ fn emit_os_call(
             asm.mov_ri64(Reg::Rax, 62); // SYS_kill
             asm.syscall();
             asm.add_ri32(Reg::Rsp, 16);
+            if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
+        }
+        OsOp::PinCpu => {
+            // args: [cpu_id: u32] -> i64 (Linux SYS_sched_setaffinity = 203, 128B cpu_set_t = 1024 CPUs)
+            asm.sub_ri32(Reg::Rsp, 144);
+            let c_r = layout.read_gpr(asm, args[0], Reg::Rax);
+            if c_r != Reg::Rax { asm.mov_rr32(Reg::Rax, c_r); } else { asm.mov_rr32(Reg::Rax, Reg::Rax); }
+            let ret_einval = asm.new_label();
+            let done = asm.new_label();
+            asm.cmp_ri32(Reg::Rax, 1024);
+            asm.jcc(Cond::Ae, ret_einval);
+            asm.mov_store64(Reg::Rsp, 128, Reg::Rax);
+
+            // Zero 128-byte cpu_set_t mask [rsp+0..128]
+            asm.xor_rr32(Reg::Rdx, Reg::Rdx);
+            for q in 0..16i32 {
+                asm.mov_store64(Reg::Rsp, q * 8, Reg::Rdx);
+            }
+            // Set bit (cpu_id & 63) in qword (cpu_id >> 6)
+            asm.mov_load64(Reg::Rcx, Reg::Rsp, 128);
+            asm.mov_rr(Reg::R8, Reg::Rcx);
+            asm.shift_imm(5, Reg::R8, 6, true); // qword_idx = cpu_id >> 6
+            asm.and_ri32(Reg::Rcx, 63);
+            asm.mov_ri64(Reg::Rdx, 1);
+            asm.shift_cl(4, Reg::Rdx, true);    // rdx = 1u64 << (cpu_id & 63)
+            asm.mov_store_sib(Reg::Rsp, Reg::R8, 8, Reg::Rdx, 8);
+
+            // SYS_sched_setaffinity(pid=0, cpusetsize=128, mask=rsp)
+            asm.xor_rr32(Reg::Rdi, Reg::Rdi);
+            asm.mov_ri64(Reg::Rsi, 128);
+            asm.mov_rr(Reg::Rdx, Reg::Rsp);
+            asm.mov_ri64(Reg::Rax, 203);
+            asm.syscall();
+            asm.jmp(done);
+
+            asm.bind_label(ret_einval);
+            asm.mov_ri64(Reg::Rax, EINVAL);
+
+            asm.bind_label(done);
+            asm.add_ri32(Reg::Rsp, 144);
             if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
         }
     }

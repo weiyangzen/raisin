@@ -306,6 +306,23 @@ fn optimize_fn(
                         prop(blocks, &copy_map, stats);
                         prop(hibit, &copy_map, stats);
                     }
+                    MirInst::Crc32Slice { seed, off, len, .. } => {
+                        prop(seed, &copy_map, stats);
+                        prop(off, &copy_map, stats);
+                        prop(len, &copy_map, stats);
+                    }
+                    MirInst::AeadChaCha20Poly1305 {
+                        key_off, nonce_off, aad_off, aad_len, in_off, len, out_off, tag_off, ..
+                    } => {
+                        prop(key_off, &copy_map, stats);
+                        prop(nonce_off, &copy_map, stats);
+                        prop(aad_off, &copy_map, stats);
+                        prop(aad_len, &copy_map, stats);
+                        prop(in_off, &copy_map, stats);
+                        prop(len, &copy_map, stats);
+                        prop(out_off, &copy_map, stats);
+                        prop(tag_off, &copy_map, stats);
+                    }
                     MirInst::SimdFma { a, b, c, .. } => {
                         prop(a, &copy_map, stats);
                         prop(b, &copy_map, stats);
@@ -1039,6 +1056,18 @@ fn for_each_inst_use_opt(inst: &MirInst, mut mark: impl FnMut(VReg)) {
         MirInst::Poly1305Blocks { st, data, off, blocks, hibit, .. } => {
             mark(*st); mark(*data); mark(*off); mark(*blocks); mark(*hibit);
         }
+        MirInst::Crc32Slice { seed, data, off, len, .. } => {
+            mark(*seed); mark(*data); mark(*off); mark(*len);
+        }
+        MirInst::AeadChaCha20Poly1305 {
+            key, key_off, nonce, nonce_off, aad, aad_off, aad_len,
+            inp, in_off, len, out, out_off, tag, tag_off, ..
+        } => {
+            mark(*key); mark(*key_off); mark(*nonce); mark(*nonce_off);
+            mark(*aad); mark(*aad_off); mark(*aad_len);
+            mark(*inp); mark(*in_off); mark(*len);
+            mark(*out); mark(*out_off); mark(*tag); mark(*tag_off);
+        }
         MirInst::SimdFma { a, b, c, .. } => { mark(*a); mark(*b); mark(*c); }
         MirInst::SimdSelect { mask, a, b, .. } => { mark(*mask); mark(*a); mark(*b); }
         MirInst::Crc32c { acc, val, .. } => { mark(*acc); mark(*val); }
@@ -1068,6 +1097,7 @@ fn opt_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::ByteLoadLe { dst, .. } | MirInst::ByteLoadBe { dst, .. }
         | MirInst::BitRot { dst, .. } | MirInst::MulHiU64 { dst, .. } | MirInst::MemCopy { dst, .. }
         | MirInst::Sha256Compress { dst, .. } | MirInst::ChaCha20Xor { dst, .. } | MirInst::Poly1305Blocks { dst, .. }
+        | MirInst::Crc32Slice { dst, .. } | MirInst::AeadChaCha20Poly1305 { dst, .. }
         | MirInst::ArenaInit { dst, .. } | MirInst::ArenaAllocSlice { dst, .. } | MirInst::ArenaAllocTable { dst, .. }
         | MirInst::RodataSlice { dst, .. } | MirInst::SubSlice { dst, .. }
         | MirInst::AggregateMake { dst, .. } | MirInst::AggregateGet { dst, .. } => Some(*dst),
@@ -1183,6 +1213,22 @@ fn count_defs_and_uses_exhaustive(
                     inc(&mut defs, *dst);
                     inc(&mut uses, *st); inc(&mut uses, *data); inc(&mut uses, *off);
                     inc(&mut uses, *blocks); inc(&mut uses, *hibit);
+                }
+                MirInst::Crc32Slice { dst, seed, data, off, len, .. } => {
+                    inc(&mut defs, *dst);
+                    inc(&mut uses, *seed); inc(&mut uses, *data); inc(&mut uses, *off); inc(&mut uses, *len);
+                }
+                MirInst::AeadChaCha20Poly1305 {
+                    dst, key, key_off, nonce, nonce_off, aad, aad_off, aad_len,
+                    inp, in_off, len, out, out_off, tag, tag_off, ..
+                } => {
+                    inc(&mut defs, *dst);
+                    inc(&mut uses, *key); inc(&mut uses, *key_off);
+                    inc(&mut uses, *nonce); inc(&mut uses, *nonce_off);
+                    inc(&mut uses, *aad); inc(&mut uses, *aad_off); inc(&mut uses, *aad_len);
+                    inc(&mut uses, *inp); inc(&mut uses, *in_off); inc(&mut uses, *len);
+                    inc(&mut uses, *out); inc(&mut uses, *out_off);
+                    inc(&mut uses, *tag); inc(&mut uses, *tag_off);
                 }
                 MirInst::SimdFma { dst, a, b, c, .. } => {
                     inc(&mut defs, *dst); inc(&mut uses, *a); inc(&mut uses, *b); inc(&mut uses, *c);
@@ -1654,6 +1700,18 @@ fn visit_inst_uses(inst: &MirInst, mut f: impl FnMut(VReg)) {
         MirInst::Poly1305Blocks { st, data, off, blocks, hibit, .. } => {
             f(*st); f(*data); f(*off); f(*blocks); f(*hibit);
         }
+        MirInst::Crc32Slice { seed, data, off, len, .. } => {
+            f(*seed); f(*data); f(*off); f(*len);
+        }
+        MirInst::AeadChaCha20Poly1305 {
+            key, key_off, nonce, nonce_off, aad, aad_off, aad_len,
+            inp, in_off, len, out, out_off, tag, tag_off, ..
+        } => {
+            f(*key); f(*key_off); f(*nonce); f(*nonce_off);
+            f(*aad); f(*aad_off); f(*aad_len);
+            f(*inp); f(*in_off); f(*len);
+            f(*out); f(*out_off); f(*tag); f(*tag_off);
+        }
         MirInst::SimdFma { a, b, c, .. } => { f(*a); f(*b); f(*c); }
         MirInst::SimdSelect { mask, a, b, .. } => { f(*mask); f(*a); f(*b); }
         MirInst::Crc32c { acc, val, .. } => { f(*acc); f(*val); }
@@ -1770,6 +1828,19 @@ fn remap_inlined_inst(
         }),
         MirInst::Poly1305Blocks { dst, st, data, off, blocks, hibit, span } => Some(MirInst::Poly1305Blocks {
             dst: m(*dst), st: m(*st), data: m(*data), off: m(*off), blocks: m(*blocks), hibit: m(*hibit), span: *span,
+        }),
+        MirInst::Crc32Slice { dst, seed, data, off, len, is_ieee, span } => Some(MirInst::Crc32Slice {
+            dst: m(*dst), seed: m(*seed), data: m(*data), off: m(*off), len: m(*len), is_ieee: *is_ieee, span: *span,
+        }),
+        MirInst::AeadChaCha20Poly1305 {
+            dst, key, key_off, nonce, nonce_off, aad, aad_off, aad_len,
+            inp, in_off, len, out, out_off, tag, tag_off, is_open, span,
+        } => Some(MirInst::AeadChaCha20Poly1305 {
+            dst: m(*dst), key: m(*key), key_off: m(*key_off), nonce: m(*nonce), nonce_off: m(*nonce_off),
+            aad: m(*aad), aad_off: m(*aad_off), aad_len: m(*aad_len),
+            inp: m(*inp), in_off: m(*in_off), len: m(*len),
+            out: m(*out), out_off: m(*out_off), tag: m(*tag), tag_off: m(*tag_off),
+            is_open: *is_open, span: *span,
         }),
         MirInst::AggregateMake { dst, fields, ty } => Some(MirInst::AggregateMake {
             dst: m(*dst),

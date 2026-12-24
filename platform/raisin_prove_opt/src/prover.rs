@@ -1317,6 +1317,8 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
             | MirInst::Sha256Compress { .. }
             | MirInst::ChaCha20Xor { .. }
             | MirInst::Poly1305Blocks { .. }
+            | MirInst::Crc32Slice { .. }
+            | MirInst::AeadChaCha20Poly1305 { .. }
             | MirInst::Call { .. } | MirInst::ArenaInit { .. } | MirInst::ArenaAllocSlice { .. }
             | MirInst::ArenaAllocTable { .. } | MirInst::ArenaReset { .. } | MirInst::ArenaDestroy { .. } | MirInst::LeaseEnter { .. }
             | MirInst::LeaseExit { .. } | MirInst::SliceLen { .. } | MirInst::DisjointCheck { .. }
@@ -2349,6 +2351,30 @@ fn prove_fn(
                     env.kill_vreg_mode(*dst, legacy_prover);
                     env.insert_interval(*dst, Interval { lo: -22, hi: i64::MAX as i128 });
                 }
+                MirInst::Crc32Slice { dst, data, span, .. } => {
+                    if let Some(rn) = env.is_handle_reset(*data, &regions) {
+                        errs.push(Diagnostic::err(
+                            "E_ARENA_USE_AFTER_RESET",
+                            format!("crc32 slice data @{} handle used after arena.reset()", rn),
+                            *span,
+                        ));
+                    }
+                    env.kill_vreg_mode(*dst, legacy_prover);
+                    env.insert_interval(*dst, Interval { lo: 0, hi: u32::MAX as i128 });
+                }
+                MirInst::AeadChaCha20Poly1305 { dst, key, nonce, aad, inp, out, tag, span, .. } => {
+                    for (label, vr) in [("key", *key), ("nonce", *nonce), ("aad", *aad), ("inp", *inp), ("out", *out), ("tag", *tag)] {
+                        if let Some(rn) = env.is_handle_reset(vr, &regions) {
+                            errs.push(Diagnostic::err(
+                                "E_ARENA_USE_AFTER_RESET",
+                                format!("crypto::aead_chacha20_poly1305 {} @{} handle used after arena.reset()", label, rn),
+                                *span,
+                            ));
+                        }
+                    }
+                    env.kill_vreg_mode(*dst, legacy_prover);
+                    env.insert_interval(*dst, Interval { lo: -22, hi: i64::MAX as i128 });
+                }
                 MirInst::OsCall { dst, args, span, .. } => {
                     if effect_rank(EffectKind::Io) > effect_rank(f.effect) {
                         errs.push(Diagnostic::err(
@@ -2817,9 +2843,14 @@ fn transfer_block_readonly(
             MirInst::MemCopy { dst, .. }
             | MirInst::Sha256Compress { dst, .. }
             | MirInst::ChaCha20Xor { dst, .. }
-            | MirInst::Poly1305Blocks { dst, .. } => {
+            | MirInst::Poly1305Blocks { dst, .. }
+            | MirInst::AeadChaCha20Poly1305 { dst, .. } => {
                 env.kill_vreg_mode(*dst, legacy_prover);
                 env.insert_interval(*dst, Interval { lo: -22, hi: i64::MAX as i128 });
+            }
+            MirInst::Crc32Slice { dst, .. } => {
+                env.kill_vreg_mode(*dst, legacy_prover);
+                env.insert_interval(*dst, Interval { lo: 0, hi: u32::MAX as i128 });
             }
             MirInst::SubSlice { dst, len_dst, base, lo, hi, elem, .. } => {
                 apply_subslice_transfer(env, *dst, *len_dst, *base, *lo, *hi, *elem, legacy_prover);

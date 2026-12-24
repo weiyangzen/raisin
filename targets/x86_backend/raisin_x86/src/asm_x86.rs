@@ -567,6 +567,13 @@ impl X86Asm {
         self.emit(0x89);
         self.emit_mem_sib(src.lo(), base, idx, 1, disp);
     }
+    /// Zero-extending byte load: `movzx dst32, byte ptr [base + disp]` (`[REX] 0F B6 /r`)
+    pub fn mov_load8_zero(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(false, dst.hi(), 0, base.hi());
+        self.emit(0x0F);
+        self.emit(0xB6);
+        self.emit_mem_disp(dst.lo(), base, disp);
+    }
 
     pub fn mov_load_sib(&mut self, dst: Reg, base: Reg, idx: Reg, scale: u8, elem_bytes: u32) {
         match elem_bytes {
@@ -722,6 +729,16 @@ impl X86Asm {
     pub fn crc32c_u64_disp(&mut self, dst: Reg, base: Reg, disp: i32) {
         self.emit(0xF2);
         self.rex(true, dst.hi(), 0, base.hi());
+        self.emit(0x0F); self.emit(0x38); self.emit(0xF1);
+        self.emit_mem_disp(dst.lo(), base, disp);
+    }
+
+    /// Fused memory-operand hardware 32-bit CRC32C: `crc32 dst32, dword ptr [base + disp]`
+    pub fn crc32c_u32_disp(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.emit(0xF2);
+        if dst.hi() != 0 || base.hi() != 0 {
+            self.rex(false, dst.hi(), 0, base.hi());
+        }
         self.emit(0x0F); self.emit(0x38); self.emit(0xF1);
         self.emit_mem_disp(dst.lo(), base, disp);
     }
@@ -1136,6 +1153,51 @@ impl X86Asm {
         self.emit(0xC0 | ((k & 7) << 3) | src.lo());
     }
 
+    /// `kmovq k_dst, r64` (VEX.L0.F2.0F.W1 92 /r) — sets 64-bit AVX-512BW byte opmask register `k1..k7`!
+    pub fn kmovq_kr(&mut self, k: u8, src: Reg) {
+        self.vex3(1, 3, false, true, k, 0, 0, src as u8);
+        self.emit(0x92);
+        self.emit(0xC0 | ((k & 7) << 3) | src.lo());
+    }
+
+    /// VEX.128 zero-upper `vmovd xmm_dst, r32` (`VEX.128.66.0F.W0 6E /r`) — zeroes bits 32..511!
+    pub fn vmovd_x_r(&mut self, xmm: u8, src: Reg) {
+        debug_assert!(xmm < 16);
+        self.vex3(1, 1, false, false, xmm, 0, 0, src as u8);
+        self.emit(0x6E);
+        self.emit(0xC0 | ((xmm & 7) << 3) | src.lo());
+    }
+    /// VEX.128 zero-upper `vmovq xmm_dst, r64` (`VEX.128.66.0F.W1 6E /r`) — zeroes bits 64..511!
+    pub fn vmovq_x_r(&mut self, xmm: u8, src: Reg) {
+        debug_assert!(xmm < 16);
+        self.vex3(1, 1, false, true, xmm, 0, 0, src as u8);
+        self.emit(0x6E);
+        self.emit(0xC0 | ((xmm & 7) << 3) | src.lo());
+    }
+    /// VEX.128 `vmovq r64, xmm_src` (`VEX.128.66.0F.W1 7E /r`)
+    pub fn vmovq_r_x(&mut self, dst: Reg, xmm: u8) {
+        debug_assert!(xmm < 16);
+        self.vex3(1, 1, false, true, xmm, 0, 0, dst as u8);
+        self.emit(0x7E);
+        self.emit(0xC0 | ((xmm & 7) << 3) | dst.lo());
+    }
+    /// VEX.128 `vpinsrq xmm_dst, xmm_src, r64, imm8` (`VEX.128.66.0F3A.W1 22 /r ib`)
+    pub fn vpinsrq_r64(&mut self, dst: u8, src: u8, r: Reg, imm8: u8) {
+        debug_assert!(dst < 16 && src < 16);
+        self.vex3(3, 1, false, true, dst, src, 0, r as u8);
+        self.emit(0x22);
+        self.emit(0xC0 | ((dst & 7) << 3) | r.lo());
+        self.emit(imm8);
+    }
+    /// VEX.128 `vpsrldq xmm_dst, xmm_src, imm8` (`VEX.128.66.0F.WIG 73 /3 ib`)
+    pub fn vpsrldq_xmm(&mut self, dst: u8, src: u8, imm8: u8) {
+        debug_assert!(dst < 16 && src < 16);
+        self.vex3(1, 1, false, false, 0, dst, 0, src);
+        self.emit(0x73);
+        self.emit(0xC0 | (3 << 3) | (src & 7));
+        self.emit(imm8);
+    }
+
     /// `kmovw r32, k_src` (VEX.L0.0F.W0 93 /r)
     pub fn kmovw_rk(&mut self, dst: Reg, k: u8) {
         self.vex3(1, 0, false, false, dst as u8, 0, 0, k);
@@ -1305,6 +1367,17 @@ impl X86Asm {
         self.emit(0x7F);
         self.emit_evex_mem_sib(zmm & 7, base, idx, 1, disp, 64);
     }
+    /// AVX-512BW byte-masked unaligned load/store: `vmovdqu8 zmm {k}{z}, [base + disp]` (`EVEX.512.F2.0F.W0 6F/7F /r`, FVM disp8*64)
+    pub fn vmovdqu8_load_disp_zmm_k(&mut self, zmm: u8, base: Reg, disp: i32, opmask: u8, zeroing: bool) {
+        self.evex(1, 3, 2, false, zmm, 0, 0, base as u8, opmask, zeroing);
+        self.emit(0x6F);
+        self.emit_evex_mem_disp(zmm & 7, base, disp, 64);
+    }
+    pub fn vmovdqu8_store_disp_zmm_k(&mut self, base: Reg, disp: i32, zmm: u8, opmask: u8) {
+        self.evex(1, 3, 2, false, zmm, 0, 0, base as u8, opmask, false);
+        self.emit(0x7F);
+        self.emit_evex_mem_disp(zmm & 7, base, disp, 64);
+    }
     /// AVX-512 register-register move: `vmovdqa64 zmm_dst, zmm_src` (`EVEX.512.66.0F.W1 6F /r`)
     pub fn vmovdqa64_rr_zmm(&mut self, dst: u8, src: u8) {
         if dst == src { return; }
@@ -1422,6 +1495,83 @@ impl X86Asm {
         self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
         self.emit(0x0F); self.emit(0x6F);
         self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+    /// SSE2 bitwise XOR: `pxor dst, src` (`66 [REX] 0F EF /r`)
+    pub fn pxor_xmm(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F); self.emit(0xEF);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+    /// SSE2 bitwise AND: `pand dst, src` (`66 [REX] 0F DB /r`)
+    pub fn pand_xmm(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F); self.emit(0xDB);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+    /// SSE2 byte-shift right: `psrldq dst, imm8` (`66 [REX] 0F 73 /3 ib`)
+    pub fn psrldq_xmm(&mut self, dst: u8, imm8: u8) {
+        self.emit(0x66);
+        self.rex(false, 0, 0, (dst >> 3) & 1);
+        self.emit(0x0F); self.emit(0x73);
+        self.emit(0xC0 | (3 << 3) | (dst & 7));
+        self.emit(imm8);
+    }
+    /// SSE2 byte-shift left: `pslldq dst, imm8` (`66 [REX] 0F 73 /7 ib`)
+    pub fn pslldq_xmm(&mut self, dst: u8, imm8: u8) {
+        self.emit(0x66);
+        self.rex(false, 0, 0, (dst >> 3) & 1);
+        self.emit(0x0F); self.emit(0x73);
+        self.emit(0xC0 | (7 << 3) | (dst & 7));
+        self.emit(imm8);
+    }
+    /// `rep stosb` (`F3 AA`) — zero/fill `rcx` bytes at `[rdi]` with `al`
+    pub fn rep_stosb(&mut self) {
+        self.emit(0xF3);
+        self.emit(0xAA);
+    }
+    /// SSE2 8-byte exact-width load: `movq xmm, qword ptr [base + disp]` (`F3 [REX] 0F 7E /r`)
+    pub fn movq_load_xmm(&mut self, xmm: u8, base: Reg, disp: i32) {
+        self.emit(0xF3);
+        if xmm >= 8 || base.hi() != 0 {
+            self.rex(false, (xmm >> 3) & 1, 0, base.hi());
+        }
+        self.emit(0x0F); self.emit(0x7E);
+        self.emit_mem_disp(xmm & 7, base, disp);
+    }
+    /// SSE2 8-byte exact-width store: `movq qword ptr [base + disp], xmm` (`66 [REX] 0F D6 /r`)
+    pub fn movq_store_xmm(&mut self, base: Reg, disp: i32, xmm: u8) {
+        self.emit(0x66);
+        if xmm >= 8 || base.hi() != 0 {
+            self.rex(false, (xmm >> 3) & 1, 0, base.hi());
+        }
+        self.emit(0x0F); self.emit(0xD6);
+        self.emit_mem_disp(xmm & 7, base, disp);
+    }
+    /// SSE4.1 8-byte register insert: `pinsrq xmm, r64, imm8` (`66 REX.W 0F 3A 22 /r ib`)
+    pub fn pinsrq_r64_xmm(&mut self, xmm: u8, r: Reg, imm8: u8) {
+        self.emit(0x66);
+        self.rex(true, (xmm >> 3) & 1, 0, r.hi());
+        self.emit(0x0F); self.emit(0x3A); self.emit(0x22);
+        self.emit(0xC0 | ((xmm & 7) << 3) | r.lo());
+        self.emit(imm8);
+    }
+    /// SSE4.1 8-byte memory insert: `pinsrq xmm, qword ptr [base + disp], imm8` (`66 REX.W 0F 3A 22 /r ib`)
+    pub fn pinsrq_load_xmm(&mut self, xmm: u8, base: Reg, disp: i32, imm8: u8) {
+        self.emit(0x66);
+        self.rex(true, (xmm >> 3) & 1, 0, base.hi());
+        self.emit(0x0F); self.emit(0x3A); self.emit(0x22);
+        self.emit_mem_disp(xmm & 7, base, disp);
+        self.emit(imm8);
+    }
+    /// SSE4.1 8-byte memory extract: `pextrq qword ptr [base + disp], xmm, imm8` (`66 REX.W 0F 3A 16 /r ib`)
+    pub fn pextrq_store_xmm(&mut self, base: Reg, disp: i32, xmm: u8, imm8: u8) {
+        self.emit(0x66);
+        self.rex(true, (xmm >> 3) & 1, 0, base.hi());
+        self.emit(0x0F); self.emit(0x3A); self.emit(0x16);
+        self.emit_mem_disp(xmm & 7, base, disp);
+        self.emit(imm8);
     }
     pub fn pshufb_xmm(&mut self, dst: u8, src: u8) {
         self.emit(0x66);

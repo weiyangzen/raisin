@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin v0.8 — Pure-.rsn Freestanding WebRTC + STUN / ICE Accelerator & Multi-Core CPU-Pool Benchmark
+// Supports OFAT ablation arms: base | a1 (STUN HW CRC32+SHA-NI) | a2 (Fused AVX512 AEAD)
+//                            | a3 (VPCLMULQDQ SCTP CRC32C) | a4 (CCD0 CPU-Pool + Auto-SoA + Optimistic Drain) | combo
+module raisin_webrtc_stun_bench;
+import stdlib::os;
+import stdlib::net;
+import stdlib::crypto_sha256;
+import stdlib::crypto_chacha;
+import stdlib::crc;
+import stdlib::webrtc_stun;
+
+// Auto-SoA peer descriptor table for A4 64-peer SFU fan-out!
+struct SfuPeer {
+    ssrc: u32,
+    salt_lo: u64,
+    salt_hi: u32,
+}
+
+@verify(checked)
+fn write_str(s: Slice<u8>) -> void effect(io) {
+    let _r: i64 = os::stdout_write(s);
+}
+
+@verify(checked)
+fn write_u64(v_in: u64) -> void effect(io) {
+    arena fa(256u64) {
+        let mut buf: MutSlice<u8> = fa.alloc_slice::<u8>(24u64);
+        let mut v: u64 = v_in;
+        let mut n: u64 = 0u64;
+        if v == 0u64 {
+            buf[0] = 48u8;
+            let _w: i64 = os::stdout_write(buf[0..1]);
+            return;
+        }
+        while v > 0u64 {
+            buf[n] = (48u64 +% (v % 10u64)) as u8;
+            v = v / 10u64;
+            n = n +% 1u64;
+        }
+        let mut rev: MutSlice<u8> = fa.alloc_slice::<u8>(24u64);
+        for i in 0..n { rev[i] = buf[n -% 1u64 -% i]; }
+        let _w: i64 = os::stdout_write(rev[0..n]);
+    }
+}
+
+@verify(checked)
+fn write_hex(data: Slice<u8>, off: u64, len: u64) -> void effect(io) {
+    let hex: Slice<u8> = b"0123456789abcdef";
+    arena ha(512u64) {
+        let mut out: MutSlice<u8> = ha.alloc_slice::<u8>(256u64);
+        let mut pos: u64 = 0u64;
+        for i in 0..len {
+            let b: u8 = data[off +% i];
+            out[pos] = hex[((b >> 4u8) & 15u8) as u64];
+            out[pos +% 1u64] = hex[(b & 15u8) as u64];
+            pos = pos +% 2u64;
+            if pos >= 250u64 {
+                let _w: i64 = os::stdout_write(out[0..pos]);
+                pos = 0u64;
+            }
+        }
+        if pos > 0u64 {
+            let _w: i64 = os::stdout_write(out[0..pos]);
+        }
+    }
+}
+
+@verify(checked)
+fn parse_u64_slice(s: Slice<u8>, len: u64) -> u64 effect(pure) {
+    let mut v: u64 = 0u64;
+    for i in 0..len {
+        let c: u8 = s[i];
+        if c >= 48u8 && c <= 57u8 {
+            v = v *% 10u64 +% ((c -% 48u8) as u64);
+        }
+    }
+    return v;
+}
+
+@verify(checked)
+fn slice_eq(a: Slice<u8>, a_len: u64, b: Slice<u8>) -> bool effect(pure) {
+    if a_len != b.len { return false; }
+    for i in 0..a_len {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+// Parse arm code: 0=base, 1=a1, 2=a2, 3=a3, 4=a4, 5=combo
+@verify(checked)
+fn parse_arm(a: Slice<u8>, alen: u64) -> u64 effect(pure) {
+    if slice_eq(a, alen, b"a1") { return 1u64; }
+    if slice_eq(a, alen, b"a2") { return 2u64; }
+    if slice_eq(a, alen, b"a3") { return 3u64; }
+    if slice_eq(a, alen, b"a4") { return 4u64; }
+    if slice_eq(a, alen, b"combo") { return 5u64; }
+    return 0u64;
+}
+
+@verify(checked)
+fn udp_wait_n_pkts(fd: i64, want: u64, out_peers: MutSlice<u64>) -> void effect(io) {
+    arena ba(256u64) {
+        let mut buf: MutSlice<u8> = ba.alloc_slice::<u8>(64u64);
+        let mut peer: MutSlice<u64> = ba.alloc_slice::<u64>(1u64);
+        let mut got: u64 = 0u64;
+        while got < want {
+            let n: i64 = os::udp_recvfrom(fd, buf, peer);
+            if n > 0i64 {
+                out_peers[got] = peer[0];
+                got = got +% 1u64;
+            } else {
+                let _p: i64 = os::udp_poll(fd, 100000u64);
+            }
+        }
+    }
+}
+
+@verify(checked)
+fn udp_wait_one(fd: i64) -> void effect(io) {
+    arena ba(256u64) {
+        let mut buf: MutSlice<u8> = ba.alloc_slice::<u8>(64u64);
+        let mut peer: MutSlice<u64> = ba.alloc_slice::<u64>(1u64);
+        loop {
+            let n: i64 = os::udp_recvfrom(fd, buf, peer);
+            if n > 0i64 { return; }
+            let _p: i64 = os::udp_poll(fd, 100000u64);
+        }
+    }
+}
+
+@verify(checked)
+fn init_test_keys(key: MutSlice<u8>, salt: MutSlice<u8>) -> void effect(pure) {
+    for i in 0..32u64 { key[i] = ((i *% 7u64) +% 3u64) as u8; }
+    for i in 0..12u64 { salt[i] = ((i *% 11u64) +% 5u64) as u8; }
+}
+
+@verify(checked)
+fn init_test_sctp_and_rtp(sctp: MutSlice<u8>, rtp: MutSlice<u8>) -> void effect(pure) {
+    mem::store_u16_be(sctp, 0u64, 5000u32);
+    mem::store_u16_be(sctp, 2u64, 5000u32);
+    mem::store_u32_be(sctp, 4u64, 0x12345678u32);
+    mem::store_u32_be(sctp, 8u64, 0u32);
+    for i in 12..SCTP_PKT_LEN {
+        sctp[i] = (((i *% 31u64) +% 17u64) & 0xFFu64) as u8;
+    }
+    mem::store_u16_be(rtp, 0u64, 0x8060u32);
+    mem::store_u16_be(rtp, 2u64, 1u32);
+    mem::store_u32_be(rtp, 4u64, 90000u32);
+    mem::store_u32_be(rtp, 8u64, 0xCAFEBABEu32);
+    for i in 0..SRTP_PAYLOAD_LEN {
+        rtp[12u64 +% i] = (((i *% 13u64) +% 7u64) & 0xFFu64) as u8;
+    }
+}
+
+@verify(checked)
+fn run_verify_vectors() -> i32 effect(io) {
+    arena wa(16384u64) {
+        let mut lut: MutSlice<u32> = wa.alloc_slice::<u32>(256u64);
+        let mut key: MutSlice<u8> = wa.alloc_slice::<u8>(32u64);
+        let mut salt: MutSlice<u8> = wa.alloc_slice::<u8>(12u64);
+        let mut ipad_h: MutSlice<u8> = wa.alloc_slice::<u8>(32u64);
+        let mut opad_h: MutSlice<u8> = wa.alloc_slice::<u8>(32u64);
+        let mut hws: MutSlice<u8> = wa.alloc_slice::<u8>(128u64);
+        let mut ntmp: MutSlice<u8> = wa.alloc_slice::<u8>(16u64);
+        let mut req: MutSlice<u8> = wa.alloc_slice::<u8>(128u64);
+        let mut resp: MutSlice<u8> = wa.alloc_slice::<u8>(128u64);
+        let mut resp_fast: MutSlice<u8> = wa.alloc_slice::<u8>(128u64);
+        let mut sctp: MutSlice<u8> = wa.alloc_slice::<u8>(1280u64);
+        let mut rtp: MutSlice<u8> = wa.alloc_slice::<u8>(1280u64);
+        let mut srtp: MutSlice<u8> = wa.alloc_slice::<u8>(1280u64);
+        let mut srtp_fast: MutSlice<u8> = wa.alloc_slice::<u8>(1280u64);
+        crc32_ieee_init_lut(lut);
+        init_test_keys(key, salt);
+        hmac_sha256_precompute_h32(key, 0u64, 32u64, ipad_h, opad_h);
+        init_test_sctp_and_rtp(sctp, rtp);
+
+        let rlen: u64 = stun_build_binding_request(req, 0u64, 0x0102030405060708u64, 0x090A0B0Cu32, key, 0u64, 32u64, lut);
+        let wlen: u64 = stun_handle_binding_base(req, 0u64, rlen, 0xCB007105u32, 54321u32, key, 0u64, 32u64, lut, resp, 0u64);
+        let wlen_f: u64 = stun_handle_binding_fast(req, 0u64, rlen, 0xCB007105u32, 54321u32, ipad_h, opad_h, hws, resp_fast, 0u64);
+        if wlen != wlen_f { return 11i32; }
+        for i in 0..wlen { if resp[i] != resp_fast[i] { return 12i32; } }
+
+        let c32c: u32 = sctp_crc32c_packet(sctp, 0u64, SCTP_PKT_LEN);
+        let c32c_f: u32 = sctp_crc32c_packet_fast(sctp, 0u64, SCTP_PKT_LEN);
+        if c32c != c32c_f { return 13i32; }
+
+        let slen: u64 = srtp_protect_pkt(key, 0u64, salt, 0u64, 0u32, rtp, 0u64, SRTP_PAYLOAD_LEN, srtp, 0u64);
+        let slen_f: u64 = srtp_protect_pkt_fast(key, 0u64, salt, 0u64, 0u32, rtp, 0u64, SRTP_PAYLOAD_LEN, ntmp, srtp_fast, 0u64);
+        if slen != SRTP_PKT_LEN || slen_f != SRTP_PKT_LEN { return 14i32; }
+        for i in 0..SRTP_PKT_LEN { if srtp[i] != srtp_fast[i] { return 15i32; } }
+
+        write_str(b"VEC_STUN_REQ="); write_hex(req, 0u64, rlen); write_str(b"\n");
+        write_str(b"VEC_STUN_RESP="); write_hex(resp_fast, 0u64, wlen_f); write_str(b"\n");
+        write_str(b"VEC_SCTP_CRC32C="); write_u64(c32c_f as u64); write_str(b"\n");
+        write_str(b"VEC_SRTP_HEAD16="); write_hex(srtp_fast, 12u64, 16u64); write_str(b"\n");
+        write_str(b"VEC_SRTP_TAG16="); write_hex(srtp_fast, 12u64 +% SRTP_PAYLOAD_LEN, 16u64); write_str(b"\n");
+    }
+    return 0i32;
+}
+
+@verify(checked)
+fn run_bench_micro(arm: u64) -> i32 effect(io) {
+    let use_a1: bool = (arm == 1u64) || (arm == 5u64);
+    let use_a2: bool = (arm == 2u64) || (arm == 5u64);
+    let use_a3: bool = (arm == 3u64) || (arm == 5u64);
+    arena wa(262144u64) {
+        let mut lut: MutSlice<u32> = wa.alloc_slice::<u32>(256u64);
+        let mut key: MutSlice<u8> = wa.alloc_slice::<u8>(32u64);
+        let mut salt: MutSlice<u8> = wa.alloc_slice::<u8>(12u64);
+        let mut ipad_h: MutSlice<u8> = wa.alloc_slice::<u8>(32u64);
+        let mut opad_h: MutSlice<u8> = wa.alloc_slice::<u8>(32u64);
+        let mut hws: MutSlice<u8> = wa.alloc_slice::<u8>(128u64);
+        let mut ntmp: MutSlice<u8> = wa.alloc_slice::<u8>(16u64);
+        let mut req: MutSlice<u8> = wa.alloc_slice::<u8>(128u64);
+        let mut resp: MutSlice<u8> = wa.alloc_slice::<u8>(128u64);
+        let mut sctp: MutSlice<u8> = wa.alloc_slice::<u8>(1280u64);
+        let mut rtp: MutSlice<u8> = wa.alloc_slice::<u8>(1280u64);
+        let mut srtp: MutSlice<u8> = wa.alloc_slice::<u8>(1280u64);
+        let mut dec: MutSlice<u8> = wa.alloc_slice::<u8>(1280u64);
+        let mut out_tmp: MutSlice<u8> = wa.alloc_slice::<u8>(1280u64);
+        let mut peer_keys: MutSlice<u8> = wa.alloc_slice::<u8>(64u64 *% 32u64);
+        let mut peer_salts: MutSlice<u8> = wa.alloc_slice::<u8>(64u64 *% 12u64);
+        crc32_ieee_init_lut(lut);
+        init_test_keys(key, salt);
+        hmac_sha256_precompute_h32(key, 0u64, 32u64, ipad_h, opad_h);
+        init_test_sctp_and_rtp(sctp, rtp);
+        for p in 0..64u64 {
+            for b in 0..32u64 { peer_keys[p *% 32u64 +% b] = ((p +% b *% 7u64 +% 3u64) & 0xFFu64) as u8; }
+            for b in 0..12u64 { peer_salts[p *% 12u64 +% b] = ((p +% b *% 11u64 +% 5u64) & 0xFFu64) as u8; }
+        }
+
+        // W1: RFC 8489 STUN Binding verify + sign + fingerprint (100,000 ops)
+        let rlen: u64 = stun_build_binding_request(req, 0u64, 0x0102030405060708u64, 0x090A0B0Cu32, key, 0u64, 32u64, lut);
+        let n_stun: u64 = 100000u64;
+        let mut sink: u64 = 0u64;
+        let t0: u64 = os::monotonic_ns();
+        if use_a1 {
+            for i in 0..n_stun {
+                let w: u64 = stun_handle_binding_fast(req, 0u64, rlen, 0xCB007105u32, (50000u32 +% ((i & 0xFFu64) as u32)), ipad_h, opad_h, hws, resp, 0u64);
+                sink = sink +% w +% (resp[72] as u64);
+            }
+        } else {
+            for i in 0..n_stun {
+                let w: u64 = stun_handle_binding_base(req, 0u64, rlen, 0xCB007105u32, (50000u32 +% ((i & 0xFFu64) as u32)), key, 0u64, 32u64, lut, resp, 0u64);
+                sink = sink +% w +% (resp[72] as u64);
+            }
+        }
+        let dt_stun: u64 = os::monotonic_ns() -% t0;
+
+        // W2: WebRTC DataChannel SCTP CRC-32C (500,000 * 1228B = 614 MB)
+        let n_sctp: u64 = 500000u64;
+        let t1: u64 = os::monotonic_ns();
+        if use_a3 {
+            for i in 0..n_sctp {
+                sctp[16] = (i & 0xFFu64) as u8;
+                let c: u32 = sctp_crc32c_packet_fast(sctp, 0u64, SCTP_PKT_LEN);
+                sink = sink +% (c as u64);
+            }
+        } else {
+            for i in 0..n_sctp {
+                sctp[16] = (i & 0xFFu64) as u8;
+                let c: u32 = sctp_crc32c_packet(sctp, 0u64, SCTP_PKT_LEN);
+                sink = sink +% (c as u64);
+            }
+        }
+        let dt_sctp: u64 = os::monotonic_ns() -% t1;
+
+        // W3: WebRTC DTLS-SRTP Protect + Replay Check (100,000 * 1200B = 120 MB)
+        let n_srtp: u64 = 100000u64;
+        let mut rtop: u64 = 0u64;
+        let mut rmask: u64 = 0u64;
+        let t2: u64 = os::monotonic_ns();
+        if use_a2 {
+            for i in 0..n_srtp {
+                mem::store_u16_be(rtp, 2u64, (i & 0xFFFFu64) as u32);
+                let _ok_rep: bool = srtp_replay_check_update(rtop, rmask, i +% 1u64);
+                let sl: u64 = srtp_protect_pkt_fast(key, 0u64, salt, 0u64, (i >> 16u64) as u32, rtp, 0u64, SRTP_PAYLOAD_LEN, ntmp, srtp, 0u64);
+                sink = sink +% sl +% (srtp[1220] as u64);
+            }
+        } else {
+            for i in 0..n_srtp {
+                mem::store_u16_be(rtp, 2u64, (i & 0xFFFFu64) as u32);
+                let _ok_rep: bool = srtp_replay_check_update(rtop, rmask, i +% 1u64);
+                let sl: u64 = srtp_protect_pkt(key, 0u64, salt, 0u64, (i >> 16u64) as u32, rtp, 0u64, SRTP_PAYLOAD_LEN, srtp, 0u64);
+                sink = sink +% sl +% (srtp[1220] as u64);
+            }
+        }
+        let dt_srtp: u64 = os::monotonic_ns() -% t2;
+
+        // W5-compute: 64-Peer SFU Fan-Out (1 decrypt + 64 distinct encrypts, 1,000 frames)
+        let sl_pub: u64 = srtp_protect_pkt_fast(key, 0u64, salt, 0u64, 0u32, rtp, 0u64, SRTP_PAYLOAD_LEN, ntmp, srtp, 0u64);
+        let n_sfu: u64 = 1000u64;
+        let t3: u64 = os::monotonic_ns();
+        if use_a2 {
+            for f in 0..n_sfu {
+                let _ok: bool = srtp_unprotect_pkt_fast(key, 0u64, salt, 0u64, 0u32, srtp, 0u64, sl_pub, ntmp, dec, 0u64);
+                for p in 0..64u64 {
+                    mem::store_u16_be(dec, 2u64, ((f +% p) & 0xFFFFu64) as u32);
+                    mem::store_u32_be(dec, 8u64, 0x10000000u32 +% (p as u32));
+                    let sl2: u64 = srtp_protect_pkt_fast(peer_keys, p *% 32u64, peer_salts, p *% 12u64, 0u32, dec, 0u64, SRTP_PAYLOAD_LEN, ntmp, out_tmp, 0u64);
+                    sink = sink +% sl2 +% (out_tmp[1220] as u64);
+                }
+            }
+        } else {
+            for f in 0..n_sfu {
+                let _ok: bool = srtp_unprotect_pkt(key, 0u64, salt, 0u64, 0u32, srtp, 0u64, sl_pub, dec, 0u64);
+                for p in 0..64u64 {
+                    mem::store_u16_be(dec, 2u64, ((f +% p) & 0xFFFFu64) as u32);
+                    mem::store_u32_be(dec, 8u64, 0x10000000u32 +% (p as u32));
+                    let sl2: u64 = srtp_protect_pkt(peer_keys, p *% 32u64, peer_salts, p *% 12u64, 0u32, dec, 0u64, SRTP_PAYLOAD_LEN, out_tmp, 0u64);
+                    sink = sink +% sl2 +% (out_tmp[1220] as u64);
+                }
+            }
+        }
+        let dt_sfu: u64 = os::monotonic_ns() -% t3;
+
+        write_str(b"MICRO_ARM="); write_u64(arm);
+        write_str(b" stun_ns="); write_u64(dt_stun);
+        write_str(b" stun_n="); write_u64(n_stun);
+        write_str(b" sctp_ns="); write_u64(dt_sctp);
+        write_str(b" sctp_n="); write_u64(n_sctp);
+        write_str(b" srtp_ns="); write_u64(dt_srtp);
+        write_str(b" srtp_n="); write_u64(n_srtp);
+        write_str(b" sfu_ns="); write_u64(dt_sfu);
+        write_str(b" sfu_frames="); write_u64(n_sfu);
+        write_str(b" sink="); write_u64(sink);
+        write_str(b"\n");
+    }
+    return 0i32;
+}
+
+@verify(checked)
+fn stun_worker_loop(port: u32, batch: u64, worker_idx: u64, arm: u64) -> i32 effect(io) {
+    let use_a1: bool = (arm == 1u64) || (arm == 5u64);
+    let use_a4: bool = (arm == 4u64) || (arm == 5u64);
+    // R3-5 (P0-H1): Pin uniformly 0..7 across ALL arms (1:1 symmetric with Rust & Python!)
+    let _pin: i64 = os::pin_cpu(worker_idx as u32);
+    let fd: i64 = os::udp_bind(IPV4_ANY, port, 4194304u32, true);
+    if fd < 0i64 { return 2i32; }
+
+    // L1D-hot 24 KiB worker arena (all 64-slot rx/tx slabs + precomputed HMAC + LUT fit in < 22 KiB!)
+    arena wa(24576u64) {
+        let mut lut: MutSlice<u32> = wa.alloc_slice::<u32>(256u64);
+        let mut key: MutSlice<u8> = wa.alloc_slice::<u8>(32u64);
+        let mut salt: MutSlice<u8> = wa.alloc_slice::<u8>(12u64);
+        let mut ipad_h: MutSlice<u8> = wa.alloc_slice::<u8>(32u64);
+        let mut opad_h: MutSlice<u8> = wa.alloc_slice::<u8>(32u64);
+        let mut hws: MutSlice<u8> = wa.alloc_slice::<u8>(128u64);
+        let mut rx_buf: MutSlice<u8> = wa.alloc_slice::<u8>(64u64 *% 128u64);
+        let mut tx_buf: MutSlice<u8> = wa.alloc_slice::<u8>(64u64 *% 128u64);
+        let mut rx_lens: MutSlice<u64> = wa.alloc_slice::<u64>(64u64);
+        let mut tx_lens: MutSlice<u64> = wa.alloc_slice::<u64>(64u64);
+        let mut rx_peers: MutSlice<u64> = wa.alloc_slice::<u64>(64u64);
+        let mut tx_peers: MutSlice<u64> = wa.alloc_slice::<u64>(64u64);
+        crc32_ieee_init_lut(lut);
+        init_test_keys(key, salt);
+        hmac_sha256_precompute_h32(key, 0u64, 32u64, ipad_h, opad_h);
+
+        let mut lim: u64 = batch;
+        if lim > 64u64 { lim = 64u64; }
+        let mut prev_full: bool = false;
+
+        loop {
+            if use_a4 && lim > 1u64 {
+                // R3-5 (A4-v2): Adaptive drain — skip udp_poll ONLY when previous recvmmsg saturated (`got == lim`)!
+                if !prev_full {
+                    let p: i64 = os::udp_poll(fd, 500000u64);
+                    if p <= 0i64 { continue; }
+                }
+                let got: i64 = os::udp_recvmmsg(fd, rx_buf, 128u64, rx_lens, rx_peers, lim);
+                if got <= 0i64 {
+                    prev_full = false;
+                    continue;
+                }
+                prev_full = got == (lim as i64);
+                let mut out_cnt: u64 = 0u64;
+                if use_a1 {
+                    for i in 0..(got as u64) {
+                        let peer: u64 = rx_peers[i];
+                        let pip: u32 = ((peer >> 32u64) & 0xFFFFFFFFu64) as u32;
+                        let pport: u32 = (peer & 0xFFFFu64) as u32;
+                        let w: u64 = stun_handle_binding_fast(
+                            rx_buf, i *% 128u64, rx_lens[i],
+                            pip, pport, ipad_h, opad_h, hws,
+                            tx_buf, out_cnt *% 128u64,
+                        );
+                        if w > 0u64 {
+                            tx_lens[out_cnt] = w;
+                            tx_peers[out_cnt] = peer;
+                            out_cnt = out_cnt +% 1u64;
+                        }
+                    }
+                } else {
+                    for i in 0..(got as u64) {
+                        let peer: u64 = rx_peers[i];
+                        let pip: u32 = ((peer >> 32u64) & 0xFFFFFFFFu64) as u32;
+                        let pport: u32 = (peer & 0xFFFFu64) as u32;
+                        let w: u64 = stun_handle_binding_base(
+                            rx_buf, i *% 128u64, rx_lens[i],
+                            pip, pport, key, 0u64, 32u64, lut,
+                            tx_buf, out_cnt *% 128u64,
+                        );
+                        if w > 0u64 {
+                            tx_lens[out_cnt] = w;
+                            tx_peers[out_cnt] = peer;
+                            out_cnt = out_cnt +% 1u64;
+                        }
+                    }
+                }
+                if out_cnt > 0u64 {
+                    let _s: i64 = os::udp_sendmmsg(fd, tx_buf, 128u64, tx_lens, tx_peers, out_cnt);
+                }
+            } else {
+                let p: i64 = os::udp_poll(fd, 500000u64);
+                if p <= 0i64 { continue; }
+                if lim <= 1u64 {
+                    let n: i64 = os::udp_recvfrom(fd, rx_buf, rx_peers);
+                    if n <= 0i64 { continue; }
+                    let peer: u64 = rx_peers[0];
+                    let pip: u32 = ((peer >> 32u64) & 0xFFFFFFFFu64) as u32;
+                    let pport: u32 = (peer & 0xFFFFu64) as u32;
+                    let mut w: u64 = 0u64;
+                    if use_a1 {
+                        w = stun_handle_binding_fast(rx_buf, 0u64, n as u64, pip, pport, ipad_h, opad_h, hws, tx_buf, 0u64);
+                    } else {
+                        w = stun_handle_binding_base(rx_buf, 0u64, n as u64, pip, pport, key, 0u64, 32u64, lut, tx_buf, 0u64);
+                    }
+                    if w > 0u64 {
+                        let _s: i64 = os::udp_sendto(fd, tx_buf, w, peer);
+                    }
+                } else {
+                    let got: i64 = os::udp_recvmmsg(fd, rx_buf, 128u64, rx_lens, rx_peers, lim);
+                    if got <= 0i64 { continue; }
+                    let mut out_cnt: u64 = 0u64;
+                    for i in 0..(got as u64) {
+                        let peer: u64 = rx_peers[i];
+                        let pip: u32 = ((peer >> 32u64) & 0xFFFFFFFFu64) as u32;
+                        let pport: u32 = (peer & 0xFFFFu64) as u32;
+                        let mut w: u64 = 0u64;
+                        if use_a1 {
+                            w = stun_handle_binding_fast(rx_buf, i *% 128u64, rx_lens[i], pip, pport, ipad_h, opad_h, hws, tx_buf, out_cnt *% 128u64);
+                        } else {
+                            w = stun_handle_binding_base(rx_buf, i *% 128u64, rx_lens[i], pip, pport, key, 0u64, 32u64, lut, tx_buf, out_cnt *% 128u64);
+                        }
+                        if w > 0u64 {
+                            tx_lens[out_cnt] = w;
+                            tx_peers[out_cnt] = peer;
+                            out_cnt = out_cnt +% 1u64;
+                        }
+                    }
+                    if out_cnt > 0u64 {
+                        let _s: i64 = os::udp_sendmmsg(fd, tx_buf, 128u64, tx_lens, tx_peers, out_cnt);
+                    }
+                }
+            }
+        }
+    }
+    return 0i32;
+}
+
+@verify(checked)
+fn run_stun_server(port: u32, workers: u64, batch: u64, arm: u64) -> i32 effect(io) {
+    let mut w: u64 = workers;
+    if w == 0u64 { w = 1u64; }
+    if w > 32u64 { w = 32u64; }
+    for idx in 1..w {
+        let pid: i64 = os::fork();
+        if pid == 0i64 {
+            return stun_worker_loop(port, batch, idx, arm);
+        }
+    }
+    return stun_worker_loop(port, batch, 0u64, arm);
+}
+
+@verify(checked)
+fn run_sfu_bench(workers: u64, frames: u64, arm: u64) -> i32 effect(io) {
+    let use_a2: bool = (arm == 2u64) || (arm == 5u64);
+    let use_a4: bool = (arm == 4u64) || (arm == 5u64);
+    let mut w: u64 = workers;
+    if w == 0u64 { w = 1u64; }
+    if w > 16u64 { w = 16u64; }
+    let peers_per_w: u64 = 64u64 / w;
+    let lo: u32 = net::ipv4_pack(127u32, 0u32, 0u32, 1u32);
+    let ctrl_fd: i64 = os::udp_bind(lo, 0u32, 65536u32, false);
+    let ctrl_port: u32 = os::udp_local_port(ctrl_fd) as u32;
+    let ctrl_peer: u64 = net::peer_pack(lo, ctrl_port);
+
+    // R3-5 (P0-H2): 64 distinct per-peer loopback sink sockets (eliminates single-socket sk_receive_queue spinlock!)
+    arena pa(4096u64) {
+        let mut sink_fds: MutSlice<i64> = pa.alloc_slice::<i64>(64u64);
+        let mut sink_peers: MutSlice<u64> = pa.alloc_slice::<u64>(64u64);
+        for p in 0..64u64 {
+            let fd_p: i64 = os::udp_bind(lo, 0u32, 262144u32, false);
+            let port_p: u32 = os::udp_local_port(fd_p) as u32;
+            sink_fds[p] = fd_p;
+            sink_peers[p] = net::peer_pack(lo, port_p);
+        }
+        let mut w_peers: MutSlice<u64> = pa.alloc_slice::<u64>(16u64);
+        let mut done_peers: MutSlice<u64> = pa.alloc_slice::<u64>(16u64);
+        let mut pids: MutSlice<i64> = pa.alloc_slice::<i64>(16u64);
+        let mut msg1: MutSlice<u8> = pa.alloc_slice::<u8>(8u64);
+        msg1[0] = 1u8;
+
+        for wi in 0..w {
+            let pid: i64 = os::fork();
+            if pid == 0i64 {
+                // Uniform CCD0 pinning across ALL arms (symmetric with Rust & Python!)
+                let _pin: i64 = os::pin_cpu(wi as u32);
+                let sfd: i64 = os::udp_bind(lo, 0u32, 4194304u32, false);
+                let cfd: i64 = os::udp_bind(lo, 0u32, 65536u32, false);
+                arena wa(262144u64) {
+                    let mut key: MutSlice<u8> = wa.alloc_slice::<u8>(32u64);
+                    let mut salt: MutSlice<u8> = wa.alloc_slice::<u8>(12u64);
+                    let mut ntmp: MutSlice<u8> = wa.alloc_slice::<u8>(16u64);
+                    let mut rtp: MutSlice<u8> = wa.alloc_slice::<u8>(1280u64);
+                    let mut srtp: MutSlice<u8> = wa.alloc_slice::<u8>(1280u64);
+                    let mut dec: MutSlice<u8> = wa.alloc_slice::<u8>(1280u64);
+                    let mut out_slab: MutSlice<u8> = wa.alloc_slice::<u8>(64u64 *% 1280u64);
+                    let mut out_lens: MutSlice<u64> = wa.alloc_slice::<u64>(64u64);
+                    let mut out_peers: MutSlice<u64> = wa.alloc_slice::<u64>(64u64);
+                    let mut pkeys: MutSlice<u8> = wa.alloc_slice::<u8>(64u64 *% 32u64);
+                    let mut psalts: MutSlice<u8> = wa.alloc_slice::<u8>(64u64 *% 12u64);
+                    let mut peers_tbl: Table<SfuPeer> = wa.alloc_table::<SfuPeer>(64u64);
+                    init_test_keys(key, salt);
+                    init_test_sctp_and_rtp(out_slab, rtp);
+                    let p_start: u64 = wi *% peers_per_w;
+                    for p in 0..64u64 {
+                        for b in 0..32u64 { pkeys[p *% 32u64 +% b] = ((p +% b *% 7u64 +% 3u64) & 0xFFu64) as u8; }
+                        for b in 0..12u64 { psalts[p *% 12u64 +% b] = ((p +% b *% 11u64 +% 5u64) & 0xFFu64) as u8; }
+                        peers_tbl[p].ssrc = 0x10000000u32 +% (p as u32);
+                        peers_tbl[p].salt_lo = mem::load_u64_be(psalts, p *% 12u64);
+                        peers_tbl[p].salt_hi = mem::load_u32_be(psalts, p *% 12u64 +% 8u64);
+                        out_lens[p] = SRTP_PKT_LEN;
+                    }
+                    // Route each local peer slot `lp` to its own distinct per-peer sink socket `sink_peers[p_start + lp]`!
+                    for lp in 0..peers_per_w {
+                        let p: u64 = p_start +% lp;
+                        out_peers[lp] = sink_peers[p];
+                        let off: u64 = lp *% 1280u64;
+                        mem::store_u16_be(out_slab, off, 0x8060u32);
+                        mem::store_u32_be(out_slab, off +% 4u64, 90000u32);
+                        mem::store_u32_be(out_slab, off +% 8u64, peers_tbl[p].ssrc);
+                    }
+                    let sl_pub: u64 = srtp_protect_pkt_fast(key, 0u64, salt, 0u64, 0u32, rtp, 0u64, SRTP_PAYLOAD_LEN, ntmp, srtp, 0u64);
+
+                    // Signal READY & wait for GO from coordinator!
+                    let _sr: i64 = os::udp_sendto(cfd, msg1, 1u64, ctrl_peer);
+                    udp_wait_one(cfd);
+
+                    if use_a2 && use_a4 {
+                        // Full Combo: Auto-SoA Table<SfuPeer> + Pre-stamped RTP + Fused AVX-512 AEAD + batch-8 sendmmsg!
+                        for f in 0..frames {
+                            let _ok: bool = srtp_unprotect_pkt_fast(key, 0u64, salt, 0u64, 0u32, srtp, 0u64, sl_pub, ntmp, dec, 0u64);
+                            for lp in 0..peers_per_w {
+                                let p: u64 = p_start +% lp;
+                                let _sl2: u64 = srtp_protect_sfu_prestamped(
+                                    pkeys, p *% 32u64,
+                                    peers_tbl[p].salt_lo, peers_tbl[p].salt_hi, peers_tbl[p].ssrc,
+                                    0u32, ((f +% p) & 0xFFFFu64) as u32,
+                                    dec, RTP_HDR_LEN, SRTP_PAYLOAD_LEN,
+                                    ntmp, out_slab, lp *% 1280u64,
+                                );
+                            }
+                            let _sent: i64 = os::udp_sendmmsg(sfd, out_slab, 1280u64, out_lens, out_peers, peers_per_w);
+                        }
+                    } else if use_a2 {
+                        for f in 0..frames {
+                            let _ok: bool = srtp_unprotect_pkt_fast(key, 0u64, salt, 0u64, 0u32, srtp, 0u64, sl_pub, ntmp, dec, 0u64);
+                            for lp in 0..peers_per_w {
+                                let p: u64 = p_start +% lp;
+                                mem::store_u16_be(dec, 2u64, ((f +% p) & 0xFFFFu64) as u32);
+                                mem::store_u32_be(dec, 8u64, 0x10000000u32 +% (p as u32));
+                                let _sl2: u64 = srtp_protect_pkt_fast(pkeys, p *% 32u64, psalts, p *% 12u64, 0u32, dec, 0u64, SRTP_PAYLOAD_LEN, ntmp, out_slab, lp *% 1280u64);
+                            }
+                            let _sent: i64 = os::udp_sendmmsg(sfd, out_slab, 1280u64, out_lens, out_peers, peers_per_w);
+                        }
+                    } else {
+                        for f in 0..frames {
+                            let _ok: bool = srtp_unprotect_pkt(key, 0u64, salt, 0u64, 0u32, srtp, 0u64, sl_pub, dec, 0u64);
+                            for lp in 0..peers_per_w {
+                                let p: u64 = p_start +% lp;
+                                mem::store_u16_be(dec, 2u64, ((f +% p) & 0xFFFFu64) as u32);
+                                mem::store_u32_be(dec, 8u64, 0x10000000u32 +% (p as u32));
+                                let _sl2: u64 = srtp_protect_pkt(pkeys, p *% 32u64, psalts, p *% 12u64, 0u32, dec, 0u64, SRTP_PAYLOAD_LEN, out_slab, lp *% 1280u64);
+                            }
+                            let _sent: i64 = os::udp_sendmmsg(sfd, out_slab, 1280u64, out_lens, out_peers, peers_per_w);
+                        }
+                    }
+
+                    // Signal DONE to coordinator!
+                    let _sd: i64 = os::udp_sendto(cfd, msg1, 1u64, ctrl_peer);
+                }
+                let _cc: i64 = os::fd_close(cfd);
+                let _c: i64 = os::fd_close(sfd);
+                return 0i32;
+            }
+            pids[wi] = pid;
+        }
+
+        // Wait for all workers READY, start timer, release GO, wait for DONE, stop timer!
+        udp_wait_n_pkts(ctrl_fd, w, w_peers);
+        let t0: u64 = os::monotonic_ns();
+        for wi in 0..w {
+            let _sg: i64 = os::udp_sendto(ctrl_fd, msg1, 1u64, w_peers[wi]);
+        }
+        udp_wait_n_pkts(ctrl_fd, w, done_peers);
+        let dt: u64 = os::monotonic_ns() -% t0;
+
+        for wi in 0..w {
+            let _st: i64 = os::waitpid(pids[wi]);
+        }
+        let _cctrl: i64 = os::fd_close(ctrl_fd);
+        for p in 0..64u64 {
+            let _cs: i64 = os::fd_close(sink_fds[p]);
+        }
+        write_str(b"SFU_POOL arm="); write_u64(arm);
+        write_str(b" workers="); write_u64(w);
+        write_str(b" frames="); write_u64(frames);
+        write_str(b" peers=64 elapsed_ns="); write_u64(dt);
+        write_str(b"\n");
+    }
+    return 0i32;
+}
+
+@verify(checked)
+fn main() -> i32 effect(io) {
+    let argc: u64 = os::arg_count();
+    if argc < 2u64 {
+        write_str(b"Usage: raisin-webrtc-stun [--verify-vectors | --bench-micro [arm] | --stun-server <port> <workers> <batch> [arm] | --sfu-bench <workers> <frames> [arm]]\n");
+        return 1i32;
+    }
+    arena aa(1024u64) {
+        let mut a1: MutSlice<u8> = aa.alloc_slice::<u8>(64u64);
+        let mut a2: MutSlice<u8> = aa.alloc_slice::<u8>(32u64);
+        let mut a3: MutSlice<u8> = aa.alloc_slice::<u8>(32u64);
+        let mut a4: MutSlice<u8> = aa.alloc_slice::<u8>(32u64);
+        let mut a5: MutSlice<u8> = aa.alloc_slice::<u8>(32u64);
+        let l1: i64 = os::arg_copy(1u64, a1);
+        if l1 <= 0i64 { return 1i32; }
+        if slice_eq(a1, l1 as u64, b"--verify-vectors") {
+            return run_verify_vectors();
+        }
+        if slice_eq(a1, l1 as u64, b"--bench-micro") {
+            let mut arm: u64 = 5u64; // default combo
+            if argc >= 3u64 {
+                let l2: i64 = os::arg_copy(2u64, a2);
+                if l2 > 0i64 { arm = parse_arm(a2, l2 as u64); }
+            }
+            return run_bench_micro(arm);
+        }
+        if slice_eq(a1, l1 as u64, b"--stun-server") && argc >= 5u64 {
+            let l2: i64 = os::arg_copy(2u64, a2);
+            let l3: i64 = os::arg_copy(3u64, a3);
+            let l4: i64 = os::arg_copy(4u64, a4);
+            let port: u32 = parse_u64_slice(a2, l2 as u64) as u32;
+            let workers: u64 = parse_u64_slice(a3, l3 as u64);
+            let batch: u64 = parse_u64_slice(a4, l4 as u64);
+            let mut arm: u64 = 5u64;
+            if argc >= 6u64 {
+                let l5: i64 = os::arg_copy(5u64, a5);
+                if l5 > 0i64 { arm = parse_arm(a5, l5 as u64); }
+            }
+            return run_stun_server(port, workers, batch, arm);
+        }
+        if slice_eq(a1, l1 as u64, b"--sfu-bench") && argc >= 4u64 {
+            let l2: i64 = os::arg_copy(2u64, a2);
+            let l3: i64 = os::arg_copy(3u64, a3);
+            let workers: u64 = parse_u64_slice(a2, l2 as u64);
+            let frames: u64 = parse_u64_slice(a3, l3 as u64);
+            let mut arm: u64 = 5u64;
+            if argc >= 5u64 {
+                let l4: i64 = os::arg_copy(4u64, a4);
+                if l4 > 0i64 { arm = parse_arm(a4, l4 as u64); }
+            }
+            return run_sfu_bench(workers, frames, arm);
+        }
+    }
+    return 1i32;
+}

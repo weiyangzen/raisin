@@ -200,6 +200,10 @@ fn os_kill(pid: i64, sig: i64) -> i64 effect(io) {
     return os::kill(pid, sig);
 }
 
+fn os_pin_cpu(cpu_id: u32) -> i64 effect(io) {
+    return os::pin_cpu(cpu_id);
+}
+
 @test
 fn test_os_virtual_roundtrip() -> u64 effect(io) {
     arena a(4096u64) {

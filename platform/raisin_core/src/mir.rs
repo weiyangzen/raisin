@@ -217,6 +217,8 @@ pub enum OsOp {
     Pipe2,
     Splice,
     Kill,
+    // v0.8: CPU affinity pinning (SYS_sched_setaffinity) for zero-jitter multi-core CPU pooling
+    PinCpu,
 }
 
 /// True iff an `inout` parameter of this type requires value-level pass-by-pointer & write-back
@@ -462,6 +464,38 @@ pub enum MirInst {
         off: VReg,
         blocks: VReg,
         hibit: VReg,
+        span: Span,
+    },
+    /// v0.8: Hardware vectorized slice CRC-32C (`is_ieee=false`, Castagnoli `0x82F63B78`) or
+    /// IEEE 802.3 CRC-32 (`is_ieee=true`, `0xEDB88320`) over `data[off..off+len]` (`effect(pure)`, traps on OOB).
+    Crc32Slice {
+        dst: VReg,
+        seed: VReg,
+        data: VReg,
+        off: VReg,
+        len: VReg,
+        is_ieee: bool,
+        span: Span,
+    },
+    /// v0.8: Fused single-pass RFC 8439 AEAD_CHACHA20_POLY1305 (`is_open=false`: seal returns `len as i64` or `-22`;
+    /// `is_open=true`: open returns `1` valid / `0` invalid / `-22` bounds error; in-place safe & constant-time!).
+    AeadChaCha20Poly1305 {
+        dst: VReg,
+        key: VReg,
+        key_off: VReg,
+        nonce: VReg,
+        nonce_off: VReg,
+        aad: VReg,
+        aad_off: VReg,
+        aad_len: VReg,
+        inp: VReg,
+        in_off: VReg,
+        len: VReg,
+        out: VReg,
+        out_off: VReg,
+        tag: VReg,
+        tag_off: VReg,
+        is_open: bool,
         span: Span,
     },
 }
@@ -4260,6 +4294,106 @@ impl<'a> FnLower<'a> {
                 self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::Splice, args: vec![fd_in, fd_out, len, flags], span: sp });
                 return dst;
             }
+            "crc::crc32c_slice" | "crc::crc32_ieee" => {
+                let is_ieee = callee == "crc::crc32_ieee";
+                if args.len() != 4 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("{} expects 4 arguments, got {}", callee, args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::U32), None);
+                }
+                let seed = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::U32)));
+                let data = self.lower_expr(args[1], None);
+                let off = self.lower_expr(args[2], Some(&MirType::Prim(PrimType::U64)));
+                let len = self.lower_expr(args[3], Some(&MirType::Prim(PrimType::U64)));
+                if self.vreg_types[seed as usize] != MirType::Prim(PrimType::U32) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", format!("{} arg 0 (seed) requires u32", callee), sp));
+                }
+                if !matches!(self.vreg_types[data as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", format!("{} arg 1 (data) requires Slice<u8> or MutSlice<u8>", callee), sp));
+                }
+                if self.vreg_types[off as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", format!("{} arg 2 (off) requires u64", callee), sp));
+                }
+                if self.vreg_types[len as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", format!("{} arg 3 (len) requires u64", callee), sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::U32), None);
+                self.emit(MirInst::Crc32Slice { dst, seed, data, off, len, is_ieee, span: sp });
+                return dst;
+            }
+            "crypto::aead_chacha20_poly1305_seal" | "crypto::aead_chacha20_poly1305_open" => {
+                let is_open = callee == "crypto::aead_chacha20_poly1305_open";
+                if args.len() != 14 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("{} expects 14 arguments, got {}", callee, args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let key = self.lower_expr(args[0], None);
+                let key_off = self.lower_expr(args[1], Some(&MirType::Prim(PrimType::U64)));
+                let nonce = self.lower_expr(args[2], None);
+                let nonce_off = self.lower_expr(args[3], Some(&MirType::Prim(PrimType::U64)));
+                let aad = self.lower_expr(args[4], None);
+                let aad_off = self.lower_expr(args[5], Some(&MirType::Prim(PrimType::U64)));
+                let aad_len = self.lower_expr(args[6], Some(&MirType::Prim(PrimType::U64)));
+                let inp = self.lower_expr(args[7], None);
+                let in_off = self.lower_expr(args[8], Some(&MirType::Prim(PrimType::U64)));
+                let len = self.lower_expr(args[9], Some(&MirType::Prim(PrimType::U64)));
+                // Parameter order matches stdlib::crypto_chacha:
+                // seal: (..., pt, pt_off, pt_len, ct_out, ct_off, tag_out, tag_off)
+                // open: (..., ct, ct_off, ct_len, tag, tag_off, pt_out, pt_off)
+                let (out, out_off, tag, tag_off) = if !is_open {
+                    let ct_out = self.lower_expr(args[10], None);
+                    let ct_off = self.lower_expr(args[11], Some(&MirType::Prim(PrimType::U64)));
+                    let tag_out = self.lower_expr(args[12], None);
+                    let tag_off = self.lower_expr(args[13], Some(&MirType::Prim(PrimType::U64)));
+                    (ct_out, ct_off, tag_out, tag_off)
+                } else {
+                    let tag_in = self.lower_expr(args[10], None);
+                    let tag_off = self.lower_expr(args[11], Some(&MirType::Prim(PrimType::U64)));
+                    let pt_out = self.lower_expr(args[12], None);
+                    let pt_off = self.lower_expr(args[13], Some(&MirType::Prim(PrimType::U64)));
+                    (pt_out, pt_off, tag_in, tag_off)
+                };
+                for (lbl, vr) in [("key", key), ("nonce", nonce), ("aad", aad), ("inp", inp)] {
+                    if !matches!(self.vreg_types[vr as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                        self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", format!("{} {} requires Slice<u8> or MutSlice<u8>", callee, lbl), sp));
+                    }
+                }
+                match &self.vreg_types[out as usize] {
+                    MirType::MutSlice { elem: PrimType::U8, .. } => {}
+                    MirType::Slice { .. } => {
+                        self.errs.push(Diagnostic::err("E_IMMUT_SLICE", format!("{} out requires MutSlice<u8>, got immutable Slice", callee), sp));
+                    }
+                    _ => {
+                        self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", format!("{} out requires MutSlice<u8>", callee), sp));
+                    }
+                }
+                if !is_open {
+                    match &self.vreg_types[tag as usize] {
+                        MirType::MutSlice { elem: PrimType::U8, .. } => {}
+                        MirType::Slice { .. } => {
+                            self.errs.push(Diagnostic::err("E_IMMUT_SLICE", format!("{} tag_out requires MutSlice<u8>, got immutable Slice", callee), sp));
+                        }
+                        _ => {
+                            self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", format!("{} tag_out requires MutSlice<u8>", callee), sp));
+                        }
+                    }
+                } else if !matches!(self.vreg_types[tag as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", format!("{} tag requires Slice<u8> or MutSlice<u8>", callee), sp));
+                }
+                for (lbl, vr) in [
+                    ("key_off", key_off), ("nonce_off", nonce_off), ("aad_off", aad_off),
+                    ("aad_len", aad_len), ("in_off", in_off), ("len", len), ("out_off", out_off), ("tag_off", tag_off),
+                ] {
+                    if self.vreg_types[vr as usize] != MirType::Prim(PrimType::U64) {
+                        self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", format!("{} {} requires u64", callee, lbl), sp));
+                    }
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::AeadChaCha20Poly1305 {
+                    dst, key, key_off, nonce, nonce_off, aad, aad_off, aad_len,
+                    inp, in_off, len, out, out_off, tag, tag_off, is_open, span: sp,
+                });
+                return dst;
+            }
             "os::kill" => {
                 if args.len() != 2 {
                     self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::kill expects 2 arguments, got {}", args.len()), sp));
@@ -4274,6 +4408,19 @@ impl<'a> FnLower<'a> {
                 }
                 let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
                 self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::Kill, args: vec![pid, sig], span: sp });
+                return dst;
+            }
+            "os::pin_cpu" => {
+                if args.len() != 1 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::pin_cpu expects 1 argument, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let cpu_id = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::U32)));
+                if self.vreg_types[cpu_id as usize] != MirType::Prim(PrimType::U32) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::pin_cpu arg 0 (cpu_id) requires u32", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::PinCpu, args: vec![cpu_id], span: sp });
                 return dst;
             }
             _ => {}

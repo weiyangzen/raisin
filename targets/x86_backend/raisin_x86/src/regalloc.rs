@@ -143,7 +143,9 @@ pub fn mir_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::MemCopy { dst, .. }
         | MirInst::Sha256Compress { dst, .. }
         | MirInst::ChaCha20Xor { dst, .. }
-        | MirInst::Poly1305Blocks { dst, .. } => Some(*dst),
+        | MirInst::Poly1305Blocks { dst, .. }
+        | MirInst::Crc32Slice { dst, .. }
+        | MirInst::AeadChaCha20Poly1305 { dst, .. } => Some(*dst),
         MirInst::Call { dst, .. } | MirInst::OsCall { dst, .. } => *dst,
         MirInst::Store { .. }
         | MirInst::SimdStore { .. }
@@ -240,6 +242,21 @@ pub fn for_each_mir_use(inst: &MirInst, mut f: impl FnMut(VReg)) {
             f(*off);
             f(*blocks);
             f(*hibit);
+        }
+        MirInst::Crc32Slice { seed, data, off, len, .. } => {
+            f(*seed);
+            f(*data);
+            f(*off);
+            f(*len);
+        }
+        MirInst::AeadChaCha20Poly1305 {
+            key, key_off, nonce, nonce_off, aad, aad_off, aad_len,
+            inp, in_off, len, out, out_off, tag, tag_off, ..
+        } => {
+            f(*key); f(*key_off); f(*nonce); f(*nonce_off);
+            f(*aad); f(*aad_off); f(*aad_len);
+            f(*inp); f(*in_off); f(*len);
+            f(*out); f(*out_off); f(*tag); f(*tag_off);
         }
         MirInst::SimdFma { a, b, c, .. } => {
             f(*a);
@@ -610,7 +627,9 @@ pub fn allocate_registers(
                 | MirInst::ArenaDestroy { .. }
                 | MirInst::Sha256Compress { .. }
                 | MirInst::ChaCha20Xor { .. }
-                | MirInst::Poly1305Blocks { .. } => {
+                | MirInst::Poly1305Blocks { .. }
+                | MirInst::Crc32Slice { .. }
+                | MirInst::AeadChaCha20Poly1305 { .. } => {
                     clobbers.push(ClobberPoint {
                         pos,
                         gpr_mask: CALL_CLOBBER_GPRS,

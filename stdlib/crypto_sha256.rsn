@@ -177,6 +177,91 @@ fn hmac_sha256_with_precomputed(
     }
 }
 
+// v0.8 Zero-Arena 1-Block Precomputed SHA-NI HMAC-SHA256 (`msg_len <= 55B`, caller-owned 96B scratch `ws`)
+// Symmetric with Rust `ring::hmac::Key` precomputed ipad/opad states; executes strictly 2 hardware SHA-NI blocks!
+@verify(checked)
+fn hmac_sha256_precompute_h32(
+    key: Slice<u8>,
+    key_off: u64,
+    key_len: u64,
+    ipad_h32: MutSlice<u8>,
+    opad_h32: MutSlice<u8>,
+) -> void effect(pure) {
+    arena ha(256u64) {
+        let mut ipad_st: MutSlice<u8> = ha.alloc_slice::<u8>(SHA256_STATE_SIZE);
+        let mut opad_st: MutSlice<u8> = ha.alloc_slice::<u8>(SHA256_STATE_SIZE);
+        hmac_sha256_precompute(key, key_off, key_len, ipad_st, opad_st);
+        let _c1: i64 = mem::copy(ipad_h32, 0u64, ipad_st, 0u64, 32u64);
+        let _c2: i64 = mem::copy(opad_h32, 0u64, opad_st, 0u64, 32u64);
+    }
+}
+
+@verify(checked)
+fn hmac_sha256_pre_short(
+    ipad_h32: Slice<u8>,
+    opad_h32: Slice<u8>,
+    msg: Slice<u8>,
+    msg_off: u64,
+    msg_len: u64,
+    ws: MutSlice<u8>,
+    out32: MutSlice<u8>,
+    out_off: u64,
+) -> void effect(pure) {
+    if msg_len > 55u64 { return; }
+    // Copy precomputed inner H[0..8] (32B) into ws[0..32]
+    mem::store_u64_le(ws, 0u64, mem::load_u64_le(ipad_h32, 0u64));
+    mem::store_u64_le(ws, 8u64, mem::load_u64_le(ipad_h32, 8u64));
+    mem::store_u64_le(ws, 16u64, mem::load_u64_le(ipad_h32, 16u64));
+    mem::store_u64_le(ws, 24u64, mem::load_u64_le(ipad_h32, 24u64));
+
+    // Zero 64B inner message block ws[32..96], copy msg (<= 55B), append 0x80 + bit length
+    mem::store_u64_le(ws, 32u64, 0u64);
+    mem::store_u64_le(ws, 40u64, 0u64);
+    mem::store_u64_le(ws, 48u64, 0u64);
+    mem::store_u64_le(ws, 56u64, 0u64);
+    mem::store_u64_le(ws, 64u64, 0u64);
+    mem::store_u64_le(ws, 72u64, 0u64);
+    mem::store_u64_le(ws, 80u64, 0u64);
+    mem::store_u64_le(ws, 88u64, 0u64);
+    if msg_len > 0u64 {
+        let _cm: i64 = mem::copy(ws, 32u64, msg, msg_off, msg_len);
+    }
+    ws[32u64 +% msg_len] = 0x80u8;
+    mem::store_u64_be(ws, 88u64, (64u64 +% msg_len) << 3u64);
+    let _r1: i64 = crypto::sha256_compress(ws, ws, 32u64, 1u64);
+
+    // Move inner digest BE into outer block ws[32..64] + pad (0x80, zeros, bitlen=768)
+    mem::store_u32_be(ws, 32u64, mem::load_u32_le(ws, 0u64));
+    mem::store_u32_be(ws, 36u64, mem::load_u32_le(ws, 4u64));
+    mem::store_u32_be(ws, 40u64, mem::load_u32_le(ws, 8u64));
+    mem::store_u32_be(ws, 44u64, mem::load_u32_le(ws, 12u64));
+    mem::store_u32_be(ws, 48u64, mem::load_u32_le(ws, 16u64));
+    mem::store_u32_be(ws, 52u64, mem::load_u32_le(ws, 20u64));
+    mem::store_u32_be(ws, 56u64, mem::load_u32_le(ws, 24u64));
+    mem::store_u32_be(ws, 60u64, mem::load_u32_le(ws, 28u64));
+    mem::store_u64_le(ws, 64u64, 0x80u64);
+    mem::store_u64_le(ws, 72u64, 0u64);
+    mem::store_u64_le(ws, 80u64, 0u64);
+    mem::store_u64_be(ws, 88u64, 768u64);
+
+    // Copy precomputed outer H[0..8] into ws[0..32] and compress outer block
+    mem::store_u64_le(ws, 0u64, mem::load_u64_le(opad_h32, 0u64));
+    mem::store_u64_le(ws, 8u64, mem::load_u64_le(opad_h32, 8u64));
+    mem::store_u64_le(ws, 16u64, mem::load_u64_le(opad_h32, 16u64));
+    mem::store_u64_le(ws, 24u64, mem::load_u64_le(opad_h32, 24u64));
+    let _r2: i64 = crypto::sha256_compress(ws, ws, 32u64, 1u64);
+
+    // Write 32B big-endian MAC to out32[out_off..+32]
+    mem::store_u32_be(out32, out_off, mem::load_u32_le(ws, 0u64));
+    mem::store_u32_be(out32, out_off +% 4u64, mem::load_u32_le(ws, 4u64));
+    mem::store_u32_be(out32, out_off +% 8u64, mem::load_u32_le(ws, 8u64));
+    mem::store_u32_be(out32, out_off +% 12u64, mem::load_u32_le(ws, 12u64));
+    mem::store_u32_be(out32, out_off +% 16u64, mem::load_u32_le(ws, 16u64));
+    mem::store_u32_be(out32, out_off +% 20u64, mem::load_u32_le(ws, 20u64));
+    mem::store_u32_be(out32, out_off +% 24u64, mem::load_u32_le(ws, 24u64));
+    mem::store_u32_be(out32, out_off +% 28u64, mem::load_u32_le(ws, 28u64));
+}
+
 @verify(checked)
 fn hmac_sha256(
     key: Slice<u8>,

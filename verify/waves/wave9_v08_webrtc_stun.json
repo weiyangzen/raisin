@@ -1,0 +1,196 @@
+{
+  "spdx": "SPDX-License-Identifier: LicenseRef-MITNC-1.0",
+  "wave": "wave9_v08_webrtc_stun_cpu_pool",
+  "release": "v0.8",
+  "status": "PASS",
+  "carbon_audit": {
+    "rounds": 3,
+    "verdict": "GO",
+    "p0": 0,
+    "p1": 0,
+    "p2_resolved": [
+      "P2-1: Added defensive if msg_len > 55u64 { return; } guard in stdlib::crypto_sha256::hmac_sha256_pre_short",
+      "P2-2: Added transparent syscall-layer and queue-depth footnotes in verify/GRAND_TABLE_V08_WEBRTC.md"
+    ]
+  },
+  "promoted_capabilities": [
+    "OsOp::PinCpu (os::pin_cpu, Linux SYS_sched_setaffinity = 203, fail-closed cpu_id < 1024)",
+    "MirInst::Crc32Slice (zero-stack AVX-512 vpclmulqdq CRC-32C + SSE4.1/PCLMULQDQ IEEE 802.3 CRC-32 Barrett fold)",
+    "MirInst::AeadChaCha20Poly1305 (14-arg zero-copy fused single-pass RFC 8439 AVX-512BW AEAD, in-place safe, constant-time verify, disjoint zero-on-fail across ref_eval/scalar/avx2/avx512)",
+    "Zero-STLF exact 8B SHA-NI compression, ZMM stack-arena zeroing (<=512B), 17 disasm_oracle-verified x86-64/AVX-512BW encoders",
+    "Pure-.rsn stdlib::webrtc_stun (RFC 8489 STUN Binding Auth+FP, RFC 4960/9260 SCTP CRC-32C, RFC 7714/8439 DTLS-SRTP, Table<SfuPeer> Auto-SoA SFU) + benchmarks/webrtc_stun/raisin_webrtc_stun.rsn"
+  ],
+  "excluded_optimizations": [
+    "Opt-2: os::iouring_* (100% excluded from main)"
+  ],
+  "verification": {
+    "cargo_unit_tests_passed": 57,
+    "disasm_oracle_v08_passed": true,
+    "three_way_rfc_parity_diff_bytes": 0,
+    "sfu_sink_checksum": 1073741798059421,
+    "diff_cpu_all_modules": [
+      "stdlib/webrtc_stun.rsn",
+      "stdlib/crypto_chacha.rsn",
+      "stdlib/crc.rsn"
+    ],
+    "diff_ref_traps": 0,
+    "diff_native_traps": 0
+  },
+  "zen5_50249_medians_5run": {
+    "host": "192.168.50.249",
+    "cpu": "AMD Ryzen 9 9950X3D2 16-Core Processor",
+    "isa": "avx512bw+vpclmulqdq+sha_ni",
+    "raisin_cold_compile_ms": 49.0,
+    "raisin_bin_bytes": 233472,
+    "rust_cold_compile_ms": 5012.0,
+    "rust_bin_bytes": 596064,
+    "arms": {
+      "raisin_combo": {
+        "w1_stun_mps": 6.126,
+        "w1_stun_ms": 16.32,
+        "w2_sctp_gbs": 45.845,
+        "w2_sctp_ms": 13.39,
+        "w3_srtp_mbs": 3755.9,
+        "w3_srtp_ms": 31.95,
+        "w5_1c_sfu_ms": 20.28,
+        "w5_8c_sfu_gbps": 58.60,
+        "w5_8c_sfu_ms": 21.46,
+        "w4_8c_stun_krps": 1672.4,
+        "w4_p50_ms": 0.0621,
+        "w4_p99_ms": 0.1517,
+        "w4_mad_ms": 0.0169,
+        "w4_8c_pss_kib": 424,
+        "w4_8c_rss_kib": 1856
+      },
+      "raisin_a1": {
+        "w1_stun_mps": 6.066,
+        "w2_sctp_gbs": 13.422,
+        "w3_srtp_mbs": 2733.8,
+        "w5_1c_sfu_ms": 28.38,
+        "w4_8c_stun_krps": 1663.1,
+        "w4_p50_ms": 0.0619,
+        "w4_p99_ms": 0.1562,
+        "w4_mad_ms": 0.0168,
+        "w4_8c_pss_kib": 456,
+        "w4_8c_rss_kib": 1888
+      },
+      "raisin_a2": {
+        "w1_stun_mps": 1.899,
+        "w2_sctp_gbs": 13.797,
+        "w3_srtp_mbs": 3856.9,
+        "w5_1c_sfu_ms": 20.27,
+        "w5_8c_sfu_gbps": 59.04,
+        "w5_8c_sfu_ms": 21.30
+      },
+      "raisin_a3": {
+        "w1_stun_mps": 1.878,
+        "w2_sctp_gbs": 47.545,
+        "w3_srtp_mbs": 2745.9,
+        "w5_1c_sfu_ms": 28.38
+      },
+      "raisin_a4": {
+        "w5_8c_sfu_gbps": 53.06,
+        "w5_8c_sfu_ms": 23.70,
+        "w4_8c_stun_krps": 1493.1,
+        "w4_p50_ms": 0.0692,
+        "w4_p99_ms": 0.1753,
+        "w4_mad_ms": 0.0188,
+        "w4_8c_pss_kib": 432,
+        "w4_8c_rss_kib": 1888
+      },
+      "raisin_base": {
+        "w1_stun_mps": 1.885,
+        "w2_sctp_gbs": 13.798,
+        "w3_srtp_mbs": 2746.4,
+        "w5_1c_sfu_ms": 28.37,
+        "w5_8c_sfu_gbps": 52.91,
+        "w5_8c_sfu_ms": 23.77,
+        "w4_8c_stun_krps": 1471.0,
+        "w4_p50_ms": 0.0694,
+        "w4_p99_ms": 0.1796,
+        "w4_mad_ms": 0.0188,
+        "w4_8c_pss_kib": 424,
+        "w4_8c_rss_kib": 1856
+      },
+      "rust_fair": {
+        "w1_stun_mps": 2.553,
+        "w2_sctp_gbs": 0.712,
+        "w3_srtp_mbs": 2723.0,
+        "w5_1c_sfu_ms": 29.03,
+        "w5_8c_sfu_gbps": 52.25,
+        "w5_8c_sfu_ms": 24.07,
+        "w4_8c_stun_krps": 1509.3,
+        "w4_p50_ms": 0.0680,
+        "w4_p99_ms": 0.1713,
+        "w4_mad_ms": 0.0191,
+        "w4_8c_pss_kib": 783,
+        "w4_8c_rss_kib": 2484
+      },
+      "python_fair": {
+        "w1_stun_mps": 0.319,
+        "w2_sctp_gbs": 0.020,
+        "w3_srtp_mbs": 269.8,
+        "w5_1c_sfu_ms": 257.36,
+        "w5_8c_sfu_gbps": 13.62,
+        "w5_8c_sfu_ms": 92.33,
+        "w4_8c_stun_krps": 581.9,
+        "w4_p50_ms": 0.0658,
+        "w4_p99_ms": 0.2013,
+        "w4_mad_ms": 0.0112,
+        "w4_8c_pss_kib": 32487,
+        "w4_8c_rss_kib": 163008
+      }
+    }
+  },
+  "multi_host_verification": {
+    "zen4_50165": {
+      "cpu": "AMD Ryzen 9 7945HX",
+      "cold_compile_ms": 66,
+      "raisin_combo_w1_mps": 6.20,
+      "rust_fair_w1_mps": 2.23,
+      "raisin_combo_w2_gbs": 43.09,
+      "rust_fair_w2_gbs": 0.682,
+      "raisin_combo_w3_mbs": 3209.0,
+      "rust_fair_w3_mbs": 2726.0,
+      "raisin_combo_w5_1c_ms": 24.28,
+      "rust_fair_w5_1c_ms": 28.74,
+      "raisin_combo_w4_8c_krps": 1002.5,
+      "rust_fair_w4_8c_krps": 812.1,
+      "raisin_combo_w4_p99_ms": 0.2677,
+      "rust_fair_w4_p99_ms": 0.3145
+    },
+    "epyc_5055": {
+      "cpu": "AMD EPYC Zen 2 (AVX2)",
+      "cold_compile_ms": 141,
+      "bin_bytes": 151552,
+      "raisin_combo_vs_base_w1_x": 2.13,
+      "raisin_combo_vs_python_w1_x": 4.84,
+      "raisin_combo_w2_gbs": 8.48,
+      "raisin_combo_w4_8c_krps": 206.23,
+      "raisin_combo_w4_p50_ms": 0.4808
+    },
+    "wan_vps_95_169_166_5": {
+      "cpu": "AMD Ryzen 9 7950X (1 vCPU)",
+      "parity": "EXACT",
+      "raisin_combo_w1_mps": 5.54,
+      "rust_fair_w1_mps": 1.92,
+      "python_fair_w1_mps": 0.196,
+      "raisin_combo_w2_gbs": 38.08,
+      "rust_fair_w2_gbs": 0.614,
+      "raisin_combo_w3_mbs": 2918.0,
+      "rust_fair_w3_mbs": 2174.0,
+      "raisin_combo_w5_1c_ms": 25.78,
+      "rust_fair_w5_1c_ms": 34.53,
+      "live_wan_stun_3round_ok_of_720": {
+        "raisin": 711,
+        "rust": 710,
+        "python": 709
+      },
+      "live_wan_stun_p50_ms": {
+        "raisin": 215.69,
+        "rust": 214.25,
+        "python": 214.65
+      }
+    }
+  }
+}

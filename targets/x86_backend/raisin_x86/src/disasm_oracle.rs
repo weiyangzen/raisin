@@ -903,4 +903,88 @@ fn main() -> i32 effect(io) {
             }
         }
     }
+
+    #[test]
+    fn oracle_decodes_v08_webrtc_stun_ops() {
+        let mut a = X86Asm::new();
+        let mut expected: Vec<(&'static str, &'static str)> = Vec::new();
+
+        // AVX-512BW masked byte ops (`kmovq`, `vmovdqu8 {k1}{z}`, `vmovdqu8 {k1}`) + SSE2 IEEE PCLMUL ops
+        a.kmovq_kr(1, Reg::Rax); expected.push(("kmovq", "k1"));
+        a.kmovq_kr(3, Reg::R11); expected.push(("kmovq", "r11"));
+        a.vmovdqu8_load_disp_zmm_k(25, Reg::Rsi, 0, 1, true); expected.push(("vmovdqu8", "zmm25"));
+        a.vmovdqu8_load_disp_zmm_k(25, Reg::Rsi, 64, 1, true); expected.push(("vmovdqu8", "0x40"));
+        a.vmovdqu8_store_disp_zmm_k(Reg::Rdi, 192, 3, 1); expected.push(("vmovdqu8", "0xc0"));
+        a.pxor_xmm(0, 1); expected.push(("pxor", "xmm0"));
+        a.pand_xmm(0, 3); expected.push(("pand", "xmm3"));
+        a.psrldq_xmm(1, 8); expected.push(("psrldq", "xmm1"));
+        a.pslldq_xmm(2, 4); expected.push(("pslldq", "xmm2"));
+        a.vmovd_x_r(4, Reg::Rax); expected.push(("vmovd", "xmm4"));
+        a.vmovq_x_r(12, Reg::R10); expected.push(("vmovq", "xmm12"));
+        a.vmovq_r_x(Reg::Rdx, 3); expected.push(("vmovq", "rdx"));
+        a.vpinsrq_r64(12, 12, Reg::R11, 1); expected.push(("vpinsrq", "xmm12"));
+        a.vpsrldq_xmm(3, 3, 8); expected.push(("vpsrldq", "xmm3"));
+        a.movq_load_xmm(1, Reg::Rdi, 0); expected.push(("movq", "xmm1"));
+        a.movq_store_xmm(Reg::Rdi, 16, 7); expected.push(("movq", "xmm7"));
+        a.pinsrq_r64_xmm(2, Reg::R9, 1); expected.push(("pinsrq", "xmm2"));
+        a.pinsrq_load_xmm(1, Reg::Rdi, 8, 1); expected.push(("pinsrq", "xmm1"));
+        a.pextrq_store_xmm(Reg::Rdi, 24, 7, 1); expected.push(("pextrq", "xmm7"));
+        a.crc32c_u32_disp(Reg::Rax, Reg::Rdi, 0); expected.push(("crc32", "eax"));
+        a.rep_stosb(); expected.push(("rep stos", ""));
+        a.vzeroupper(); expected.push(("vzeroupper", ""));
+        a.ret(); expected.push(("ret", ""));
+
+        a.finalize().unwrap();
+        let obj = wrap_asm_as_obj(a, "oracle_v08_ops");
+        let insns = disassemble_and_check_clean(&obj, "v08_ops");
+        assert_eq!(insns.len(), expected.len(), "v0.8 op count mismatch:\n{}", insns.join("\n"));
+        for (i, ((exp_mnem, exp_sub), got)) in expected.iter().zip(insns.iter()).enumerate() {
+            let g = norm_ws(got);
+            assert!(g.starts_with(exp_mnem), "v0.8 insn #{}: expected `{}`, got `{}`", i, exp_mnem, g);
+            if !exp_sub.is_empty() {
+                assert!(g.contains(exp_sub), "v0.8 insn #{}: expected `{}` in `{}`", i, exp_sub, g);
+            }
+        }
+
+        // Full module lowering check across all 3 CPU targets (`Scalar`, `Avx2`, `Avx512`)!
+        let src_v08 = r#"
+module m_v08_webrtc;
+fn main() -> i32 effect(io) {
+    let _p: i64 = os::pin_cpu(0u32);
+    arena ws(4096u64) {
+        let mut k: MutSlice<u8> = ws.alloc_slice::<u8>(32u64);
+        let mut n: MutSlice<u8> = ws.alloc_slice::<u8>(12u64);
+        let mut aad: MutSlice<u8> = ws.alloc_slice::<u8>(12u64);
+        let mut pt: MutSlice<u8> = ws.alloc_slice::<u8>(1200u64);
+        let mut ct: MutSlice<u8> = ws.alloc_slice::<u8>(1200u64);
+        let mut dec: MutSlice<u8> = ws.alloc_slice::<u8>(1200u64);
+        let mut tag: MutSlice<u8> = ws.alloc_slice::<u8>(16u64);
+        let c1: u32 = crc::crc32c_slice(0xFFFFFFFFu32, pt, 0u64, 1200u64);
+        let c2: u32 = crc::crc32_ieee(0xFFFFFFFFu32, pt, 0u64, 88u64);
+        let _s: i64 = crypto::aead_chacha20_poly1305_seal(k, 0u64, n, 0u64, aad, 0u64, 12u64, pt, 0u64, 1200u64, ct, 0u64, tag, 0u64);
+        let _o: i64 = crypto::aead_chacha20_poly1305_open(k, 0u64, n, 0u64, aad, 0u64, 12u64, ct, 0u64, 1200u64, tag, 0u64, dec, 0u64);
+        if (c1 ^ c2) == 0u32 { return 1i32; }
+    }
+    return 0i32;
+}
+"#;
+        for cpu in [CpuTarget::Scalar, CpuTarget::Avx2, CpuTarget::Avx512] {
+            let mut mir = compile_to_mir(src_v08).unwrap();
+            prove_module(&mut mir).unwrap();
+            optimize_module(&mut mir, OptLevel::O3);
+            let compiled = compile_module_x86(&mir, cpu, OptLevel::O3).unwrap();
+            let exec = emit_elf64_exec(&compiled).unwrap();
+            assert_eq!(&exec[0..4], b"\x7fELF");
+            let obj = emit_elf64_obj(&compiled);
+            let insns = disassemble_and_check_clean(&obj, &format!("v08_webrtc_{:?}", cpu));
+            let joined = insns.join("\n");
+            assert!(joined.contains("syscall"), "expected SYS_sched_setaffinity syscall for {:?}", cpu);
+            if cpu == CpuTarget::Avx512 {
+                assert!(joined.contains("kmovq"), "expected kmovq for AVX-512 masked tail");
+                assert!(joined.contains("vmovdqu8"), "expected vmovdqu8 for AVX-512 masked tail");
+                assert!(joined.contains("vpclmulqdq"), "expected vpclmulqdq for AVX-512 CRC32C slice");
+                assert!(joined.contains("pclmulqdq"), "expected pclmulqdq for IEEE CRC32");
+            }
+        }
+    }
 }

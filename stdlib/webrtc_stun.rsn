@@ -1,0 +1,826 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::webrtc_stun;
+import stdlib::crypto_sha256;
+import stdlib::crypto_chacha;
+import stdlib::crc;
+
+// Pure `.rsn` RFC-Compliant WebRTC + STUN / ICE Protocol Primitives:
+// - RFC 5389 / 8489 STUN Binding Request/Response + ICE Attributes
+//   (XOR-MAPPED-ADDRESS, MESSAGE-INTEGRITY-SHA256 0x001C, FINGERPRINT 0x8028 CRC-32 IEEE)
+// - RFC 4960 / 8831 WebRTC DataChannel SCTP Chunk Framing + Hardware CRC-32C (Castagnoli)
+// - RFC 3550 / 3711 / DTLS-SRTP Media Packet AEAD (ChaCha20-Poly1305) + 64-Bit Anti-Replay
+
+const STUN_MAGIC_COOKIE: u32 = 0x2112A442u32;
+const STUN_FINGERPRINT_XOR: u32 = 0x5354554Eu32;
+const STUN_TYPE_BINDING_REQ: u32 = 0x0001u32;
+const STUN_TYPE_BINDING_RESP: u32 = 0x0101u32;
+
+const STUN_ATTR_USERNAME: u32 = 0x0006u32;
+const STUN_ATTR_XOR_MAPPED_ADDR: u32 = 0x0020u32;
+const STUN_ATTR_PRIORITY: u32 = 0x0024u32;
+const STUN_ATTR_MSG_INTEGRITY_SHA256: u32 = 0x001Cu32;
+const STUN_ATTR_FINGERPRINT: u32 = 0x8028u32;
+const STUN_ATTR_ICE_CONTROLLING: u32 = 0x802Au32;
+
+const STUN_REQ_LEN: u64 = 96u64;
+const STUN_RESP_LEN: u64 = 76u64;
+const SCTP_PKT_LEN: u64 = 1228u64;
+const RTP_HDR_LEN: u64 = 12u64;
+const SRTP_PAYLOAD_LEN: u64 = 1200u64;
+const SRTP_PKT_LEN: u64 = 1228u64; // 12B RTP hdr + 1200B ciphertext + 16B Poly1305 tag
+
+theorem stun_req_size_eq : (20 + 12 + 8 + 12 + 36 + 8) == 96 := by refl;
+theorem stun_resp_size_eq : (20 + 12 + 36 + 8) == 76 := by refl;
+theorem stun_xor_port_inv(p: u32) : ((p ^ 0x2112u32) ^ 0x2112u32) == p := by bv_norm;
+theorem stun_xor_ip_inv(ip: u32) : ((ip ^ 0x2112A442u32) ^ 0x2112A442u32) == ip := by bv_norm;
+theorem stun_fp_xor_inv(c: u32) : ((c ^ 0x5354554Eu32) ^ 0x5354554Eu32) == c := by bv_norm;
+
+// ========================================================================= //
+// IEEE 802.3 CRC-32 (RFC 5389/8489 STUN FINGERPRINT, poly 0xEDB88320)
+// ========================================================================= //
+
+@verify(checked)
+fn crc32_ieee_init_lut(lut: MutSlice<u32>) -> void effect(pure) {
+    for i in 0..256u64 {
+        let mut c: u32 = i as u32;
+        for _b in 0..8u64 {
+            if (c & 1u32) != 0u32 {
+                c = (c >> 1u32) ^ 0xEDB88320u32;
+            } else {
+                c = c >> 1u32;
+            }
+        }
+        lut[i] = c;
+    }
+}
+
+@verify(checked)
+fn crc32_ieee_slice(lut: Slice<u32>, data: Slice<u8>, off: u64, len: u64) -> u32 effect(pure) {
+    let mut c: u32 = 0xFFFFFFFFu32;
+    for i in 0..len {
+        let b: u32 = data[off +% i] as u32;
+        let idx: u64 = ((c ^ b) & 0xFFu32) as u64;
+        c = (c >> 8u32) ^ lut[idx];
+    }
+    return c ^ 0xFFFFFFFFu32;
+}
+
+// ========================================================================= //
+// Constant-Time Byte Comparison
+// ========================================================================= //
+
+@verify(checked)
+fn ct_eq_32(a: Slice<u8>, a_off: u64, b: Slice<u8>, b_off: u64) -> bool effect(pure) {
+    let mut diff: u64 = 0u64;
+    for i in 0..4u64 {
+        let wa: u64 = mem::load_u64_le(a, a_off +% (i *% 8u64));
+        let wb: u64 = mem::load_u64_le(b, b_off +% (i *% 8u64));
+        diff = diff | (wa ^ wb);
+    }
+    return diff == 0u64;
+}
+
+// ========================================================================= //
+// RFC 8489 STUN Binding Request Builder (96 bytes)
+// Layout:
+//   [0..20)  Header: type=0x0001, len=76 (68 during MI-SHA256), magic, 12B txid
+//   [20..32) USERNAME (0x0006, len=8, "u123:p45")
+//   [32..40) PRIORITY (0x0024, len=4, 0x6E7F1EFF)
+//   [40..52) ICE-CONTROLLING (0x802A, len=8, tie_breaker)
+//   [52..88) MESSAGE-INTEGRITY-SHA256 (0x001C, len=32, HMAC-SHA256 over [0..52) w/ len=68)
+//   [88..96) FINGERPRINT (0x8028, len=4, CRC32_IEEE([0..88) w/ len=76) ^ 0x5354554E)
+// ========================================================================= //
+
+@verify(checked)
+fn stun_build_binding_request(
+    out: MutSlice<u8>,
+    out_off: u64,
+    txid_lo: u64,
+    txid_hi: u32,
+    key: Slice<u8>,
+    key_off: u64,
+    key_len: u64,
+    crc_lut: Slice<u32>,
+) -> u64 effect(pure) {
+    mem::store_u16_be(out, out_off, STUN_TYPE_BINDING_REQ);
+    mem::store_u16_be(out, out_off +% 2u64, 68u32); // length through MI-SHA256
+    mem::store_u32_be(out, out_off +% 4u64, STUN_MAGIC_COOKIE);
+    mem::store_u64_be(out, out_off +% 8u64, txid_lo);
+    mem::store_u32_be(out, out_off +% 16u64, txid_hi);
+
+    // USERNAME = "u123:p45" (0x753132333A703435)
+    mem::store_u16_be(out, out_off +% 20u64, STUN_ATTR_USERNAME);
+    mem::store_u16_be(out, out_off +% 22u64, 8u32);
+    mem::store_u64_be(out, out_off +% 24u64, 0x753132333A703435u64);
+
+    // PRIORITY
+    mem::store_u16_be(out, out_off +% 32u64, STUN_ATTR_PRIORITY);
+    mem::store_u16_be(out, out_off +% 34u64, 4u32);
+    mem::store_u32_be(out, out_off +% 36u64, 0x6E7F1EFFu32);
+
+    // ICE-CONTROLLING
+    mem::store_u16_be(out, out_off +% 40u64, STUN_ATTR_ICE_CONTROLLING);
+    mem::store_u16_be(out, out_off +% 42u64, 8u32);
+    mem::store_u64_be(out, out_off +% 44u64, 0x1122334455667788u64);
+
+    // MESSAGE-INTEGRITY-SHA256
+    mem::store_u16_be(out, out_off +% 52u64, STUN_ATTR_MSG_INTEGRITY_SHA256);
+    mem::store_u16_be(out, out_off +% 54u64, 32u32);
+    hmac_sha256(key, key_off, key_len, out, out_off, 52u64, out, out_off +% 56u64);
+
+    // FINGERPRINT (header length now 76)
+    mem::store_u16_be(out, out_off +% 2u64, 76u32);
+    let fp: u32 = crc32_ieee_slice(crc_lut, out, out_off, 88u64) ^ STUN_FINGERPRINT_XOR;
+    mem::store_u16_be(out, out_off +% 88u64, STUN_ATTR_FINGERPRINT);
+    mem::store_u16_be(out, out_off +% 90u64, 4u32);
+    mem::store_u32_be(out, out_off +% 92u64, fp);
+    return STUN_REQ_LEN;
+}
+
+// ========================================================================= //
+// RFC 8489 STUN Binding Handler (Baseline: Full HMAC-SHA256 Key Schedule)
+// Response Layout (76 bytes):
+//   [0..20)  Header: type=0x0101, len=56 (48 during MI-SHA256), magic, echoed 12B txid
+//   [20..32) XOR-MAPPED-ADDRESS (0x0020, len=8, family=0x0001, xport, xip)
+//   [32..68) MESSAGE-INTEGRITY-SHA256 (0x001C, len=32, HMAC-SHA256 over [0..32) w/ len=48)
+//   [68..76) FINGERPRINT (0x8028, len=4, CRC32_IEEE([0..68) w/ len=56) ^ 0x5354554E)
+// ========================================================================= //
+
+@verify(checked)
+fn stun_handle_binding_base(
+    req: Slice<u8>,
+    req_off: u64,
+    req_len: u64,
+    peer_ip: u32,
+    peer_port: u32,
+    key: Slice<u8>,
+    key_off: u64,
+    key_len: u64,
+    crc_lut: Slice<u32>,
+    resp: MutSlice<u8>,
+    resp_off: u64,
+) -> u64 effect(pure) {
+    if req_len < 64u64 || (req_len & 3u64) != 0u64 { return 0u64; }
+    let mtype: u32 = mem::load_u16_be(req, req_off);
+    let mlen: u64 = mem::load_u16_be(req, req_off +% 2u64) as u64;
+    let magic: u32 = mem::load_u32_be(req, req_off +% 4u64);
+    if mtype != STUN_TYPE_BINDING_REQ || magic != STUN_MAGIC_COOKIE || mlen +% 20u64 != req_len {
+        return 0u64;
+    }
+
+    // 1. Verify trailing FINGERPRINT (last 8 bytes)
+    let fp_pos: u64 = req_len -% 8u64;
+    let fp_type: u32 = mem::load_u16_be(req, req_off +% fp_pos);
+    let fp_len: u32 = mem::load_u16_be(req, req_off +% fp_pos +% 2u64);
+    if fp_type != STUN_ATTR_FINGERPRINT || fp_len != 4u32 { return 0u64; }
+    let fp_got: u32 = mem::load_u32_be(req, req_off +% fp_pos +% 4u64);
+    let fp_exp: u32 = crc32_ieee_slice(crc_lut, req, req_off, fp_pos) ^ STUN_FINGERPRINT_XOR;
+    if fp_got != fp_exp { return 0u64; }
+
+    // 2. Scan TLV attributes up to MESSAGE-INTEGRITY-SHA256
+    let mut pos: u64 = 20u64;
+    let mut mi_pos: u64 = 0u64;
+    while pos +% 4u64 <= fp_pos {
+        let atype: u32 = mem::load_u16_be(req, req_off +% pos);
+        let alen: u64 = mem::load_u16_be(req, req_off +% pos +% 2u64) as u64;
+        let padded: u64 = (alen +% 3u64) & (0u64 -% 4u64);
+        if pos +% 4u64 +% padded > fp_pos { return 0u64; }
+        if atype == STUN_ATTR_MSG_INTEGRITY_SHA256 && alen == 32u64 {
+            mi_pos = pos;
+            break;
+        }
+        pos = pos +% 4u64 +% padded;
+    }
+    if mi_pos < 20u64 { return 0u64; }
+
+    // 3. Verify MESSAGE-INTEGRITY-SHA256 (with length adjusted to exclude FINGERPRINT)
+    arena va(512u64) {
+        let mut hdr_adj: MutSlice<u8> = va.alloc_slice::<u8>(128u64);
+        let mut mac: MutSlice<u8> = va.alloc_slice::<u8>(32u64);
+        if mi_pos > 128u64 { return 0u64; }
+        let _c: i64 = mem::copy(hdr_adj, 0u64, req, req_off, mi_pos);
+        mem::store_u16_be(hdr_adj, 2u64, (mi_pos +% 36u64 -% 20u64) as u32);
+        hmac_sha256(key, key_off, key_len, hdr_adj, 0u64, mi_pos, mac, 0u64);
+        if !ct_eq_32(mac, 0u64, req, req_off +% mi_pos +% 4u64) { return 0u64; }
+    }
+
+    // 4. Build 76-byte Binding Success Response
+    mem::store_u16_be(resp, resp_off, STUN_TYPE_BINDING_RESP);
+    mem::store_u16_be(resp, resp_off +% 2u64, 48u32); // 12B XOR-MAPPED + 36B MI-SHA256
+    mem::store_u32_be(resp, resp_off +% 4u64, STUN_MAGIC_COOKIE);
+    mem::store_u64_be(resp, resp_off +% 8u64, mem::load_u64_be(req, req_off +% 8u64));
+    mem::store_u32_be(resp, resp_off +% 16u64, mem::load_u32_be(req, req_off +% 16u64));
+
+    // XOR-MAPPED-ADDRESS (IPv4)
+    mem::store_u16_be(resp, resp_off +% 20u64, STUN_ATTR_XOR_MAPPED_ADDR);
+    mem::store_u16_be(resp, resp_off +% 22u64, 8u32);
+    mem::store_u16_be(resp, resp_off +% 24u64, 0x0001u32);
+    mem::store_u16_be(resp, resp_off +% 26u64, (peer_port ^ 0x2112u32) & 0xFFFFu32);
+    mem::store_u32_be(resp, resp_off +% 28u64, peer_ip ^ STUN_MAGIC_COOKIE);
+
+    // MESSAGE-INTEGRITY-SHA256
+    mem::store_u16_be(resp, resp_off +% 32u64, STUN_ATTR_MSG_INTEGRITY_SHA256);
+    mem::store_u16_be(resp, resp_off +% 34u64, 32u32);
+    hmac_sha256(key, key_off, key_len, resp, resp_off, 32u64, resp, resp_off +% 36u64);
+
+    // FINGERPRINT (length = 56)
+    mem::store_u16_be(resp, resp_off +% 2u64, 56u32);
+    let rfp: u32 = crc32_ieee_slice(crc_lut, resp, resp_off, 68u64) ^ STUN_FINGERPRINT_XOR;
+    mem::store_u16_be(resp, resp_off +% 68u64, STUN_ATTR_FINGERPRINT);
+    mem::store_u16_be(resp, resp_off +% 70u64, 4u32);
+    mem::store_u32_be(resp, resp_off +% 72u64, rfp);
+    return STUN_RESP_LEN;
+}
+
+// ========================================================================= //
+// v0.8 A1 Fast Path: Hardware PCLMULQDQ IEEE CRC-32 + Zero-Arena 1-Block SHA-NI HMAC
+// Symmetric with Rust `ring::hmac::Key` (precomputed ipad_h32/opad_h32); 100% RFC 8489 exact!
+// ========================================================================= //
+
+@verify(checked)
+fn stun_handle_binding_fast(
+    req: Slice<u8>,
+    req_off: u64,
+    req_len: u64,
+    peer_ip: u32,
+    peer_port: u32,
+    ipad_h32: Slice<u8>,
+    opad_h32: Slice<u8>,
+    ws: MutSlice<u8>, // >= 128B caller-owned scratch (0 stack arenas!)
+    resp: MutSlice<u8>,
+    resp_off: u64,
+) -> u64 effect(pure) {
+    if req_len < 64u64 || (req_len & 3u64) != 0u64 { return 0u64; }
+    let mtype: u32 = mem::load_u16_be(req, req_off);
+    let mlen: u64 = mem::load_u16_be(req, req_off +% 2u64) as u64;
+    let magic: u32 = mem::load_u32_be(req, req_off +% 4u64);
+    if mtype != STUN_TYPE_BINDING_REQ || magic != STUN_MAGIC_COOKIE || mlen +% 20u64 != req_len {
+        return 0u64;
+    }
+
+    // 1. Hardware PCLMULQDQ IEEE 802.3 CRC-32 FINGERPRINT check
+    let fp_pos: u64 = req_len -% 8u64;
+    let fp_type: u32 = mem::load_u16_be(req, req_off +% fp_pos);
+    let fp_len: u32 = mem::load_u16_be(req, req_off +% fp_pos +% 2u64);
+    if fp_type != STUN_ATTR_FINGERPRINT || fp_len != 4u32 { return 0u64; }
+    let fp_got: u32 = mem::load_u32_be(req, req_off +% fp_pos +% 4u64);
+    let fp_exp: u32 = (crc::crc32_ieee(0xFFFFFFFFu32, req, req_off, fp_pos) ^ 0xFFFFFFFFu32) ^ STUN_FINGERPRINT_XOR;
+    if fp_got != fp_exp { return 0u64; }
+
+    // 2. Scan TLV attributes up to MESSAGE-INTEGRITY-SHA256
+    let mut pos: u64 = 20u64;
+    let mut mi_pos: u64 = 0u64;
+    while pos +% 4u64 <= fp_pos {
+        let atype: u32 = mem::load_u16_be(req, req_off +% pos);
+        let alen: u64 = mem::load_u16_be(req, req_off +% pos +% 2u64) as u64;
+        let padded: u64 = (alen +% 3u64) & (0u64 -% 4u64);
+        if pos +% 4u64 +% padded > fp_pos { return 0u64; }
+        if atype == STUN_ATTR_MSG_INTEGRITY_SHA256 && alen == 32u64 {
+            mi_pos = pos;
+            break;
+        }
+        pos = pos +% 4u64 +% padded;
+    }
+    if mi_pos < 20u64 || mi_pos > 128u64 { return 0u64; }
+
+    // 3. R3-3: Zero-arena, zero-STLF 8B-aligned SHA-NI HMAC-SHA256 verification (mi_pos <= 55B, 4B aligned!)
+    if mi_pos <= 55u64 {
+        mem::store_u64_le(ws, 0u64, mem::load_u64_le(ipad_h32, 0u64));
+        mem::store_u64_le(ws, 8u64, mem::load_u64_le(ipad_h32, 8u64));
+        mem::store_u64_le(ws, 16u64, mem::load_u64_le(ipad_h32, 16u64));
+        mem::store_u64_le(ws, 24u64, mem::load_u64_le(ipad_h32, 24u64));
+        // Single-pass exact 8-byte aligned staging into ws[32..96] (0 mem::copy, 0 partial-width STLF!)
+        let adj_len: u64 = mi_pos +% 36u64 -% 20u64;
+        let w0: u64 = (mem::load_u64_be(req, req_off) & 0xFFFF0000FFFFFFFFu64) | ((adj_len & 0xFFFFu64) << 32u64);
+        mem::store_u64_be(ws, 32u64, w0);
+        let full_q: u64 = mi_pos >> 3u64;
+        for qi in 1..full_q {
+            let boff: u64 = qi *% 8u64;
+            mem::store_u64_le(ws, 32u64 +% boff, mem::load_u64_le(req, req_off +% boff));
+        }
+        let rem4: u64 = mi_pos & 7u64;
+        let mut zq: u64 = full_q;
+        if rem4 == 4u64 {
+            let lo32: u64 = mem::load_u32_le(req, req_off +% (full_q *% 8u64)) as u64;
+            mem::store_u64_le(ws, 32u64 +% (full_q *% 8u64), lo32 | (0x80u64 << 32u64));
+            zq = full_q +% 1u64;
+        } else {
+            mem::store_u64_le(ws, 32u64 +% (full_q *% 8u64), 0x80u64);
+            zq = full_q +% 1u64;
+        }
+        while zq < 7u64 {
+            mem::store_u64_le(ws, 32u64 +% (zq *% 8u64), 0u64);
+            zq = zq +% 1u64;
+        }
+        mem::store_u64_be(ws, 88u64, (64u64 +% mi_pos) << 3u64);
+        let _r1: i64 = crypto::sha256_compress(ws, ws, 32u64, 1u64);
+
+        // Move inner digest via 4 exact 8B loads/stores (swap two 32b halves + bswap64 = 2x BE u32!)
+        for k in 0..4u64 {
+            let q: u64 = mem::load_u64_le(ws, k *% 8u64);
+            let q_sw: u64 = (q >> 32u64) | (q << 32u64);
+            mem::store_u64_be(ws, 32u64 +% (k *% 8u64), q_sw);
+        }
+        mem::store_u64_le(ws, 64u64, 0x80u64);
+        mem::store_u64_le(ws, 72u64, 0u64);
+        mem::store_u64_le(ws, 80u64, 0u64);
+        mem::store_u64_be(ws, 88u64, 768u64);
+
+        mem::store_u64_le(ws, 0u64, mem::load_u64_le(opad_h32, 0u64));
+        mem::store_u64_le(ws, 8u64, mem::load_u64_le(opad_h32, 8u64));
+        mem::store_u64_le(ws, 16u64, mem::load_u64_le(opad_h32, 16u64));
+        mem::store_u64_le(ws, 24u64, mem::load_u64_le(opad_h32, 24u64));
+        let _r2: i64 = crypto::sha256_compress(ws, ws, 32u64, 1u64);
+
+        // Constant-time 8B-aligned compare of ws[0..32] vs req[mi_pos+4..+36] (zero narrow-load STLF!)
+        let moff: u64 = req_off +% mi_pos +% 4u64;
+        let mut diff: u64 = 0u64;
+        for k in 0..4u64 {
+            let q: u64 = mem::load_u64_le(ws, k *% 8u64);
+            let q_sw: u64 = (q >> 32u64) | (q << 32u64);
+            diff = diff | (q_sw ^ mem::load_u64_be(req, moff +% (k *% 8u64)));
+        }
+        if diff != 0u64 { return 0u64; }
+    } else {
+        // Multi-block general fallback for requests with > 55B before MI-SHA256
+        arena fb(512u64) {
+            let mut ipad_st: MutSlice<u8> = fb.alloc_slice::<u8>(SHA256_STATE_SIZE);
+            let mut opad_st: MutSlice<u8> = fb.alloc_slice::<u8>(SHA256_STATE_SIZE);
+            let mut hdr_adj: MutSlice<u8> = fb.alloc_slice::<u8>(128u64);
+            let mut mac: MutSlice<u8> = fb.alloc_slice::<u8>(32u64);
+            let _c1: i64 = mem::copy(ipad_st, 0u64, ipad_h32, 0u64, 32u64);
+            mem::store_u64_le(ipad_st, 96u64, 64u64);
+            let _c2: i64 = mem::copy(opad_st, 0u64, opad_h32, 0u64, 32u64);
+            mem::store_u64_le(opad_st, 96u64, 64u64);
+            let _c3: i64 = mem::copy(hdr_adj, 0u64, req, req_off, mi_pos);
+            mem::store_u16_be(hdr_adj, 2u64, (mi_pos +% 36u64 -% 20u64) as u32);
+            hmac_sha256_with_precomputed(ipad_st, opad_st, hdr_adj, 0u64, mi_pos, mac, 0u64);
+            if !ct_eq_32(mac, 0u64, req, req_off +% mi_pos +% 4u64) { return 0u64; }
+        }
+    }
+
+    // 4. R3-3: Pack 76-byte Binding Success Response via exact 8B qwords (resp[0..32] already len=56,
+    //    ws[32..64] simultaneously packed with len=48 -> 0 resp reloads, 0 resp[2..4] partial overwrite!)
+    let rw0_56: u64 = 0x010100382112A442u64; // type=0x0101, len=56, magic=0x2112A442
+    let rw0_48: u64 = 0x010100302112A442u64; // type=0x0101, len=48, magic=0x2112A442
+    let rw1: u64 = mem::load_u64_be(req, req_off +% 8u64);
+    let tx_hi: u64 = mem::load_u32_be(req, req_off +% 16u64) as u64;
+    let rw2: u64 = (tx_hi << 32u64) | 0x00200008u64; // txid[8..12] || XOR-MAPPED-ADDR (0x0020, len=8)
+    let xport: u64 = ((peer_port ^ 0x2112u32) & 0xFFFFu32) as u64;
+    let xip: u64 = (peer_ip ^ STUN_MAGIC_COOKIE) as u64;
+    let rw3: u64 = (0x0001u64 << 48u64) | (xport << 32u64) | xip;
+
+    mem::store_u64_be(resp, resp_off, rw0_56);
+    mem::store_u64_be(resp, resp_off +% 8u64, rw1);
+    mem::store_u64_be(resp, resp_off +% 16u64, rw2);
+    mem::store_u64_be(resp, resp_off +% 24u64, rw3);
+
+    // Inner SHA-NI HMAC over 32B response prefix (len=48) directly in ws[32..96] (0 mem::copy!)
+    mem::store_u64_le(ws, 0u64, mem::load_u64_le(ipad_h32, 0u64));
+    mem::store_u64_le(ws, 8u64, mem::load_u64_le(ipad_h32, 8u64));
+    mem::store_u64_le(ws, 16u64, mem::load_u64_le(ipad_h32, 16u64));
+    mem::store_u64_le(ws, 24u64, mem::load_u64_le(ipad_h32, 24u64));
+    mem::store_u64_be(ws, 32u64, rw0_48);
+    mem::store_u64_be(ws, 40u64, rw1);
+    mem::store_u64_be(ws, 48u64, rw2);
+    mem::store_u64_be(ws, 56u64, rw3);
+    mem::store_u64_le(ws, 64u64, 0x80u64);
+    mem::store_u64_le(ws, 72u64, 0u64);
+    mem::store_u64_le(ws, 80u64, 0u64);
+    mem::store_u64_be(ws, 88u64, 768u64); // (64 + 32) * 8 = 768
+    let _r3: i64 = crypto::sha256_compress(ws, ws, 32u64, 1u64);
+
+    for k in 0..4u64 {
+        let q: u64 = mem::load_u64_le(ws, k *% 8u64);
+        let q_sw: u64 = (q >> 32u64) | (q << 32u64);
+        mem::store_u64_be(ws, 32u64 +% (k *% 8u64), q_sw);
+    }
+    mem::store_u64_le(ws, 64u64, 0x80u64);
+    mem::store_u64_le(ws, 72u64, 0u64);
+    mem::store_u64_le(ws, 80u64, 0u64);
+    mem::store_u64_be(ws, 88u64, 768u64);
+    mem::store_u64_le(ws, 0u64, mem::load_u64_le(opad_h32, 0u64));
+    mem::store_u64_le(ws, 8u64, mem::load_u64_le(opad_h32, 8u64));
+    mem::store_u64_le(ws, 16u64, mem::load_u64_le(opad_h32, 16u64));
+    mem::store_u64_le(ws, 24u64, mem::load_u64_le(opad_h32, 24u64));
+    let _r4: i64 = crypto::sha256_compress(ws, ws, 32u64, 1u64);
+
+    // Pack MI-SHA256 header [32..36) + 32B MAC [36..68) into exact 8B-aligned qwords [32..64) + 4B [64..68)!
+    let m0: u64 = mem::load_u64_le(ws, 0u64);  // [h0, h1] in LE -> h0=lo32, h1=hi32
+    let m1: u64 = mem::load_u64_le(ws, 8u64);  // [h2, h3]
+    let m2: u64 = mem::load_u64_le(ws, 16u64); // [h4, h5]
+    let m3: u64 = mem::load_u64_le(ws, 24u64); // [h6, h7]
+    mem::store_u64_be(resp, resp_off +% 32u64, (0x001C0020u64 << 32u64) | (m0 & 0xFFFFFFFFu64));
+    mem::store_u64_be(resp, resp_off +% 40u64, ((m0 >> 32u64) << 32u64) | (m1 & 0xFFFFFFFFu64));
+    mem::store_u64_be(resp, resp_off +% 48u64, ((m1 >> 32u64) << 32u64) | (m2 & 0xFFFFFFFFu64));
+    mem::store_u64_be(resp, resp_off +% 56u64, ((m2 >> 32u64) << 32u64) | (m3 & 0xFFFFFFFFu64));
+    mem::store_u32_be(resp, resp_off +% 64u64, (m3 >> 32u64) as u32);
+
+    // FINGERPRINT (length already 56 in resp[2..4] -> zero overwrite, 100% 8B->8B STLF match!)
+    let rfp: u32 = (crc::crc32_ieee(0xFFFFFFFFu32, resp, resp_off, 68u64) ^ 0xFFFFFFFFu32) ^ STUN_FINGERPRINT_XOR;
+    mem::store_u64_be(resp, resp_off +% 68u64, (0x80280004u64 << 32u64) | (rfp as u64));
+    return STUN_RESP_LEN;
+}
+
+// ========================================================================= //
+// RFC 4960 / 8831 WebRTC DataChannel SCTP Chunk Framing + Hardware CRC-32C
+// ========================================================================= //
+
+@verify(checked)
+fn sctp_crc32c_packet(pkt: Slice<u8>, off: u64, len: u64) -> u32 effect(pure) {
+    if len < 12u64 { return 0u32; }
+    let mut crc: u32 = 0xFFFFFFFFu32;
+    // Bytes [0..8): 1 qword (src_port, dst_port, verif_tag)
+    crc = crc32c_u64(crc, mem::load_u64_le(pkt, off));
+    // Bytes [8..12): checksum field zeroed per RFC 4960
+    crc = crc32c_u8(crc, 0u8);
+    crc = crc32c_u8(crc, 0u8);
+    crc = crc32c_u8(crc, 0u8);
+    crc = crc32c_u8(crc, 0u8);
+    // Remaining bytes [12..len): qword loop + byte tail
+    let mut pos: u64 = 12u64;
+    while pos +% 8u64 <= len {
+        crc = crc32c_u64(crc, mem::load_u64_le(pkt, off +% pos));
+        pos = pos +% 8u64;
+    }
+    while pos < len {
+        crc = crc32c_u8(crc, pkt[off +% pos]);
+        pos = pos +% 1u64;
+    }
+    return crc ^ 0xFFFFFFFFu32;
+}
+
+// v0.8 A3 Fast Path: 1-qword masked checksum zeroing + AVX-512 VPCLMULQDQ 256B+64B `crc::crc32c_slice`!
+@verify(checked)
+fn sctp_crc32c_packet_fast(pkt: Slice<u8>, off: u64, len: u64) -> u32 effect(pure) {
+    if len < 16u64 { return sctp_crc32c_packet(pkt, off, len); }
+    let mut crc: u32 = 0xFFFFFFFFu32;
+    crc = crc32c_u64(crc, mem::load_u64_le(pkt, off));
+    // Zero bytes [8..12) (low 32 bits in LE) while keeping bytes [12..16) in upper 32 bits!
+    let w1: u64 = mem::load_u64_le(pkt, off +% 8u64) & 0xFFFFFFFF00000000u64;
+    crc = crc32c_u64(crc, w1);
+    crc = crc::crc32c_slice(crc, pkt, off +% 16u64, len -% 16u64);
+    return crc ^ 0xFFFFFFFFu32;
+}
+
+// ========================================================================= //
+// RFC 3550 + RFC 3711 + DTLS-SRTP ChaCha20-Poly1305 Protect / Unprotect
+// ========================================================================= //
+
+@verify(checked)
+fn srtp_replay_check_update(
+    top: inout u64,
+    mask: inout u64,
+    idx: u64,
+) -> bool effect(pure) {
+    if idx == 0u64 && top == 0u64 && mask == 0u64 {
+        mask = 1u64;
+        return true;
+    }
+    if idx > top {
+        let shift: u64 = idx -% top;
+        if shift >= 64u64 {
+            mask = 1u64;
+        } else {
+            mask = (mask << shift) | 1u64;
+        }
+        top = idx;
+        return true;
+    }
+    let delta: u64 = top -% idx;
+    if delta >= 64u64 {
+        return false; // Too old (outside 64-packet window)
+    }
+    let bit: u64 = 1u64 << delta;
+    if (mask & bit) != 0u64 {
+        return false; // Replay detected!
+    }
+    mask = mask | bit;
+    return true;
+}
+
+@verify(checked)
+fn srtp_build_nonce(
+    salt12: Slice<u8>,
+    salt_off: u64,
+    ssrc: u32,
+    roc: u32,
+    seq: u32,
+    nonce_out: MutSlice<u8>,
+    nonce_off: u64,
+) -> void effect(pure) {
+    // 12B IV = salt12 XOR (0x0000 || ssrc || roc || seq) in big-endian
+    let s0: u64 = mem::load_u64_be(salt12, salt_off);
+    let s1: u32 = mem::load_u32_be(salt12, salt_off +% 8u64);
+    let p0: u64 = ((ssrc as u64) << 16u64) | ((roc as u64) >> 16u64);
+    let p1: u32 = ((roc & 0xFFFFu32) << 16u32) | (seq as u32);
+    mem::store_u64_be(nonce_out, nonce_off, s0 ^ p0);
+    mem::store_u32_be(nonce_out, nonce_off +% 8u64, s1 ^ p1);
+}
+
+@verify(checked)
+fn srtp_protect_pkt(
+    key32: Slice<u8>,
+    key_off: u64,
+    salt12: Slice<u8>,
+    salt_off: u64,
+    roc: u32,
+    rtp_in: Slice<u8>,
+    in_off: u64,
+    payload_len: u64,
+    srtp_out: MutSlice<u8>,
+    out_off: u64,
+) -> u64 effect(pure) {
+    // Copy 12-byte RTP header as cleartext AAD
+    let _c: i64 = mem::copy(srtp_out, out_off, rtp_in, in_off, RTP_HDR_LEN);
+    let seq: u32 = mem::load_u16_be(rtp_in, in_off +% 2u64);
+    let ssrc: u32 = mem::load_u32_be(rtp_in, in_off +% 8u64);
+    arena na(64u64) {
+        let mut nonce: MutSlice<u8> = na.alloc_slice::<u8>(12u64);
+        srtp_build_nonce(salt12, salt_off, ssrc, roc, seq, nonce, 0u64);
+        chacha20_poly1305_seal(
+            key32, key_off,
+            nonce, 0u64,
+            rtp_in, in_off, RTP_HDR_LEN,
+            rtp_in, in_off +% RTP_HDR_LEN, payload_len,
+            srtp_out, out_off +% RTP_HDR_LEN,
+            srtp_out, out_off +% RTP_HDR_LEN +% payload_len,
+        );
+    }
+    return RTP_HDR_LEN +% payload_len +% 16u64;
+}
+
+@verify(checked)
+fn srtp_unprotect_pkt(
+    key32: Slice<u8>,
+    key_off: u64,
+    salt12: Slice<u8>,
+    salt_off: u64,
+    roc: u32,
+    srtp_in: Slice<u8>,
+    in_off: u64,
+    srtp_len: u64,
+    rtp_out: MutSlice<u8>,
+    out_off: u64,
+) -> bool effect(pure) {
+    if srtp_len < RTP_HDR_LEN +% 16u64 { return false; }
+    let payload_len: u64 = srtp_len -% RTP_HDR_LEN -% 16u64;
+    let _c: i64 = mem::copy(rtp_out, out_off, srtp_in, in_off, RTP_HDR_LEN);
+    let seq: u32 = mem::load_u16_be(srtp_in, in_off +% 2u64);
+    let ssrc: u32 = mem::load_u32_be(srtp_in, in_off +% 8u64);
+    let mut ok: bool = false;
+    arena na(64u64) {
+        let mut nonce: MutSlice<u8> = na.alloc_slice::<u8>(12u64);
+        srtp_build_nonce(salt12, salt_off, ssrc, roc, seq, nonce, 0u64);
+        ok = chacha20_poly1305_open(
+            key32, key_off,
+            nonce, 0u64,
+            srtp_in, in_off, RTP_HDR_LEN,
+            srtp_in, in_off +% RTP_HDR_LEN, payload_len,
+            srtp_in, in_off +% RTP_HDR_LEN +% payload_len,
+            rtp_out, out_off +% RTP_HDR_LEN,
+        );
+    }
+    return ok;
+}
+
+// v0.8 A2 Fast Path: Zero-Arena Inline Fused Single-Pass AVX-512 ChaCha20+Poly1305 SRTP!
+@verify(checked)
+fn srtp_protect_pkt_fast(
+    key32: Slice<u8>,
+    key_off: u64,
+    salt12: Slice<u8>,
+    salt_off: u64,
+    roc: u32,
+    rtp_in: Slice<u8>,
+    in_off: u64,
+    payload_len: u64,
+    nonce_tmp: MutSlice<u8>, // >= 16B caller-owned scratch (0 stack arenas -> inlineable!)
+    srtp_out: MutSlice<u8>,
+    out_off: u64,
+) -> u64 effect(pure) {
+    // Copy 12-byte RTP header as cleartext AAD (2 register ops!)
+    mem::store_u64_le(srtp_out, out_off, mem::load_u64_le(rtp_in, in_off));
+    mem::store_u32_le(srtp_out, out_off +% 8u64, mem::load_u32_le(rtp_in, in_off +% 8u64));
+    let seq: u32 = mem::load_u16_be(rtp_in, in_off +% 2u64);
+    let ssrc: u32 = mem::load_u32_be(rtp_in, in_off +% 8u64);
+    srtp_build_nonce(salt12, salt_off, ssrc, roc, seq, nonce_tmp, 0u64);
+    let _r: i64 = crypto::aead_chacha20_poly1305_seal(
+        key32, key_off,
+        nonce_tmp, 0u64,
+        rtp_in, in_off, RTP_HDR_LEN,
+        rtp_in, in_off +% RTP_HDR_LEN, payload_len,
+        srtp_out, out_off +% RTP_HDR_LEN,
+        srtp_out, out_off +% RTP_HDR_LEN +% payload_len,
+    );
+    return RTP_HDR_LEN +% payload_len +% 16u64;
+}
+
+@verify(checked)
+fn srtp_unprotect_pkt_fast(
+    key32: Slice<u8>,
+    key_off: u64,
+    salt12: Slice<u8>,
+    salt_off: u64,
+    roc: u32,
+    srtp_in: Slice<u8>,
+    in_off: u64,
+    srtp_len: u64,
+    nonce_tmp: MutSlice<u8>, // >= 16B caller-owned scratch (0 stack arenas -> inlineable!)
+    rtp_out: MutSlice<u8>,
+    out_off: u64,
+) -> bool effect(pure) {
+    if srtp_len < RTP_HDR_LEN +% 16u64 { return false; }
+    let payload_len: u64 = srtp_len -% RTP_HDR_LEN -% 16u64;
+    mem::store_u64_le(rtp_out, out_off, mem::load_u64_le(srtp_in, in_off));
+    mem::store_u32_le(rtp_out, out_off +% 8u64, mem::load_u32_le(srtp_in, in_off +% 8u64));
+    let seq: u32 = mem::load_u16_be(srtp_in, in_off +% 2u64);
+    let ssrc: u32 = mem::load_u32_be(srtp_in, in_off +% 8u64);
+    srtp_build_nonce(salt12, salt_off, ssrc, roc, seq, nonce_tmp, 0u64);
+    let rc: i64 = crypto::aead_chacha20_poly1305_open(
+        key32, key_off,
+        nonce_tmp, 0u64,
+        srtp_in, in_off, RTP_HDR_LEN,
+        srtp_in, in_off +% RTP_HDR_LEN, payload_len,
+        srtp_in, in_off +% RTP_HDR_LEN +% payload_len,
+        rtp_out, out_off +% RTP_HDR_LEN,
+    );
+    return rc == 1i64;
+}
+
+// Fast-path SFU protect when invariant RTP header (version/PT/timestamp/SSRC) is already pre-stamped in `srtp_out`!
+@verify(checked)
+fn srtp_protect_sfu_prestamped(
+    key32: Slice<u8>,
+    key_off: u64,
+    salt_lo: u64,
+    salt_hi: u32,
+    ssrc: u32,
+    roc: u32,
+    seq: u32,
+    payload_in: Slice<u8>,
+    payload_off: u64,
+    payload_len: u64,
+    nonce_tmp: MutSlice<u8>,
+    srtp_out: MutSlice<u8>,
+    out_off: u64,
+) -> u64 effect(pure) {
+    mem::store_u16_be(srtp_out, out_off +% 2u64, seq);
+    let p0: u64 = ((ssrc as u64) << 16u64) | ((roc as u64) >> 16u64);
+    let p1: u32 = ((roc & 0xFFFFu32) << 16u32) | seq;
+    mem::store_u64_be(nonce_tmp, 0u64, salt_lo ^ p0);
+    mem::store_u32_be(nonce_tmp, 8u64, salt_hi ^ p1);
+    let _r: i64 = crypto::aead_chacha20_poly1305_seal(
+        key32, key_off,
+        nonce_tmp, 0u64,
+        srtp_out, out_off, RTP_HDR_LEN,
+        payload_in, payload_off, payload_len,
+        srtp_out, out_off +% RTP_HDR_LEN,
+        srtp_out, out_off +% RTP_HDR_LEN +% payload_len,
+    );
+    return RTP_HDR_LEN +% payload_len +% 16u64;
+}
+
+@test
+fn test_webrtc_stun_roundtrip_and_replay() -> u64 effect(pure) {
+    arena ws(16384u64) {
+        let mut lut: MutSlice<u32> = ws.alloc_slice::<u32>(256u64);
+        let mut key: MutSlice<u8> = ws.alloc_slice::<u8>(32u64);
+        let mut salt: MutSlice<u8> = ws.alloc_slice::<u8>(12u64);
+        let mut req: MutSlice<u8> = ws.alloc_slice::<u8>(128u64);
+        let mut resp: MutSlice<u8> = ws.alloc_slice::<u8>(128u64);
+        let mut rtp: MutSlice<u8> = ws.alloc_slice::<u8>(1280u64);
+        let mut srtp: MutSlice<u8> = ws.alloc_slice::<u8>(1280u64);
+        let mut dec: MutSlice<u8> = ws.alloc_slice::<u8>(1280u64);
+        crc32_ieee_init_lut(lut);
+        for i in 0..32u64 { key[i] = ((i *% 7u64) +% 3u64) as u8; }
+        for i in 0..12u64 { salt[i] = ((i *% 11u64) +% 5u64) as u8; }
+
+        // 1. STUN request -> response verification
+        let rlen: u64 = stun_build_binding_request(req, 0u64, 0x0102030405060708u64, 0x090A0B0Cu32, key, 0u64, 32u64, lut);
+        if rlen != STUN_REQ_LEN { return 1u64; }
+        let wlen: u64 = stun_handle_binding_base(req, 0u64, rlen, 0xCB007105u32, 54321u32, key, 0u64, 32u64, lut, resp, 0u64);
+        if wlen != STUN_RESP_LEN { return 2u64; }
+        // Tampered request MUST be rejected!
+        req[30] = req[30] ^ 1u8;
+        if stun_handle_binding_base(req, 0u64, rlen, 0xCB007105u32, 54321u32, key, 0u64, 32u64, lut, resp, 0u64) != 0u64 {
+            return 3u64;
+        }
+
+        // 2. SRTP protect -> unprotect + replay check
+        mem::store_u16_be(rtp, 0u64, 0x8060u32);
+        mem::store_u16_be(rtp, 2u64, 42u32);
+        mem::store_u32_be(rtp, 4u64, 90000u32);
+        mem::store_u32_be(rtp, 8u64, 0xDEADBEEFu32);
+        for i in 0..SRTP_PAYLOAD_LEN { rtp[12u64 +% i] = (i & 0xFFu64) as u8; }
+        let slen: u64 = srtp_protect_pkt(key, 0u64, salt, 0u64, 0u32, rtp, 0u64, SRTP_PAYLOAD_LEN, srtp, 0u64);
+        if slen != SRTP_PKT_LEN { return 4u64; }
+        if !srtp_unprotect_pkt(key, 0u64, salt, 0u64, 0u32, srtp, 0u64, slen, dec, 0u64) { return 5u64; }
+        if dec[12] != 0u8 || dec[1211] != ((1199u64 & 0xFFu64) as u8) { return 6u64; }
+
+        // 3. Replay window check
+        let mut top: u64 = 0u64;
+        let mut mask: u64 = 0u64;
+        if !srtp_replay_check_update(top, mask, 10u64) { return 7u64; }
+        if srtp_replay_check_update(top, mask, 10u64) { return 8u64; }
+        if !srtp_replay_check_update(top, mask, 9u64) { return 9u64; }
+        if srtp_replay_check_update(top, mask, 9u64) { return 10u64; }
+    }
+    return 0u64;
+}
+
+@verify(checked)
+@test
+fn test_v08_fast_vs_base_bit_exact_and_edge_lengths() -> u64 effect(pure) {
+    arena ws(32768u64) {
+        let mut lut: MutSlice<u32> = ws.alloc_slice::<u32>(256u64);
+        let mut key: MutSlice<u8> = ws.alloc_slice::<u8>(32u64);
+        let mut salt: MutSlice<u8> = ws.alloc_slice::<u8>(12u64);
+        let mut ipad_h: MutSlice<u8> = ws.alloc_slice::<u8>(32u64);
+        let mut opad_h: MutSlice<u8> = ws.alloc_slice::<u8>(32u64);
+        let mut hws: MutSlice<u8> = ws.alloc_slice::<u8>(128u64);
+        let mut ntmp: MutSlice<u8> = ws.alloc_slice::<u8>(16u64);
+        let mut req: MutSlice<u8> = ws.alloc_slice::<u8>(128u64);
+        let mut resp_b: MutSlice<u8> = ws.alloc_slice::<u8>(128u64);
+        let mut resp_f: MutSlice<u8> = ws.alloc_slice::<u8>(128u64);
+        let mut sctp: MutSlice<u8> = ws.alloc_slice::<u8>(1280u64);
+        let mut rtp: MutSlice<u8> = ws.alloc_slice::<u8>(2100u64);
+        let mut ct_b: MutSlice<u8> = ws.alloc_slice::<u8>(2100u64);
+        let mut ct_f: MutSlice<u8> = ws.alloc_slice::<u8>(2100u64);
+        let mut dec: MutSlice<u8> = ws.alloc_slice::<u8>(2100u64);
+
+        crc32_ieee_init_lut(lut);
+        for i in 0..32u64 { key[i] = ((i *% 7u64) +% 3u64) as u8; }
+        for i in 0..12u64 { salt[i] = ((i *% 11u64) +% 5u64) as u8; }
+        hmac_sha256_precompute_h32(key, 0u64, 32u64, ipad_h, opad_h);
+
+        // 1. STUN fast == base bit-exact + tamper rejection
+        let rlen: u64 = stun_build_binding_request(req, 0u64, 0x0102030405060708u64, 0x090A0B0Cu32, key, 0u64, 32u64, lut);
+        let wb: u64 = stun_handle_binding_base(req, 0u64, rlen, 0xCB007105u32, 54321u32, key, 0u64, 32u64, lut, resp_b, 0u64);
+        let wf: u64 = stun_handle_binding_fast(req, 0u64, rlen, 0xCB007105u32, 54321u32, ipad_h, opad_h, hws, resp_f, 0u64);
+        if wb != STUN_RESP_LEN || wf != STUN_RESP_LEN { return 1u64; }
+        for i in 0..STUN_RESP_LEN {
+            if resp_b[i] != resp_f[i] { return 2u64; }
+        }
+        req[40] = req[40] ^ 0x80u8;
+        if stun_handle_binding_fast(req, 0u64, rlen, 0xCB007105u32, 54321u32, ipad_h, opad_h, hws, resp_f, 0u64) != 0u64 {
+            return 3u64;
+        }
+
+        // 2. SCTP CRC-32C fast == base across 16, 64, 512, 1228 bytes
+        for i in 0..1280u64 { sctp[i] = (((i *% 31u64) +% 17u64) & 0xFFu64) as u8; }
+        if sctp_crc32c_packet_fast(sctp, 0u64, 16u64) != sctp_crc32c_packet(sctp, 0u64, 16u64) { return 4u64; }
+        if sctp_crc32c_packet_fast(sctp, 0u64, 65u64) != sctp_crc32c_packet(sctp, 0u64, 65u64) { return 5u64; }
+        if sctp_crc32c_packet_fast(sctp, 0u64, 520u64) != sctp_crc32c_packet(sctp, 0u64, 520u64) { return 6u64; }
+        if sctp_crc32c_packet_fast(sctp, 0u64, SCTP_PKT_LEN) != sctp_crc32c_packet(sctp, 0u64, SCTP_PKT_LEN) { return 7u64; }
+
+        // 3. Fused AEAD ChaCha20-Poly1305 fast == base across critical boundary lengths!
+        //    (0, 1, 15, 63, 64, 191, 192, 240, 256, 959, 960, 1200, 2048)
+        mem::store_u16_be(rtp, 0u64, 0x8060u32);
+        mem::store_u16_be(rtp, 2u64, 7u32);
+        mem::store_u32_be(rtp, 4u64, 90000u32);
+        mem::store_u32_be(rtp, 8u64, 0xCAFEBABEu32);
+        for i in 0..2048u64 { rtp[12u64 +% i] = (((i *% 13u64) +% 7u64) & 0xFFu64) as u8; }
+
+        let mut lens: MutSlice<u64> = ws.alloc_slice::<u64>(13u64);
+        lens[0] = 0u64; lens[1] = 1u64; lens[2] = 15u64; lens[3] = 63u64;
+        lens[4] = 64u64; lens[5] = 191u64; lens[6] = 192u64; lens[7] = 240u64;
+        lens[8] = 256u64; lens[9] = 959u64; lens[10] = 960u64; lens[11] = 1200u64; lens[12] = 2048u64;
+        for li in 0..13u64 {
+            let plen: u64 = lens[li];
+            let sb: u64 = srtp_protect_pkt(key, 0u64, salt, 0u64, li as u32, rtp, 0u64, plen, ct_b, 0u64);
+            let sf: u64 = srtp_protect_pkt_fast(key, 0u64, salt, 0u64, li as u32, rtp, 0u64, plen, ntmp, ct_f, 0u64);
+            if sb != sf { return 10u64 +% li; }
+            for i in 0..sb {
+                if ct_b[i] != ct_f[i] { return 30u64 +% li; }
+            }
+            // Disjoint open must succeed and match plaintext
+            if !srtp_unprotect_pkt_fast(key, 0u64, salt, 0u64, li as u32, ct_f, 0u64, sf, ntmp, dec, 0u64) {
+                return 50u64 +% li;
+            }
+            for i in 0..plen {
+                if dec[12u64 +% i] != rtp[12u64 +% i] { return 70u64 +% li; }
+            }
+            // Tampered tag MUST fail AND zero plaintext buffer (no leak!)
+            ct_f[sf -% 1u64] = ct_f[sf -% 1u64] ^ 1u8;
+            if srtp_unprotect_pkt_fast(key, 0u64, salt, 0u64, li as u32, ct_f, 0u64, sf, ntmp, dec, 0u64) {
+                return 90u64 +% li;
+            }
+            if plen > 0u64 && dec[12u64] != 0u8 { return 110u64 +% li; }
+            // Restore tag & test in-place open (`inp == out`)!
+            ct_f[sf -% 1u64] = ct_f[sf -% 1u64] ^ 1u8;
+            let rc_ip: i64 = crypto::aead_chacha20_poly1305_open(
+                key, 0u64, ntmp, 0u64,
+                ct_f, 0u64, RTP_HDR_LEN,
+                ct_f, RTP_HDR_LEN, plen,
+                ct_f, RTP_HDR_LEN +% plen,
+                ct_f, RTP_HDR_LEN,
+            );
+            if rc_ip != 1i64 { return 130u64 +% li; }
+            for i in 0..plen {
+                if ct_f[12u64 +% i] != rtp[12u64 +% i] { return 150u64 +% li; }
+            }
+        }
+    }
+    return 0u64;
+}

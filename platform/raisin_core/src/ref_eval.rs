@@ -835,6 +835,149 @@ fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &mut [Val], heap: &mut
                         regs[*dst as usize] = Val::Int(nblk);
                     }
                 }
+                MirInst::Crc32Slice { dst, seed, data, off, len, is_ieee, .. } => {
+                    let Val::Buf { id: d_id, len: d_len, .. } = regs[*data as usize] else { return Err("Crc32Slice data non-buf".into()); };
+                    heap.check_buf_live(d_id)?;
+                    let mut c = as_u64(&regs[*seed as usize]) as u32;
+                    let doff = as_u64(&regs[*off as usize]);
+                    let n = as_u64(&regs[*len as usize]);
+                    if doff > d_len || (d_len - doff) < n {
+                        return Err("trap: crc32 slice out of bounds".into());
+                    }
+                    let slice = &heap.buf_col_slice(d_id, 0)?[doff as usize..(doff + n) as usize];
+                    if *is_ieee {
+                        for &b in slice {
+                            c ^= b as u32;
+                            for _ in 0..8 {
+                                c = if (c & 1) != 0 { (c >> 1) ^ 0xEDB8_8320u32 } else { c >> 1 };
+                            }
+                        }
+                    } else {
+                        for &b in slice {
+                            c = crc32c_sw_u8(c, b);
+                        }
+                    }
+                    regs[*dst as usize] = Val::Int(c as u64);
+                }
+                MirInst::AeadChaCha20Poly1305 {
+                    dst, key, key_off, nonce, nonce_off, aad, aad_off, aad_len,
+                    inp, in_off, len, out, out_off, tag, tag_off, is_open, ..
+                } => {
+                    let Val::Buf { id: kid, len: klen, .. } = regs[*key as usize] else { return Err("Aead key non-buf".into()); };
+                    let Val::Buf { id: nid, len: nlen, .. } = regs[*nonce as usize] else { return Err("Aead nonce non-buf".into()); };
+                    let Val::Buf { id: aid, len: alen_buf, .. } = regs[*aad as usize] else { return Err("Aead aad non-buf".into()); };
+                    let Val::Buf { id: iid, len: ilen, .. } = regs[*inp as usize] else { return Err("Aead inp non-buf".into()); };
+                    let Val::Buf { id: oid, len: olen, .. } = regs[*out as usize] else { return Err("Aead out non-buf".into()); };
+                    let Val::Buf { id: tid, len: tlen, .. } = regs[*tag as usize] else { return Err("Aead tag non-buf".into()); };
+                    heap.check_buf_live(kid)?;
+                    heap.check_buf_live(nid)?;
+                    heap.check_buf_live(aid)?;
+                    heap.check_buf_live(iid)?;
+                    heap.check_buf_live(oid)?;
+                    heap.check_buf_live(tid)?;
+                    let koff = as_u64(&regs[*key_off as usize]);
+                    let noff = as_u64(&regs[*nonce_off as usize]);
+                    let aoff = as_u64(&regs[*aad_off as usize]);
+                    let alen = as_u64(&regs[*aad_len as usize]);
+                    let ioff = as_u64(&regs[*in_off as usize]);
+                    let n = as_u64(&regs[*len as usize]);
+                    let ooff = as_u64(&regs[*out_off as usize]);
+                    let toff = as_u64(&regs[*tag_off as usize]);
+                    let ok = koff <= klen && (klen - koff) >= 32
+                        && noff <= nlen && (nlen - noff) >= 12
+                        && aoff <= alen_buf && (alen_buf - aoff) >= alen
+                        && ioff <= ilen && (ilen - ioff) >= n
+                        && ooff <= olen && (olen - ooff) >= n
+                        && toff <= tlen && (tlen - toff) >= 16
+                        && n <= (i64::MAX as u64);
+                    if !ok {
+                        regs[*dst as usize] = Val::Int((-22i64) as u64);
+                    } else {
+                        let mut k32 = [0u8; 32];
+                        k32.copy_from_slice(&heap.buf_col_slice(kid, 0)?[koff as usize..koff as usize + 32]);
+                        let mut n12 = [0u8; 12];
+                        n12.copy_from_slice(&heap.buf_col_slice(nid, 0)?[noff as usize..noff as usize + 12]);
+                        let aad_bytes = heap.buf_col_slice(aid, 0)?[aoff as usize..(aoff + alen) as usize].to_vec();
+                        let in_bytes = heap.buf_col_slice(iid, 0)?[ioff as usize..(ioff + n) as usize].to_vec();
+
+                        let mut otk = [0u8; 64];
+                        chacha20_xor_sw(&k32, &n12, 0, &mut otk);
+                        let poly_aead_sw = |ct_bytes: &[u8]| -> [u8; 16] {
+                            let r0 = u64::from_le_bytes(otk[0..8].try_into().unwrap()) & 0x0ffffffc0fffffffu64;
+                            let r1 = u64::from_le_bytes(otk[8..16].try_into().unwrap()) & 0x0ffffffc0ffffffcu64;
+                            let (mut h0, mut h1, mut h2) = (0u64, 0u64, 0u64);
+                            let mut feed_padded = |bytes: &[u8]| {
+                                let full = bytes.len() & !15;
+                                if full > 0 {
+                                    poly1305_blocks_sw(&mut h0, &mut h1, &mut h2, r0, r1, &bytes[..full], 1);
+                                }
+                                let rem = bytes.len() - full;
+                                if rem > 0 {
+                                    let mut blk = [0u8; 16];
+                                    blk[..rem].copy_from_slice(&bytes[full..]);
+                                    poly1305_blocks_sw(&mut h0, &mut h1, &mut h2, r0, r1, &blk, 1);
+                                }
+                            };
+                            feed_padded(&aad_bytes);
+                            feed_padded(ct_bytes);
+                            let mut lens_blk = [0u8; 16];
+                            lens_blk[0..8].copy_from_slice(&(aad_bytes.len() as u64).to_le_bytes());
+                            lens_blk[8..16].copy_from_slice(&(ct_bytes.len() as u64).to_le_bytes());
+                            poly1305_blocks_sw(&mut h0, &mut h1, &mut h2, r0, r1, &lens_blk, 1);
+
+                            // Finalize mod 2^130 - 5 + pad
+                            let q = h2 >> 2;
+                            let (nh0, c0) = h0.overflowing_add(q.wrapping_mul(5));
+                            let (nh1, c1) = h1.overflowing_add(c0 as u64);
+                            let nh2 = (h2 & 3).wrapping_add(c1 as u64);
+                            let (g0, gc0) = nh0.overflowing_add(5);
+                            let (g1, gc1) = nh1.overflowing_add(gc0 as u64);
+                            let g2 = nh2.wrapping_add(gc1 as u64).wrapping_sub(4);
+                            let mask = (g2 >> 63).wrapping_sub(1);
+                            let f0 = (nh0 & !mask) | (g0 & mask);
+                            let f1 = (nh1 & !mask) | (g1 & mask);
+                            let p0 = u64::from_le_bytes(otk[16..24].try_into().unwrap());
+                            let p1 = u64::from_le_bytes(otk[24..32].try_into().unwrap());
+                            let (t0, tc) = f0.overflowing_add(p0);
+                            let t1 = f1.wrapping_add(p1).wrapping_add(tc as u64);
+                            let mut out_tag = [0u8; 16];
+                            out_tag[0..8].copy_from_slice(&t0.to_le_bytes());
+                            out_tag[8..16].copy_from_slice(&t1.to_le_bytes());
+                            out_tag
+                        };
+
+                        if !*is_open {
+                            let mut ct = in_bytes;
+                            if !ct.is_empty() {
+                                chacha20_xor_sw(&k32, &n12, 1, &mut ct);
+                            }
+                            let computed_tag = poly_aead_sw(&ct);
+                            heap.buf_col_slice_mut(oid, 0)?[ooff as usize..(ooff + n) as usize].copy_from_slice(&ct);
+                            heap.buf_col_slice_mut(tid, 0)?[toff as usize..toff as usize + 16].copy_from_slice(&computed_tag);
+                            regs[*dst as usize] = Val::Int(n);
+                        } else {
+                            let expected_tag = heap.buf_col_slice(tid, 0)?[toff as usize..toff as usize + 16].to_vec();
+                            let computed_tag = poly_aead_sw(&in_bytes);
+                            let mut diff = 0u8;
+                            for i in 0..16 { diff |= expected_tag[i] ^ computed_tag[i]; }
+                            if diff != 0 {
+                                // Match native disjoint zero-on-fail semantics (leave untouched if overlapping in-place)
+                                let disjoint = oid != iid || (ooff + n <= ioff) || (ioff + n <= ooff);
+                                if disjoint && n > 0 {
+                                    heap.buf_col_slice_mut(oid, 0)?[ooff as usize..(ooff + n) as usize].fill(0);
+                                }
+                                regs[*dst as usize] = Val::Int(0);
+                            } else {
+                                let mut pt = in_bytes;
+                                if !pt.is_empty() {
+                                    chacha20_xor_sw(&k32, &n12, 1, &mut pt);
+                                }
+                                heap.buf_col_slice_mut(oid, 0)?[ooff as usize..(ooff + n) as usize].copy_from_slice(&pt);
+                                regs[*dst as usize] = Val::Int(1);
+                            }
+                        }
+                    }
+                }
                 MirInst::Call { dst, callee, args: cargs, .. } => {
                     let mut call_args: Vec<Val> = cargs.iter().map(|r| regs[*r as usize].clone()).collect();
                     for a in &call_args {
@@ -2249,6 +2392,15 @@ fn eval_os_call(op: OsOp, oargs: &[VReg], regs: &[Val], heap: &mut EvalHeap) -> 
                 Ok(Val::Int(0))
             } else {
                 Ok(Val::Int(ESRCH as u64))
+            }
+        }
+        OsOp::PinCpu => {
+            const EINVAL: i64 = -22;
+            let cpu_id = as_u64(&regs[oargs[0] as usize]) as u32;
+            if cpu_id >= 1024 {
+                Ok(Val::Int(EINVAL as u64))
+            } else {
+                Ok(Val::Int(0))
             }
         }
     }
