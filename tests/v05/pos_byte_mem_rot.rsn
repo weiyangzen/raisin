@@ -15,6 +15,10 @@ fn read_from_immut(buf: Slice<u8>) -> u64
     return (safe_add as u64) +% (v32 as u64) +% v64;
 }
 
+fn rot_runtime(x: u32, k: u32) -> u32 effect(pure) {
+    return bit::rotl32(x, k);
+}
+
 @test
 fn test_byte_mem_unaligned_and_bit_rot() -> u64 effect(pure) {
     arena a(4096u64) {

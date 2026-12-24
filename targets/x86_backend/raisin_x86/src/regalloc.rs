@@ -60,8 +60,8 @@ pub struct RegAllocResult {
     pub used_callee_saved: Vec<Reg>,
     /// Linearized `(start_pos, end_pos)` of every block (for LICM / CMOV diagnostics).
     pub blk_pos: Vec<(u32, u32)>,
-    /// Per-block `live_out[bi][vreg]` from exact backward CFG liveness.
-    pub live_out: Vec<Vec<bool>>,
+    /// Per-block packed `u64` bitset `live_out[bi][v >> 6] & (1 << (v & 63))` from exact backward CFG liveness.
+    pub live_out: Vec<Vec<u64>>,
 }
 
 /// Emit a sequence of parallel register-to-register moves `(dst, src)` with cycle breaking
@@ -137,12 +137,20 @@ pub fn mir_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::AggregateMake { dst, .. }
         | MirInst::AggregateGet { dst, .. }
         | MirInst::ByteLoadLe { dst, .. }
-        | MirInst::BitRot { dst, .. } => Some(*dst),
+        | MirInst::ByteLoadBe { dst, .. }
+        | MirInst::BitRot { dst, .. }
+        | MirInst::MulHiU64 { dst, .. }
+        | MirInst::MemCopy { dst, .. }
+        | MirInst::Sha256Compress { dst, .. }
+        | MirInst::ChaCha20Xor { dst, .. }
+        | MirInst::Poly1305Blocks { dst, .. } => Some(*dst),
         MirInst::Call { dst, .. } | MirInst::OsCall { dst, .. } => *dst,
         MirInst::Store { .. }
         | MirInst::SimdStore { .. }
         | MirInst::ByteStoreLe { .. }
+        | MirInst::ByteStoreBe { .. }
         | MirInst::ArenaReset { .. }
+        | MirInst::ArenaDestroy { .. }
         | MirInst::LeaseEnter { .. }
         | MirInst::LeaseExit { .. }
         | MirInst::DisjointCheck { .. }
@@ -181,7 +189,7 @@ pub fn for_each_mir_use(inst: &MirInst, mut f: impl FnMut(VReg)) {
             f(*base);
             f(*index);
         }
-        MirInst::ByteLoadLe { base, byte_off, .. } => {
+        MirInst::ByteLoadLe { base, byte_off, .. } | MirInst::ByteLoadBe { base, byte_off, .. } => {
             f(*base);
             f(*byte_off);
         }
@@ -190,7 +198,7 @@ pub fn for_each_mir_use(inst: &MirInst, mut f: impl FnMut(VReg)) {
             f(*index);
             f(*val);
         }
-        MirInst::ByteStoreLe { base, byte_off, val, .. } => {
+        MirInst::ByteStoreLe { base, byte_off, val, .. } | MirInst::ByteStoreBe { base, byte_off, val, .. } => {
             f(*base);
             f(*byte_off);
             f(*val);
@@ -198,6 +206,40 @@ pub fn for_each_mir_use(inst: &MirInst, mut f: impl FnMut(VReg)) {
         MirInst::BitRot { val, count, .. } => {
             f(*val);
             f(*count);
+        }
+        MirInst::MulHiU64 { lhs, rhs, .. } => {
+            f(*lhs);
+            f(*rhs);
+        }
+        MirInst::MemCopy { dst_buf, dst_off, src_buf, src_off, len, .. } => {
+            f(*dst_buf);
+            f(*dst_off);
+            f(*src_buf);
+            f(*src_off);
+            f(*len);
+        }
+        MirInst::Sha256Compress { st, data, off, blocks, .. } => {
+            f(*st);
+            f(*data);
+            f(*off);
+            f(*blocks);
+        }
+        MirInst::ChaCha20Xor { key, nonce, counter, inp, in_off, out, out_off, len, .. } => {
+            f(*key);
+            f(*nonce);
+            f(*counter);
+            f(*inp);
+            f(*in_off);
+            f(*out);
+            f(*out_off);
+            f(*len);
+        }
+        MirInst::Poly1305Blocks { st, data, off, blocks, hibit, .. } => {
+            f(*st);
+            f(*data);
+            f(*off);
+            f(*blocks);
+            f(*hibit);
         }
         MirInst::SimdFma { a, b, c, .. } => {
             f(*a);
@@ -218,7 +260,7 @@ pub fn for_each_mir_use(inst: &MirInst, mut f: impl FnMut(VReg)) {
             f(*arena);
             f(*len);
         }
-        MirInst::ArenaReset { arena, .. } => f(*arena),
+        MirInst::ArenaReset { arena, .. } | MirInst::ArenaDestroy { arena, .. } => f(*arena),
         MirInst::LeaseEnter { targets, .. } | MirInst::LeaseExit { targets, .. } => {
             for &t in targets {
                 f(t);
@@ -260,6 +302,8 @@ pub fn allocate_registers(
     opt: OptLevel,
     loop_blocks: &HashSet<BlockId>,
     const_imm: &[Option<u64>],
+    slice_const_len: &[Option<u64>],
+    allow_avx512_memcopy: bool,
     pins: &ExtraIntervalPins<'_>,
 ) -> RegAllocResult {
     let n = f.vreg_types.len();
@@ -268,62 +312,177 @@ pub fn allocate_registers(
     let mut xmm_map = vec![None; n];
     let mut blk_pos = vec![(0u32, 0u32); nb];
 
+    let words = (n + 63) / 64;
     if opt == OptLevel::O0 || pins.has_specialized_loop || n == 0 {
         return RegAllocResult {
             gpr_map,
             xmm_map,
             used_callee_saved: CALLEE_SAVED_GPRS.to_vec(),
             blk_pos,
-            live_out: vec![vec![false; n]; nb],
+            live_out: vec![vec![0u64; words]; nb],
         };
     }
 
-    // 1. Exact per-block def/use sets + loop-weighted reference counts + clobber points
-    let mut blk_use = vec![vec![false; n]; nb];
-    let mut blk_def = vec![vec![false; n]; nb];
+    // 0. Exact natural-loop nesting depth per block using Cooper-Harvey-Kennedy dominators!
+    //    Only true backedges `(tail -> hdr)` where `hdr` strictly dominates `tail` (or `hdr == tail`)
+    //    form natural loops, preventing post-inline CFG edges from flooding `loop_depth[0]`!
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nb];
+    let mut cand_edges: Vec<(usize, usize)> = Vec::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let succs: [Option<usize>; 2] = match b.term {
+            MirTerm::Goto(t) if (t as usize) < nb => [Some(t as usize), None],
+            MirTerm::Branch { then_bb, else_bb, .. } => [
+                if (then_bb as usize) < nb { Some(then_bb as usize) } else { None },
+                if (else_bb as usize) < nb { Some(else_bb as usize) } else { None },
+            ],
+            _ => [None, None],
+        };
+        for s in succs.into_iter().flatten() {
+            preds[s].push(bi);
+            cand_edges.push((bi, s));
+        }
+    }
+    // Compute RPO order & iterative immediate dominators (`idom`) over reachable blocks from entry `0`
+    let mut rpo_vis = vec![false; nb];
+    let mut post: Vec<usize> = Vec::with_capacity(nb);
+    if nb > 0 {
+        let mut dfs: Vec<(usize, bool)> = vec![(0, false)];
+        while let Some((u, exp)) = dfs.pop() {
+            if exp { post.push(u); continue; }
+            if rpo_vis[u] { continue; }
+            rpo_vis[u] = true;
+            dfs.push((u, true));
+            match f.blocks[u].term {
+                MirTerm::Goto(t) if (t as usize) < nb && !rpo_vis[t as usize] => dfs.push((t as usize, false)),
+                MirTerm::Branch { then_bb, else_bb, .. } => {
+                    if (else_bb as usize) < nb && !rpo_vis[else_bb as usize] { dfs.push((else_bb as usize, false)); }
+                    if (then_bb as usize) < nb && !rpo_vis[then_bb as usize] { dfs.push((then_bb as usize, false)); }
+                }
+                _ => {}
+            }
+        }
+        post.reverse();
+    }
+    let mut rpo_rank = vec![usize::MAX; nb];
+    for (rk, &b) in post.iter().enumerate() { rpo_rank[b] = rk; }
+    let mut idom = vec![usize::MAX; nb];
+    if nb > 0 { idom[0] = 0; }
+    let intersect = |mut b1: usize, mut b2: usize, idom: &[usize], rank: &[usize]| -> usize {
+        while b1 != b2 {
+            while rank[b1] > rank[b2] { b1 = idom[b1]; }
+            while rank[b2] > rank[b1] { b2 = idom[b2]; }
+        }
+        b1
+    };
+    let mut dom_chg = true;
+    while dom_chg {
+        dom_chg = false;
+        for &b in post.iter().skip(1) {
+            let mut new_idom = usize::MAX;
+            for &p in &preds[b] {
+                if idom[p] != usize::MAX {
+                    new_idom = if new_idom == usize::MAX { p } else { intersect(p, new_idom, &idom, &rpo_rank) };
+                }
+            }
+            if new_idom != usize::MAX && idom[b] != new_idom {
+                idom[b] = new_idom;
+                dom_chg = true;
+            }
+        }
+    }
+    let dominates = |a: usize, mut b: usize| -> bool {
+        if idom[b] == usize::MAX { return false; }
+        loop {
+            if b == a { return true; }
+            let next = idom[b];
+            if next == b || next == usize::MAX { return false; }
+            b = next;
+        }
+    };
+    let mut loop_depth = vec![0u32; nb];
+    let backedges: Vec<(usize, usize)> = cand_edges
+        .into_iter()
+        .filter(|&(tail, hdr)| dominates(hdr, tail))
+        .collect();
+    if !backedges.is_empty() {
+        let mut seen = vec![0u32; nb];
+        let mut stack: Vec<usize> = Vec::with_capacity(64);
+        for (eid, &(tail, hdr)) in backedges.iter().enumerate() {
+            let mark = (eid as u32) + 1;
+            seen[hdr] = mark;
+            loop_depth[hdr] = loop_depth[hdr].saturating_add(1);
+            if tail != hdr && seen[tail] != mark {
+                seen[tail] = mark;
+                loop_depth[tail] = loop_depth[tail].saturating_add(1);
+                stack.clear();
+                stack.push(tail);
+                while let Some(cur) = stack.pop() {
+                    for &p in &preds[cur] {
+                        if seen[p] != mark && idom[p] != usize::MAX {
+                            seen[p] = mark;
+                            loop_depth[p] = loop_depth[p].saturating_add(1);
+                            stack.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Exact per-block packed-bitset def/use sets + depth-weighted reference counts + clobber points
+    let mut blk_use = vec![vec![0u64; words]; nb];
+    let mut blk_def = vec![vec![0u64; words]; nb];
     let mut weights = vec![0u64; n];
 
     for (bi, b) in f.blocks.iter().enumerate() {
-        let w = if loop_blocks.contains(&b.id) { 32u64 } else { 1u64 };
+        let mut d = loop_depth[bi];
+        if d == 0 && loop_blocks.contains(&b.id) { d = 1; }
+        let w = 1u64 << (d.min(4) * 5); // depth 0=1, 1=32, 2=1024, 3=32768, 4=1048576
         for inst in &b.insts {
             for_each_mir_use(inst, |u| {
                 let ui = u as usize;
                 if ui < n {
-                    weights[ui] += w;
-                    if !blk_def[bi][ui] {
-                        blk_use[bi][ui] = true;
+                    weights[ui] = weights[ui].saturating_add(w);
+                    let wi = ui >> 6;
+                    let mask = 1u64 << (ui & 63);
+                    if (blk_def[bi][wi] & mask) == 0 {
+                        blk_use[bi][wi] |= mask;
                     }
                 }
             });
             for_each_mir_def(inst, |d| {
                 let di = d as usize;
                 if di < n {
-                    weights[di] += w;
-                    blk_def[bi][di] = true;
+                    weights[di] = weights[di].saturating_add(w);
+                    blk_def[bi][di >> 6] |= 1u64 << (di & 63);
                 }
             });
         }
         match b.term {
             MirTerm::Branch { cond, .. } if (cond as usize) < n => {
                 let ci = cond as usize;
-                weights[ci] += w;
-                if !blk_def[bi][ci] {
-                    blk_use[bi][ci] = true;
+                weights[ci] = weights[ci].saturating_add(w);
+                let wi = ci >> 6;
+                let mask = 1u64 << (ci & 63);
+                if (blk_def[bi][wi] & mask) == 0 {
+                    blk_use[bi][wi] |= mask;
                 }
             }
             MirTerm::Return(Some(r)) if (r as usize) < n => {
                 let ri = r as usize;
-                weights[ri] += w;
-                if !blk_def[bi][ri] {
-                    blk_use[bi][ri] = true;
+                weights[ri] = weights[ri].saturating_add(w);
+                let wi = ri >> 6;
+                let mask = 1u64 << (ri & 63);
+                if (blk_def[bi][wi] & mask) == 0 {
+                    blk_use[bi][wi] |= mask;
                 }
             }
             _ => {}
         }
     }
 
-    let mut live_in = vec![vec![false; n]; nb];
-    let mut live_out = vec![vec![false; n]; nb];
+    let mut live_in = vec![vec![0u64; words]; nb];
+    let mut live_out = vec![vec![0u64; words]; nb];
     let mut lv_changed = true;
     while lv_changed {
         lv_changed = false;
@@ -336,19 +495,37 @@ pub fn allocate_registers(
                 ],
                 _ => [None, None],
             };
-            for v in 0..n {
-                let mut out_v = false;
-                for s in succs.into_iter().flatten() {
-                    if live_in[s][v] {
-                        out_v = true;
-                        break;
+            match succs {
+                [Some(s0), Some(s1)] => {
+                    for w in 0..words {
+                        let out_w = live_in[s0][w] | live_in[s1][w];
+                        let in_w = blk_use[bi][w] | (out_w & !blk_def[bi][w]);
+                        if out_w != live_out[bi][w] || in_w != live_in[bi][w] {
+                            live_out[bi][w] = out_w;
+                            live_in[bi][w] = in_w;
+                            lv_changed = true;
+                        }
                     }
                 }
-                let in_v = blk_use[bi][v] || (out_v && !blk_def[bi][v]);
-                if out_v != live_out[bi][v] || in_v != live_in[bi][v] {
-                    live_out[bi][v] = out_v;
-                    live_in[bi][v] = in_v;
-                    lv_changed = true;
+                [Some(s0), None] | [None, Some(s0)] => {
+                    for w in 0..words {
+                        let out_w = live_in[s0][w];
+                        let in_w = blk_use[bi][w] | (out_w & !blk_def[bi][w]);
+                        if out_w != live_out[bi][w] || in_w != live_in[bi][w] {
+                            live_out[bi][w] = out_w;
+                            live_in[bi][w] = in_w;
+                            lv_changed = true;
+                        }
+                    }
+                }
+                [None, None] => {
+                    for w in 0..words {
+                        let in_w = blk_use[bi][w];
+                        if in_w != live_in[bi][w] {
+                            live_in[bi][w] = in_w;
+                            lv_changed = true;
+                        }
+                    }
                 }
             }
         }
@@ -378,9 +555,13 @@ pub fn allocate_registers(
     let mut pos = 1u32;
     for (bi, b) in f.blocks.iter().enumerate() {
         let b_start = pos;
-        for v in 0..n {
-            if live_in[bi][v] {
-                extend(&mut iv_start, &mut iv_end, v, b_start);
+        for (wi, &word) in live_in[bi].iter().enumerate() {
+            let mut m = word;
+            let base = wi << 6;
+            while m != 0 {
+                let tz = m.trailing_zeros() as usize;
+                extend(&mut iv_start, &mut iv_end, base + tz, b_start);
+                m &= m - 1;
             }
         }
         for inst in &b.insts {
@@ -397,7 +578,39 @@ pub fn allocate_registers(
                         inclusive_end: false,
                     });
                 }
-                MirInst::OsCall { .. } | MirInst::ArenaInit { .. } => {
+                MirInst::MemCopy { dst_buf, dst_off, src_buf, src_off, len, .. } => {
+                    // Bounds-proven constant <=64B (or <=256B on AVX-512) MemCopy uses ONLY reserved scratch
+                    // regs (rax/rcx/rdx) + XMM/YMM/ZMM -> ZERO allocatable GPR clobbers!
+                    let max_fast = if allow_avx512_memcopy { 256u64 } else { 64u64 };
+                    let zero_gpr_clobber = match (
+                        slice_const_len.get(*dst_buf as usize).and_then(|&v| v),
+                        slice_const_len.get(*src_buf as usize).and_then(|&v| v),
+                        const_imm.get(*dst_off as usize).and_then(|&v| v),
+                        const_imm.get(*src_off as usize).and_then(|&v| v),
+                        const_imm.get(*len as usize).and_then(|&v| v),
+                    ) {
+                        (Some(dl), Some(sl), Some(doff), Some(soff), Some(cn)) => {
+                            cn >= 1 && cn <= max_fast
+                                && doff <= i32::MAX as u64 && soff <= i32::MAX as u64
+                                && doff <= dl && dl - doff >= cn
+                                && soff <= sl && sl - soff >= cn
+                        }
+                        _ => false,
+                    };
+                    clobbers.push(ClobberPoint {
+                        pos,
+                        gpr_mask: if zero_gpr_clobber { 0 } else { CALL_CLOBBER_GPRS },
+                        xmm_mask: CALL_CLOBBER_XMMS,
+                        inclusive_start: false,
+                        inclusive_end: true,
+                    });
+                }
+                MirInst::OsCall { .. }
+                | MirInst::ArenaInit { .. }
+                | MirInst::ArenaDestroy { .. }
+                | MirInst::Sha256Compress { .. }
+                | MirInst::ChaCha20Xor { .. }
+                | MirInst::Poly1305Blocks { .. } => {
                     clobbers.push(ClobberPoint {
                         pos,
                         gpr_mask: CALL_CLOBBER_GPRS,
@@ -418,8 +631,11 @@ pub fn allocate_registers(
                     });
                 }
                 MirInst::Binary { dst, op, lhs, rhs, ty, .. } => {
+                    let is_const_shift = matches!(op, BinOp::Shl | BinOp::Shr)
+                        && const_imm.get(*rhs as usize).copied().flatten().is_some();
                     if ty.is_int()
-                        && !matches!(op, BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+                        && (is_const_shift
+                            || !matches!(op, BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge))
                         && lhs != rhs
                         && !pins.no_coalesce.contains(lhs)
                     {
@@ -427,6 +643,17 @@ pub fn allocate_registers(
                     }
                 }
                 MirInst::Unary { dst, src, ty, .. } if ty.is_int() && !pins.no_coalesce.contains(src) => {
+                    coalesce_cand.insert(*dst as usize, *src as usize);
+                }
+                MirInst::Cast { dst, src, from, to }
+                    if from.is_int() && to.is_int() && !pins.no_coalesce.contains(src) =>
+                {
+                    coalesce_cand.insert(*dst as usize, *src as usize);
+                }
+                MirInst::Copy { dst, src, ty }
+                    if matches!(ty, MirType::Prim(p) if p.is_int() || matches!(p, PrimType::Bool))
+                        && !pins.no_coalesce.contains(src) =>
+                {
                     coalesce_cand.insert(*dst as usize, *src as usize);
                 }
                 MirInst::BitRot { dst, val, count, .. } => {
@@ -453,9 +680,13 @@ pub fn allocate_registers(
         }
         let b_end = pos;
         blk_pos[bi] = (b_start, b_end);
-        for v in 0..n {
-            if live_out[bi][v] {
-                extend(&mut iv_start, &mut iv_end, v, b_end);
+        for (wi, &word) in live_out[bi].iter().enumerate() {
+            let mut m = word;
+            let base = wi << 6;
+            while m != 0 {
+                let tz = m.trailing_zeros() as usize;
+                extend(&mut iv_start, &mut iv_end, base + tz, b_end);
+                m &= m - 1;
             }
         }
         pos += 1;
@@ -494,19 +725,30 @@ pub fn allocate_registers(
         }
     }
 
-    // Precompute forbidden GPR/XMM mask for each VReg based on clobber points it strictly crosses!
+    // Precompute forbidden GPR/XMM mask for each VReg using O(log C) binary search over sorted `clobbers`!
     let mut forbid_gpr = vec![0u16; n];
     let mut forbid_xmm = vec![0u32; n];
-    for v in 0..n {
-        if iv_start[v] == u32::MAX { continue; }
-        let (s, e) = (iv_start[v], iv_end[v]);
-        for cp in &clobbers {
-            let start_ok = if cp.inclusive_start { s <= cp.pos } else { s < cp.pos };
-            let end_ok = if cp.inclusive_end { cp.pos <= e } else { cp.pos < e };
-            if start_ok && end_ok {
-                forbid_gpr[v] |= cp.gpr_mask;
-                forbid_xmm[v] |= cp.xmm_mask;
+    if !clobbers.is_empty() {
+        for v in 0..n {
+            if iv_start[v] == u32::MAX { continue; }
+            let (s, e) = (iv_start[v], iv_end[v]);
+            let start_idx = clobbers.partition_point(|cp| cp.pos < s);
+            let mut fg = 0u16;
+            let mut fx = 0u32;
+            for cp in &clobbers[start_idx..] {
+                if cp.pos > e { break; }
+                let start_ok = if cp.inclusive_start { s <= cp.pos } else { s < cp.pos };
+                let end_ok = if cp.inclusive_end { cp.pos <= e } else { cp.pos < e };
+                if start_ok && end_ok {
+                    fg |= cp.gpr_mask;
+                    fx |= cp.xmm_mask;
+                    if (fg & CALL_CLOBBER_GPRS) == CALL_CLOBBER_GPRS && fx == CALL_CLOBBER_XMMS {
+                        break; // Saturated!
+                    }
+                }
             }
+            forbid_gpr[v] = fg;
+            forbid_xmm[v] = fx;
         }
     }
 
@@ -725,7 +967,7 @@ fn f(x: u64, y: u64) -> u64 effect(io) {
             no_coalesce: &empty,
             has_specialized_loop: false,
         };
-        let res = allocate_registers(f, OptLevel::O3, &empty, &const_imm, &pins);
+        let res = allocate_registers(f, OptLevel::O3, &empty, &const_imm, &const_imm, true, &pins);
         // `a` and `y` live across `OsCall` -> MUST NOT get any caller-saved reg (`rcx, r11, rdi, rsi, r8..r10`)!
         let a_vr = f.vreg_names.iter().find(|(_, n)| n.as_str() == "a").map(|(v, _)| *v).unwrap();
         let y_vr = f.params[1].vreg;
@@ -798,7 +1040,7 @@ fn rot_and_mem(buf: inout MutSlice<u8>, k: u32) -> u64
             no_coalesce: &empty,
             has_specialized_loop: false,
         };
-        let res = allocate_registers(f, OptLevel::O3, &empty, &const_imm, &pins);
+        let res = allocate_registers(f, OptLevel::O3, &empty, &const_imm, &const_imm, true, &pins);
         // Runtime BitRot must never assign RCX to any live VReg
         for r in res.gpr_map.iter().flatten() {
             assert_ne!(*r, Reg::Rcx);

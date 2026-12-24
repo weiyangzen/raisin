@@ -409,6 +409,10 @@ fn cmd_build(args: &[String]) {
     let proof_sum = match prove_module(&mut mir) { Ok(s) => s, Err(es) => exit_diags_with_map(&es, Some(&sm), opts.xray) };
     let prove_us = t3.elapsed().as_micros();
 
+    // Whole-program reachability dead-function elimination: for ET_EXEC keep only functions reachable
+    // from `main`/`@export`; for ET_REL (`--emit obj`) & `--xray` keep primary-file non-`@test` defs too!
+    let _pruned_fns = raisin_prove_opt::prune_unreachable_funcs_mode(&mut mir, opts.emit_obj || opts.xray);
+
     let t4 = Instant::now();
     let opt_stats = optimize_module(&mut mir, opts.opt);
     let opt_us = t4.elapsed().as_micros();

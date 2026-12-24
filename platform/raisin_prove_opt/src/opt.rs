@@ -77,6 +77,9 @@ pub fn optimize_module_with_config(module: &mut MirModule, cfg: PassConfig) -> O
         }
     }
     for f in &mut module.funcs {
+        if cfg.copy_prop && cfg.dce {
+            sroa_struct_vregs(f, &module.struct_layouts, &mut stats);
+        }
         optimize_fn(f, &fn_inout_masks, cfg, &mut stats);
     }
     // Opt-1: MIR Small-Function Inlining (controlled by `RAISIN_NO_INLINE=1` OFAT toggle; default ON at O2/O3).
@@ -89,6 +92,10 @@ pub fn optimize_module_with_config(module: &mut MirModule, cfg: PassConfig) -> O
                 break;
             }
             for fi in modified {
+                renumber_blocks_rpo(&mut module.funcs[fi]);
+                if post_cfg.copy_prop && post_cfg.dce {
+                    sroa_struct_vregs(&mut module.funcs[fi], &module.struct_layouts, &mut stats);
+                }
                 optimize_fn(&mut module.funcs[fi], &fn_inout_masks, post_cfg, &mut stats);
             }
         }
@@ -132,17 +139,107 @@ fn optimize_fn(
         }
     }
 
-    // Dense per-block constant & copy tables (reused across blocks with O(touched) clear!)
-    let mut const_ints: Vec<Option<(PrimType, u64)>> = vec![None; nregs];
+    // Multi-pass fixpoint (up to 2 passes): Global single-def const/slice-len prop + Pass 1/2 + Branch fold + Goto-chain merge!
+    for _fix_round in 0..2 {
+    nregs = f.vreg_types.len();
+    if is_named.len() < nregs { is_named.resize(nregs, false); }
+    let before_cf = stats.const_folded;
+
+    // Global single-def immutable constants & constant ArenaAllocSlice lengths (survives across block boundaries!)
+    let mut global_ints: Vec<Option<(PrimType, u64)>> = vec![None; nregs];
+    let mut global_bools: Vec<Option<bool>> = vec![None; nregs];
+    let mut global_slice_len: Vec<Option<u64>> = vec![None; nregs];
+    if cfg.const_fold {
+        let (defs, _) = count_defs_and_uses_exhaustive(f, fn_inout_masks, nregs);
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                match *inst {
+                    MirInst::ConstInt { dst, ty, val } if (dst as usize) < nregs && defs[dst as usize] == 1 => {
+                        let norm = match ty {
+                            PrimType::U8 => val & 0xFF,
+                            PrimType::I32 | PrimType::U32 => val & 0xFFFF_FFFF,
+                            _ => val,
+                        };
+                        global_ints[dst as usize] = Some((ty, norm));
+                    }
+                    MirInst::ConstBool { dst, val } if (dst as usize) < nregs && defs[dst as usize] == 1 => {
+                        global_bools[dst as usize] = Some(val);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Propagate single-def `Copy` chains of global constants (e.g. inlined constant arguments!)
+        for _ in 0..2 {
+            let mut chg = false;
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let MirInst::Copy { dst, src, .. } = *inst {
+                        let (di, si) = (dst as usize, src as usize);
+                        if di < nregs && si < nregs && defs[di] == 1 {
+                            if global_ints[di].is_none() && global_ints[si].is_some() {
+                                global_ints[di] = global_ints[si];
+                                chg = true;
+                            }
+                            if global_bools[di].is_none() && global_bools[si].is_some() {
+                                global_bools[di] = global_bools[si];
+                                chg = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !chg { break; }
+        }
+        // Seed known constant slice lengths from single-def `ArenaAllocSlice` & propagate across single-def Copies
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let MirInst::ArenaAllocSlice { dst, len, .. } = *inst {
+                    let di = dst as usize;
+                    if di < nregs && defs[di] == 1 {
+                        if let Some((_, lv)) = global_ints.get(len as usize).and_then(|&x| x) {
+                            global_slice_len[di] = Some(lv);
+                        }
+                    }
+                }
+            }
+        }
+        for _ in 0..2 {
+            let mut chg = false;
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let MirInst::Copy { dst, src, .. } = *inst {
+                        let (di, si) = (dst as usize, src as usize);
+                        if di < nregs && si < nregs && defs[di] == 1
+                            && global_slice_len[di].is_none() && global_slice_len[si].is_some()
+                        {
+                            global_slice_len[di] = global_slice_len[si];
+                            chg = true;
+                        }
+                    }
+                }
+            }
+            if !chg { break; }
+        }
+    }
+
+    // Dense per-block constant, copy & struct SROA tables (seeded with global constants, O(touched) restore!)
+    let mut const_ints: Vec<Option<(PrimType, u64)>> = global_ints.clone();
+    let mut const_bools: Vec<Option<bool>> = global_bools.clone();
     let mut copy_map: Vec<Option<VReg>> = vec![None; nregs];
+    let mut agg_fields: Vec<Option<Vec<VReg>>> = vec![None; nregs];
     let mut touched: Vec<usize> = Vec::with_capacity(64);
+    let mut folded_any_branch = false;
+    let mut merged_any = false;
 
     if cfg.const_fold || cfg.copy_prop || cfg.strength_reduce || cfg.vector_hints {
-    // Pass 1 + 2 fused: Constant folding + full-operand copy prop + algebraic & strength reduction!
+    // Pass 1 + 2 fused: Constant folding + full-operand copy prop + Struct SROA + algebraic & strength reduction!
     for bb in &mut f.blocks {
         for &idx in &touched {
-            if idx < const_ints.len() { const_ints[idx] = None; }
+            if idx < const_ints.len() { const_ints[idx] = global_ints.get(idx).copied().flatten(); }
+            if idx < const_bools.len() { const_bools[idx] = global_bools.get(idx).copied().flatten(); }
             if idx < copy_map.len() { copy_map[idx] = None; }
+            if idx < agg_fields.len() { agg_fields[idx] = None; }
         }
         touched.clear();
 
@@ -170,20 +267,44 @@ fn optimize_fn(
                     MirInst::Load { index, .. } | MirInst::SimdLoad { index, .. } => {
                         prop(index, &copy_map, stats);
                     }
-                    MirInst::ByteLoadLe { byte_off, .. } => {
+                    MirInst::ByteLoadLe { byte_off, .. } | MirInst::ByteLoadBe { byte_off, .. } => {
                         prop(byte_off, &copy_map, stats);
                     }
                     MirInst::Store { index, val, .. } | MirInst::SimdStore { index, val, .. } => {
                         prop(index, &copy_map, stats);
                         prop(val, &copy_map, stats);
                     }
-                    MirInst::ByteStoreLe { byte_off, val, .. } => {
+                    MirInst::ByteStoreLe { byte_off, val, .. } | MirInst::ByteStoreBe { byte_off, val, .. } => {
                         prop(byte_off, &copy_map, stats);
                         prop(val, &copy_map, stats);
                     }
                     MirInst::BitRot { val, count, .. } => {
                         prop(val, &copy_map, stats);
                         prop(count, &copy_map, stats);
+                    }
+                    MirInst::MulHiU64 { lhs, rhs, .. } => {
+                        prop(lhs, &copy_map, stats);
+                        prop(rhs, &copy_map, stats);
+                    }
+                    MirInst::MemCopy { dst_off, src_off, len, .. } => {
+                        prop(dst_off, &copy_map, stats);
+                        prop(src_off, &copy_map, stats);
+                        prop(len, &copy_map, stats);
+                    }
+                    MirInst::Sha256Compress { off, blocks, .. } => {
+                        prop(off, &copy_map, stats);
+                        prop(blocks, &copy_map, stats);
+                    }
+                    MirInst::ChaCha20Xor { counter, in_off, out_off, len, .. } => {
+                        prop(counter, &copy_map, stats);
+                        prop(in_off, &copy_map, stats);
+                        prop(out_off, &copy_map, stats);
+                        prop(len, &copy_map, stats);
+                    }
+                    MirInst::Poly1305Blocks { off, blocks, hibit, .. } => {
+                        prop(off, &copy_map, stats);
+                        prop(blocks, &copy_map, stats);
+                        prop(hibit, &copy_map, stats);
                     }
                     MirInst::SimdFma { a, b, c, .. } => {
                         prop(a, &copy_map, stats);
@@ -226,15 +347,22 @@ fn optimize_fn(
                 }
             }
 
-            // F42 + v0.4 (Issue #2): Kill any const_ints / copy_map entries redefined by `inst`
+            // F42 + v0.4 (Issue #2): Kill any const_ints / copy_map / agg_fields entries redefined by `inst`
             // OR mutated in-place as a value-inout argument of `MirInst::Call`!
             if let Some(def_r) = opt_inst_dst(&inst) {
                 let di = def_r as usize;
                 if di < const_ints.len() { const_ints[di] = None; }
+                if di < const_bools.len() { const_bools[di] = None; }
                 if di < copy_map.len() { copy_map[di] = None; }
+                if di < agg_fields.len() { agg_fields[di] = None; }
                 for &ti in &touched {
                     if copy_map.get(ti).copied().flatten() == Some(def_r) {
                         copy_map[ti] = None;
+                    }
+                    if let Some(Some(flds)) = agg_fields.get(ti) {
+                        if flds.contains(&def_r) {
+                            agg_fields[ti] = None;
+                        }
                     }
                 }
             }
@@ -245,10 +373,17 @@ fn optimize_fn(
                             if mask.get(idx).copied().unwrap_or(false) {
                                 let ai = a as usize;
                                 if ai < const_ints.len() { const_ints[ai] = None; }
+                                if ai < const_bools.len() { const_bools[ai] = None; }
                                 if ai < copy_map.len() { copy_map[ai] = None; }
+                                if ai < agg_fields.len() { agg_fields[ai] = None; }
                                 for &ti in &touched {
                                     if copy_map.get(ti).copied().flatten() == Some(a) {
                                         copy_map[ti] = None;
+                                    }
+                                    if let Some(Some(flds)) = agg_fields.get(ti) {
+                                        if flds.contains(&a) {
+                                            agg_fields[ti] = None;
+                                        }
                                     }
                                 }
                             }
@@ -266,15 +401,152 @@ fn optimize_fn(
                         _ => val,
                     };
                     const_ints[di] = Some((ty, norm_val));
+                    const_bools[di] = None;
                     copy_map[di] = None;
                     touched.push(di);
                     out.push(MirInst::ConstInt { dst, ty, val: norm_val });
+                }
+                MirInst::ConstBool { dst, val } => {
+                    let di = dst as usize;
+                    const_ints[di] = None;
+                    const_bools[di] = Some(val);
+                    copy_map[di] = None;
+                    touched.push(di);
+                    out.push(MirInst::ConstBool { dst, val });
+                }
+                MirInst::SliceLen { dst, slice } => {
+                    let di = dst as usize;
+                    copy_map[di] = None;
+                    const_ints[di] = None;
+                    const_bools[di] = None;
+                    touched.push(di);
+                    if cfg.const_fold {
+                        if let Some(slen) = global_slice_len.get(slice as usize).and_then(|&x| x) {
+                            const_ints[di] = Some((PrimType::U64, slen));
+                            stats.const_folded += 1;
+                            out.push(MirInst::ConstInt { dst, ty: PrimType::U64, val: slen });
+                            continue;
+                        }
+                    }
+                    out.push(MirInst::SliceLen { dst, slice });
+                }
+                MirInst::ByteLoadLe { dst, base, byte_off, width, mut bounds, span } => {
+                    if cfg.const_fold && bounds == BoundsProof::RuntimeChecked {
+                        if let (Some(blen), Some((_, off))) = (
+                            global_slice_len.get(base as usize).and_then(|&x| x),
+                            const_ints.get(byte_off as usize).and_then(|&x| x),
+                        ) {
+                            if off <= blen && blen - off >= width as u64 {
+                                bounds = BoundsProof::StaticProven;
+                            }
+                        }
+                    }
+                    out.push(MirInst::ByteLoadLe { dst, base, byte_off, width, bounds, span });
+                }
+                MirInst::ByteLoadBe { dst, base, byte_off, width, mut bounds, span } => {
+                    if cfg.const_fold && bounds == BoundsProof::RuntimeChecked {
+                        if let (Some(blen), Some((_, off))) = (
+                            global_slice_len.get(base as usize).and_then(|&x| x),
+                            const_ints.get(byte_off as usize).and_then(|&x| x),
+                        ) {
+                            if off <= blen && blen - off >= width as u64 {
+                                bounds = BoundsProof::StaticProven;
+                            }
+                        }
+                    }
+                    out.push(MirInst::ByteLoadBe { dst, base, byte_off, width, bounds, span });
+                }
+                MirInst::ByteStoreLe { base, byte_off, val, width, mut bounds, span } => {
+                    if cfg.const_fold && bounds == BoundsProof::RuntimeChecked {
+                        if let (Some(blen), Some((_, off))) = (
+                            global_slice_len.get(base as usize).and_then(|&x| x),
+                            const_ints.get(byte_off as usize).and_then(|&x| x),
+                        ) {
+                            if off <= blen && blen - off >= width as u64 {
+                                bounds = BoundsProof::StaticProven;
+                            }
+                        }
+                    }
+                    out.push(MirInst::ByteStoreLe { base, byte_off, val, width, bounds, span });
+                }
+                MirInst::ByteStoreBe { base, byte_off, val, width, mut bounds, span } => {
+                    if cfg.const_fold && bounds == BoundsProof::RuntimeChecked {
+                        if let (Some(blen), Some((_, off))) = (
+                            global_slice_len.get(base as usize).and_then(|&x| x),
+                            const_ints.get(byte_off as usize).and_then(|&x| x),
+                        ) {
+                            if off <= blen && blen - off >= width as u64 {
+                                bounds = BoundsProof::StaticProven;
+                            }
+                        }
+                    }
+                    out.push(MirInst::ByteStoreBe { base, byte_off, val, width, bounds, span });
+                }
+                MirInst::Load { dst, base, index, elem, col, mut bounds, align, alias, span } => {
+                    if cfg.const_fold && bounds == BoundsProof::RuntimeChecked && col.is_none() {
+                        if let (Some(blen), Some((_, idx))) = (
+                            global_slice_len.get(base as usize).and_then(|&x| x),
+                            const_ints.get(index as usize).and_then(|&x| x),
+                        ) {
+                            if idx < blen {
+                                bounds = BoundsProof::StaticProven;
+                            }
+                        }
+                    }
+                    out.push(MirInst::Load { dst, base, index, elem, col, bounds, align, alias, span });
+                }
+                MirInst::Store { base, index, val, elem, col, mut bounds, align, alias, span } => {
+                    if cfg.const_fold && bounds == BoundsProof::RuntimeChecked && col.is_none() {
+                        if let (Some(blen), Some((_, idx))) = (
+                            global_slice_len.get(base as usize).and_then(|&x| x),
+                            const_ints.get(index as usize).and_then(|&x| x),
+                        ) {
+                            if idx < blen {
+                                bounds = BoundsProof::StaticProven;
+                            }
+                        }
+                    }
+                    out.push(MirInst::Store { base, index, val, elem, col, bounds, align, alias, span });
+                }
+                MirInst::AggregateMake { dst, fields, ty } => {
+                    let di = dst as usize;
+                    if di < agg_fields.len() && matches!(ty, MirType::Struct(_)) {
+                        agg_fields[di] = Some(fields.clone());
+                        touched.push(di);
+                    }
+                    out.push(MirInst::AggregateMake { dst, fields, ty });
+                }
+                MirInst::AggregateGet { dst, agg, field_idx, ty } => {
+                    let di = dst as usize;
+                    if cfg.copy_prop {
+                        if let Some(Some(flds)) = agg_fields.get(agg as usize) {
+                            if (field_idx as usize) < flds.len() {
+                                let freg = flds[field_idx as usize];
+                                let fi = freg as usize;
+                                const_ints[di] = const_ints.get(fi).copied().flatten();
+                                const_bools[di] = const_bools.get(fi).copied().flatten();
+                                if fi < agg_fields.len() { agg_fields[di] = agg_fields[fi].clone(); }
+                                if dst != freg && (matches!(ty, MirType::Struct(_)) || (!is_named[di] && !is_named[fi] && matches!(ty, MirType::Prim(_) | MirType::Simd(_)))) {
+                                    copy_map[di] = Some(freg);
+                                } else {
+                                    copy_map[di] = None;
+                                }
+                                touched.push(di);
+                                stats.copies_propagated += 1;
+                                out.push(MirInst::Copy { dst, src: freg, ty });
+                                continue;
+                            }
+                        }
+                    }
+                    out.push(MirInst::AggregateGet { dst, agg, field_idx, ty });
                 }
                 MirInst::Copy { dst, src, ty } => {
                     let di = dst as usize;
                     let si = src as usize;
                     const_ints[di] = const_ints[si];
-                    if cfg.copy_prop && !is_named[di] && !is_named[si] && matches!(ty, MirType::Prim(_) | MirType::Simd(_)) {
+                    const_bools[di] = const_bools[si];
+                    if si < agg_fields.len() { agg_fields[di] = agg_fields[si].clone(); }
+                    if cfg.copy_prop && dst != src && (matches!(ty, MirType::Struct(_)) || (!is_named[di] && !is_named[si] && matches!(ty, MirType::Prim(_) | MirType::Simd(_)))) {
                         copy_map[di] = Some(src);
                     } else {
                         copy_map[di] = None;
@@ -282,10 +554,65 @@ fn optimize_fn(
                     touched.push(di);
                     out.push(MirInst::Copy { dst, src, ty });
                 }
+                MirInst::Unary { dst, op, src, ty } => {
+                    let di = dst as usize;
+                    copy_map[di] = None;
+                    const_ints[di] = None;
+                    const_bools[di] = None;
+                    touched.push(di);
+                    if cfg.const_fold {
+                        if op == UnaryOp::Not {
+                            if let Some(bv) = const_bools.get(src as usize).and_then(|&x| x) {
+                                const_bools[di] = Some(!bv);
+                                stats.const_folded += 1;
+                                out.push(MirInst::ConstBool { dst, val: !bv });
+                                continue;
+                            }
+                        } else if op == UnaryOp::BitNot && ty.is_int() {
+                            if let Some((_, iv)) = const_ints.get(src as usize).and_then(|&x| x) {
+                                let mask = match ty { PrimType::U8 => 0xFF, PrimType::I32 | PrimType::U32 => 0xFFFF_FFFF, _ => u64::MAX };
+                                let folded = (!iv) & mask;
+                                const_ints[di] = Some((ty, folded));
+                                stats.const_folded += 1;
+                                out.push(MirInst::ConstInt { dst, ty, val: folded });
+                                continue;
+                            }
+                        }
+                    }
+                    out.push(MirInst::Unary { dst, op, src, ty });
+                }
+                MirInst::Cast { dst, src, from, to } => {
+                    let di = dst as usize;
+                    copy_map[di] = None;
+                    const_ints[di] = None;
+                    const_bools[di] = None;
+                    touched.push(di);
+                    if cfg.const_fold && from.is_int() && to.is_int() {
+                        if let Some((_, iv)) = const_ints.get(src as usize).and_then(|&x| x) {
+                            let v64 = match from {
+                                PrimType::U8 => iv & 0xFF,
+                                PrimType::U32 => iv & 0xFFFF_FFFF,
+                                PrimType::I32 => (iv as u32 as i32) as i64 as u64,
+                                _ => iv,
+                            };
+                            let folded = match to {
+                                PrimType::U8 => v64 & 0xFF,
+                                PrimType::I32 | PrimType::U32 => v64 & 0xFFFF_FFFF,
+                                _ => v64,
+                            };
+                            const_ints[di] = Some((to, folded));
+                            stats.const_folded += 1;
+                            out.push(MirInst::ConstInt { dst, ty: to, val: folded });
+                            continue;
+                        }
+                    }
+                    out.push(MirInst::Cast { dst, src, from, to });
+                }
                 MirInst::Binary { dst, op, lhs, rhs, ty, no_overflow_proven } => {
                     let di = dst as usize;
                     copy_map[di] = None;
                     const_ints[di] = None;
+                    const_bools[di] = None;
                     touched.push(di);
 
                     let lc = const_ints.get(lhs as usize).and_then(|&x| x);
@@ -299,11 +626,27 @@ fn optimize_fn(
                                 out.push(MirInst::ConstInt { dst, ty, val: folded });
                                 continue;
                             }
+                            if let Some(bval) = fold_int_cmp(op, lv, rv, ty) {
+                                const_bools[di] = Some(bval);
+                                stats.const_folded += 1;
+                                out.push(MirInst::ConstBool { dst, val: bval });
+                                continue;
+                            }
                         } else if op == BinOp::BitXor && lhs == rhs {
                             const_ints[di] = Some((ty, 0));
                             stats.const_folded += 1;
                             out.push(MirInst::ConstInt { dst, ty, val: 0 });
                             continue;
+                        } else if ty == PrimType::Bool && matches!(op, BinOp::And | BinOp::Or) {
+                            let lb = const_bools.get(lhs as usize).and_then(|&x| x);
+                            let rb = const_bools.get(rhs as usize).and_then(|&x| x);
+                            if let (Some(a), Some(b)) = (lb, rb) {
+                                let bval = if op == BinOp::And { a && b } else { a || b };
+                                const_bools[di] = Some(bval);
+                                stats.const_folded += 1;
+                                out.push(MirInst::ConstBool { dst, val: bval });
+                                continue;
+                            }
                         }
                     }
                     if cfg.strength_reduce {
@@ -338,7 +681,12 @@ fn optimize_fn(
                                     f.vreg_types.push(MirType::Prim(ty));
                                     is_named.push(false);
                                     const_ints.push(Some((ty, rv.trailing_zeros() as u64)));
+                                    const_bools.push(None);
+                                    global_ints.push(None);
+                                    global_bools.push(None);
+                                    global_slice_len.push(None);
                                     copy_map.push(None);
+                                    agg_fields.push(None);
                                     touched.push(sh as usize);
                                     stats.strength_reduced += 1;
                                     out.push(MirInst::ConstInt { dst: sh, ty, val: rv.trailing_zeros() as u64 });
@@ -350,7 +698,12 @@ fn optimize_fn(
                                     f.vreg_types.push(MirType::Prim(ty));
                                     is_named.push(false);
                                     const_ints.push(Some((ty, rv.trailing_zeros() as u64)));
+                                    const_bools.push(None);
+                                    global_ints.push(None);
+                                    global_bools.push(None);
+                                    global_slice_len.push(None);
                                     copy_map.push(None);
+                                    agg_fields.push(None);
                                     touched.push(sh as usize);
                                     stats.strength_reduced += 1;
                                     out.push(MirInst::ConstInt { dst: sh, ty, val: rv.trailing_zeros() as u64 });
@@ -362,7 +715,12 @@ fn optimize_fn(
                                     f.vreg_types.push(MirType::Prim(ty));
                                     is_named.push(false);
                                     const_ints.push(Some((ty, rv - 1)));
+                                    const_bools.push(None);
+                                    global_ints.push(None);
+                                    global_bools.push(None);
+                                    global_slice_len.push(None);
                                     copy_map.push(None);
+                                    agg_fields.push(None);
                                     touched.push(mk as usize);
                                     stats.strength_reduced += 1;
                                     out.push(MirInst::ConstInt { dst: mk, ty, val: rv - 1 });
@@ -411,6 +769,24 @@ fn optimize_fn(
                     }
                     out.push(MirInst::BitRot { dst, val, count, is_left, is_u64 });
                 }
+                MirInst::MulHiU64 { dst, lhs, rhs } => {
+                    let di = dst as usize;
+                    copy_map[di] = None;
+                    const_ints[di] = None;
+                    touched.push(di);
+                    if cfg.const_fold {
+                        let lc = const_ints.get(lhs as usize).and_then(|&x| x);
+                        let rc = const_ints.get(rhs as usize).and_then(|&x| x);
+                        if let (Some((_, lv)), Some((_, rv))) = (lc, rc) {
+                            let hi = (((lv as u128) * (rv as u128)) >> 64) as u64;
+                            const_ints[di] = Some((PrimType::U64, hi));
+                            stats.const_folded += 1;
+                            out.push(MirInst::ConstInt { dst, ty: PrimType::U64, val: hi });
+                            continue;
+                        }
+                    }
+                    out.push(MirInst::MulHiU64 { dst, lhs, rhs });
+                }
                 MirInst::LoopHint { .. } => {
                     if cfg.vector_hints {
                         stats.vectorizable_loops += 1;
@@ -421,7 +797,7 @@ fn optimize_fn(
             }
         }
         bb.insts = out;
-        // Also propagate copy into block terminator
+        // Also propagate copy into block terminator & fold constant `Branch(ConstBool)` -> `Goto`!
         if cfg.copy_prop {
             match &mut bb.term {
                 MirTerm::Branch { cond, .. } => {
@@ -433,55 +809,251 @@ fn optimize_fn(
                 _ => {}
             }
         }
+        if cfg.const_fold {
+            if let MirTerm::Branch { cond, then_bb, else_bb } = bb.term {
+                if let Some(bval) = const_bools.get(cond as usize).and_then(|&x| x) {
+                    bb.term = MirTerm::Goto(if bval { then_bb } else { else_bb });
+                    stats.const_folded += 1;
+                    folded_any_branch = true;
+                }
+            }
+        }
+    }
+    if folded_any_branch && !f.blocks.is_empty() {
+        let nb = f.blocks.len();
+        let mut reach = vec![false; nb];
+        let mut q = vec![0usize];
+        reach[0] = true;
+        while let Some(bi) = q.pop() {
+            match f.blocks[bi].term {
+                MirTerm::Goto(t) if (t as usize) < nb => {
+                    if !reach[t as usize] { reach[t as usize] = true; q.push(t as usize); }
+                }
+                MirTerm::Branch { then_bb, else_bb, .. } => {
+                    if (then_bb as usize) < nb && !reach[then_bb as usize] { reach[then_bb as usize] = true; q.push(then_bb as usize); }
+                    if (else_bb as usize) < nb && !reach[else_bb as usize] { reach[else_bb as usize] = true; q.push(else_bb as usize); }
+                }
+                _ => {}
+            }
+        }
+        for (bi, bb) in f.blocks.iter_mut().enumerate() {
+            if !reach[bi] {
+                stats.dce_removed += bb.insts.len();
+                bb.insts.clear();
+                match bb.term {
+                    MirTerm::Branch { then_bb, .. } => bb.term = MirTerm::Goto(then_bb),
+                    MirTerm::Return(Some(_)) => bb.term = MirTerm::Return(None),
+                    _ => {}
+                }
+            }
+        }
+    }
+    // Collapse straight-line single-predecessor `Goto` chains (e.g. after constant-folded inlined guards!)
+    if !f.blocks.is_empty() {
+        let nb = f.blocks.len();
+        let mut reach = vec![false; nb];
+        let mut q = vec![0usize];
+        reach[0] = true;
+        while let Some(bi) = q.pop() {
+            match f.blocks[bi].term {
+                MirTerm::Goto(t) if (t as usize) < nb => {
+                    if !reach[t as usize] { reach[t as usize] = true; q.push(t as usize); }
+                }
+                MirTerm::Branch { then_bb, else_bb, .. } => {
+                    if (then_bb as usize) < nb && !reach[then_bb as usize] { reach[then_bb as usize] = true; q.push(then_bb as usize); }
+                    if (else_bb as usize) < nb && !reach[else_bb as usize] { reach[else_bb as usize] = true; q.push(else_bb as usize); }
+                }
+                _ => {}
+            }
+        }
+        let mut pred_cnt = vec![0u32; nb];
+        let mut is_lh = vec![false; nb];
+        for (bi, bb) in f.blocks.iter().enumerate() {
+            if !reach[bi] { continue; }
+            for inst in &bb.insts {
+                if let MirInst::LoopHint { header, .. } = *inst {
+                    if (header as usize) < nb { is_lh[header as usize] = true; }
+                }
+            }
+            match bb.term {
+                MirTerm::Goto(t) if (t as usize) < nb => pred_cnt[t as usize] += 1,
+                MirTerm::Branch { then_bb, else_bb, .. } => {
+                    if (then_bb as usize) < nb { pred_cnt[then_bb as usize] += 1; }
+                    if (else_bb as usize) < nb { pred_cnt[else_bb as usize] += 1; }
+                }
+                _ => {}
+            }
+        }
+        for a in 0..nb {
+            if !reach[a] || (a > 0 && pred_cnt[a] == 0) { continue; }
+            loop {
+                let MirTerm::Goto(b_id) = f.blocks[a].term else { break; };
+                let b = b_id as usize;
+                if b == 0 || b == a || b >= nb || !reach[b] || pred_cnt[b] != 1 || is_lh[b] { break; }
+                let mut b_insts = std::mem::take(&mut f.blocks[b].insts);
+                let b_term = f.blocks[b].term.clone();
+                f.blocks[a].insts.append(&mut b_insts);
+                f.blocks[a].term = b_term;
+                f.blocks[b].term = MirTerm::Return(None);
+                pred_cnt[b] = 0;
+                reach[b] = false;
+                merged_any = true;
+            }
+        }
     }
     }
+    if !(folded_any_branch || merged_any || stats.const_folded > before_cf) {
+        break;
+    }
+    } // end fixpoint loop
+
+    nregs = f.vreg_types.len();
+    if is_named.len() < nregs { is_named.resize(nregs, false); }
 
     // Pass 2.5: Safe Single-Def MIR Copy-Coalescing
     if cfg.copy_coalesce {
         coalesce_single_def_copies(f, fn_inout_masks, nregs, &is_named, stats);
     }
 
-    // Pass 3: Zero-HashSet Flat `Vec<bool>` Fixpoint Dead Code Elimination (F42: Pure ∧ Total only — never DCE trapping Div/Rem or SliceLen!)
+    // Pass 3: Backward Mark-Sweep Live-Root Dead Code Elimination (F42: Pure ∧ Total only —
+    // never DCE trapping Div/Rem, SliceLen, SubSlice, ByteLoad/Store, MemCopy, crypto kernels,
+    // Call/OsCall, Arena/Lease ops, LoopHint, or InoutWriteBack; eliminates dead SROA/phi cycles!).
     if cfg.dce {
-        loop {
-            let used = collect_used_vregs_flat(f, nregs);
-            let mut removed_round = 0usize;
-            for bb in &mut f.blocks {
-                let before = bb.insts.len();
-                bb.insts.retain(|inst| match inst {
-                    MirInst::ConstInt { dst, .. }
-                    | MirInst::ConstFloat { dst, .. }
-                    | MirInst::ConstBool { dst, .. }
-                    | MirInst::Unary { dst, .. }
-                    | MirInst::Cast { dst, .. }
-                    | MirInst::SimdBroadcast { dst, .. }
-                    | MirInst::SimdBin { dst, .. }
-                    | MirInst::SimdFma { dst, .. }
-                    | MirInst::SimdUnary { dst, .. }
-                    | MirInst::SimdReduce { dst, .. }
-                    | MirInst::SimdSelect { dst, .. }
-                    | MirInst::BitRot { dst, .. } => used[*dst as usize],
-                    MirInst::SliceLen { .. } | MirInst::SubSlice { .. } | MirInst::OsCall { .. }
-                    | MirInst::ByteLoadLe { .. } | MirInst::ByteStoreLe { .. }
-                    | MirInst::InoutWriteBack { .. } => true, // Never DCE trapping SubSlice, SliceLen, ByteLoadLe, ByteStoreLe, OsCall, or InoutWriteBack!
-                    MirInst::RodataSlice { dst, len_dst, .. } => used[*dst as usize] || used[*len_dst as usize],
-                    MirInst::AggregateMake { dst, .. } | MirInst::AggregateGet { dst, .. } => used[*dst as usize],
-                    MirInst::Binary { dst, op, no_overflow_proven, .. } => {
-                        let may_trap = matches!(op, BinOp::Div | BinOp::Rem) && !*no_overflow_proven;
-                        may_trap || used[*dst as usize]
-                    }
-                    MirInst::Copy { dst, ty, .. } => {
-                        used[*dst as usize] || !matches!(ty, MirType::Prim(_) | MirType::Simd(_))
-                    }
-                    _ => true,
-                });
-                removed_round += before - bb.insts.len();
-            }
-            stats.dce_removed += removed_round;
-            if removed_round == 0 {
-                break;
+        let mut defs_of: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nregs];
+        let mut live_inst: Vec<Vec<bool>> = f.blocks.iter().map(|b| vec![false; b.insts.len()]).collect();
+        let mut live_vreg: Vec<bool> = vec![false; nregs];
+        let mut worklist: Vec<VReg> = Vec::with_capacity(nregs.min(256));
+
+        #[inline]
+        fn mark_live_vreg(r: VReg, live_vreg: &mut [bool], worklist: &mut Vec<VReg>) {
+            let idx = r as usize;
+            if idx < live_vreg.len() && !live_vreg[idx] {
+                live_vreg[idx] = true;
+                worklist.push(r);
             }
         }
+
+        #[inline]
+        fn is_pure_total_dceable(inst: &MirInst) -> bool {
+            match inst {
+                MirInst::ConstInt { .. }
+                | MirInst::ConstFloat { .. }
+                | MirInst::ConstBool { .. }
+                | MirInst::Unary { .. }
+                | MirInst::Cast { .. }
+                | MirInst::SimdBroadcast { .. }
+                | MirInst::SimdBin { .. }
+                | MirInst::SimdFma { .. }
+                | MirInst::SimdUnary { .. }
+                | MirInst::SimdReduce { .. }
+                | MirInst::SimdSelect { .. }
+                | MirInst::BitRot { .. }
+                | MirInst::MulHiU64 { .. }
+                | MirInst::RodataSlice { .. }
+                | MirInst::AggregateMake { .. }
+                | MirInst::AggregateGet { .. } => true,
+                MirInst::Binary { op, no_overflow_proven, .. } => {
+                    !(matches!(op, BinOp::Div | BinOp::Rem) && !*no_overflow_proven)
+                }
+                MirInst::Copy { ty, .. } => {
+                    matches!(ty, MirType::Prim(_) | MirType::Simd(_) | MirType::Struct(_))
+                }
+                _ => false,
+            }
+        }
+
+        for (bi, bb) in f.blocks.iter().enumerate() {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if is_pure_total_dceable(inst) {
+                    if let Some(d) = opt_inst_dst(inst) {
+                        if (d as usize) < nregs {
+                            defs_of[d as usize].push((bi, ii));
+                        }
+                    }
+                    if let MirInst::RodataSlice { len_dst, .. } = *inst {
+                        if (len_dst as usize) < nregs {
+                            defs_of[len_dst as usize].push((bi, ii));
+                        }
+                    }
+                } else {
+                    live_inst[bi][ii] = true;
+                    for_each_inst_use_opt(inst, |u| mark_live_vreg(u, &mut live_vreg, &mut worklist));
+                }
+            }
+            match bb.term {
+                MirTerm::Branch { cond, .. } => mark_live_vreg(cond, &mut live_vreg, &mut worklist),
+                MirTerm::Return(Some(r)) => mark_live_vreg(r, &mut live_vreg, &mut worklist),
+                _ => {}
+            }
+        }
+
+        while let Some(v) = worklist.pop() {
+            for &(bi, ii) in &defs_of[v as usize] {
+                if !live_inst[bi][ii] {
+                    live_inst[bi][ii] = true;
+                    for_each_inst_use_opt(&f.blocks[bi].insts[ii], |u| {
+                        mark_live_vreg(u, &mut live_vreg, &mut worklist);
+                    });
+                }
+            }
+        }
+
+        let mut removed_total = 0usize;
+        for (bi, bb) in f.blocks.iter_mut().enumerate() {
+            let before = bb.insts.len();
+            let mut idx = 0usize;
+            bb.insts.retain(|_| {
+                let keep = live_inst[bi][idx];
+                idx += 1;
+                keep
+            });
+            removed_total += before - bb.insts.len();
+        }
+        stats.dce_removed += removed_total;
+    }
+}
+
+fn for_each_inst_use_opt(inst: &MirInst, mut mark: impl FnMut(VReg)) {
+    match inst {
+        MirInst::Copy { src, .. } | MirInst::Unary { src, .. } | MirInst::Cast { src, .. }
+        | MirInst::SliceLen { slice: src, .. } | MirInst::SimdBroadcast { scalar: src, .. }
+        | MirInst::SimdUnary { src, .. } | MirInst::SimdReduce { src, .. } => mark(*src),
+        MirInst::Binary { lhs, rhs, .. } | MirInst::SimdBin { lhs, rhs, .. }
+        | MirInst::DisjointCheck { a: lhs, b: rhs, .. } => { mark(*lhs); mark(*rhs); }
+        MirInst::Load { base, index, .. } | MirInst::SimdLoad { base, index, .. } => { mark(*base); mark(*index); }
+        MirInst::ByteLoadLe { base, byte_off, .. } | MirInst::ByteLoadBe { base, byte_off, .. } => { mark(*base); mark(*byte_off); }
+        MirInst::Store { base, index, val, .. } | MirInst::SimdStore { base, index, val, .. } => { mark(*base); mark(*index); mark(*val); }
+        MirInst::ByteStoreLe { base, byte_off, val, .. } | MirInst::ByteStoreBe { base, byte_off, val, .. } => { mark(*base); mark(*byte_off); mark(*val); }
+        MirInst::BitRot { val, count, .. } => { mark(*val); mark(*count); }
+        MirInst::MulHiU64 { lhs, rhs, .. } => { mark(*lhs); mark(*rhs); }
+        MirInst::MemCopy { dst_buf, dst_off, src_buf, src_off, len, .. } => {
+            mark(*dst_buf); mark(*dst_off); mark(*src_buf); mark(*src_off); mark(*len);
+        }
+        MirInst::Sha256Compress { st, data, off, blocks, .. } => {
+            mark(*st); mark(*data); mark(*off); mark(*blocks);
+        }
+        MirInst::ChaCha20Xor { key, nonce, counter, inp, in_off, out, out_off, len, .. } => {
+            mark(*key); mark(*nonce); mark(*counter); mark(*inp); mark(*in_off);
+            mark(*out); mark(*out_off); mark(*len);
+        }
+        MirInst::Poly1305Blocks { st, data, off, blocks, hibit, .. } => {
+            mark(*st); mark(*data); mark(*off); mark(*blocks); mark(*hibit);
+        }
+        MirInst::SimdFma { a, b, c, .. } => { mark(*a); mark(*b); mark(*c); }
+        MirInst::SimdSelect { mask, a, b, .. } => { mark(*mask); mark(*a); mark(*b); }
+        MirInst::Crc32c { acc, val, .. } => { mark(*acc); mark(*val); }
+        MirInst::ArenaInit { cap_bytes, .. } => mark(*cap_bytes),
+        MirInst::ArenaAllocSlice { arena, len, .. } | MirInst::ArenaAllocTable { arena, len, .. } => { mark(*arena); mark(*len); }
+        MirInst::ArenaReset { arena, .. } | MirInst::ArenaDestroy { arena, .. } => mark(*arena),
+        MirInst::LeaseEnter { targets, .. } | MirInst::LeaseExit { targets, .. } => for &t in targets { mark(t); },
+        MirInst::Call { args, .. } | MirInst::OsCall { args, .. } => for &a in args { mark(a); },
+        MirInst::SubSlice { base, lo, hi, .. } => { mark(*base); mark(*lo); mark(*hi); }
+        MirInst::AggregateMake { fields, .. } => for &fld in fields { mark(fld); },
+        MirInst::AggregateGet { agg, .. } => mark(*agg),
+        MirInst::InoutWriteBack { param, val, .. } => { mark(*param); mark(*val); }
+        MirInst::LoopHint { iv, start, end, .. } => { mark(*iv); mark(*start); mark(*end); }
+        MirInst::ConstInt { .. } | MirInst::ConstFloat { .. } | MirInst::ConstBool { .. }
+        | MirInst::RodataSlice { .. } => {}
     }
 }
 
@@ -493,7 +1065,9 @@ fn opt_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::SimdBroadcast { dst, .. } | MirInst::SimdLoad { dst, .. } | MirInst::SimdBin { dst, .. }
         | MirInst::SimdFma { dst, .. } | MirInst::SimdUnary { dst, .. } | MirInst::SimdReduce { dst, .. }
         | MirInst::SimdSelect { dst, .. } | MirInst::Crc32c { dst, .. }
-        | MirInst::ByteLoadLe { dst, .. } | MirInst::BitRot { dst, .. }
+        | MirInst::ByteLoadLe { dst, .. } | MirInst::ByteLoadBe { dst, .. }
+        | MirInst::BitRot { dst, .. } | MirInst::MulHiU64 { dst, .. } | MirInst::MemCopy { dst, .. }
+        | MirInst::Sha256Compress { dst, .. } | MirInst::ChaCha20Xor { dst, .. } | MirInst::Poly1305Blocks { dst, .. }
         | MirInst::ArenaInit { dst, .. } | MirInst::ArenaAllocSlice { dst, .. } | MirInst::ArenaAllocTable { dst, .. }
         | MirInst::RodataSlice { dst, .. } | MirInst::SubSlice { dst, .. }
         | MirInst::AggregateMake { dst, .. } | MirInst::AggregateGet { dst, .. } => Some(*dst),
@@ -525,49 +1099,24 @@ fn fold_int_bin(op: BinOp, a: u64, b: u64, ty: PrimType) -> Option<u64> {
     Some(r & mask)
 }
 
-fn collect_used_vregs_flat(f: &MirFn, nregs: usize) -> Vec<bool> {
-    let mut u = vec![false; nregs];
-    #[inline]
-    fn mark(u: &mut [bool], r: VReg) {
-        if (r as usize) < u.len() { u[r as usize] = true; }
-    }
-    for bb in &f.blocks {
-        for inst in &bb.insts {
-            match inst {
-                MirInst::Copy { src, .. } | MirInst::Unary { src, .. } | MirInst::Cast { src, .. }
-                | MirInst::SliceLen { slice: src, .. } | MirInst::SimdBroadcast { scalar: src, .. }
-                | MirInst::SimdUnary { src, .. } | MirInst::SimdReduce { src, .. } => mark(&mut u, *src),
-                MirInst::Binary { lhs, rhs, .. } | MirInst::SimdBin { lhs, rhs, .. }
-                | MirInst::DisjointCheck { a: lhs, b: rhs, .. } => { mark(&mut u, *lhs); mark(&mut u, *rhs); }
-                MirInst::Load { base, index, .. } | MirInst::SimdLoad { base, index, .. } => { mark(&mut u, *base); mark(&mut u, *index); }
-                MirInst::ByteLoadLe { base, byte_off, .. } => { mark(&mut u, *base); mark(&mut u, *byte_off); }
-                MirInst::Store { base, index, val, .. } | MirInst::SimdStore { base, index, val, .. } => { mark(&mut u, *base); mark(&mut u, *index); mark(&mut u, *val); }
-                MirInst::ByteStoreLe { base, byte_off, val, .. } => { mark(&mut u, *base); mark(&mut u, *byte_off); mark(&mut u, *val); }
-                MirInst::BitRot { val, count, .. } => { mark(&mut u, *val); mark(&mut u, *count); }
-                MirInst::SimdFma { a, b, c, .. } => { mark(&mut u, *a); mark(&mut u, *b); mark(&mut u, *c); }
-                MirInst::SimdSelect { mask, a, b, .. } => { mark(&mut u, *mask); mark(&mut u, *a); mark(&mut u, *b); }
-                MirInst::Crc32c { acc, val, .. } => { mark(&mut u, *acc); mark(&mut u, *val); }
-                MirInst::ArenaInit { cap_bytes, .. } => mark(&mut u, *cap_bytes),
-                MirInst::ArenaAllocSlice { arena, len, .. } | MirInst::ArenaAllocTable { arena, len, .. } => { mark(&mut u, *arena); mark(&mut u, *len); }
-                MirInst::ArenaReset { arena, .. } => mark(&mut u, *arena),
-                MirInst::LeaseEnter { targets, .. } | MirInst::LeaseExit { targets, .. } => for &t in targets { mark(&mut u, t); },
-                MirInst::Call { args, .. } | MirInst::OsCall { args, .. } => for &a in args { mark(&mut u, a); },
-                MirInst::SubSlice { base, lo, hi, .. } => { mark(&mut u, *base); mark(&mut u, *lo); mark(&mut u, *hi); }
-                MirInst::AggregateMake { fields, .. } => for &fld in fields { mark(&mut u, fld); },
-                MirInst::AggregateGet { agg, .. } => mark(&mut u, *agg),
-                MirInst::InoutWriteBack { param, val, .. } => { mark(&mut u, *param); mark(&mut u, *val); }
-                MirInst::LoopHint { iv, start, end, .. } => { mark(&mut u, *iv); mark(&mut u, *start); mark(&mut u, *end); }
-                MirInst::ConstInt { .. } | MirInst::ConstFloat { .. } | MirInst::ConstBool { .. }
-                | MirInst::RodataSlice { .. } => {}
-            }
-        }
-        match bb.term {
-            MirTerm::Branch { cond, .. } => mark(&mut u, cond),
-            MirTerm::Return(Some(r)) => mark(&mut u, r),
-            _ => {}
-        }
-    }
-    u
+fn fold_int_cmp(op: BinOp, a: u64, b: u64, ty: PrimType) -> Option<bool> {
+    if !ty.is_int() { return None; }
+    let mask = match ty { PrimType::U8 => 0xFF, PrimType::I32 | PrimType::U32 => 0xFFFF_FFFF, _ => u64::MAX };
+    let (a, b) = (a & mask, b & mask);
+    let r = match (op, ty.is_signed()) {
+        (BinOp::Eq, _) => a == b,
+        (BinOp::Ne, _) => a != b,
+        (BinOp::Lt, false) => a < b,
+        (BinOp::Le, false) => a <= b,
+        (BinOp::Gt, false) => a > b,
+        (BinOp::Ge, false) => a >= b,
+        (BinOp::Lt, true) => match ty { PrimType::I32 => (a as u32 as i32) < (b as u32 as i32), _ => (a as i64) < (b as i64) },
+        (BinOp::Le, true) => match ty { PrimType::I32 => (a as u32 as i32) <= (b as u32 as i32), _ => (a as i64) <= (b as i64) },
+        (BinOp::Gt, true) => match ty { PrimType::I32 => (a as u32 as i32) > (b as u32 as i32), _ => (a as i64) > (b as i64) },
+        (BinOp::Ge, true) => match ty { PrimType::I32 => (a as u32 as i32) >= (b as u32 as i32), _ => (a as i64) >= (b as i64) },
+        _ => return None,
+    };
+    Some(r)
 }
 
 fn count_defs_and_uses_exhaustive(
@@ -600,17 +1149,40 @@ fn count_defs_and_uses_exhaustive(
                 MirInst::Load { dst, base, index, .. } | MirInst::SimdLoad { dst, base, index, .. } => {
                     inc(&mut defs, *dst); inc(&mut uses, *base); inc(&mut uses, *index);
                 }
-                MirInst::ByteLoadLe { dst, base, byte_off, .. } => {
+                MirInst::ByteLoadLe { dst, base, byte_off, .. } | MirInst::ByteLoadBe { dst, base, byte_off, .. } => {
                     inc(&mut defs, *dst); inc(&mut uses, *base); inc(&mut uses, *byte_off);
                 }
                 MirInst::Store { base, index, val, .. } | MirInst::SimdStore { base, index, val, .. } => {
                     inc(&mut uses, *base); inc(&mut uses, *index); inc(&mut uses, *val);
                 }
-                MirInst::ByteStoreLe { base, byte_off, val, .. } => {
+                MirInst::ByteStoreLe { base, byte_off, val, .. } | MirInst::ByteStoreBe { base, byte_off, val, .. } => {
                     inc(&mut uses, *base); inc(&mut uses, *byte_off); inc(&mut uses, *val);
                 }
                 MirInst::BitRot { dst, val, count, .. } => {
                     inc(&mut defs, *dst); inc(&mut uses, *val); inc(&mut uses, *count);
+                }
+                MirInst::MulHiU64 { dst, lhs, rhs } => {
+                    inc(&mut defs, *dst); inc(&mut uses, *lhs); inc(&mut uses, *rhs);
+                }
+                MirInst::MemCopy { dst, dst_buf, dst_off, src_buf, src_off, len, .. } => {
+                    inc(&mut defs, *dst);
+                    inc(&mut uses, *dst_buf); inc(&mut uses, *dst_off);
+                    inc(&mut uses, *src_buf); inc(&mut uses, *src_off); inc(&mut uses, *len);
+                }
+                MirInst::Sha256Compress { dst, st, data, off, blocks, .. } => {
+                    inc(&mut defs, *dst);
+                    inc(&mut uses, *st); inc(&mut uses, *data); inc(&mut uses, *off); inc(&mut uses, *blocks);
+                }
+                MirInst::ChaCha20Xor { dst, key, nonce, counter, inp, in_off, out, out_off, len, .. } => {
+                    inc(&mut defs, *dst);
+                    inc(&mut uses, *key); inc(&mut uses, *nonce); inc(&mut uses, *counter);
+                    inc(&mut uses, *inp); inc(&mut uses, *in_off); inc(&mut uses, *out);
+                    inc(&mut uses, *out_off); inc(&mut uses, *len);
+                }
+                MirInst::Poly1305Blocks { dst, st, data, off, blocks, hibit, .. } => {
+                    inc(&mut defs, *dst);
+                    inc(&mut uses, *st); inc(&mut uses, *data); inc(&mut uses, *off);
+                    inc(&mut uses, *blocks); inc(&mut uses, *hibit);
                 }
                 MirInst::SimdFma { dst, a, b, c, .. } => {
                     inc(&mut defs, *dst); inc(&mut uses, *a); inc(&mut uses, *b); inc(&mut uses, *c);
@@ -627,7 +1199,7 @@ fn count_defs_and_uses_exhaustive(
                 MirInst::ArenaAllocSlice { dst, arena, len, .. } | MirInst::ArenaAllocTable { dst, arena, len, .. } => {
                     inc(&mut defs, *dst); inc(&mut uses, *arena); inc(&mut uses, *len);
                 }
-                MirInst::ArenaReset { arena, .. } => inc(&mut uses, *arena),
+                MirInst::ArenaReset { arena, .. } | MirInst::ArenaDestroy { arena, .. } => inc(&mut uses, *arena),
                 MirInst::DisjointCheck { a, b, .. } => { inc(&mut uses, *a); inc(&mut uses, *b); }
                 MirInst::LeaseEnter { targets, .. } | MirInst::LeaseExit { targets, .. } => {
                     for &t in targets { inc(&mut uses, t); }
@@ -761,12 +1333,25 @@ fn coalesce_single_def_copies(
                                 bounds: *bounds, span: *span,
                             })
                         }
+                        MirInst::ByteLoadBe { dst, base, byte_off, width, bounds, span }
+                            if *dst == t && *base != x && *byte_off != x =>
+                        {
+                            Some(MirInst::ByteLoadBe {
+                                dst: x, base: *base, byte_off: *byte_off, width: *width,
+                                bounds: *bounds, span: *span,
+                            })
+                        }
                         MirInst::BitRot { dst, val, count, is_left, is_u64 }
                             if *dst == t && *val != x && *count != x =>
                         {
                             Some(MirInst::BitRot {
                                 dst: x, val: *val, count: *count, is_left: *is_left, is_u64: *is_u64,
                             })
+                        }
+                        MirInst::MulHiU64 { dst, lhs, rhs }
+                            if *dst == t && *lhs != x && *rhs != x =>
+                        {
+                            Some(MirInst::MulHiU64 { dst: x, lhs: *lhs, rhs: *rhs })
                         }
                         _ => None,
                     };
@@ -790,11 +1375,13 @@ fn coalesce_single_def_copies(
 // Opt-1: Sound Post-Prover MIR Small-Function Inlining
 // ========================================================================= //
 
-const INLINE_MAX_BLOCKS: usize = 6;
-const INLINE_MAX_INSTS: usize = 64;
-const INLINE_MAX_VREGS: usize = 256;
+const INLINE_MAX_BLOCKS: usize = 36;
+const INLINE_MAX_INSTS: usize = 340;
+const INLINE_MAX_VREGS: usize = 320;
+const INLINE_TINY_INSTS: usize = 32;
+const INLINE_TOTAL_GROWTH_CAP: usize = 800;
 const INLINE_CALLER_INST_BUDGET: usize = 4096;
-const INLINE_CALLER_MAX_BLOCKS: usize = 2048;
+const INLINE_CALLER_MAX_BLOCKS: usize = 1024;
 
 struct InlineCandidate {
     inst_count: usize,
@@ -804,16 +1391,17 @@ struct InlineCandidate {
 }
 
 fn is_inline_param_ty(ty: &MirType) -> bool {
-    matches!(ty, MirType::Prim(_) | MirType::Slice { .. } | MirType::MutSlice { .. })
+    matches!(ty, MirType::Prim(_) | MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Struct(_))
 }
 
 fn is_inline_ret_ty(ty: &MirType) -> bool {
-    matches!(ty, MirType::Prim(_) | MirType::Slice { .. } | MirType::MutSlice { .. })
+    matches!(ty, MirType::Prim(_) | MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Struct(_))
 }
 
 fn types_inline_compatible(caller_ty: &MirType, callee_ty: &MirType) -> bool {
     match (caller_ty, callee_ty) {
         (MirType::Prim(a), MirType::Prim(b)) => a == b,
+        (MirType::Struct(a), MirType::Struct(b)) => a == b,
         (
             MirType::Slice { elem: e1, .. } | MirType::MutSlice { elem: e1, .. },
             MirType::Slice { elem: e2, .. } | MirType::MutSlice { elem: e2, .. },
@@ -922,14 +1510,22 @@ fn analyze_inline_candidate(
                 | MirInst::ArenaAllocSlice { .. }
                 | MirInst::ArenaAllocTable { .. }
                 | MirInst::ArenaReset { .. }
+                | MirInst::ArenaDestroy { .. }
                 | MirInst::OsCall { .. }
                 | MirInst::LeaseEnter { .. }
                 | MirInst::LeaseExit { .. }
-                | MirInst::LoopHint { .. }
-                | MirInst::AggregateMake { .. }
-                | MirInst::AggregateGet { .. } => return None,
+                | MirInst::LoopHint { .. } => return None,
+                MirInst::AggregateMake { dst, fields, ty } => {
+                    if !matches!(ty, MirType::Struct(_)) { return None; }
+                    mark_wr(&mut written, &mut referenced, *dst);
+                    for &fld in fields { mark_ref(&mut referenced, fld); }
+                }
+                MirInst::AggregateGet { dst, agg, .. } => {
+                    mark_wr(&mut written, &mut referenced, *dst);
+                    mark_ref(&mut referenced, *agg);
+                }
                 MirInst::InoutWriteBack { param, val, ty } => {
-                    if !matches!(ty, MirType::Prim(_)) {
+                    if !matches!(ty, MirType::Prim(_) | MirType::Struct(_)) {
                         return None;
                     }
                     if !callee.params.iter().any(|p| p.vreg == *param && p.is_inout && is_value_inout_ty(&p.ty)) {
@@ -967,20 +1563,47 @@ fn analyze_inline_candidate(
                 }
             }
         }
-        // Strictly acyclic forward DAG (no loops/back-edges, no traps)
+        // Check valid target bounds; acyclicity verified below via 3-color DFS (supports nested-if DAGs where merge_bb < bi!)
         match bb.term {
             MirTerm::Goto(t) => {
-                if (t as usize) <= bi || (t as usize) >= nb { return None; }
+                if (t as usize) >= nb { return None; }
             }
             MirTerm::Branch { cond, then_bb, else_bb } => {
-                if (then_bb as usize) <= bi || (then_bb as usize) >= nb { return None; }
-                if (else_bb as usize) <= bi || (else_bb as usize) >= nb { return None; }
+                if (then_bb as usize) >= nb || (else_bb as usize) >= nb { return None; }
                 mark_ref(&mut referenced, cond);
             }
             MirTerm::Return(r) => {
                 if let Some(rv) = r { mark_ref(&mut referenced, rv); }
             }
             MirTerm::Trap(_) => return None,
+        }
+    }
+
+    // 3-color DFS cycle check from entry block 0 (rejects any loop/cycle while allowing arbitrary acyclic DAGs!)
+    let mut color = vec![0u8; nb]; // 0=unvisited, 1=visiting, 2=done
+    let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+    while let Some((u, exiting)) = stack.pop() {
+        if exiting {
+            color[u] = 2;
+            continue;
+        }
+        if color[u] == 2 { continue; }
+        if color[u] == 1 { return None; }
+        color[u] = 1;
+        stack.push((u, true));
+        match callee.blocks[u].term {
+            MirTerm::Goto(t) => {
+                let ti = t as usize;
+                if color[ti] == 1 { return None; }
+                if color[ti] == 0 { stack.push((ti, false)); }
+            }
+            MirTerm::Branch { then_bb, else_bb, .. } => {
+                for t in [then_bb as usize, else_bb as usize] {
+                    if color[t] == 1 { return None; }
+                    if color[t] == 0 { stack.push((t, false)); }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1014,16 +1637,29 @@ fn visit_inst_uses(inst: &MirInst, mut f: impl FnMut(VReg)) {
         MirInst::Binary { lhs, rhs, .. } | MirInst::SimdBin { lhs, rhs, .. }
         | MirInst::DisjointCheck { a: lhs, b: rhs, .. } => { f(*lhs); f(*rhs); }
         MirInst::Load { base, index, .. } | MirInst::SimdLoad { base, index, .. } => { f(*base); f(*index); }
-        MirInst::ByteLoadLe { base, byte_off, .. } => { f(*base); f(*byte_off); }
+        MirInst::ByteLoadLe { base, byte_off, .. } | MirInst::ByteLoadBe { base, byte_off, .. } => { f(*base); f(*byte_off); }
         MirInst::Store { base, index, val, .. } | MirInst::SimdStore { base, index, val, .. } => { f(*base); f(*index); f(*val); }
-        MirInst::ByteStoreLe { base, byte_off, val, .. } => { f(*base); f(*byte_off); f(*val); }
+        MirInst::ByteStoreLe { base, byte_off, val, .. } | MirInst::ByteStoreBe { base, byte_off, val, .. } => { f(*base); f(*byte_off); f(*val); }
         MirInst::BitRot { val, count, .. } => { f(*val); f(*count); }
+        MirInst::MulHiU64 { lhs, rhs, .. } => { f(*lhs); f(*rhs); }
+        MirInst::MemCopy { dst_buf, dst_off, src_buf, src_off, len, .. } => {
+            f(*dst_buf); f(*dst_off); f(*src_buf); f(*src_off); f(*len);
+        }
+        MirInst::Sha256Compress { st, data, off, blocks, .. } => {
+            f(*st); f(*data); f(*off); f(*blocks);
+        }
+        MirInst::ChaCha20Xor { key, nonce, counter, inp, in_off, out, out_off, len, .. } => {
+            f(*key); f(*nonce); f(*counter); f(*inp); f(*in_off); f(*out); f(*out_off); f(*len);
+        }
+        MirInst::Poly1305Blocks { st, data, off, blocks, hibit, .. } => {
+            f(*st); f(*data); f(*off); f(*blocks); f(*hibit);
+        }
         MirInst::SimdFma { a, b, c, .. } => { f(*a); f(*b); f(*c); }
         MirInst::SimdSelect { mask, a, b, .. } => { f(*mask); f(*a); f(*b); }
         MirInst::Crc32c { acc, val, .. } => { f(*acc); f(*val); }
         MirInst::ArenaInit { cap_bytes, .. } => f(*cap_bytes),
         MirInst::ArenaAllocSlice { arena, len, .. } | MirInst::ArenaAllocTable { arena, len, .. } => { f(*arena); f(*len); }
-        MirInst::ArenaReset { arena, .. } => f(*arena),
+        MirInst::ArenaReset { arena, .. } | MirInst::ArenaDestroy { arena, .. } => f(*arena),
         MirInst::LeaseEnter { targets, .. } | MirInst::LeaseExit { targets, .. } => { for &t in targets { f(t); } }
         MirInst::Call { args, .. } | MirInst::OsCall { args, .. } => { for &a in args { f(a); } }
         MirInst::SubSlice { base, lo, hi, .. } => { f(*base); f(*lo); f(*hi); }
@@ -1109,8 +1745,42 @@ fn remap_inlined_inst(
         MirInst::ByteStoreLe { base, byte_off, val, width, bounds, span } => Some(MirInst::ByteStoreLe {
             base: m(*base), byte_off: m(*byte_off), val: m(*val), width: *width, bounds: *bounds, span: *span,
         }),
+        MirInst::ByteLoadBe { dst, base, byte_off, width, bounds, span } => Some(MirInst::ByteLoadBe {
+            dst: m(*dst), base: m(*base), byte_off: m(*byte_off), width: *width, bounds: *bounds, span: *span,
+        }),
+        MirInst::ByteStoreBe { base, byte_off, val, width, bounds, span } => Some(MirInst::ByteStoreBe {
+            base: m(*base), byte_off: m(*byte_off), val: m(*val), width: *width, bounds: *bounds, span: *span,
+        }),
         MirInst::BitRot { dst, val, count, is_left, is_u64 } => Some(MirInst::BitRot {
             dst: m(*dst), val: m(*val), count: m(*count), is_left: *is_left, is_u64: *is_u64,
+        }),
+        MirInst::MulHiU64 { dst, lhs, rhs } => Some(MirInst::MulHiU64 {
+            dst: m(*dst), lhs: m(*lhs), rhs: m(*rhs),
+        }),
+        MirInst::MemCopy { dst, dst_buf, dst_off, src_buf, src_off, len, span } => Some(MirInst::MemCopy {
+            dst: m(*dst), dst_buf: m(*dst_buf), dst_off: m(*dst_off),
+            src_buf: m(*src_buf), src_off: m(*src_off), len: m(*len), span: *span,
+        }),
+        MirInst::Sha256Compress { dst, st, data, off, blocks, span } => Some(MirInst::Sha256Compress {
+            dst: m(*dst), st: m(*st), data: m(*data), off: m(*off), blocks: m(*blocks), span: *span,
+        }),
+        MirInst::ChaCha20Xor { dst, key, nonce, counter, inp, in_off, out, out_off, len, span } => Some(MirInst::ChaCha20Xor {
+            dst: m(*dst), key: m(*key), nonce: m(*nonce), counter: m(*counter),
+            inp: m(*inp), in_off: m(*in_off), out: m(*out), out_off: m(*out_off), len: m(*len), span: *span,
+        }),
+        MirInst::Poly1305Blocks { dst, st, data, off, blocks, hibit, span } => Some(MirInst::Poly1305Blocks {
+            dst: m(*dst), st: m(*st), data: m(*data), off: m(*off), blocks: m(*blocks), hibit: m(*hibit), span: *span,
+        }),
+        MirInst::AggregateMake { dst, fields, ty } => Some(MirInst::AggregateMake {
+            dst: m(*dst),
+            fields: fields.iter().map(|&fld| m(fld)).collect(),
+            ty: ty.clone(),
+        }),
+        MirInst::AggregateGet { dst, agg, field_idx, ty } => Some(MirInst::AggregateGet {
+            dst: m(*dst),
+            agg: m(*agg),
+            field_idx: *field_idx,
+            ty: ty.clone(),
         }),
         MirInst::InoutWriteBack { param, val, ty } => {
             let pi = callee.params.iter().position(|p| p.vreg == *param)?;
@@ -1127,12 +1797,11 @@ fn remap_inlined_inst(
         | MirInst::ArenaAllocSlice { .. }
         | MirInst::ArenaAllocTable { .. }
         | MirInst::ArenaReset { .. }
+        | MirInst::ArenaDestroy { .. }
         | MirInst::LeaseEnter { .. }
         | MirInst::LeaseExit { .. }
         | MirInst::LoopHint { .. }
-        | MirInst::OsCall { .. }
-        | MirInst::AggregateMake { .. }
-        | MirInst::AggregateGet { .. } => None,
+        | MirInst::OsCall { .. } => None,
     }
 }
 
@@ -1147,12 +1816,31 @@ fn inline_small_functions(
         name_to_id.insert(f.name.clone(), i);
     }
     let is_rec = compute_recursive_funcs(module, &name_to_id);
+    // Count total call sites per function across the module so large/medium helpers called dozens of times
+    // (e.g. `fp_mul`, `mod_add`, `p256_point_add_ws`) don't cause quadratic codegen bloat or compile-time spikes!
+    let mut call_sites = vec![0usize; nfuncs];
+    for f in &module.funcs {
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let MirInst::Call { callee, is_extern: false, .. } = inst {
+                    if let Some(&cid) = name_to_id.get(callee) {
+                        call_sites[cid] += 1;
+                    }
+                }
+            }
+        }
+    }
     let mut candidates: Vec<Option<InlineCandidate>> = Vec::with_capacity(nfuncs);
     for (i, f) in module.funcs.iter().enumerate() {
         if is_rec[i] {
             candidates.push(None);
         } else {
-            candidates.push(analyze_inline_candidate(f, fn_inout_masks));
+            let cand = analyze_inline_candidate(f, fn_inout_masks).filter(|c| {
+                c.inst_count <= INLINE_TINY_INSTS
+                    || (call_sites[i] <= 4 && c.inst_count.saturating_mul(call_sites[i].max(1)) <= INLINE_TOTAL_GROWTH_CAP)
+                    || (c.inst_count <= 96 && c.inst_count.saturating_mul(call_sites[i].max(1)) <= INLINE_TOTAL_GROWTH_CAP)
+            });
+            candidates.push(cand);
         }
     }
     if candidates.iter().all(|c| c.is_none()) {
@@ -1232,7 +1920,7 @@ fn inline_small_functions(
                 for (pi, p) in cf.params.iter().enumerate() {
                     let arg_v = caller_args[pi];
                     let direct_ok = if p.is_inout && is_value_inout_ty(&p.ty) {
-                        single_block && arg_unique[pi]
+                        arg_unique[pi]
                     } else {
                         !cand.param_written[pi] && arg_unique[pi]
                     };
@@ -1291,10 +1979,110 @@ fn inline_small_functions(
                     let after_bb_id = callee_base_bb + (cf.blocks.len() as BlockId);
                     f.blocks[bi].term = MirTerm::Goto(callee_base_bb);
 
+                    // Track untouched `inout` shadow locals (`p_local = Copy(p_param)` in bb 0) across the DAG
+                    // so early-return `InoutWriteBack` on error paths before any mutation is cleanly elided!
+                    let cnb = cf.blocks.len();
+                    let mut inout_shadows: Vec<(VReg, VReg)> = Vec::new(); // (param_vreg, local_vreg)
+                    if let Some(entry_bb) = cf.blocks.first() {
+                        for inst in &entry_bb.insts {
+                            if let MirInst::Copy { dst, src, .. } = *inst {
+                                if cf.params.iter().any(|p| p.vreg == src && p.is_inout && is_value_inout_ty(&p.ty)) {
+                                    inout_shadows.push((src, dst));
+                                }
+                            }
+                        }
+                    }
+                    let n_sh = inout_shadows.len();
+                    let mut dirty_in = vec![vec![false; n_sh]; cnb];
+                    let mut dirty_out = vec![vec![false; n_sh]; cnb];
+                    if n_sh > 0 {
+                        for _ in 0..cnb {
+                            let mut chg = false;
+                            for cbi in 0..cnb {
+                                let mut cur = dirty_in[cbi].clone();
+                                for inst in &cf.blocks[cbi].insts {
+                                    if cbi == 0 {
+                                        if let MirInst::Copy { dst, src, .. } = *inst {
+                                            if inout_shadows.iter().any(|&(pv, lv)| pv == src && lv == dst) {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    if let Some(d) = opt_inst_dst(inst) {
+                                        for (si, &(_, lv)) in inout_shadows.iter().enumerate() {
+                                            if d == lv { cur[si] = true; }
+                                        }
+                                    }
+                                    if let MirInst::Call { callee: cname, args, is_extern: false, .. } = inst {
+                                        if let Some(mask) = fn_inout_masks.get(cname.as_str()) {
+                                            for (ai, &a) in args.iter().enumerate() {
+                                                if mask.get(ai).copied().unwrap_or(false) {
+                                                    for (si, &(_, lv)) in inout_shadows.iter().enumerate() {
+                                                        if a == lv { cur[si] = true; }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if cur != dirty_out[cbi] {
+                                    dirty_out[cbi] = cur;
+                                    chg = true;
+                                }
+                                let succs: [Option<usize>; 2] = match cf.blocks[cbi].term {
+                                    MirTerm::Goto(t) => [Some(t as usize), None],
+                                    MirTerm::Branch { then_bb, else_bb, .. } => [Some(then_bb as usize), Some(else_bb as usize)],
+                                    _ => [None, None],
+                                };
+                                for s_opt in succs.into_iter().flatten() {
+                                    if s_opt < cnb {
+                                        for si in 0..n_sh {
+                                            if dirty_out[cbi][si] && !dirty_in[s_opt][si] {
+                                                dirty_in[s_opt][si] = true;
+                                                chg = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !chg { break; }
+                        }
+                    }
+
                     for (cbi, cbb) in cf.blocks.iter().enumerate() {
                         let new_id = callee_base_bb + (cbi as BlockId);
                         let mut new_insts = Vec::with_capacity(cbb.insts.len() + 1);
+                        let mut cur_dirty = dirty_in[cbi].clone();
                         for cinst in &cbb.insts {
+                            if let MirInst::InoutWriteBack { param, val, .. } = *cinst {
+                                if let Some(si) = inout_shadows.iter().position(|&(pv, lv)| pv == param && lv == val) {
+                                    let pi_unique = cf.params.iter()
+                                        .position(|p| p.vreg == param)
+                                        .map(|pi| arg_unique[pi])
+                                        .unwrap_or(false);
+                                    if !cur_dirty[si] && pi_unique {
+                                        continue; // Shadow local untouched on all paths & non-aliased -> writeback is a no-op!
+                                    }
+                                }
+                            }
+                            if !(cbi == 0 && matches!(*cinst, MirInst::Copy { dst, src, .. } if inout_shadows.iter().any(|&(pv, lv)| pv == src && lv == dst))) {
+                                if let Some(d) = opt_inst_dst(cinst) {
+                                    for (si, &(_, lv)) in inout_shadows.iter().enumerate() {
+                                        if d == lv { cur_dirty[si] = true; }
+                                    }
+                                }
+                                if let MirInst::Call { callee: cname, args, is_extern: false, .. } = cinst {
+                                    if let Some(mask) = fn_inout_masks.get(cname.as_str()) {
+                                        for (ai, &a) in args.iter().enumerate() {
+                                            if mask.get(ai).copied().unwrap_or(false) {
+                                                for (si, &(_, lv)) in inout_shadows.iter().enumerate() {
+                                                    if a == lv { cur_dirty[si] = true; }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(ri) = remap_inlined_inst(cinst, &vmap, cf, &caller_args) {
                                 new_insts.push(ri);
                             }
@@ -1339,4 +2127,340 @@ fn inline_small_functions(
         }
     }
     modified_fns
+}
+
+/// Canonicalize CFG block order into Reverse Post-Order (RPO) from entry block `0`,
+/// stripping unreachable blocks and remapping all `MirTerm` targets & `LoopHint.header` IDs.
+/// Guarantees every natural loop header precedes its body/latch (`hdr <= tail`) after inlining.
+fn renumber_blocks_rpo(f: &mut MirFn) {
+    let nb = f.blocks.len();
+    if nb <= 1 {
+        return;
+    }
+    let mut visited = vec![false; nb];
+    let mut postorder: Vec<usize> = Vec::with_capacity(nb);
+    // Iterative DFS post-order: visit `else_bb` before `then_bb` so RPO places `then_bb` immediately after header
+    let mut stack: Vec<(usize, bool)> = Vec::with_capacity(nb);
+    stack.push((0, false));
+    while let Some((u, expanded)) = stack.pop() {
+        if expanded {
+            postorder.push(u);
+            continue;
+        }
+        if visited[u] {
+            continue;
+        }
+        visited[u] = true;
+        stack.push((u, true));
+        match f.blocks[u].term {
+            MirTerm::Goto(t) => {
+                let ti = t as usize;
+                if ti < nb && !visited[ti] {
+                    stack.push((ti, false));
+                }
+            }
+            MirTerm::Branch { then_bb, else_bb, .. } => {
+                let ti = then_bb as usize;
+                let ei = else_bb as usize;
+                if ti < nb && !visited[ti] {
+                    stack.push((ti, false));
+                }
+                if ei < nb && !visited[ei] {
+                    stack.push((ei, false));
+                }
+            }
+            _ => {}
+        }
+    }
+    postorder.reverse();
+    let new_nb = postorder.len();
+    let mut old_to_new: Vec<Option<BlockId>> = vec![None; nb];
+    for (new_i, &old_i) in postorder.iter().enumerate() {
+        old_to_new[old_i] = Some(new_i as BlockId);
+    }
+    let already_ordered = new_nb == nb && postorder.iter().enumerate().all(|(i, &o)| i == o);
+    if already_ordered {
+        return;
+    }
+    let mut old_blocks: Vec<Option<MirBlock>> = f.blocks.drain(..).map(Some).collect();
+    let mut new_blocks = Vec::with_capacity(new_nb);
+    for (new_i, &old_i) in postorder.iter().enumerate() {
+        let mut bb = old_blocks[old_i].take().unwrap();
+        bb.id = new_i as BlockId;
+        bb.insts.retain_mut(|inst| {
+            if let MirInst::LoopHint { header, .. } = inst {
+                if let Some(nh) = old_to_new.get(*header as usize).and_then(|&x| x) {
+                    *header = nh;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        });
+        bb.term = match bb.term {
+            MirTerm::Goto(t) => MirTerm::Goto(old_to_new[t as usize].unwrap()),
+            MirTerm::Branch { cond, then_bb, else_bb } => MirTerm::Branch {
+                cond,
+                then_bb: old_to_new[then_bb as usize].unwrap(),
+                else_bb: old_to_new[else_bb as usize].unwrap(),
+            },
+            other => other,
+        };
+        new_blocks.push(bb);
+    }
+    f.blocks = new_blocks;
+}
+
+/// Whole-program reachability dead-function elimination for executable/exported builds (`raisin build`).
+/// Roots on `main` + any `@export` symbol; if a module has neither (library/test object), leaves all
+/// functions intact. Returns the number of pruned unreachable functions.
+pub fn prune_unreachable_funcs(module: &mut MirModule) -> usize {
+    prune_unreachable_funcs_mode(module, false)
+}
+
+pub fn prune_unreachable_funcs_mode(module: &mut MirModule, keep_local_defs: bool) -> usize {
+    let n = module.funcs.len();
+    let mut name_to_id: HashMap<String, usize> = HashMap::with_capacity(n);
+    let mut roots: Vec<usize> = Vec::new();
+    for (i, f) in module.funcs.iter().enumerate() {
+        name_to_id.insert(f.name.clone(), i);
+        if f.name == "main"
+            || f.export_sym.is_some()
+            || (keep_local_defs && !f.name.starts_with("__m") && !f.is_test)
+        {
+            roots.push(i);
+        }
+    }
+    if roots.is_empty() {
+        return 0;
+    }
+    let mut reachable = vec![false; n];
+    let mut work = Vec::with_capacity(n);
+    for r in roots {
+        if !reachable[r] {
+            reachable[r] = true;
+            work.push(r);
+        }
+    }
+    while let Some(fi) = work.pop() {
+        for bb in &module.funcs[fi].blocks {
+            for inst in &bb.insts {
+                if let MirInst::Call { callee, is_extern: false, .. } = inst {
+                    if let Some(&cid) = name_to_id.get(callee) {
+                        if !reachable[cid] {
+                            reachable[cid] = true;
+                            work.push(cid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let before = module.funcs.len();
+    let mut idx = 0usize;
+    module.funcs.retain(|_| {
+        let keep = reachable[idx];
+        idx += 1;
+        keep
+    });
+    before - module.funcs.len()
+}
+
+/// Whole-function Struct Scalar Replacement of Aggregates (SROA):
+/// Replaces any non-escaping local struct VReg (whose fields are all primitives and which is only
+/// accessed via `AggregateMake`, `AggregateGet`, and eligible struct `Copy`s — never passed to
+/// remaining `Call`/`Return`/`InoutWriteBack`) with `k` scalar VRegs so downstream copy-prop,
+/// DCE, and register allocation keep every field (`FrameHeader`, `DirScanState`, `ExactIoCursor`)
+/// directly in CPU registers with ZERO stack struct copies!
+fn sroa_struct_vregs(
+    f: &mut MirFn,
+    struct_layouts: &std::collections::BTreeMap<String, MirStructLayout>,
+    stats: &mut OptStats,
+) {
+    let orig_n = f.vreg_types.len();
+    if orig_n == 0 || struct_layouts.is_empty() {
+        return;
+    }
+    let mut eligible = vec![false; orig_n];
+    let mut any_cand = false;
+    for (i, ty) in f.vreg_types.iter().enumerate() {
+        if let MirType::Struct(ref sname) = *ty {
+            if let Some(sl) = struct_layouts.get(sname) {
+                if !sl.fields.is_empty() && sl.fields.len() <= 8
+                    && sl.fields.iter().all(|(_, fty)| matches!(fty, MirType::Prim(_)))
+                {
+                    eligible[i] = true;
+                    any_cand = true;
+                }
+            }
+        }
+    }
+    if !any_cand {
+        return;
+    }
+    for p in &f.params {
+        let pi = p.vreg as usize;
+        if pi < orig_n { eligible[pi] = false; }
+    }
+
+    let mut has_def = vec![false; orig_n];
+    let mut copy_edges: Vec<(usize, usize)> = Vec::new();
+
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                MirInst::AggregateMake { dst, fields, ty } => {
+                    let di = *dst as usize;
+                    if di < orig_n && eligible[di] {
+                        let ok_len = match ty {
+                            MirType::Struct(ref sn) => struct_layouts.get(sn).map(|sl| sl.fields.len() == fields.len()).unwrap_or(false),
+                            _ => false,
+                        };
+                        if ok_len && f.vreg_types[di] == *ty {
+                            has_def[di] = true;
+                        } else {
+                            eligible[di] = false;
+                        }
+                    }
+                    for &fld in fields {
+                        let fi = fld as usize;
+                        if fi < orig_n { eligible[fi] = false; }
+                    }
+                }
+                MirInst::AggregateGet { dst, agg, field_idx, .. } => {
+                    let di = *dst as usize;
+                    if di < orig_n { eligible[di] = false; }
+                    let ai = *agg as usize;
+                    if ai < orig_n && eligible[ai] {
+                        let ok_idx = match &f.vreg_types[ai] {
+                            MirType::Struct(sn) => struct_layouts.get(sn).map(|sl| (*field_idx as usize) < sl.fields.len()).unwrap_or(false),
+                            _ => false,
+                        };
+                        if !ok_idx { eligible[ai] = false; }
+                    }
+                }
+                MirInst::Copy { dst, src, .. } => {
+                    let (di, si) = (*dst as usize, *src as usize);
+                    if di < orig_n && si < orig_n && (eligible[di] || eligible[si]) {
+                        if eligible[di] && eligible[si] && f.vreg_types[di] == f.vreg_types[si] {
+                            has_def[di] = true;
+                            copy_edges.push((di, si));
+                        } else {
+                            eligible[di] = false;
+                            eligible[si] = false;
+                        }
+                    }
+                }
+                other => {
+                    visit_inst_uses(other, |u| {
+                        let ui = u as usize;
+                        if ui < orig_n { eligible[ui] = false; }
+                    });
+                    if let Some(d) = opt_inst_dst(other) {
+                        let di = d as usize;
+                        if di < orig_n { eligible[di] = false; }
+                    }
+                    if let MirInst::InoutWriteBack { param, val, .. } = other {
+                        if (*param as usize) < orig_n { eligible[*param as usize] = false; }
+                        if (*val as usize) < orig_n { eligible[*val as usize] = false; }
+                    }
+                }
+            }
+        }
+        match bb.term {
+            MirTerm::Branch { cond, .. } => {
+                if (cond as usize) < orig_n { eligible[cond as usize] = false; }
+            }
+            MirTerm::Return(Some(r)) => {
+                if (r as usize) < orig_n { eligible[r as usize] = false; }
+            }
+            _ => {}
+        }
+    }
+
+    for i in 0..orig_n {
+        if eligible[i] && !has_def[i] {
+            eligible[i] = false;
+        }
+    }
+    loop {
+        let mut chg = false;
+        for &(d, s) in &copy_edges {
+            if eligible[d] != eligible[s] {
+                eligible[d] = false;
+                eligible[s] = false;
+                chg = true;
+            }
+        }
+        if !chg { break; }
+    }
+
+    let mut scalar_slots: Vec<Option<Vec<(VReg, MirType)>>> = vec![None; orig_n];
+    let mut replaced_any = false;
+    for i in 0..orig_n {
+        if !eligible[i] { continue; }
+        let sname = match &f.vreg_types[i] {
+            MirType::Struct(sn) => sn.clone(),
+            _ => continue,
+        };
+        let Some(sl) = struct_layouts.get(&sname) else { continue; };
+        let mut fields_vregs = Vec::with_capacity(sl.fields.len());
+        for (_, fty) in &sl.fields {
+            let nv = f.vreg_types.len() as VReg;
+            f.vreg_types.push(fty.clone());
+            fields_vregs.push((nv, fty.clone()));
+        }
+        scalar_slots[i] = Some(fields_vregs);
+        replaced_any = true;
+    }
+    if !replaced_any {
+        return;
+    }
+
+    for bb in &mut f.blocks {
+        let mut new_insts = Vec::with_capacity(bb.insts.len() + 8);
+        for inst in bb.insts.drain(..) {
+            match inst {
+                MirInst::AggregateMake { dst, fields, .. }
+                    if (dst as usize) < orig_n && scalar_slots[dst as usize].is_some() =>
+                {
+                    let slots = scalar_slots[dst as usize].as_ref().unwrap();
+                    for (fi, &(sv, ref fty)) in slots.iter().enumerate() {
+                        new_insts.push(MirInst::Copy { dst: sv, src: fields[fi], ty: fty.clone() });
+                    }
+                    stats.copies_propagated += 1;
+                }
+                MirInst::AggregateGet { dst, agg, field_idx, ty }
+                    if (agg as usize) < orig_n && scalar_slots[agg as usize].is_some() =>
+                {
+                    let (sv, _) = &scalar_slots[agg as usize].as_ref().unwrap()[field_idx as usize];
+                    new_insts.push(MirInst::Copy { dst, src: *sv, ty });
+                    stats.copies_propagated += 1;
+                }
+                MirInst::Copy { dst, src, .. }
+                    if (dst as usize) < orig_n
+                        && (src as usize) < orig_n
+                        && scalar_slots[dst as usize].is_some()
+                        && scalar_slots[src as usize].is_some() =>
+                {
+                    if dst != src {
+                        let dslots = scalar_slots[dst as usize].as_ref().unwrap();
+                        let sslots = scalar_slots[src as usize].as_ref().unwrap();
+                        for fi in 0..dslots.len() {
+                            new_insts.push(MirInst::Copy {
+                                dst: dslots[fi].0,
+                                src: sslots[fi].0,
+                                ty: dslots[fi].1.clone(),
+                            });
+                        }
+                    }
+                    stats.copies_propagated += 1;
+                }
+                other => new_insts.push(other),
+            }
+        }
+        bb.insts = new_insts;
+    }
 }

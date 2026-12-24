@@ -197,6 +197,26 @@ pub enum OsOp {
     FdClose,
     Fork,
     WaitPid,
+    // v0.7: Bare-metal TCP / Epoll / Pipe / Splice / CSPRNG / Realtime primitives
+    RealtimeSec,
+    GetRandom,
+    TcpListen,
+    TcpAccept,
+    TcpConnect,
+    TcpBindDevice,
+    TcpLocalPort,
+    TcpGetError,
+    TcpRead,
+    TcpWrite,
+    TcpWritev2,
+    TcpShutdownWr,
+    TcpInfo,
+    EpollCreate,
+    EpollCtl,
+    EpollWait,
+    Pipe2,
+    Splice,
+    Kill,
 }
 
 /// True iff an `inout` parameter of this type requires value-level pass-by-pointer & write-back
@@ -320,6 +340,8 @@ pub enum MirInst {
     ArenaAllocSlice { dst: VReg, arena: VReg, elem: PrimType, len: VReg, region_name: String },
     ArenaAllocTable { dst: VReg, arena: VReg, struct_name: String, len: VReg, col_count: u32, region_name: String },
     ArenaReset { arena: VReg, region_name: String, span: Span },
+    /// v0.7: Lexical arena scope exit (`SYS_munmap` for mmap arenas; 0-cycle no-op for stack arenas <= 2048B).
+    ArenaDestroy { arena: VReg, region_name: String, span: Span },
     DisjointCheck { a: VReg, b: VReg, span: Span },
     LeaseEnter { targets: Vec<VReg>, span: Span },
     LeaseExit { targets: Vec<VReg>, span: Span },
@@ -375,6 +397,72 @@ pub enum MirInst {
         count: VReg,
         is_left: bool,
         is_u64: bool,
+    },
+    /// v0.7: Unscaled big-endian multi-byte load (`width ∈ {2, 4, 8}`, `dst` is U32 for 2/4, U64 for 8).
+    ByteLoadBe {
+        dst: VReg,
+        base: VReg,
+        byte_off: VReg,
+        width: u8,
+        bounds: BoundsProof,
+        span: Span,
+    },
+    /// v0.7: Unscaled big-endian multi-byte store (`width ∈ {2, 4, 8}`, `val` is U32 for 2/4, U64 for 8).
+    ByteStoreBe {
+        base: VReg,
+        byte_off: VReg,
+        val: VReg,
+        width: u8,
+        bounds: BoundsProof,
+        span: Span,
+    },
+    /// v0.7: Hardware 64x64 -> upper 64-bit unsigned multiply (`MUL r64 -> RDX`, `effect(pure)`).
+    MulHiU64 {
+        dst: VReg,
+        lhs: VReg,
+        rhs: VReg,
+    },
+    /// v0.7: Overlap-safe runtime-bounds-checked byte copy (`memmove`, `effect(pure)`, returns `len as i64` or `-22`).
+    MemCopy {
+        dst: VReg,
+        dst_buf: VReg,
+        dst_off: VReg,
+        src_buf: VReg,
+        src_off: VReg,
+        len: VReg,
+        span: Span,
+    },
+    /// v0.7: Hardware-accelerated FIPS 180-4 SHA-256 multi-block compression (`effect(pure)`, returns `blocks as i64` or `-22`).
+    Sha256Compress {
+        dst: VReg,
+        st: VReg,
+        data: VReg,
+        off: VReg,
+        blocks: VReg,
+        span: Span,
+    },
+    /// v0.7: Hardware-accelerated RFC 8439 ChaCha20 XOR stream cipher (`effect(pure)`, in-place safe, returns `len as i64` or `-22`).
+    ChaCha20Xor {
+        dst: VReg,
+        key: VReg,
+        nonce: VReg,
+        counter: VReg,
+        inp: VReg,
+        in_off: VReg,
+        out: VReg,
+        out_off: VReg,
+        len: VReg,
+        span: Span,
+    },
+    /// v0.7: Hardware MUL+ADC RFC 8439 Poly1305 multi-block MAC update (`effect(pure)`, returns `blocks as i64` or `-22`).
+    Poly1305Blocks {
+        dst: VReg,
+        st: VReg,
+        data: VReg,
+        off: VReg,
+        blocks: VReg,
+        hibit: VReg,
+        span: Span,
     },
 }
 
@@ -1185,8 +1273,10 @@ struct FnLower<'a> {
     vars: Vec<(&'a str, VReg, bool)>,
     /// Active lexical `lease(...)` scopes to unwind in reverse order before every `return`/`break`/`continue`
     lexical_leases: Vec<(Vec<VReg>, Span)>,
-    /// Active loop targets `(continue_bb, break_bb, lease_depth)`
-    loop_stack: Vec<(BlockId, BlockId, usize)>,
+    /// Active lexical `arena ... { ... }` scopes to destroy (`SYS_munmap` / stack release) on scope exit & unwind
+    lexical_arenas: Vec<(VReg, String, Span)>,
+    /// Active loop targets `(continue_bb, break_bb, lease_depth, arena_depth)`
+    loop_stack: Vec<(BlockId, BlockId, usize, usize)>,
     blocks: Vec<MirBlock>,
     cur_bb: BlockId,
     next_alias: u32,
@@ -1222,6 +1312,7 @@ impl<'a> FnLower<'a> {
             inout_value_params: Vec::new(),
             vars: Vec::with_capacity(16),
             lexical_leases: Vec::new(),
+            lexical_arenas: Vec::new(),
             loop_stack: Vec::new(),
             blocks,
             cur_bb: 0,
@@ -1644,7 +1735,7 @@ impl<'a> FnLower<'a> {
 
                 self.cur_bb = body_bb;
                 let cont_target = latch_bb.unwrap_or(header_bb);
-                self.loop_stack.push((cont_target, exit_bb, self.lexical_leases.len()));
+                self.loop_stack.push((cont_target, exit_bb, self.lexical_leases.len(), self.lexical_arenas.len()));
                 for &s in body { self.lower_stmt(s); }
                 self.loop_stack.pop();
 
@@ -1690,7 +1781,7 @@ impl<'a> FnLower<'a> {
 
                 self.cur_bb = body_bb;
                 let saved_scope = self.vars.len();
-                self.loop_stack.push((header_bb, exit_bb, self.lexical_leases.len()));
+                self.loop_stack.push((header_bb, exit_bb, self.lexical_leases.len(), self.lexical_arenas.len()));
                 for &s in body { self.lower_stmt(s); }
                 self.loop_stack.pop();
                 self.vars.truncate(saved_scope);
@@ -1700,10 +1791,14 @@ impl<'a> FnLower<'a> {
                 self.cur_bb = exit_bb;
             }
             StmtKind::Break => {
-                if let Some(&(_, break_bb, lease_depth)) = self.loop_stack.last() {
+                if let Some(&(_, break_bb, lease_depth, arena_depth)) = self.loop_stack.last() {
                     let unwind: Vec<(Vec<VReg>, Span)> = self.lexical_leases[lease_depth..].iter().rev().cloned().collect();
                     for (tv, lsp) in unwind {
                         self.emit(MirInst::LeaseExit { targets: tv, span: lsp });
+                    }
+                    let aunwind: Vec<(VReg, String, Span)> = self.lexical_arenas[arena_depth..].iter().rev().cloned().collect();
+                    for (ar, rname, asp) in aunwind {
+                        self.emit(MirInst::ArenaDestroy { arena: ar, region_name: rname, span: asp });
                     }
                     self.terminate(MirTerm::Goto(break_bb));
                 } else {
@@ -1711,10 +1806,14 @@ impl<'a> FnLower<'a> {
                 }
             }
             StmtKind::Continue => {
-                if let Some(&(cont_bb, _, lease_depth)) = self.loop_stack.last() {
+                if let Some(&(cont_bb, _, lease_depth, arena_depth)) = self.loop_stack.last() {
                     let unwind: Vec<(Vec<VReg>, Span)> = self.lexical_leases[lease_depth..].iter().rev().cloned().collect();
                     for (tv, lsp) in unwind {
                         self.emit(MirInst::LeaseExit { targets: tv, span: lsp });
+                    }
+                    let aunwind: Vec<(VReg, String, Span)> = self.lexical_arenas[arena_depth..].iter().rev().cloned().collect();
+                    for (ar, rname, asp) in aunwind {
+                        self.emit(MirInst::ArenaDestroy { arena: ar, region_name: rname, span: asp });
                     }
                     self.terminate(MirTerm::Goto(cont_bb));
                 } else {
@@ -1980,22 +2079,28 @@ impl<'a> FnLower<'a> {
                 let cap_r = self.lower_expr(*cap_bytes, Some(&MirType::Prim(PrimType::U64)));
                 let ar = self.alloc_vreg(MirType::Arena(Some(name.clone())), Some(name.as_str()));
                 self.emit(MirInst::ArenaInit { dst: ar, cap_bytes: cap_r, region_name: name.clone() });
+                self.lexical_arenas.push((ar, name.clone(), st.span));
                 let saved_scope = self.vars.len();
                 self.vars.push((name.as_str(), ar, true));
                 for &s in body { self.lower_stmt(s); }
+                self.lexical_arenas.pop();
                 if self.is_unterminated(self.cur_bb) {
-                    self.emit(MirInst::ArenaReset { arena: ar, region_name: name.clone(), span: st.span });
+                    self.emit(MirInst::ArenaDestroy { arena: ar, region_name: name.clone(), span: st.span });
                 }
                 self.vars.truncate(saved_scope);
             }
             StmtKind::Return { value } => {
                 let ret_hint = self.cur_ret_ty.clone();
                 let unwind_frames: Vec<(Vec<VReg>, Span)> = self.lexical_leases.iter().rev().cloned().collect();
+                let unwind_arenas: Vec<(VReg, String, Span)> = self.lexical_arenas.iter().rev().cloned().collect();
                 match (value, &ret_hint) {
                     (None, MirType::Prim(PrimType::Void)) => {
                         self.emit_inout_writebacks();
                         for (tv, lsp) in unwind_frames {
                             self.emit(MirInst::LeaseExit { targets: tv, span: lsp });
+                        }
+                        for (ar, rname, asp) in unwind_arenas {
+                            self.emit(MirInst::ArenaDestroy { arena: ar, region_name: rname, span: asp });
                         }
                         self.terminate(MirTerm::Return(None));
                     }
@@ -2017,6 +2122,9 @@ impl<'a> FnLower<'a> {
                         self.emit_inout_writebacks();
                         for (tv, lsp) in unwind_frames {
                             self.emit(MirInst::LeaseExit { targets: tv, span: lsp });
+                        }
+                        for (ar, rname, asp) in unwind_arenas {
+                            self.emit(MirInst::ArenaDestroy { arena: ar, region_name: rname, span: asp });
                         }
                         self.terminate(MirTerm::Return(None));
                     }
@@ -2042,6 +2150,9 @@ impl<'a> FnLower<'a> {
                         self.emit_inout_writebacks();
                         for (tv, lsp) in unwind_frames {
                             self.emit(MirInst::LeaseExit { targets: tv, span: lsp });
+                        }
+                        for (ar, rname, asp) in unwind_arenas {
+                            self.emit(MirInst::ArenaDestroy { arena: ar, region_name: rname, span: asp });
                         }
                         self.terminate(MirTerm::Return(Some(rv)));
                     }
@@ -3543,6 +3654,626 @@ impl<'a> FnLower<'a> {
                 }
                 let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
                 self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::WaitPid, args: vec![pid], span: sp });
+                return dst;
+            }
+            "mem::load_u16_be" | "mem::load_u32_be" | "mem::load_u64_be" => {
+                let (width, dst_prim): (u8, PrimType) = match callee {
+                    "mem::load_u16_be" => (2, PrimType::U32),
+                    "mem::load_u32_be" => (4, PrimType::U32),
+                    _ => (8, PrimType::U64),
+                };
+                if args.len() != 2 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("{} expects 2 arguments, got {}", callee, args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(dst_prim), None);
+                }
+                let br = self.lower_expr(args[0], None);
+                let off = self.lower_expr(args[1], Some(&MirType::Prim(PrimType::U64)));
+                if !matches!(
+                    self.vreg_types[br as usize],
+                    MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }
+                ) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", format!("{} arg 0 requires Slice<u8> or MutSlice<u8>", callee), sp));
+                }
+                if self.vreg_types[off as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", format!("{} arg 1 offset requires u64", callee), sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(dst_prim), None);
+                self.emit(MirInst::ByteLoadBe { dst, base: br, byte_off: off, width, bounds: BoundsProof::Unproven, span: sp });
+                return dst;
+            }
+            "mem::store_u16_be" | "mem::store_u32_be" | "mem::store_u64_be" => {
+                let (width, val_prim): (u8, PrimType) = match callee {
+                    "mem::store_u16_be" => (2, PrimType::U32),
+                    "mem::store_u32_be" => (4, PrimType::U32),
+                    _ => (8, PrimType::U64),
+                };
+                if args.len() != 3 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("{} expects 3 arguments, got {}", callee, args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::Void), None);
+                }
+                let br = self.lower_expr(args[0], None);
+                let off = self.lower_expr(args[1], Some(&MirType::Prim(PrimType::U64)));
+                let vr = self.lower_expr(args[2], Some(&MirType::Prim(val_prim)));
+                match &self.vreg_types[br as usize] {
+                    MirType::MutSlice { elem: PrimType::U8, .. } => {}
+                    MirType::Slice { .. } => {
+                        self.errs.push(Diagnostic::err("E_IMMUT_SLICE", format!("cannot {} through immutable Slice<u8>; use MutSlice<u8>", callee), sp));
+                    }
+                    _ => {
+                        self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", format!("{} arg 0 requires MutSlice<u8>", callee), sp));
+                    }
+                }
+                if self.vreg_types[off as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", format!("{} arg 1 offset requires u64", callee), sp));
+                }
+                if self.vreg_types[vr as usize] != MirType::Prim(val_prim) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", format!("{} arg 2 value requires {:?}", callee, val_prim), sp));
+                }
+                self.emit(MirInst::ByteStoreBe { base: br, byte_off: off, val: vr, width, bounds: BoundsProof::Unproven, span: sp });
+                return self.alloc_vreg(MirType::Prim(PrimType::Void), None);
+            }
+            "bit::mulhi_u64" => {
+                if args.len() != 2 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("bit::mulhi_u64 expects 2 arguments, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                }
+                let a = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::U64)));
+                let b = self.lower_expr(args[1], Some(&MirType::Prim(PrimType::U64)));
+                if self.vreg_types[a as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "bit::mulhi_u64 arg 0 requires u64", sp));
+                }
+                if self.vreg_types[b as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "bit::mulhi_u64 arg 1 requires u64", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                self.emit(MirInst::MulHiU64 { dst, lhs: a, rhs: b });
+                return dst;
+            }
+            "mem::copy" => {
+                if args.len() != 5 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("mem::copy expects 5 arguments, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let dst_buf = self.lower_expr(args[0], None);
+                let dst_off = self.lower_expr(args[1], Some(&MirType::Prim(PrimType::U64)));
+                let src_buf = self.lower_expr(args[2], None);
+                let src_off = self.lower_expr(args[3], Some(&MirType::Prim(PrimType::U64)));
+                let len = self.lower_expr(args[4], Some(&MirType::Prim(PrimType::U64)));
+                match &self.vreg_types[dst_buf as usize] {
+                    MirType::MutSlice { elem: PrimType::U8, .. } => {}
+                    MirType::Slice { .. } => {
+                        self.errs.push(Diagnostic::err("E_IMMUT_SLICE", "mem::copy arg 0 (dst) requires MutSlice<u8>, got immutable Slice", sp));
+                    }
+                    _ => {
+                        self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "mem::copy arg 0 (dst) requires MutSlice<u8>", sp));
+                    }
+                }
+                if self.vreg_types[dst_off as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", "mem::copy arg 1 (dst_off) requires u64", sp));
+                }
+                if !matches!(self.vreg_types[src_buf as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "mem::copy arg 2 (src) requires Slice<u8> or MutSlice<u8>", sp));
+                }
+                if self.vreg_types[src_off as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", "mem::copy arg 3 (src_off) requires u64", sp));
+                }
+                if self.vreg_types[len as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", "mem::copy arg 4 (len) requires u64", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::MemCopy { dst, dst_buf, dst_off, src_buf, src_off, len, span: sp });
+                return dst;
+            }
+            "crypto::sha256_compress" => {
+                if args.len() != 4 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("crypto::sha256_compress expects 4 arguments, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let st = self.lower_expr(args[0], None);
+                let data = self.lower_expr(args[1], None);
+                let off = self.lower_expr(args[2], Some(&MirType::Prim(PrimType::U64)));
+                let blocks = self.lower_expr(args[3], Some(&MirType::Prim(PrimType::U64)));
+                match &self.vreg_types[st as usize] {
+                    MirType::MutSlice { elem: PrimType::U8, .. } => {}
+                    MirType::Slice { .. } => {
+                        self.errs.push(Diagnostic::err("E_IMMUT_SLICE", "crypto::sha256_compress arg 0 (st) requires MutSlice<u8>, got immutable Slice", sp));
+                    }
+                    _ => {
+                        self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "crypto::sha256_compress arg 0 (st) requires MutSlice<u8>", sp));
+                    }
+                }
+                if !matches!(self.vreg_types[data as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "crypto::sha256_compress arg 1 (data) requires Slice<u8> or MutSlice<u8>", sp));
+                }
+                if self.vreg_types[off as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", "crypto::sha256_compress arg 2 (off) requires u64", sp));
+                }
+                if self.vreg_types[blocks as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", "crypto::sha256_compress arg 3 (blocks) requires u64", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::Sha256Compress { dst, st, data, off, blocks, span: sp });
+                return dst;
+            }
+            "crypto::chacha20_xor" => {
+                if args.len() != 8 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("crypto::chacha20_xor expects 8 arguments, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let key = self.lower_expr(args[0], None);
+                let nonce = self.lower_expr(args[1], None);
+                let counter = self.lower_expr(args[2], Some(&MirType::Prim(PrimType::U32)));
+                let inp = self.lower_expr(args[3], None);
+                let in_off = self.lower_expr(args[4], Some(&MirType::Prim(PrimType::U64)));
+                let out = self.lower_expr(args[5], None);
+                let out_off = self.lower_expr(args[6], Some(&MirType::Prim(PrimType::U64)));
+                let len = self.lower_expr(args[7], Some(&MirType::Prim(PrimType::U64)));
+                if !matches!(self.vreg_types[key as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "crypto::chacha20_xor arg 0 (key) requires Slice<u8> or MutSlice<u8>", sp));
+                }
+                if !matches!(self.vreg_types[nonce as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "crypto::chacha20_xor arg 1 (nonce) requires Slice<u8> or MutSlice<u8>", sp));
+                }
+                if self.vreg_types[counter as usize] != MirType::Prim(PrimType::U32) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", "crypto::chacha20_xor arg 2 (counter) requires u32", sp));
+                }
+                if !matches!(self.vreg_types[inp as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "crypto::chacha20_xor arg 3 (inp) requires Slice<u8> or MutSlice<u8>", sp));
+                }
+                if self.vreg_types[in_off as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", "crypto::chacha20_xor arg 4 (in_off) requires u64", sp));
+                }
+                match &self.vreg_types[out as usize] {
+                    MirType::MutSlice { elem: PrimType::U8, .. } => {}
+                    MirType::Slice { .. } => {
+                        self.errs.push(Diagnostic::err("E_IMMUT_SLICE", "crypto::chacha20_xor arg 5 (out) requires MutSlice<u8>, got immutable Slice", sp));
+                    }
+                    _ => {
+                        self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "crypto::chacha20_xor arg 5 (out) requires MutSlice<u8>", sp));
+                    }
+                }
+                if self.vreg_types[out_off as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", "crypto::chacha20_xor arg 6 (out_off) requires u64", sp));
+                }
+                if self.vreg_types[len as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", "crypto::chacha20_xor arg 7 (len) requires u64", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::ChaCha20Xor { dst, key, nonce, counter, inp, in_off, out, out_off, len, span: sp });
+                return dst;
+            }
+            "crypto::poly1305_blocks" => {
+                if args.len() != 5 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("crypto::poly1305_blocks expects 5 arguments, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let st = self.lower_expr(args[0], None);
+                let data = self.lower_expr(args[1], None);
+                let off = self.lower_expr(args[2], Some(&MirType::Prim(PrimType::U64)));
+                let blocks = self.lower_expr(args[3], Some(&MirType::Prim(PrimType::U64)));
+                let hibit = self.lower_expr(args[4], Some(&MirType::Prim(PrimType::U64)));
+                match &self.vreg_types[st as usize] {
+                    MirType::MutSlice { elem: PrimType::U8, .. } => {}
+                    MirType::Slice { .. } => {
+                        self.errs.push(Diagnostic::err("E_IMMUT_SLICE", "crypto::poly1305_blocks arg 0 (st) requires MutSlice<u8>, got immutable Slice", sp));
+                    }
+                    _ => {
+                        self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "crypto::poly1305_blocks arg 0 (st) requires MutSlice<u8>", sp));
+                    }
+                }
+                if !matches!(self.vreg_types[data as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "crypto::poly1305_blocks arg 1 (data) requires Slice<u8> or MutSlice<u8>", sp));
+                }
+                if self.vreg_types[off as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", "crypto::poly1305_blocks arg 2 (off) requires u64", sp));
+                }
+                if self.vreg_types[blocks as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", "crypto::poly1305_blocks arg 3 (blocks) requires u64", sp));
+                }
+                if self.vreg_types[hibit as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", "crypto::poly1305_blocks arg 4 (hibit) requires u64", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::Poly1305Blocks { dst, st, data, off, blocks, hibit, span: sp });
+                return dst;
+            }
+            "os::realtime_sec" => {
+                if !args.is_empty() {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::realtime_sec expects 0 arguments, got {}", args.len()), sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::RealtimeSec, args: vec![], span: sp });
+                return dst;
+            }
+            "os::getrandom" => {
+                if args.len() != 2 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::getrandom expects 2 arguments, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let buf = self.lower_expr(args[0], None);
+                let len = self.lower_expr(args[1], Some(&MirType::Prim(PrimType::U64)));
+                match &self.vreg_types[buf as usize] {
+                    MirType::MutSlice { elem: PrimType::U8, .. } => {}
+                    MirType::Slice { .. } => {
+                        self.errs.push(Diagnostic::err("E_IMMUT_SLICE", "os::getrandom arg 0 (dst) requires MutSlice<u8>, got immutable Slice", sp));
+                    }
+                    _ => {
+                        self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::getrandom arg 0 (dst) requires MutSlice<u8>", sp));
+                    }
+                }
+                if self.vreg_types[len as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::getrandom arg 1 (len) requires u64", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::GetRandom, args: vec![buf, len], span: sp });
+                return dst;
+            }
+            "os::tcp_listen" => {
+                if args.len() != 4 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::tcp_listen expects 4 arguments, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let ip = self.lower_expr(args[0], None);
+                let port = self.lower_expr(args[1], Some(&MirType::Prim(PrimType::U32)));
+                let backlog = self.lower_expr(args[2], Some(&MirType::Prim(PrimType::U32)));
+                let reuse = self.lower_expr(args[3], Some(&MirType::Prim(PrimType::Bool)));
+                if !matches!(self.vreg_types[ip as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_listen arg 0 (ip) requires Slice<u8> or MutSlice<u8>", sp));
+                }
+                if self.vreg_types[port as usize] != MirType::Prim(PrimType::U32) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_listen arg 1 (port) requires u32", sp));
+                }
+                if self.vreg_types[backlog as usize] != MirType::Prim(PrimType::U32) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_listen arg 2 (backlog) requires u32", sp));
+                }
+                if self.vreg_types[reuse as usize] != MirType::Prim(PrimType::Bool) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_listen arg 3 (reuseport) requires bool", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::TcpListen, args: vec![ip, port, backlog, reuse], span: sp });
+                return dst;
+            }
+            "os::tcp_accept" => {
+                if args.len() != 2 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::tcp_accept expects 2 arguments, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let lfd = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::I64)));
+                let peer = self.lower_expr(args[1], None);
+                if self.vreg_types[lfd as usize] != MirType::Prim(PrimType::I64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_accept arg 0 (listen_fd) requires i64", sp));
+                }
+                match &self.vreg_types[peer as usize] {
+                    MirType::MutSlice { elem: PrimType::U8, .. } => {}
+                    MirType::Slice { .. } => {
+                        self.errs.push(Diagnostic::err("E_IMMUT_SLICE", "os::tcp_accept arg 1 (out_peer) requires MutSlice<u8>, got immutable Slice", sp));
+                    }
+                    _ => {
+                        self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_accept arg 1 (out_peer) requires MutSlice<u8>", sp));
+                    }
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::TcpAccept, args: vec![lfd, peer], span: sp });
+                return dst;
+            }
+            "os::tcp_connect" => {
+                if args.len() != 5 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::tcp_connect expects 5 arguments, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let ip = self.lower_expr(args[0], None);
+                let port = self.lower_expr(args[1], Some(&MirType::Prim(PrimType::U32)));
+                let bind_ip = self.lower_expr(args[2], None);
+                let bind_port = self.lower_expr(args[3], Some(&MirType::Prim(PrimType::U32)));
+                let flags = self.lower_expr(args[4], Some(&MirType::Prim(PrimType::U32)));
+                if !matches!(self.vreg_types[ip as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_connect arg 0 (ip) requires Slice<u8> or MutSlice<u8>", sp));
+                }
+                if self.vreg_types[port as usize] != MirType::Prim(PrimType::U32) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_connect arg 1 (port) requires u32", sp));
+                }
+                if !matches!(self.vreg_types[bind_ip as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_connect arg 2 (bind_ip) requires Slice<u8> or MutSlice<u8>", sp));
+                }
+                if self.vreg_types[bind_port as usize] != MirType::Prim(PrimType::U32) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_connect arg 3 (bind_port) requires u32", sp));
+                }
+                if self.vreg_types[flags as usize] != MirType::Prim(PrimType::U32) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_connect arg 4 (flags) requires u32", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::TcpConnect, args: vec![ip, port, bind_ip, bind_port, flags], span: sp });
+                return dst;
+            }
+            "os::tcp_bind_device" => {
+                if args.len() != 2 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::tcp_bind_device expects 2 arguments, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let fd = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::I64)));
+                let iface = self.lower_expr(args[1], None);
+                if self.vreg_types[fd as usize] != MirType::Prim(PrimType::I64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_bind_device arg 0 (fd) requires i64", sp));
+                }
+                if !matches!(self.vreg_types[iface as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_bind_device arg 1 (iface) requires Slice<u8> or MutSlice<u8>", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::TcpBindDevice, args: vec![fd, iface], span: sp });
+                return dst;
+            }
+            "os::tcp_local_port" => {
+                if args.len() != 1 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::tcp_local_port expects 1 argument, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let fd = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::I64)));
+                if self.vreg_types[fd as usize] != MirType::Prim(PrimType::I64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_local_port arg 0 (fd) requires i64", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::TcpLocalPort, args: vec![fd], span: sp });
+                return dst;
+            }
+            "os::tcp_get_error" => {
+                if args.len() != 1 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::tcp_get_error expects 1 argument, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let fd = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::I64)));
+                if self.vreg_types[fd as usize] != MirType::Prim(PrimType::I64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_get_error arg 0 (fd) requires i64", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::TcpGetError, args: vec![fd], span: sp });
+                return dst;
+            }
+            "os::tcp_read" => {
+                if args.len() != 4 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::tcp_read expects 4 arguments, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let fd = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::I64)));
+                let buf = self.lower_expr(args[1], None);
+                let off = self.lower_expr(args[2], Some(&MirType::Prim(PrimType::U64)));
+                let len = self.lower_expr(args[3], Some(&MirType::Prim(PrimType::U64)));
+                if self.vreg_types[fd as usize] != MirType::Prim(PrimType::I64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_read arg 0 (fd) requires i64", sp));
+                }
+                match &self.vreg_types[buf as usize] {
+                    MirType::MutSlice { elem: PrimType::U8, .. } => {}
+                    MirType::Slice { .. } => {
+                        self.errs.push(Diagnostic::err("E_IMMUT_SLICE", "os::tcp_read arg 1 (dst) requires MutSlice<u8>, got immutable Slice", sp));
+                    }
+                    _ => {
+                        self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_read arg 1 (dst) requires MutSlice<u8>", sp));
+                    }
+                }
+                if self.vreg_types[off as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_read arg 2 (off) requires u64", sp));
+                }
+                if self.vreg_types[len as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_read arg 3 (len) requires u64", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::TcpRead, args: vec![fd, buf, off, len], span: sp });
+                return dst;
+            }
+            "os::tcp_write" => {
+                if args.len() != 4 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::tcp_write expects 4 arguments, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let fd = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::I64)));
+                let buf = self.lower_expr(args[1], None);
+                let off = self.lower_expr(args[2], Some(&MirType::Prim(PrimType::U64)));
+                let len = self.lower_expr(args[3], Some(&MirType::Prim(PrimType::U64)));
+                if self.vreg_types[fd as usize] != MirType::Prim(PrimType::I64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_write arg 0 (fd) requires i64", sp));
+                }
+                if !matches!(self.vreg_types[buf as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_write arg 1 (src) requires Slice<u8> or MutSlice<u8>", sp));
+                }
+                if self.vreg_types[off as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_write arg 2 (off) requires u64", sp));
+                }
+                if self.vreg_types[len as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_write arg 3 (len) requires u64", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::TcpWrite, args: vec![fd, buf, off, len], span: sp });
+                return dst;
+            }
+            "os::tcp_writev2" => {
+                if args.len() != 7 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::tcp_writev2 expects 7 arguments, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let fd = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::I64)));
+                let b1 = self.lower_expr(args[1], None);
+                let o1 = self.lower_expr(args[2], Some(&MirType::Prim(PrimType::U64)));
+                let l1 = self.lower_expr(args[3], Some(&MirType::Prim(PrimType::U64)));
+                let b2 = self.lower_expr(args[4], None);
+                let o2 = self.lower_expr(args[5], Some(&MirType::Prim(PrimType::U64)));
+                let l2 = self.lower_expr(args[6], Some(&MirType::Prim(PrimType::U64)));
+                if self.vreg_types[fd as usize] != MirType::Prim(PrimType::I64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_writev2 arg 0 (fd) requires i64", sp));
+                }
+                if !matches!(self.vreg_types[b1 as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_writev2 arg 1 (b1) requires Slice<u8> or MutSlice<u8>", sp));
+                }
+                if self.vreg_types[o1 as usize] != MirType::Prim(PrimType::U64) || self.vreg_types[l1 as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_writev2 args 2..3 (o1, l1) require u64", sp));
+                }
+                if !matches!(self.vreg_types[b2 as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_writev2 arg 4 (b2) requires Slice<u8> or MutSlice<u8>", sp));
+                }
+                if self.vreg_types[o2 as usize] != MirType::Prim(PrimType::U64) || self.vreg_types[l2 as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_writev2 args 5..6 (o2, l2) require u64", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::TcpWritev2, args: vec![fd, b1, o1, l1, b2, o2, l2], span: sp });
+                return dst;
+            }
+            "os::tcp_shutdown_wr" => {
+                if args.len() != 1 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::tcp_shutdown_wr expects 1 argument, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let fd = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::I64)));
+                if self.vreg_types[fd as usize] != MirType::Prim(PrimType::I64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_shutdown_wr arg 0 (fd) requires i64", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::TcpShutdownWr, args: vec![fd], span: sp });
+                return dst;
+            }
+            "os::tcp_info" => {
+                if args.len() != 2 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::tcp_info expects 2 arguments, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let fd = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::I64)));
+                let out_u64 = self.lower_expr(args[1], None);
+                if self.vreg_types[fd as usize] != MirType::Prim(PrimType::I64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_info arg 0 (fd) requires i64", sp));
+                }
+                match &self.vreg_types[out_u64 as usize] {
+                    MirType::MutSlice { elem: PrimType::U64, .. } => {}
+                    MirType::Slice { .. } => {
+                        self.errs.push(Diagnostic::err("E_IMMUT_SLICE", "os::tcp_info arg 1 (out_u64) requires MutSlice<u64>, got immutable Slice", sp));
+                    }
+                    _ => {
+                        self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::tcp_info arg 1 (out_u64) requires MutSlice<u64>", sp));
+                    }
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::TcpInfo, args: vec![fd, out_u64], span: sp });
+                return dst;
+            }
+            "os::epoll_create" => {
+                if !args.is_empty() {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::epoll_create expects 0 arguments, got {}", args.len()), sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::EpollCreate, args: vec![], span: sp });
+                return dst;
+            }
+            "os::epoll_ctl" => {
+                if args.len() != 5 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::epoll_ctl expects 5 arguments, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let epfd = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::I64)));
+                let op = self.lower_expr(args[1], Some(&MirType::Prim(PrimType::U32)));
+                let fd = self.lower_expr(args[2], Some(&MirType::Prim(PrimType::I64)));
+                let events = self.lower_expr(args[3], Some(&MirType::Prim(PrimType::U32)));
+                let data = self.lower_expr(args[4], Some(&MirType::Prim(PrimType::U64)));
+                if self.vreg_types[epfd as usize] != MirType::Prim(PrimType::I64)
+                    || self.vreg_types[op as usize] != MirType::Prim(PrimType::U32)
+                    || self.vreg_types[fd as usize] != MirType::Prim(PrimType::I64)
+                    || self.vreg_types[events as usize] != MirType::Prim(PrimType::U32)
+                    || self.vreg_types[data as usize] != MirType::Prim(PrimType::U64)
+                {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::epoll_ctl expects (i64, u32, i64, u32, u64)", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::EpollCtl, args: vec![epfd, op, fd, events, data], span: sp });
+                return dst;
+            }
+            "os::epoll_wait" => {
+                if args.len() != 5 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::epoll_wait expects 5 arguments, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let epfd = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::I64)));
+                let out_ev = self.lower_expr(args[1], None);
+                let out_data = self.lower_expr(args[2], None);
+                let max_ev = self.lower_expr(args[3], Some(&MirType::Prim(PrimType::U64)));
+                let timeout_ms = self.lower_expr(args[4], Some(&MirType::Prim(PrimType::I64)));
+                if self.vreg_types[epfd as usize] != MirType::Prim(PrimType::I64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::epoll_wait arg 0 (epfd) requires i64", sp));
+                }
+                match &self.vreg_types[out_ev as usize] {
+                    MirType::MutSlice { elem: PrimType::U32, .. } => {}
+                    MirType::Slice { .. } => {
+                        self.errs.push(Diagnostic::err("E_IMMUT_SLICE", "os::epoll_wait arg 1 (out_events) requires MutSlice<u32>, got immutable Slice", sp));
+                    }
+                    _ => {
+                        self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::epoll_wait arg 1 (out_events) requires MutSlice<u32>", sp));
+                    }
+                }
+                match &self.vreg_types[out_data as usize] {
+                    MirType::MutSlice { elem: PrimType::U64, .. } => {}
+                    MirType::Slice { .. } => {
+                        self.errs.push(Diagnostic::err("E_IMMUT_SLICE", "os::epoll_wait arg 2 (out_data) requires MutSlice<u64>, got immutable Slice", sp));
+                    }
+                    _ => {
+                        self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::epoll_wait arg 2 (out_data) requires MutSlice<u64>", sp));
+                    }
+                }
+                if self.vreg_types[max_ev as usize] != MirType::Prim(PrimType::U64)
+                    || self.vreg_types[timeout_ms as usize] != MirType::Prim(PrimType::I64)
+                {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::epoll_wait args 3..4 (max_events, timeout_ms) require (u64, i64)", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::EpollWait, args: vec![epfd, out_ev, out_data, max_ev, timeout_ms], span: sp });
+                return dst;
+            }
+            "os::pipe2" => {
+                if args.len() != 1 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::pipe2 expects 1 argument, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let out_fds = self.lower_expr(args[0], None);
+                match &self.vreg_types[out_fds as usize] {
+                    MirType::MutSlice { elem: PrimType::I64, .. } => {}
+                    MirType::Slice { .. } => {
+                        self.errs.push(Diagnostic::err("E_IMMUT_SLICE", "os::pipe2 arg 0 (out_fds) requires MutSlice<i64>, got immutable Slice", sp));
+                    }
+                    _ => {
+                        self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::pipe2 arg 0 (out_fds) requires MutSlice<i64>", sp));
+                    }
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::Pipe2, args: vec![out_fds], span: sp });
+                return dst;
+            }
+            "os::splice" => {
+                if args.len() != 4 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::splice expects 4 arguments, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let fd_in = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::I64)));
+                let fd_out = self.lower_expr(args[1], Some(&MirType::Prim(PrimType::I64)));
+                let len = self.lower_expr(args[2], Some(&MirType::Prim(PrimType::U64)));
+                let flags = self.lower_expr(args[3], Some(&MirType::Prim(PrimType::U32)));
+                if self.vreg_types[fd_in as usize] != MirType::Prim(PrimType::I64)
+                    || self.vreg_types[fd_out as usize] != MirType::Prim(PrimType::I64)
+                    || self.vreg_types[len as usize] != MirType::Prim(PrimType::U64)
+                    || self.vreg_types[flags as usize] != MirType::Prim(PrimType::U32)
+                {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::splice expects (i64, i64, u64, u32)", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::Splice, args: vec![fd_in, fd_out, len, flags], span: sp });
+                return dst;
+            }
+            "os::kill" => {
+                if args.len() != 2 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("os::kill expects 2 arguments, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                }
+                let pid = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::I64)));
+                let sig = self.lower_expr(args[1], Some(&MirType::Prim(PrimType::I64)));
+                if self.vreg_types[pid as usize] != MirType::Prim(PrimType::I64)
+                    || self.vreg_types[sig as usize] != MirType::Prim(PrimType::I64)
+                {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "os::kill expects (i64, i64)", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::I64), None);
+                self.emit(MirInst::OsCall { dst: Some(dst), op: OsOp::Kill, args: vec![pid, sig], span: sp });
                 return dst;
             }
             _ => {}

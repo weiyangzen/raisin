@@ -9,6 +9,24 @@ const ERR_EAGAIN: i64 = -11i64;
 const ERR_EINVAL: i64 = -22i64;
 const ERR_ENOTTY: i64 = -25i64;
 const ERR_EADDRINUSE: i64 = -98i64;
+const ERR_EPIPE: i64 = -32i64;
+const ERR_EINPROGRESS: i64 = -115i64;
+
+const EPOLL_CTL_ADD: u32 = 1u32;
+const EPOLL_CTL_DEL: u32 = 2u32;
+const EPOLL_CTL_MOD: u32 = 3u32;
+const EPOLLIN: u32 = 1u32;
+const EPOLLOUT: u32 = 4u32;
+const EPOLLERR: u32 = 8u32;
+const EPOLLHUP: u32 = 16u32;
+const EPOLLRDHUP: u32 = 8192u32;
+
+const TCP_FLAG_BBR: u32 = 1u32;
+const TCP_FLAG_BIGBUF: u32 = 2u32;
+const TCP_FLAG_QUICKACK: u32 = 4u32;
+
+const SPLICE_F_MOVE: u32 = 1u32;
+const SPLICE_F_NONBLOCK: u32 = 2u32;
 
 theorem os_exit_code_refl : (0 + 1) == 1 := by refl;
 theorem os_ms_monotonic_dbm : dbm([(0, 1, 0), (1, 2, 0)] |- (0, 2, 0)) := by dbm_decide;
@@ -104,6 +122,82 @@ fn os_fork() -> i64 effect(io) {
 
 fn os_waitpid(pid: i64) -> i64 effect(io) {
     return os::waitpid(pid);
+}
+
+fn os_realtime_sec() -> u64 effect(io) {
+    return os::realtime_sec();
+}
+
+fn os_getrandom(dst: inout MutSlice<u8>, len: u64) -> i64 effect(io) {
+    return os::getrandom(dst, len);
+}
+
+fn os_tcp_listen(ip: Slice<u8>, port: u32, backlog: u32, reuseport: bool) -> i64 effect(io) {
+    return os::tcp_listen(ip, port, backlog, reuseport);
+}
+
+fn os_tcp_accept(listen_fd: i64, out_peer: inout MutSlice<u8>) -> i64 effect(io) {
+    return os::tcp_accept(listen_fd, out_peer);
+}
+
+fn os_tcp_connect(ip: Slice<u8>, port: u32, bind_ip: Slice<u8>, bind_port: u32, flags: u32) -> i64 effect(io) {
+    return os::tcp_connect(ip, port, bind_ip, bind_port, flags);
+}
+
+fn os_tcp_bind_device(fd: i64, iface: Slice<u8>) -> i64 effect(io) {
+    return os::tcp_bind_device(fd, iface);
+}
+
+fn os_tcp_local_port(fd: i64) -> i64 effect(io) {
+    return os::tcp_local_port(fd);
+}
+
+fn os_tcp_get_error(fd: i64) -> i64 effect(io) {
+    return os::tcp_get_error(fd);
+}
+
+fn os_tcp_read(fd: i64, dst: inout MutSlice<u8>, off: u64, len: u64) -> i64 effect(io) {
+    return os::tcp_read(fd, dst, off, len);
+}
+
+fn os_tcp_write(fd: i64, src: Slice<u8>, off: u64, len: u64) -> i64 effect(io) {
+    return os::tcp_write(fd, src, off, len);
+}
+
+fn os_tcp_writev2(fd: i64, b1: Slice<u8>, o1: u64, l1: u64, b2: Slice<u8>, o2: u64, l2: u64) -> i64 effect(io) {
+    return os::tcp_writev2(fd, b1, o1, l1, b2, o2, l2);
+}
+
+fn os_tcp_shutdown_wr(fd: i64) -> i64 effect(io) {
+    return os::tcp_shutdown_wr(fd);
+}
+
+fn os_tcp_info(fd: i64, out_u64: inout MutSlice<u64>) -> i64 effect(io) {
+    return os::tcp_info(fd, out_u64);
+}
+
+fn os_epoll_create() -> i64 effect(io) {
+    return os::epoll_create();
+}
+
+fn os_epoll_ctl(epfd: i64, op: u32, fd: i64, events: u32, data: u64) -> i64 effect(io) {
+    return os::epoll_ctl(epfd, op, fd, events, data);
+}
+
+fn os_epoll_wait(epfd: i64, out_events: inout MutSlice<u32>, out_data: inout MutSlice<u64>, max_events: u64, timeout_ms: i64) -> i64 effect(io) {
+    return os::epoll_wait(epfd, out_events, out_data, max_events, timeout_ms);
+}
+
+fn os_pipe2(out_fds: inout MutSlice<i64>) -> i64 effect(io) {
+    return os::pipe2(out_fds);
+}
+
+fn os_splice(fd_in: i64, fd_out: i64, len: u64, flags: u32) -> i64 effect(io) {
+    return os::splice(fd_in, fd_out, len, flags);
+}
+
+fn os_kill(pid: i64, sig: i64) -> i64 effect(io) {
+    return os::kill(pid, sig);
 }
 
 @test

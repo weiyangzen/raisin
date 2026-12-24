@@ -7,8 +7,9 @@ pub mod prover;
 
 pub use cache::{sha256, sha256_hex, IncrementalCache};
 pub use opt::{
-    optimize_module, optimize_module_with_config, run_const_fold, run_copy_coalesce,
-    run_copy_prop, run_dce, run_strength_reduce, OptLevel, OptStats, PassConfig,
+    optimize_module, optimize_module_with_config, prune_unreachable_funcs,
+    prune_unreachable_funcs_mode, run_const_fold, run_copy_coalesce, run_copy_prop, run_dce,
+    run_strength_reduce, OptLevel, OptStats, PassConfig,
 };
 pub use prover::{decide_dbm_edges, prove_module, DbmVerdict, Interval, ProofEnv, ProofSummary};
 

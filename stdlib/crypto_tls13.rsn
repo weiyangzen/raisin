@@ -1,0 +1,1274 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module stdlib::crypto_tls13;
+import stdlib::crypto_sha256;
+import stdlib::crypto_chacha;
+import stdlib::crypto_x25519;
+import stdlib::crypto_p256;
+
+// Pure `.rsn` RFC 8446 TLS 1.3 Stack (Client + Server + Record Layer + Exporter + X.509 P-256)
+// Cipher suite: TLS_CHACHA20_POLY1305_SHA256 (0x1303)
+// Key exchange: X25519 (0x001d)
+// Signature   : ecdsa_secp256r1_sha256 (0x0403)
+//
+// TLS13 state layout (`MutSlice<u8>` >= 512 bytes):
+//   [0..112)   : transcript SHA-256 state
+//   [112..144) : ephemeral X25519 private key (32B)
+//   [144..176) : handshake_secret (32B)
+//   [176..208) : client_hs_secret (32B)
+//   [208..240) : server_hs_secret (32B)
+//   [240..272) : tx_key (32B)
+//   [272..284) : tx_iv (12B)
+//   [284..292) : tx_seq (u64 LE)
+//   [292..324) : rx_key (32B)
+//   [324..336) : rx_iv (12B)
+//   [336..344) : rx_seq (u64 LE)
+//   [344..376) : exporter_master_secret (32B)
+//   [376..408) : client_app_secret (32B)
+//   [408..440) : server_app_secret (32B)
+//   [440..472) : peer_cert_sha256 (32B)
+//   [472..504) : legacy_session_id (32B)
+//   [504..508) : stage (0=init, 1=hs_keys, 2=app_keys)
+//   [508..512) : is_server (0=client, 1=server)
+
+const TLS13_STATE_SIZE: u64 = 512u64;
+const TLS_REC_CCS: u8 = 20u8;
+const TLS_REC_ALERT: u8 = 21u8;
+const TLS_REC_HANDSHAKE: u8 = 22u8;
+const TLS_REC_APPDATA: u8 = 23u8;
+
+const TLS_HS_CLIENT_HELLO: u8 = 1u8;
+const TLS_HS_SERVER_HELLO: u8 = 2u8;
+const TLS_HS_NEW_SESSION_TICKET: u8 = 4u8;
+const TLS_HS_ENCRYPTED_EXTS: u8 = 8u8;
+const TLS_HS_CERTIFICATE: u8 = 11u8;
+const TLS_HS_CERT_VERIFY: u8 = 15u8;
+const TLS_HS_FINISHED: u8 = 20u8;
+
+// SHA-256("") = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+const SHA256_EMPTY: Slice<u8> = b"\xe3\xb0\xc4\x42\x98\xfc\x1c\x14\x9a\xfb\xf4\xc8\x99\x6f\xb9\x24\x27\xae\x41\xe4\x64\x9b\x93\x4c\xa4\x95\x99\x1b\x78\x52\xb8\x55";
+
+// RFC 8446 Early Secret (no PSK) = HKDF-Extract(0*32, 0*32)
+const TLS13_EARLY_SECRET: Slice<u8> = b"\x33\xad\x0a\x1c\x60\x7e\xc0\x3b\x09\xe6\xcd\x98\x93\x68\x0c\xe2\x10\xad\xf3\x00\xaa\x1f\x26\x60\xe1\xb2\x2e\x10\xf1\x70\xf9\x2a";
+
+// OID prime256v1 (1.2.840.10045.3.1.7) DER: 06 08 2a 86 48 ce 3d 03 01 07
+const OID_P256: Slice<u8> = b"\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07";
+// OID id-ecPublicKey (1.2.840.10045.2.1): 06 07 2a 86 48 ce 3d 02 01
+const OID_EC_PUBKEY: Slice<u8> = b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01";
+// AlgorithmIdentifier ecdsa-with-SHA256 (1.2.840.10045.4.3.2): 30 0a 06 08 2a 86 48 ce 3d 04 03 02
+const ALGID_ECDSA_SHA256: Slice<u8> = b"\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02";
+
+@verify(checked)
+fn tls13_init(st: MutSlice<u8>, is_server: bool) -> void effect(pure) {
+    for i in 0..TLS13_STATE_SIZE { st[i] = 0u8; }
+    crypto_sha256::sha256_init(st);
+    let mut sv: u32 = 0u32;
+    if is_server { sv = 1u32; }
+    mem::store_u32_le(st, 508u64, sv);
+}
+
+@verify(checked)
+fn tls13_transcript_update(st: MutSlice<u8>, msg: Slice<u8>, off: u64, len: u64) -> void effect(pure) {
+    crypto_sha256::sha256_update(st, msg, off, len);
+}
+
+@verify(checked)
+fn tls13_transcript_hash(st: Slice<u8>, out32: MutSlice<u8>, ooff: u64) -> void effect(pure) {
+    crypto_sha256::sha256_digest_clone(st, out32, ooff);
+}
+
+@verify(checked)
+fn tls13_derive_traffic_keys(
+    secret: Slice<u8>,
+    secret_off: u64,
+    key_out: MutSlice<u8>,
+    key_off: u64,
+    iv_out: MutSlice<u8>,
+    iv_off: u64,
+) -> void effect(pure) {
+    crypto_sha256::hkdf_expand_label(secret, secret_off, "key", "", 0u64, 0u64, key_out, key_off, 32u64);
+    crypto_sha256::hkdf_expand_label(secret, secret_off, "iv", "", 0u64, 0u64, iv_out, iv_off, 12u64);
+}
+
+@verify(checked)
+fn tls13_build_nonce(iv: Slice<u8>, iv_off: u64, seq: u64, out12: MutSlice<u8>) -> void effect(pure) {
+    for i in 0..12u64 { out12[i] = iv[iv_off +% i]; }
+    let iv_lo: u64 = mem::load_u64_be(iv, iv_off +% 4u64);
+    mem::store_u64_be(out12, 4u64, iv_lo ^ seq);
+}
+
+// Derive Handshake keys from X25519 shared_secret and current transcript hash (ClientHello || ServerHello)
+@verify(checked)
+fn tls13_setup_handshake_keys(st: MutSlice<u8>, shared32: Slice<u8>) -> void effect(pure) {
+    arena ka(512u64) {
+        let mut derived: MutSlice<u8> = ka.alloc_slice::<u8>(32u64);
+        let mut hs_secret: MutSlice<u8> = ka.alloc_slice::<u8>(32u64);
+        let mut thash: MutSlice<u8> = ka.alloc_slice::<u8>(32u64);
+        let mut c_hs: MutSlice<u8> = ka.alloc_slice::<u8>(32u64);
+        let mut s_hs: MutSlice<u8> = ka.alloc_slice::<u8>(32u64);
+
+        crypto_sha256::hkdf_expand_label(TLS13_EARLY_SECRET, 0u64, "derived", SHA256_EMPTY, 0u64, 32u64, derived, 0u64, 32u64);
+        crypto_sha256::hkdf_extract(derived, 0u64, 32u64, shared32, 0u64, 32u64, hs_secret, 0u64);
+        let _c0: i64 = mem::copy(st, 144u64, hs_secret, 0u64, 32u64);
+
+        tls13_transcript_hash(st, thash, 0u64);
+        crypto_sha256::hkdf_expand_label(hs_secret, 0u64, "c hs traffic", thash, 0u64, 32u64, c_hs, 0u64, 32u64);
+        crypto_sha256::hkdf_expand_label(hs_secret, 0u64, "s hs traffic", thash, 0u64, 32u64, s_hs, 0u64, 32u64);
+        let _c1: i64 = mem::copy(st, 176u64, c_hs, 0u64, 32u64);
+        let _c2: i64 = mem::copy(st, 208u64, s_hs, 0u64, 32u64);
+
+        let is_srv: u32 = mem::load_u32_le(st, 508u64);
+        if is_srv == 0u32 {
+            tls13_derive_traffic_keys(c_hs, 0u64, st, 240u64, st, 272u64);
+            tls13_derive_traffic_keys(s_hs, 0u64, st, 292u64, st, 324u64);
+        } else {
+            tls13_derive_traffic_keys(s_hs, 0u64, st, 240u64, st, 272u64);
+            tls13_derive_traffic_keys(c_hs, 0u64, st, 292u64, st, 324u64);
+        }
+        mem::store_u64_le(st, 284u64, 0u64);
+        mem::store_u64_le(st, 336u64, 0u64);
+        st[504u64] = 1u8;
+    }
+}
+
+// Derive Application secrets + Exporter Master Secret right after Server Finished transcript!
+@verify(checked)
+fn tls13_derive_app_secrets(st: MutSlice<u8>) -> void effect(pure) {
+    arena aa(512u64) {
+        let mut derived: MutSlice<u8> = aa.alloc_slice::<u8>(32u64);
+        let mut zeros: MutSlice<u8> = aa.alloc_slice::<u8>(32u64);
+        let mut master: MutSlice<u8> = aa.alloc_slice::<u8>(32u64);
+        let mut thash: MutSlice<u8> = aa.alloc_slice::<u8>(32u64);
+        let mut tmp: MutSlice<u8> = aa.alloc_slice::<u8>(32u64);
+        for i in 0..32u64 { zeros[i] = 0u8; }
+
+        crypto_sha256::hkdf_expand_label(st, 144u64, "derived", SHA256_EMPTY, 0u64, 32u64, derived, 0u64, 32u64);
+        crypto_sha256::hkdf_extract(derived, 0u64, 32u64, zeros, 0u64, 32u64, master, 0u64);
+        tls13_transcript_hash(st, thash, 0u64);
+
+        crypto_sha256::hkdf_expand_label(master, 0u64, "c ap traffic", thash, 0u64, 32u64, tmp, 0u64, 32u64);
+        let _c1: i64 = mem::copy(st, 376u64, tmp, 0u64, 32u64);
+        crypto_sha256::hkdf_expand_label(master, 0u64, "s ap traffic", thash, 0u64, 32u64, tmp, 0u64, 32u64);
+        let _c2: i64 = mem::copy(st, 408u64, tmp, 0u64, 32u64);
+        crypto_sha256::hkdf_expand_label(master, 0u64, "exp master", thash, 0u64, 32u64, tmp, 0u64, 32u64);
+        let _c3: i64 = mem::copy(st, 344u64, tmp, 0u64, 32u64);
+    }
+}
+
+@verify(checked)
+fn tls13_switch_tx_to_app(st: MutSlice<u8>) -> void effect(pure) {
+    let is_srv: u32 = mem::load_u32_le(st, 508u64);
+    if is_srv == 0u32 {
+        tls13_derive_traffic_keys(st, 376u64, st, 240u64, st, 272u64);
+    } else {
+        tls13_derive_traffic_keys(st, 408u64, st, 240u64, st, 272u64);
+    }
+    mem::store_u64_le(st, 284u64, 0u64);
+    st[504u64] = 2u8;
+}
+
+@verify(checked)
+fn tls13_switch_rx_to_app(st: MutSlice<u8>) -> void effect(pure) {
+    let is_srv: u32 = mem::load_u32_le(st, 508u64);
+    if is_srv == 0u32 {
+        tls13_derive_traffic_keys(st, 408u64, st, 292u64, st, 324u64);
+    } else {
+        tls13_derive_traffic_keys(st, 376u64, st, 292u64, st, 324u64);
+    }
+    mem::store_u64_le(st, 336u64, 0u64);
+    st[504u64] = 2u8;
+    st[505u64] = 1u8; // RX switched to application traffic keys (post-handshake; CCS now forbidden!)
+}
+
+@verify(checked)
+fn tls13_rx_is_app(st: Slice<u8>) -> bool effect(pure) {
+    return st[505u64] != 0u8;
+}
+
+// Hedged RFC 6979-style ECDSA signing nonce: HMAC-SHA256(priv32, hash32 || rand32)
+// Defense-in-depth: even if caller entropy degrades, distinct transcripts NEVER reuse ECDSA nonce k!
+@verify(checked)
+fn tls13_hedged_nonce(
+    priv32: Slice<u8>,
+    hash32: Slice<u8>,
+    rand_src: Slice<u8>,
+    rand_off: u64,
+    out_k32: MutSlice<u8>,
+) -> void effect(pure) {
+    arena ha(128u64) {
+        let mut msg64: MutSlice<u8> = ha.alloc_slice::<u8>(64u64);
+        let _c1: i64 = mem::copy(msg64, 0u64, hash32, 0u64, 32u64);
+        let _c2: i64 = mem::copy(msg64, 32u64, rand_src, rand_off, 32u64);
+        crypto_sha256::hmac_sha256(priv32, 0u64, 32u64, msg64, 0u64, 64u64, out_k32, 0u64);
+    }
+}
+
+// RFC 8446 Section 7.5: TLS-Exporter(label, empty_context, 32)
+@verify(checked)
+fn tls13_export_keying_material(st: Slice<u8>, label: Slice<u8>, out32: MutSlice<u8>, ooff: u64) -> void effect(pure) {
+    arena ea(128u64) {
+        let mut derived: MutSlice<u8> = ea.alloc_slice::<u8>(32u64);
+        crypto_sha256::hkdf_expand_label(st, 344u64, label, SHA256_EMPTY, 0u64, 32u64, derived, 0u64, 32u64);
+        crypto_sha256::hkdf_expand_label(derived, 0u64, "exporter", SHA256_EMPTY, 0u64, 32u64, out32, ooff, 32u64);
+    }
+}
+
+// Encrypt one TLS 1.3 record into `out[out_off..]` (returns total bytes written = 5 + pt_len + 1 + 16, or -1 on error)
+@verify(checked)
+fn tls13_seal_record(
+    st: MutSlice<u8>,
+    inner_type: u8,
+    pt: Slice<u8>,
+    pt_off: u64,
+    pt_len: u64,
+    out: MutSlice<u8>,
+    out_off: u64,
+) -> i64 effect(pure) {
+    if pt_len > 16384u64 { return -1i64; }
+    let inner_len: u64 = pt_len +% 1u64;
+    let rec_payload_len: u64 = inner_len +% 16u64;
+    let total: u64 = 5u64 +% rec_payload_len;
+    if out_off > out.len || out.len -% out_off < total { return -1i64; }
+
+    let seq: u64 = mem::load_u64_le(st, 284u64);
+    if seq == 0xFFFFFFFFFFFFFFFFu64 { return -1i64; }
+
+    // Write 5-byte TLS 1.3 outer record header (AAD)
+    out[out_off] = TLS_REC_APPDATA;
+    out[out_off +% 1u64] = 0x03u8;
+    out[out_off +% 2u64] = 0x03u8;
+    mem::store_u16_be(out, out_off +% 3u64, rec_payload_len as u32);
+
+    // One-pass encryption directly into `out[out_off+5..]`:
+    // Encrypt full 64-byte blocks directly from `pt` -> `out` (ZERO 16 KiB memcpy!),
+    // then stage only the `< 64B` tail + `inner_type` byte and finish Poly1305 AEAD tag!
+    arena na(256u64) {
+        let mut nonce: MutSlice<u8> = na.alloc_slice::<u8>(12u64);
+        let mut otk: MutSlice<u8> = na.alloc_slice::<u8>(32u64);
+        let mut tail: MutSlice<u8> = na.alloc_slice::<u8>(64u64);
+        tls13_build_nonce(st, 272u64, seq, nonce);
+        let k32: Slice<u8> = st[240u64 .. 272u64];
+        let _r0: i64 = crypto::chacha20_xor(k32, nonce, 0u32, crypto_chacha::CHACHA_ZERO64, 0u64, otk, 0u64, 32u64);
+
+        let full64: u64 = pt_len & 0xFFFFFFFFFFFFFFC0u64;
+        let rem: u64 = pt_len -% full64;
+        if full64 > 0u64 {
+            let _r1: i64 = crypto::chacha20_xor(k32, nonce, 1u32, pt, pt_off, out, out_off +% 5u64, full64);
+        }
+        if rem > 0u64 {
+            let _ct: i64 = mem::copy(tail, 0u64, pt, pt_off +% full64, rem);
+        }
+        tail[rem] = inner_type;
+        let tail_ctr: u32 = (1u64 +% (full64 >> 6u64)) as u32;
+        let _r2: i64 = crypto::chacha20_xor(k32, nonce, tail_ctr, tail, 0u64, out, out_off +% 5u64 +% full64, rem +% 1u64);
+
+        crypto_chacha::poly1305_aead_tag_opt(
+            otk,
+            out, out_off, 5u64,
+            out, out_off +% 5u64, inner_len,
+            out, out_off +% 5u64 +% inner_len,
+        );
+    }
+    mem::store_u64_le(st, 284u64, seq +% 1u64);
+    return total as i64;
+}
+
+// Decrypt one TLS 1.3 record (rec[rec_off .. rec_off + 5 + rec_len]).
+// Writes decrypted content into `pt_out[pt_off..]`, sets `out_type[0]` to inner content type, returns content len or <0.
+@verify(checked)
+fn tls13_open_record(
+    st: MutSlice<u8>,
+    rec: Slice<u8>,
+    rec_off: u64,
+    rec_payload_len: u64,
+    pt_out: MutSlice<u8>,
+    pt_off: u64,
+    out_type: MutSlice<u8>,
+) -> i64 effect(pure) {
+    if rec_payload_len < 17u64 || rec_payload_len > 16640u64 { return -1i64; }
+    if rec_off > rec.len || rec.len -% rec_off < 5u64 +% rec_payload_len { return -1i64; }
+    if rec[rec_off] != TLS_REC_APPDATA { return -2i64; }
+    let inner_len: u64 = rec_payload_len -% 16u64;
+    if pt_off > pt_out.len || pt_out.len -% pt_off < inner_len { return -3i64; }
+
+    let seq: u64 = mem::load_u64_le(st, 336u64);
+    if seq == 0xFFFFFFFFFFFFFFFFu64 { return -4i64; }
+
+    arena na(64u64) {
+        let mut nonce: MutSlice<u8> = na.alloc_slice::<u8>(12u64);
+        tls13_build_nonce(st, 324u64, seq, nonce);
+        let ok: bool = crypto_chacha::chacha20_poly1305_open(
+            st, 292u64, nonce, 0u64,
+            rec, rec_off, 5u64,
+            rec, rec_off +% 5u64, inner_len,
+            rec, rec_off +% 5u64 +% inner_len,
+            pt_out, pt_off,
+        );
+        if !ok { return -5i64; }
+    }
+    mem::store_u64_le(st, 336u64, seq +% 1u64);
+
+    // Strip trailing zero padding to locate inner content type (RFC 8446 Section 5.4)
+    let mut end: u64 = inner_len;
+    while end > 0u64 && pt_out[pt_off +% end -% 1u64] == 0u8 {
+        end = end -% 1u64;
+    }
+    if end == 0u64 { return -6i64; }
+    out_type[0u64] = pt_out[pt_off +% end -% 1u64];
+    return (end -% 1u64) as i64;
+}
+
+// Compute CertificateVerify SHA-256 hash = SHA256(64*' ' || "TLS 1.3, server CertificateVerify\0" || thash)
+@verify(checked)
+fn tls13_cert_verify_hash(thash32: Slice<u8>, out_hash32: MutSlice<u8>) -> void effect(pure) {
+    arena ca(256u64) {
+        let mut msg: MutSlice<u8> = ca.alloc_slice::<u8>(130u64);
+        for i in 0..64u64 { msg[i] = 0x20u8; }
+        let ctx: Slice<u8> = "TLS 1.3, server CertificateVerify";
+        let _c1: i64 = mem::copy(msg, 64u64, ctx, 0u64, 33u64);
+        msg[97u64] = 0u8;
+        let _c2: i64 = mem::copy(msg, 98u64, thash32, 0u64, 32u64);
+        crypto_sha256::sha256_oneshot(msg, 0u64, 130u64, out_hash32, 0u64);
+    }
+}
+
+// Compute Finished verify_data (32B) = HMAC(HKDF-Expand-Label(base_secret, "finished", "", 32), transcript_hash)
+@verify(checked)
+fn tls13_compute_finished(base_secret: Slice<u8>, sec_off: u64, thash32: Slice<u8>, out32: MutSlice<u8>, ooff: u64) -> void effect(pure) {
+    arena fa(128u64) {
+        let mut fkey: MutSlice<u8> = fa.alloc_slice::<u8>(32u64);
+        crypto_sha256::hkdf_expand_label(base_secret, sec_off, "finished", "", 0u64, 0u64, fkey, 0u64, 32u64);
+        crypto_sha256::hmac_sha256(fkey, 0u64, 32u64, thash32, 0u64, 32u64, out32, ooff);
+    }
+}
+
+// ========================================================================= //
+// X.509 DER & PKCS#8 P-256 Helpers (interop with rcgen / rustls / OpenSSL)
+// ========================================================================= //
+
+// Extract uncompressed 65-byte P-256 public key (0x04 || X || Y) from X.509 DER certificate
+@verify(checked)
+fn x509_extract_p256_pubkey(cert_der: Slice<u8>, coff: u64, clen: u64, out_pub65: MutSlice<u8>) -> bool effect(pure) {
+    if clen < 80u64 || coff > cert_der.len || cert_der.len -% coff < clen { return false; }
+    // Locate OID_P256 followed by BIT STRING tag=0x03, len=0x42 (66), unused=0x00, 0x04, X(32), Y(32)
+    let limit: u64 = clen -% 78u64;
+    for i in 0..limit {
+        let p: u64 = coff +% i;
+        if crypto_sha256::ct_eq(cert_der, p, OID_P256, 0u64, 10u64) {
+            let b: u64 = p +% 10u64;
+            if cert_der[b] == 0x03u8 && cert_der[b +% 1u64] == 0x42u8
+                && cert_der[b +% 2u64] == 0x00u8 && cert_der[b +% 3u64] == 0x04u8
+            {
+                let _c: i64 = mem::copy(out_pub65, 0u64, cert_der, b +% 3u64, 65u64);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Extract raw 32-byte P-256 private scalar from PKCS#8 DER (or raw 32B key)
+@verify(checked)
+fn pkcs8_extract_p256_privkey(key_der: Slice<u8>, koff: u64, klen: u64, out32: MutSlice<u8>) -> bool effect(pure) {
+    if klen == 32u64 {
+        let _c: i64 = mem::copy(out32, 0u64, key_der, koff, 32u64);
+        return true;
+    }
+    if klen < 36u64 || koff > key_der.len || key_der.len -% koff < klen { return false; }
+    // Inside ECPrivateKey: 02 01 01 04 20 <32-byte private key>
+    let limit: u64 = klen -% 36u64;
+    for i in 0..limit {
+        let p: u64 = koff +% i;
+        if key_der[p] == 0x02u8 && key_der[p +% 1u64] == 0x01u8 && key_der[p +% 2u64] == 0x01u8
+            && key_der[p +% 3u64] == 0x04u8 && key_der[p +% 4u64] == 0x20u8
+        {
+            let _c: i64 = mem::copy(out32, 0u64, key_der, p +% 5u64, 32u64);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Encode 32-byte private key + 65-byte public key as RFC 5958 PKCS#8 DER (138 bytes, accepted by rustls!)
+@verify(checked)
+fn pkcs8_encode_p256(priv32: Slice<u8>, pub65: Slice<u8>, out: MutSlice<u8>, ooff: u64) -> u64 effect(pure) {
+    // SEQUENCE (135=0x81 0x87):
+    //   INTEGER 0 (02 01 00)
+    //   SEQUENCE (19=0x13): OID_EC_PUBKEY (9) + OID_P256 (10)
+    //   OCTET STRING (109=0x6d):
+    //     SEQUENCE (107=0x6b):
+    //       INTEGER 1 (02 01 01)
+    //       OCTET STRING (32=0x20) + priv32 (32)
+    //       [1] (68=0x44): BIT STRING (66=0x42) 0x00 + pub65 (65)
+    let hdr: Slice<u8> = b"\x30\x81\x87\x02\x01\x00\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x04\x6d\x30\x6b\x02\x01\x01\x04\x20";
+    let _c1: i64 = mem::copy(out, ooff, hdr, 0u64, 36u64);
+    let _c2: i64 = mem::copy(out, ooff +% 36u64, priv32, 0u64, 32u64);
+    let mid: Slice<u8> = b"\xa1\x44\x03\x42\x00";
+    let _c3: i64 = mem::copy(out, ooff +% 68u64, mid, 0u64, 5u64);
+    let _c4: i64 = mem::copy(out, ooff +% 73u64, pub65, 0u64, 65u64);
+    return 138u64;
+}
+
+// Helper: write ASN.1 DER length (supports 0..65535); returns number of length bytes written (1..3)
+@verify(checked)
+fn der_put_len(buf: MutSlice<u8>, off: u64, len: u64) -> u64 effect(pure) {
+    if len < 128u64 {
+        buf[off] = len as u8;
+        return 1u64;
+    }
+    if len < 256u64 {
+        buf[off] = 0x81u8;
+        buf[off +% 1u64] = len as u8;
+        return 2u64;
+    }
+    buf[off] = 0x82u8;
+    mem::store_u16_be(buf, off +% 1u64, len as u32);
+    return 3u64;
+}
+
+// Generate a valid self-signed X.509 v3 P-256 DER certificate (accepted by OpenSSL & rustls/webpki!)
+// Returns cert DER length (<= 512 bytes) or 0 on error.
+@verify(checked)
+fn x509_generate_self_signed_p256(
+    sni: Slice<u8>,
+    priv32: Slice<u8>,
+    sign_nonce32: Slice<u8>,
+    out_cert: MutSlice<u8>,
+    out_off: u64,
+) -> u64 effect(pure) {
+    if sni.len == 0u64 || sni.len > 64u64 { return 0u64; }
+    arena xa(2048u64) {
+        let mut pub65: MutSlice<u8> = xa.alloc_slice::<u8>(65u64);
+        if !crypto_p256::p256_public_key(priv32, 0u64, pub65, 0u64) { return 0u64; }
+
+        let mut tbs_body: MutSlice<u8> = xa.alloc_slice::<u8>(512u64);
+        let mut p: u64 = 0u64;
+
+        // [0] EXPLICIT version v3 (2): a0 03 02 01 02
+        let v3: Slice<u8> = b"\xa0\x03\x02\x01\x02";
+        let _c0: i64 = mem::copy(tbs_body, p, v3, 0u64, 5u64); p = p +% 5u64;
+
+        // serialNumber INTEGER (positive 8 bytes): 02 08 01 <7 bytes from pub65[1..8]>
+        tbs_body[p] = 0x02u8; tbs_body[p +% 1u64] = 0x08u8; tbs_body[p +% 2u64] = 0x01u8;
+        let _cs: i64 = mem::copy(tbs_body, p +% 3u64, pub65, 1u64, 7u64); p = p +% 10u64;
+
+        // signature AlgorithmIdentifier: ecdsa-with-SHA256 (12 bytes)
+        let _ca: i64 = mem::copy(tbs_body, p, ALGID_ECDSA_SHA256, 0u64, 12u64); p = p +% 12u64;
+
+        // Build Name (CN=sni) = SEQUENCE { SET { SEQUENCE { OID(2.5.4.3), UTF8String(sni) } } }
+        let name_inner: u64 = 5u64 +% 2u64 +% sni.len; // 06 03 55 04 03 + 0c len sni
+        let set_len: u64 = 2u64 +% name_inner;
+        let seq_len: u64 = 2u64 +% set_len;
+        let name_start: u64 = p;
+        tbs_body[p] = 0x30u8; tbs_body[p +% 1u64] = seq_len as u8; p = p +% 2u64;
+        tbs_body[p] = 0x31u8; tbs_body[p +% 1u64] = set_len as u8; p = p +% 2u64;
+        tbs_body[p] = 0x30u8; tbs_body[p +% 1u64] = name_inner as u8; p = p +% 2u64;
+        let oid_cn: Slice<u8> = b"\x06\x03\x55\x04\x03";
+        let _cn: i64 = mem::copy(tbs_body, p, oid_cn, 0u64, 5u64); p = p +% 5u64;
+        tbs_body[p] = 0x0cu8; tbs_body[p +% 1u64] = sni.len as u8; p = p +% 2u64;
+        let _csn: i64 = mem::copy(tbs_body, p, sni, 0u64, sni.len); p = p +% sni.len;
+        let name_total: u64 = p -% name_start;
+
+        // Validity: 2025-01-01 .. 2035-01-01 (UTCTime)
+        let val_der: Slice<u8> = b"\x30\x1e\x17\x0d250101000000Z\x17\x0d350101000000Z";
+        let _cv: i64 = mem::copy(tbs_body, p, val_der, 0u64, 32u64); p = p +% 32u64;
+
+        // Subject = exact copy of Issuer
+        let _csub: i64 = mem::copy(tbs_body, p, tbs_body, name_start, name_total); p = p +% name_total;
+
+        // SubjectPublicKeyInfo (91 bytes): 30 59 30 13 OID_EC_PUBKEY OID_P256 03 42 00 pub65
+        let spki_hdr: Slice<u8> = b"\x30\x59\x30\x13\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07\x03\x42\x00";
+        let _csp: i64 = mem::copy(tbs_body, p, spki_hdr, 0u64, 26u64); p = p +% 26u64;
+        let _cpk: i64 = mem::copy(tbs_body, p, pub65, 0u64, 65u64); p = p +% 65u64;
+
+        // [3] EXPLICIT Extensions: SubjectAltName (OID 2.5.29.17) containing dNSName(0x82) = sni
+        let san_val_len: u64 = 2u64 +% sni.len; // 30 (2+sni.len) 82 sni.len sni
+        let oct_len: u64 = 2u64 +% san_val_len;
+        let ext_len: u64 = 5u64 +% 2u64 +% oct_len; // OID(2.5.29.17)=06 03 55 1d 11 + 04 oct_len ...
+        let exts_seq_len: u64 = 2u64 +% ext_len;
+        tbs_body[p] = 0xa3u8; tbs_body[p +% 1u64] = (2u64 +% exts_seq_len) as u8; p = p +% 2u64;
+        tbs_body[p] = 0x30u8; tbs_body[p +% 1u64] = exts_seq_len as u8; p = p +% 2u64;
+        tbs_body[p] = 0x30u8; tbs_body[p +% 1u64] = ext_len as u8; p = p +% 2u64;
+        let oid_san: Slice<u8> = b"\x06\x03\x55\x1d\x11";
+        let _csa: i64 = mem::copy(tbs_body, p, oid_san, 0u64, 5u64); p = p +% 5u64;
+        tbs_body[p] = 0x04u8; tbs_body[p +% 1u64] = oct_len as u8; p = p +% 2u64;
+        tbs_body[p] = 0x30u8; tbs_body[p +% 1u64] = san_val_len as u8; p = p +% 2u64;
+        tbs_body[p] = 0x82u8; tbs_body[p +% 1u64] = sni.len as u8; p = p +% 2u64;
+        let _csn2: i64 = mem::copy(tbs_body, p, sni, 0u64, sni.len); p = p +% sni.len;
+
+        // Wrap TBSCertificate in SEQUENCE
+        let mut tbs: MutSlice<u8> = xa.alloc_slice::<u8>(540u64);
+        tbs[0u64] = 0x30u8;
+        let lbytes: u64 = der_put_len(tbs, 1u64, p);
+        let _ctb: i64 = mem::copy(tbs, 1u64 +% lbytes, tbs_body, 0u64, p);
+        let tbs_len: u64 = 1u64 +% lbytes +% p;
+
+        // Sign SHA-256(tbs) with hedged nonce k = HMAC-SHA256(priv32, tbs_hash || sign_nonce32)
+        let mut tbs_hash: MutSlice<u8> = xa.alloc_slice::<u8>(32u64);
+        let mut hedged_k: MutSlice<u8> = xa.alloc_slice::<u8>(32u64);
+        let mut sig_der: MutSlice<u8> = xa.alloc_slice::<u8>(80u64);
+        crypto_sha256::sha256_oneshot(tbs, 0u64, tbs_len, tbs_hash, 0u64);
+        tls13_hedged_nonce(priv32, tbs_hash, sign_nonce32, 0u64, hedged_k);
+        let sig_len: u64 = crypto_p256::ecdsa_p256_sign_der(priv32, 0u64, tbs_hash, 0u64, hedged_k, 0u64, sig_der, 0u64);
+        if sig_len == 0u64 { return 0u64; }
+
+        // Outer Certificate SEQUENCE { tbs, ALGID_ECDSA_SHA256(12), BIT STRING(0x03, sig_len+1, 0x00, sig) }
+        let cert_body_len: u64 = tbs_len +% 12u64 +% 3u64 +% sig_len;
+        out_cert[out_off] = 0x30u8;
+        let clbytes: u64 = der_put_len(out_cert, out_off +% 1u64, cert_body_len);
+        let mut wp: u64 = out_off +% 1u64 +% clbytes;
+        let _cc1: i64 = mem::copy(out_cert, wp, tbs, 0u64, tbs_len); wp = wp +% tbs_len;
+        let _cc2: i64 = mem::copy(out_cert, wp, ALGID_ECDSA_SHA256, 0u64, 12u64); wp = wp +% 12u64;
+        out_cert[wp] = 0x03u8;
+        out_cert[wp +% 1u64] = (sig_len +% 1u64) as u8;
+        out_cert[wp +% 2u64] = 0x00u8;
+        wp = wp +% 3u64;
+        let _cc3: i64 = mem::copy(out_cert, wp, sig_der, 0u64, sig_len);
+        return 1u64 +% clbytes +% cert_body_len;
+    }
+}
+
+// ========================================================================= //
+// TLS 1.3 Client Handshake Builder & Server-Flight Processor
+// ========================================================================= //
+
+// Build RFC 8446 ClientHello TLS record into `out[out_off..]`.
+// `rand96` supplies 96 random bytes: [0..32)=client_random, [32..64)=session_id, [64..96)=x25519_priv.
+// Returns total TLS record bytes written (5 + hs_len).
+@verify(checked)
+fn tls13_client_build_hello(
+    st: MutSlice<u8>,
+    sni: Slice<u8>,
+    rand96: Slice<u8>,
+    out: MutSlice<u8>,
+    out_off: u64,
+) -> u64 effect(pure) {
+    tls13_init(st, false);
+    let _cp: i64 = mem::copy(st, 112u64, rand96, 64u64, 32u64);
+    let _cs: i64 = mem::copy(st, 472u64, rand96, 32u64, 32u64);
+
+    arena cha(256u64) {
+        let mut xpub: MutSlice<u8> = cha.alloc_slice::<u8>(32u64);
+        crypto_x25519::x25519_public(rand96, 64u64, xpub, 0u64);
+
+        let hs_start: u64 = out_off +% 5u64;
+        let mut p: u64 = hs_start +% 4u64; // leave 4B for handshake header
+
+        // legacy_version = 0x0303
+        mem::store_u16_be(out, p, 0x0303u32); p = p +% 2u64;
+        // random (32B)
+        let _cr: i64 = mem::copy(out, p, rand96, 0u64, 32u64); p = p +% 32u64;
+        // legacy_session_id (32B)
+        out[p] = 32u8; p = p +% 1u64;
+        let _csi: i64 = mem::copy(out, p, rand96, 32u64, 32u64); p = p +% 32u64;
+        // cipher_suites: [0x1303] TLS_CHACHA20_POLY1305_SHA256
+        mem::store_u16_be(out, p, 2u32); p = p +% 2u64;
+        mem::store_u16_be(out, p, 0x1303u32); p = p +% 2u64;
+        // legacy_compression_methods: [0x00]
+        out[p] = 1u8; out[p +% 1u64] = 0u8; p = p +% 2u64;
+
+        let ext_len_pos: u64 = p;
+        p = p +% 2u64;
+        let ext_start: u64 = p;
+
+        // Ext 0x0000: server_name (SNI)
+        if sni.len > 0u64 && sni.len <= 253u64 {
+            let list_len: u64 = 3u64 +% sni.len;
+            let ext_len: u64 = 2u64 +% list_len;
+            mem::store_u16_be(out, p, 0x0000u32); p = p +% 2u64;
+            mem::store_u16_be(out, p, ext_len as u32); p = p +% 2u64;
+            mem::store_u16_be(out, p, list_len as u32); p = p +% 2u64;
+            out[p] = 0u8; p = p +% 1u64; // host_name
+            mem::store_u16_be(out, p, sni.len as u32); p = p +% 2u64;
+            let _csn: i64 = mem::copy(out, p, sni, 0u64, sni.len); p = p +% sni.len;
+        }
+
+        // Ext 0x002b: supported_versions = [0x0304]
+        let sv_ext: Slice<u8> = b"\x00\x2b\x00\x03\x02\x03\x04";
+        let _c1: i64 = mem::copy(out, p, sv_ext, 0u64, 7u64); p = p +% 7u64;
+
+        // Ext 0x000a: supported_groups = [x25519 (0x001d)]
+        let sg_ext: Slice<u8> = b"\x00\x0a\x00\x04\x00\x02\x00\x1d";
+        let _c2: i64 = mem::copy(out, p, sg_ext, 0u64, 8u64); p = p +% 8u64;
+
+        // Ext 0x000d: signature_algorithms = [ecdsa_secp256r1_sha256 (0x0403)]
+        let sa_ext: Slice<u8> = b"\x00\x0d\x00\x04\x00\x02\x04\x03";
+        let _c3: i64 = mem::copy(out, p, sa_ext, 0u64, 8u64); p = p +% 8u64;
+
+        // Ext 0x0010: ALPN = ["h2", "http/1.1"] (browser fingerprint matching Rust slip-client)
+        let alpn_ext: Slice<u8> = b"\x00\x10\x00\x0e\x00\x0c\x02h2\x08http/1.1";
+        let _c4: i64 = mem::copy(out, p, alpn_ext, 0u64, 18u64); p = p +% 18u64;
+
+        // Ext 0x0033: key_share = [x25519 (0x001d), 32B pubkey]
+        mem::store_u16_be(out, p, 0x0033u32); p = p +% 2u64;
+        mem::store_u16_be(out, p, 38u32); p = p +% 2u64;
+        mem::store_u16_be(out, p, 36u32); p = p +% 2u64;
+        mem::store_u16_be(out, p, 0x001du32); p = p +% 2u64;
+        mem::store_u16_be(out, p, 32u32); p = p +% 2u64;
+        let _ck: i64 = mem::copy(out, p, xpub, 0u64, 32u64); p = p +% 32u64;
+
+        // Patch extensions length, handshake header, and TLS record header
+        mem::store_u16_be(out, ext_len_pos, (p -% ext_start) as u32);
+        let hs_body_len: u64 = p -% (hs_start +% 4u64);
+        out[hs_start] = TLS_HS_CLIENT_HELLO;
+        out[hs_start +% 1u64] = ((hs_body_len >> 16u64) & 0xFFu64) as u8;
+        out[hs_start +% 2u64] = ((hs_body_len >> 8u64) & 0xFFu64) as u8;
+        out[hs_start +% 3u64] = (hs_body_len & 0xFFu64) as u8;
+
+        let hs_total: u64 = p -% hs_start;
+        out[out_off] = TLS_REC_HANDSHAKE;
+        out[out_off +% 1u64] = 0x03u8;
+        out[out_off +% 2u64] = 0x01u8;
+        mem::store_u16_be(out, out_off +% 3u64, hs_total as u32);
+
+        tls13_transcript_update(st, out, hs_start, hs_total);
+        return p -% out_off;
+    }
+}
+
+// Parse ServerHello handshake message (without 5B record header), compute X25519 shared secret & install HS keys.
+// Returns 0 on success, <0 on error.
+@verify(checked)
+fn tls13_client_process_server_hello(st: MutSlice<u8>, hs: Slice<u8>, off: u64, len: u64) -> i64 effect(pure) {
+    if len < 44u64 || hs[off] != TLS_HS_SERVER_HELLO { return -10i64; }
+    let body_len: u64 = ((hs[off +% 1u64] as u64) << 16u64) | ((hs[off +% 2u64] as u64) << 8u64) | (hs[off +% 3u64] as u64);
+    if 4u64 +% body_len != len { return -11i64; }
+
+    let mut p: u64 = off +% 4u64;
+    let end: u64 = off +% len;
+    // Skip legacy_version(2) + random(32)
+    p = p +% 34u64;
+    if p >= end { return -12i64; }
+    let sid_len: u64 = hs[p] as u64;
+    p = p +% 1u64 +% sid_len;
+    if p +% 5u64 > end { return -13i64; }
+
+    let cipher: u32 = mem::load_u16_be(hs, p);
+    if cipher != 0x1303u32 { return -14i64; } // Must be TLS_CHACHA20_POLY1305_SHA256
+    p = p +% 3u64; // cipher(2) + comp(1)
+
+    let ext_total: u64 = mem::load_u16_be(hs, p) as u64;
+    p = p +% 2u64;
+    if p +% ext_total > end { return -15i64; }
+    let ext_end: u64 = p +% ext_total;
+
+    let mut saw_v13: bool = false;
+    let mut saw_x25519: bool = false;
+    let mut srv_xpub_off: u64 = 0u64;
+
+    while p +% 4u64 <= ext_end {
+        let etype: u32 = mem::load_u16_be(hs, p);
+        let elen: u64 = mem::load_u16_be(hs, p +% 2u64) as u64;
+        p = p +% 4u64;
+        if p +% elen > ext_end { return -16i64; }
+        if etype == 0x002bu32 && elen == 2u64 {
+            if mem::load_u16_be(hs, p) == 0x0304u32 { saw_v13 = true; }
+        } else if etype == 0x0033u32 && elen == 36u64 {
+            if mem::load_u16_be(hs, p) == 0x001du32 && mem::load_u16_be(hs, p +% 2u64) == 32u32 {
+                saw_x25519 = true;
+                srv_xpub_off = p +% 4u64;
+            }
+        }
+        p = p +% elen;
+    }
+    if !saw_v13 || !saw_x25519 { return -17i64; }
+
+    // Hash ServerHello into transcript, then compute X25519 shared secret & install HS keys
+    tls13_transcript_update(st, hs, off, len);
+    arena sha(128u64) {
+        let mut shared: MutSlice<u8> = sha.alloc_slice::<u8>(32u64);
+        crypto_x25519::x25519(st, 112u64, hs, srv_xpub_off, shared, 0u64);
+        // Reject all-zero low-order shared secret
+        let mut nz: u32 = 0u32;
+        for i in 0..32u64 { nz = nz | (shared[i] as u32); }
+        if nz == 0u32 { return -18i64; }
+        tls13_setup_handshake_keys(st, shared);
+    }
+    return 0i64;
+}
+
+// Process decrypted server handshake stream containing EE + Certificate + CertificateVerify + Finished.
+// Verifies cert SHA-256 pin (if `check_pin == true`), P-256 CertificateVerify signature, and Server Finished MAC!
+// On success: derives app secrets & switches RX to app keys, returns 0; else <0.
+@verify(checked)
+fn tls13_client_process_encrypted_flight(
+    st: MutSlice<u8>,
+    hs_buf: Slice<u8>,
+    hs_len: u64,
+    check_pin: bool,
+    expected_pin32: Slice<u8>,
+) -> i64 effect(pure) {
+    arena fa(512u64) {
+        let mut leaf_pub: MutSlice<u8> = fa.alloc_slice::<u8>(65u64);
+        let mut got_ee: bool = false;
+        let mut got_cert: bool = false;
+        let mut got_cv: bool = false;
+        let mut got_fin: bool = false;
+
+        let mut p: u64 = 0u64;
+        let mut thash: MutSlice<u8> = fa.alloc_slice::<u8>(32u64);
+        let mut cv_hash: MutSlice<u8> = fa.alloc_slice::<u8>(32u64);
+        let mut expect_fin: MutSlice<u8> = fa.alloc_slice::<u8>(32u64);
+        while p +% 4u64 <= hs_len {
+            let mtype: u8 = hs_buf[p];
+            let mlen: u64 = ((hs_buf[p +% 1u64] as u64) << 16u64) | ((hs_buf[p +% 2u64] as u64) << 8u64) | (hs_buf[p +% 3u64] as u64);
+            let mtotal: u64 = 4u64 +% mlen;
+            if p +% mtotal > hs_len { return -20i64; }
+
+            if mtype == TLS_HS_ENCRYPTED_EXTS {
+                if got_ee { return -21i64; } // RFC 8446 §4.4: reject duplicate EncryptedExtensions!
+                tls13_transcript_update(st, hs_buf, p, mtotal);
+                got_ee = true;
+            } else if mtype == TLS_HS_CERTIFICATE {
+                if !got_ee || got_cert { return -21i64; } // Reject out-of-order or duplicate Certificate!
+                // Certificate message: ctx_len(1) + ctx + cert_list_len(3) + [cert_len(3) + cert_der + ext_len(2) + ext]...
+                let mut cp: u64 = p +% 4u64;
+                if cp >= p +% mtotal { return -22i64; }
+                let ctx_len: u64 = hs_buf[cp] as u64;
+                cp = cp +% 1u64 +% ctx_len;
+                if cp +% 6u64 > p +% mtotal { return -23i64; }
+                let _list_len: u64 = ((hs_buf[cp] as u64) << 16u64) | ((hs_buf[cp +% 1u64] as u64) << 8u64) | (hs_buf[cp +% 2u64] as u64);
+                cp = cp +% 3u64;
+                let leaf_len: u64 = ((hs_buf[cp] as u64) << 16u64) | ((hs_buf[cp +% 1u64] as u64) << 8u64) | (hs_buf[cp +% 2u64] as u64);
+                cp = cp +% 3u64;
+                if leaf_len == 0u64 || cp +% leaf_len > p +% mtotal { return -24i64; }
+
+                // Compute leaf cert SHA-256 fingerprint & verify pin
+                crypto_sha256::sha256_oneshot(hs_buf, cp, leaf_len, st, 440u64);
+                if check_pin {
+                    if !crypto_sha256::ct_eq(st, 440u64, expected_pin32, 0u64, 32u64) {
+                        return -25i64; // Pin mismatch!
+                    }
+                }
+                if !x509_extract_p256_pubkey(hs_buf, cp, leaf_len, leaf_pub) {
+                    return -26i64;
+                }
+                tls13_transcript_update(st, hs_buf, p, mtotal);
+                got_cert = true;
+            } else if mtype == TLS_HS_CERT_VERIFY {
+                if !got_cert || got_cv { return -27i64; } // Reject out-of-order or duplicate CertificateVerify!
+                if mlen < 12u64 { return -28i64; }
+                let scheme: u32 = mem::load_u16_be(hs_buf, p +% 4u64);
+                let slen: u64 = mem::load_u16_be(hs_buf, p +% 6u64) as u64;
+                if scheme != 0x0403u32 || 4u64 +% slen != mlen { return -29i64; }
+
+                // Verify ECDSA P-256 signature over transcript hash BEFORE CertVerify
+                tls13_transcript_hash(st, thash, 0u64);
+                tls13_cert_verify_hash(thash, cv_hash);
+                if !crypto_p256::ecdsa_p256_verify_der(leaf_pub, 0u64, cv_hash, 0u64, hs_buf, p +% 8u64, slen) {
+                    return -30i64; // Invalid CertificateVerify signature!
+                }
+                tls13_transcript_update(st, hs_buf, p, mtotal);
+                got_cv = true;
+            } else if mtype == TLS_HS_FINISHED {
+                if !got_cv || mlen != 32u64 { return -31i64; }
+                tls13_transcript_hash(st, thash, 0u64);
+                tls13_compute_finished(st, 208u64, thash, expect_fin, 0u64);
+                if !crypto_sha256::ct_eq(expect_fin, 0u64, hs_buf, p +% 4u64, 32u64) {
+                    return -32i64; // Invalid Server Finished!
+                }
+                if p +% mtotal != hs_len { return -35i64; } // Reject trailing unauthenticated bytes after Server Finished (RFC 8446 §5.1)!
+                tls13_transcript_update(st, hs_buf, p, mtotal);
+                got_fin = true;
+                break;
+            } else {
+                // Unknown/unexpected handshake message
+                return -33i64;
+            }
+            p = p +% mtotal;
+        }
+        if !got_fin { return -34i64; }
+        tls13_derive_app_secrets(st);
+        tls13_switch_rx_to_app(st);
+    }
+    return 0i64;
+}
+
+// Build Client ChangeCipherSpec (6B) + Encrypted Client Finished record (58B) = 64B total, then switch TX to app keys!
+@verify(checked)
+fn tls13_client_build_finished(st: MutSlice<u8>, out: MutSlice<u8>, out_off: u64) -> i64 effect(pure) {
+    arena fa(256u64) {
+        let mut thash: MutSlice<u8> = fa.alloc_slice::<u8>(32u64);
+        let mut fin_msg: MutSlice<u8> = fa.alloc_slice::<u8>(36u64);
+        tls13_transcript_hash(st, thash, 0u64);
+        fin_msg[0u64] = TLS_HS_FINISHED;
+        fin_msg[1u64] = 0u8;
+        fin_msg[2u64] = 0u8;
+        fin_msg[3u64] = 32u8;
+        tls13_compute_finished(st, 176u64, thash, fin_msg, 4u64);
+
+        // Emit middlebox dummy ChangeCipherSpec (6 bytes)
+        let ccs: Slice<u8> = b"\x14\x03\x03\x00\x01\x01";
+        let _c: i64 = mem::copy(out, out_off, ccs, 0u64, 6u64);
+        let n: i64 = tls13_seal_record(st, TLS_REC_HANDSHAKE, fin_msg, 0u64, 36u64, out, out_off +% 6u64);
+        if n < 0i64 { return n; }
+        tls13_transcript_update(st, fin_msg, 0u64, 36u64);
+        tls13_switch_tx_to_app(st);
+        return 6i64 +% n;
+    }
+}
+
+// ========================================================================= //
+// TLS 1.3 Server Handshake Processor & Flight Builder (for pure .rsn slipd!)
+// ========================================================================= //
+
+// Parse ClientHello handshake message (without 5B record header), extract X25519 client pubkey,
+// and build full server flight (ServerHello + [CCS] + Encrypted[EE + Certificate + CertVerify + Finished]) into `out`.
+// `rand96`: [0..32)=server_random, [32..64)=x25519_priv, [64..96)=ecdsa_sign_nonce.
+// Returns total flight bytes written (>0), `-490` if RFC 8446 §4.1.4 HelloRetryRequest for X25519 is needed,
+// or other <0 if invalid/non-TLS1.3 (triggers decoy fallback!).
+const TLS_ERR_NEED_HRR_X25519: i64 = -490i64;
+
+@verify(checked)
+fn tls13_server_handle_client_hello_ex(
+    st: MutSlice<u8>,
+    ch_hs: Slice<u8>,
+    ch_off: u64,
+    ch_len: u64,
+    cert_der: Slice<u8>,
+    cert_len: u64,
+    priv32: Slice<u8>,
+    rand96: Slice<u8>,
+    out: MutSlice<u8>,
+    out_off: u64,
+    is_hrr_second: bool,
+) -> i64 effect(pure) {
+    if !is_hrr_second {
+        tls13_init(st, true);
+    }
+    if ch_len < 48u64 || ch_hs[ch_off] != TLS_HS_CLIENT_HELLO { return -40i64; }
+    let body_len: u64 = ((ch_hs[ch_off +% 1u64] as u64) << 16u64)
+        | ((ch_hs[ch_off +% 2u64] as u64) << 8u64)
+        | (ch_hs[ch_off +% 3u64] as u64);
+    if 4u64 +% body_len != ch_len { return -41i64; }
+
+    let mut p: u64 = ch_off +% 4u64 +% 34u64; // skip legacy_version(2) + random(32)
+    let end: u64 = ch_off +% ch_len;
+    if p >= end { return -42i64; }
+    let sid_len: u64 = ch_hs[p] as u64;
+    if sid_len > 32u64 || p +% 1u64 +% sid_len +% 2u64 > end { return -43i64; }
+    let sid_off: u64 = p +% 1u64;
+    if is_hrr_second {
+        // RFC 8446 §4.1.2: ClientHello2 MUST echo exact CH1 legacy_session_id
+        if sid_len != (st[506u64] as u64) { return -43i64; }
+        if sid_len > 0u64 && !crypto_sha256::ct_eq(st, 472u64, ch_hs, sid_off, sid_len) { return -43i64; }
+    }
+    p = sid_off +% sid_len;
+
+    // Cipher suites: verify 0x1303 (TLS_CHACHA20_POLY1305_SHA256) is offered
+    let cs_len: u64 = mem::load_u16_be(ch_hs, p) as u64;
+    p = p +% 2u64;
+    if cs_len < 2u64 || (cs_len & 1u64) != 0u64 || p +% cs_len +% 1u64 > end { return -44i64; }
+    let mut has_chacha: bool = false;
+    let mut ci: u64 = 0u64;
+    while ci < cs_len {
+        if mem::load_u16_be(ch_hs, p +% ci) == 0x1303u32 { has_chacha = true; }
+        ci = ci +% 2u64;
+    }
+    p = p +% cs_len;
+    if !has_chacha { return -45i64; }
+
+    let comp_len: u64 = ch_hs[p] as u64;
+    p = p +% 1u64 +% comp_len;
+    if p +% 2u64 > end { return -46i64; }
+    let ext_total: u64 = mem::load_u16_be(ch_hs, p) as u64;
+    p = p +% 2u64;
+    if p +% ext_total > end { return -47i64; }
+    let ext_end: u64 = p +% ext_total;
+
+    let mut has_v13: bool = false;
+    let mut has_x25519: bool = false;
+    let mut supports_x25519: bool = false;
+    let mut cli_xpub_off: u64 = 0u64;
+    let mut offer_http11: bool = false;
+
+    while p +% 4u64 <= ext_end {
+        let etype: u32 = mem::load_u16_be(ch_hs, p);
+        let elen: u64 = mem::load_u16_be(ch_hs, p +% 2u64) as u64;
+        p = p +% 4u64;
+        if p +% elen > ext_end { return -48i64; }
+        if etype == 0x002bu32 && elen >= 3u64 {
+            let vlen: u64 = ch_hs[p] as u64;
+            let mut vi: u64 = 1u64;
+            while vi +% 2u64 <= 1u64 +% vlen && vi +% 2u64 <= elen {
+                if mem::load_u16_be(ch_hs, p +% vi) == 0x0304u32 { has_v13 = true; }
+                vi = vi +% 2u64;
+            }
+        } else if etype == 0x000au32 && elen >= 4u64 {
+            let glen: u64 = mem::load_u16_be(ch_hs, p) as u64;
+            let mut gi: u64 = 2u64;
+            while gi +% 2u64 <= 2u64 +% glen && gi +% 2u64 <= elen {
+                if mem::load_u16_be(ch_hs, p +% gi) == 0x001du32 { supports_x25519 = true; }
+                gi = gi +% 2u64;
+            }
+        } else if etype == 0x0033u32 && elen >= 2u64 {
+            let kslen: u64 = mem::load_u16_be(ch_hs, p) as u64;
+            let mut kp: u64 = p +% 2u64;
+            let kend: u64 = p +% 2u64 +% kslen;
+            while kp +% 4u64 <= kend && kp +% 4u64 <= p +% elen {
+                let grp: u32 = mem::load_u16_be(ch_hs, kp);
+                let klen: u64 = mem::load_u16_be(ch_hs, kp +% 2u64) as u64;
+                kp = kp +% 4u64;
+                if grp == 0x001du32 && klen == 32u64 && kp +% 32u64 <= kend {
+                    has_x25519 = true;
+                    cli_xpub_off = kp;
+                }
+                kp = kp +% klen;
+            }
+        } else if etype == 0x0010u32 && elen >= 10u64 {
+            // Check if "http/1.1" is offered in ALPN
+            let mut ap: u64 = p +% 2u64;
+            let aend: u64 = p +% elen;
+            while ap < aend {
+                let plen: u64 = ch_hs[ap] as u64;
+                ap = ap +% 1u64;
+                if ap +% plen > aend { break; }
+                if plen == 8u64 && crypto_sha256::ct_eq(ch_hs, ap, "http/1.1", 0u64, 8u64) {
+                    offer_http11 = true;
+                }
+                ap = ap +% plen;
+            }
+        }
+        p = p +% elen;
+    }
+    if !has_v13 { return -49i64; }
+    if !has_x25519 {
+        if !is_hrr_second && supports_x25519 {
+            return TLS_ERR_NEED_HRR_X25519;
+        }
+        return -49i64;
+    }
+
+    // Hash ClientHello into transcript
+    tls13_transcript_update(st, ch_hs, ch_off, ch_len);
+
+    arena sa(4096u64) {
+        let mut srv_xpub: MutSlice<u8> = sa.alloc_slice::<u8>(32u64);
+        let mut shared: MutSlice<u8> = sa.alloc_slice::<u8>(32u64);
+        crypto_x25519::x25519_public(rand96, 32u64, srv_xpub, 0u64);
+        crypto_x25519::x25519(rand96, 32u64, ch_hs, cli_xpub_off, shared, 0u64);
+        let mut nz: u32 = 0u32;
+        for i in 0..32u64 { nz = nz | (shared[i] as u32); }
+        if nz == 0u32 { return -50i64; }
+
+        // 1. Build ServerHello record into out[out_off..]
+        let sh_start: u64 = out_off +% 5u64;
+        let mut wp: u64 = sh_start +% 4u64;
+        mem::store_u16_be(out, wp, 0x0303u32); wp = wp +% 2u64;
+        let _cr: i64 = mem::copy(out, wp, rand96, 0u64, 32u64); wp = wp +% 32u64;
+        out[wp] = sid_len as u8; wp = wp +% 1u64;
+        if sid_len > 0u64 {
+            let _cs: i64 = mem::copy(out, wp, ch_hs, sid_off, sid_len); wp = wp +% sid_len;
+        }
+        mem::store_u16_be(out, wp, 0x1303u32); wp = wp +% 2u64;
+        out[wp] = 0u8; wp = wp +% 1u64; // compression = 0
+        // Extensions (46 bytes): supported_versions(6) + key_share(40)
+        mem::store_u16_be(out, wp, 46u32); wp = wp +% 2u64;
+        let sh_sv: Slice<u8> = b"\x00\x2b\x00\x02\x03\x04\x00\x33\x00\x24\x00\x1d\x00\x20";
+        let _c1: i64 = mem::copy(out, wp, sh_sv, 0u64, 14u64); wp = wp +% 14u64;
+        let _c2: i64 = mem::copy(out, wp, srv_xpub, 0u64, 32u64); wp = wp +% 32u64;
+
+        let sh_body_len: u64 = wp -% (sh_start +% 4u64);
+        out[sh_start] = TLS_HS_SERVER_HELLO;
+        out[sh_start +% 1u64] = ((sh_body_len >> 16u64) & 0xFFu64) as u8;
+        out[sh_start +% 2u64] = ((sh_body_len >> 8u64) & 0xFFu64) as u8;
+        out[sh_start +% 3u64] = (sh_body_len & 0xFFu64) as u8;
+        let sh_total: u64 = wp -% sh_start;
+        out[out_off] = TLS_REC_HANDSHAKE;
+        out[out_off +% 1u64] = 0x03u8;
+        out[out_off +% 2u64] = 0x03u8;
+        mem::store_u16_be(out, out_off +% 3u64, sh_total as u32);
+
+        tls13_transcript_update(st, out, sh_start, sh_total);
+        tls13_setup_handshake_keys(st, shared);
+
+        // 2. Append dummy ChangeCipherSpec (6 bytes) unless already emitted after HelloRetryRequest
+        if !is_hrr_second {
+            let ccs: Slice<u8> = b"\x14\x03\x03\x00\x01\x01";
+            let _cc: i64 = mem::copy(out, wp, ccs, 0u64, 6u64); wp = wp +% 6u64;
+        }
+
+        // 3. Build EncryptedExtensions + Certificate + CertificateVerify + Finished into hs_plain
+        let mut hs_plain: MutSlice<u8> = sa.alloc_slice::<u8>(2048u64);
+        let mut hp: u64 = 0u64;
+
+        // 3a. EncryptedExtensions (with optional ALPN="http/1.1" if client offered it)
+        let ee_start: u64 = hp;
+        hs_plain[hp] = TLS_HS_ENCRYPTED_EXTS;
+        if offer_http11 {
+            // body_len = 17: ext_len(2)=15, alpn_ext(00 10 00 0b 00 09 08 "http/1.1")
+            hs_plain[hp +% 1u64] = 0u8; hs_plain[hp +% 2u64] = 0u8; hs_plain[hp +% 3u64] = 17u8;
+            let ee_alpn: Slice<u8> = b"\x00\x0f\x00\x10\x00\x0b\x00\x09\x08http/1.1";
+            let _ce: i64 = mem::copy(hs_plain, hp +% 4u64, ee_alpn, 0u64, 17u64);
+            hp = hp +% 21u64;
+        } else {
+            hs_plain[hp +% 1u64] = 0u8; hs_plain[hp +% 2u64] = 0u8; hs_plain[hp +% 3u64] = 2u8;
+            hs_plain[hp +% 4u64] = 0u8; hs_plain[hp +% 5u64] = 0u8;
+            hp = hp +% 6u64;
+        }
+        tls13_transcript_update(st, hs_plain, ee_start, hp -% ee_start);
+
+        // 3b. Certificate message
+        let cert_start: u64 = hp;
+        let entry_len: u64 = 3u64 +% cert_len +% 2u64;
+        let cbody_len: u64 = 1u64 +% 3u64 +% entry_len;
+        hs_plain[hp] = TLS_HS_CERTIFICATE;
+        hs_plain[hp +% 1u64] = ((cbody_len >> 16u64) & 0xFFu64) as u8;
+        hs_plain[hp +% 2u64] = ((cbody_len >> 8u64) & 0xFFu64) as u8;
+        hs_plain[hp +% 3u64] = (cbody_len & 0xFFu64) as u8;
+        hs_plain[hp +% 4u64] = 0u8; // request_context len = 0
+        hs_plain[hp +% 5u64] = ((entry_len >> 16u64) & 0xFFu64) as u8;
+        hs_plain[hp +% 6u64] = ((entry_len >> 8u64) & 0xFFu64) as u8;
+        hs_plain[hp +% 7u64] = (entry_len & 0xFFu64) as u8;
+        hs_plain[hp +% 8u64] = ((cert_len >> 16u64) & 0xFFu64) as u8;
+        hs_plain[hp +% 9u64] = ((cert_len >> 8u64) & 0xFFu64) as u8;
+        hs_plain[hp +% 10u64] = (cert_len & 0xFFu64) as u8;
+        let _cd: i64 = mem::copy(hs_plain, hp +% 11u64, cert_der, 0u64, cert_len);
+        hs_plain[hp +% 11u64 +% cert_len] = 0u8;
+        hs_plain[hp +% 12u64 +% cert_len] = 0u8;
+        hp = hp +% 13u64 +% cert_len;
+        tls13_transcript_update(st, hs_plain, cert_start, hp -% cert_start);
+
+        // 3c. CertificateVerify (ECDSA P-256 over transcript hash with hedged nonce!)
+        let cv_start: u64 = hp;
+        let mut thash: MutSlice<u8> = sa.alloc_slice::<u8>(32u64);
+        let mut cv_hash: MutSlice<u8> = sa.alloc_slice::<u8>(32u64);
+        let mut hedged_k: MutSlice<u8> = sa.alloc_slice::<u8>(32u64);
+        let mut sig_der: MutSlice<u8> = sa.alloc_slice::<u8>(80u64);
+        tls13_transcript_hash(st, thash, 0u64);
+        tls13_cert_verify_hash(thash, cv_hash);
+        tls13_hedged_nonce(priv32, cv_hash, rand96, 64u64, hedged_k);
+        let slen: u64 = crypto_p256::ecdsa_p256_sign_der(priv32, 0u64, cv_hash, 0u64, hedged_k, 0u64, sig_der, 0u64);
+        if slen == 0u64 { return -51i64; }
+        let cv_body: u64 = 4u64 +% slen;
+        hs_plain[hp] = TLS_HS_CERT_VERIFY;
+        hs_plain[hp +% 1u64] = 0u8;
+        hs_plain[hp +% 2u64] = ((cv_body >> 8u64) & 0xFFu64) as u8;
+        hs_plain[hp +% 3u64] = (cv_body & 0xFFu64) as u8;
+        mem::store_u16_be(hs_plain, hp +% 4u64, 0x0403u32);
+        mem::store_u16_be(hs_plain, hp +% 6u64, slen as u32);
+        let _csg: i64 = mem::copy(hs_plain, hp +% 8u64, sig_der, 0u64, slen);
+        hp = hp +% 8u64 +% slen;
+        tls13_transcript_update(st, hs_plain, cv_start, hp -% cv_start);
+
+        // 3d. Server Finished
+        let fin_start: u64 = hp;
+        tls13_transcript_hash(st, thash, 0u64);
+        hs_plain[hp] = TLS_HS_FINISHED;
+        hs_plain[hp +% 1u64] = 0u8; hs_plain[hp +% 2u64] = 0u8; hs_plain[hp +% 3u64] = 32u8;
+        tls13_compute_finished(st, 208u64, thash, hs_plain, hp +% 4u64);
+        hp = hp +% 36u64;
+        tls13_transcript_update(st, hs_plain, fin_start, 36u64);
+
+        // Seal combined encrypted server handshake flight into one TLS 1.3 record
+        let enc_n: i64 = tls13_seal_record(st, TLS_REC_HANDSHAKE, hs_plain, 0u64, hp, out, wp);
+        if enc_n < 0i64 { return enc_n; }
+        wp = wp +% (enc_n as u64);
+
+        // Derive app secrets & switch server TX to app keys immediately! (RX stays on c_hs until Client Finished)
+        tls13_derive_app_secrets(st);
+        tls13_switch_tx_to_app(st);
+        return (wp -% out_off) as i64;
+    }
+}
+
+@verify(checked)
+fn tls13_server_handle_client_hello(
+    st: MutSlice<u8>,
+    ch_hs: Slice<u8>,
+    ch_off: u64,
+    ch_len: u64,
+    cert_der: Slice<u8>,
+    cert_len: u64,
+    priv32: Slice<u8>,
+    rand96: Slice<u8>,
+    out: MutSlice<u8>,
+    out_off: u64,
+) -> i64 effect(pure) {
+    return tls13_server_handle_client_hello_ex(
+        st, ch_hs, ch_off, ch_len, cert_der, cert_len, priv32, rand96, out, out_off, false,
+    );
+}
+
+// Build RFC 8446 §4.1.4 HelloRetryRequest requesting X25519 (0x001d) + dummy CCS,
+// replacing the transcript with `message_hash(0xFE, 0, 0, 32, SHA-256(CH1)) || HRR`!
+@verify(checked)
+fn tls13_server_build_hrr_x25519(
+    st: MutSlice<u8>,
+    ch1_hs: Slice<u8>,
+    ch1_off: u64,
+    ch1_len: u64,
+    out: MutSlice<u8>,
+    out_off: u64,
+) -> i64 effect(pure) {
+    if ch1_len < 48u64 || ch1_hs[ch1_off] != TLS_HS_CLIENT_HELLO { return -40i64; }
+    let sid_len: u64 = ch1_hs[ch1_off +% 38u64] as u64;
+    if sid_len > 32u64 || ch1_off +% 39u64 +% sid_len > ch1_off +% ch1_len { return -43i64; }
+    let need_out: u64 = 5u64 +% 4u64 +% 34u64 +% 1u64 +% sid_len +% 3u64 +% 14u64 +% 6u64;
+    if out_off > out.len || out.len -% out_off < need_out { return -43i64; }
+    let sid_off: u64 = ch1_off +% 39u64;
+
+    tls13_init(st, true);
+    st[506u64] = sid_len as u8;
+    if sid_len > 0u64 {
+        let _csid: i64 = mem::copy(st, 472u64, ch1_hs, sid_off, sid_len);
+    }
+    arena ha(128u64) {
+        let mut msg_hash: MutSlice<u8> = ha.alloc_slice::<u8>(36u64);
+        msg_hash[0u64] = 0xFEu8; // message_hash
+        msg_hash[1u64] = 0u8;
+        msg_hash[2u64] = 0u8;
+        msg_hash[3u64] = 32u8;
+        crypto_sha256::sha256_oneshot(ch1_hs, ch1_off, ch1_len, msg_hash, 4u64);
+        tls13_transcript_update(st, msg_hash, 0u64, 36u64);
+    }
+
+    let sh_start: u64 = out_off +% 5u64;
+    let mut wp: u64 = sh_start +% 4u64;
+    mem::store_u16_be(out, wp, 0x0303u32); wp = wp +% 2u64;
+    // RFC 8446 §4.1.3 SHA-256("HelloRetryRequest") magic random
+    let hrr_magic: Slice<u8> = b"\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c";
+    let _cm: i64 = mem::copy(out, wp, hrr_magic, 0u64, 32u64); wp = wp +% 32u64;
+    out[wp] = sid_len as u8; wp = wp +% 1u64;
+    if sid_len > 0u64 {
+        let _cs: i64 = mem::copy(out, wp, ch1_hs, sid_off, sid_len); wp = wp +% sid_len;
+    }
+    mem::store_u16_be(out, wp, 0x1303u32); wp = wp +% 2u64;
+    out[wp] = 0u8; wp = wp +% 1u64;
+    // Extensions (12B): supported_versions(00 2b 00 02 03 04) + key_share(00 33 00 02 00 1d)
+    mem::store_u16_be(out, wp, 12u32); wp = wp +% 2u64;
+    let hrr_ext: Slice<u8> = b"\x00\x2b\x00\x02\x03\x04\x00\x33\x00\x02\x00\x1d";
+    let _ce: i64 = mem::copy(out, wp, hrr_ext, 0u64, 12u64); wp = wp +% 12u64;
+
+    let body_len: u64 = wp -% (sh_start +% 4u64);
+    out[sh_start] = TLS_HS_SERVER_HELLO;
+    out[sh_start +% 1u64] = ((body_len >> 16u64) & 0xFFu64) as u8;
+    out[sh_start +% 2u64] = ((body_len >> 8u64) & 0xFFu64) as u8;
+    out[sh_start +% 3u64] = (body_len & 0xFFu64) as u8;
+    let hrr_total: u64 = wp -% sh_start;
+    out[out_off] = TLS_REC_HANDSHAKE;
+    out[out_off +% 1u64] = 0x03u8;
+    out[out_off +% 2u64] = 0x03u8;
+    mem::store_u16_be(out, out_off +% 3u64, hrr_total as u32);
+
+    tls13_transcript_update(st, out, sh_start, hrr_total);
+
+    // Emit dummy CCS after HelloRetryRequest (RFC 8446 Appendix D.4)
+    let ccs: Slice<u8> = b"\x14\x03\x03\x00\x01\x01";
+    let _cc: i64 = mem::copy(out, wp, ccs, 0u64, 6u64); wp = wp +% 6u64;
+    return (wp -% out_off) as i64;
+}
+
+// Verify decrypted Client Finished handshake message (36B) and switch server RX to app keys!
+@verify(checked)
+fn tls13_server_verify_client_finished(st: MutSlice<u8>, hs: Slice<u8>, off: u64, len: u64) -> i64 effect(pure) {
+    if len != 36u64 || hs[off] != TLS_HS_FINISHED || hs[off +% 3u64] != 32u8 { return -60i64; }
+    arena fa(128u64) {
+        let mut thash: MutSlice<u8> = fa.alloc_slice::<u8>(32u64);
+        let mut expect: MutSlice<u8> = fa.alloc_slice::<u8>(32u64);
+        tls13_transcript_hash(st, thash, 0u64);
+        tls13_compute_finished(st, 176u64, thash, expect, 0u64);
+        if !crypto_sha256::ct_eq(expect, 0u64, hs, off +% 4u64, 32u64) {
+            return -61i64;
+        }
+    }
+    tls13_transcript_update(st, hs, off, 36u64);
+    tls13_switch_rx_to_app(st);
+    return 0i64;
+}
+
+@test
+@verify(checked)
+fn test_tls13_full_client_server_handshake_and_exporter() -> u64 effect(pure) {
+    arena a(16384u64) {
+        // Deterministic test key + nonces
+        let priv32: Slice<u8> = b"\xc9\xaf\xa9\xd8\x45\xba\x75\x16\x6b\x5c\x21\x57\x67\xb1\xd6\x93\x4e\x50\xc3\xdb\x36\xe8\x9b\x12\x7b\x8a\x62\x2b\x12\x0f\x67\x21";
+        let cert_nonce: Slice<u8> = b"\xa6\xe3\xc5\x7d\xd0\x1a\xbe\x90\x08\x65\x38\x39\x83\x55\xdd\x4c\x3b\x17\xaa\x87\x33\x82\xb0\xf2\x4d\x61\x29\x49\x3d\x8a\xad\x60";
+
+        let mut cert_der: MutSlice<u8> = a.alloc_slice::<u8>(512u64);
+        let cert_len: u64 = x509_generate_self_signed_p256("www.mozilla.org", priv32, cert_nonce, cert_der, 0u64);
+        if cert_len < 200u64 || cert_len > 500u64 { return 1u64; }
+
+        let mut pin32: MutSlice<u8> = a.alloc_slice::<u8>(32u64);
+        crypto_sha256::sha256_oneshot(cert_der, 0u64, cert_len, pin32, 0u64);
+
+        // Verify PKCS#8 roundtrip too
+        let mut pub65: MutSlice<u8> = a.alloc_slice::<u8>(65u64);
+        let mut pkcs8: MutSlice<u8> = a.alloc_slice::<u8>(160u64);
+        let mut priv_out: MutSlice<u8> = a.alloc_slice::<u8>(32u64);
+        if !x509_extract_p256_pubkey(cert_der, 0u64, cert_len, pub65) { return 2u64; }
+        let p8len: u64 = pkcs8_encode_p256(priv32, pub65, pkcs8, 0u64);
+        if p8len != 138u64 { return 3u64; }
+        if !pkcs8_extract_p256_privkey(pkcs8, 0u64, p8len, priv_out) { return 4u64; }
+        if !crypto_sha256::ct_eq(priv32, 0u64, priv_out, 0u64, 32u64) { return 5u64; }
+
+        let mut cli_st: MutSlice<u8> = a.alloc_slice::<u8>(TLS13_STATE_SIZE);
+        let mut srv_st: MutSlice<u8> = a.alloc_slice::<u8>(TLS13_STATE_SIZE);
+        let mut cli_rand: MutSlice<u8> = a.alloc_slice::<u8>(96u64);
+        let mut srv_rand: MutSlice<u8> = a.alloc_slice::<u8>(96u64);
+        for i in 0..96u64 {
+            cli_rand[i] = ((i *% 37u64 +% 11u64) & 0xFFu64) as u8;
+            srv_rand[i] = ((i *% 53u64 +% 29u64) & 0xFFu64) as u8;
+        }
+
+        // 1. Client -> Server: ClientHello
+        let mut ch_rec: MutSlice<u8> = a.alloc_slice::<u8>(512u64);
+        let ch_rec_len: u64 = tls13_client_build_hello(cli_st, "www.mozilla.org", cli_rand, ch_rec, 0u64);
+        if ch_rec_len < 120u64 { return 6u64; }
+        let ch_hs_len: u64 = mem::load_u16_be(ch_rec, 3u64) as u64;
+
+        // 2. Server processes ClientHello & emits ServerHello + CCS + Encrypted[EE+Cert+CV+Fin]
+        let mut srv_flight: MutSlice<u8> = a.alloc_slice::<u8>(2048u64);
+        let sf_len: i64 = tls13_server_handle_client_hello(
+            srv_st, ch_rec, 5u64, ch_hs_len, cert_der, cert_len, priv32, srv_rand, srv_flight, 0u64,
+        );
+        if sf_len < 400i64 { return 7u64; }
+
+        // 3. Client parses ServerHello record
+        let sh_len: u64 = mem::load_u16_be(srv_flight, 3u64) as u64;
+        if tls13_client_process_server_hello(cli_st, srv_flight, 5u64, sh_len) != 0i64 { return 8u64; }
+
+        // Skip 6-byte CCS record, decrypt encrypted server handshake record
+        let enc_off: u64 = 5u64 +% sh_len +% 6u64;
+        let enc_plen: u64 = mem::load_u16_be(srv_flight, enc_off +% 3u64) as u64;
+        let mut dec_hs: MutSlice<u8> = a.alloc_slice::<u8>(2048u64);
+        let mut rtype: MutSlice<u8> = a.alloc_slice::<u8>(4u64);
+        let dlen: i64 = tls13_open_record(cli_st, srv_flight, enc_off, enc_plen, dec_hs, 0u64, rtype);
+        if dlen <= 0i64 || rtype[0u64] != TLS_REC_HANDSHAKE { return 9u64; }
+
+        if tls13_client_process_encrypted_flight(cli_st, dec_hs, dlen as u64, true, pin32) != 0i64 {
+            return 10u64;
+        }
+
+        // 4. Client -> Server: CCS + Client Finished
+        let mut cfin_buf: MutSlice<u8> = a.alloc_slice::<u8>(128u64);
+        let cfin_len: i64 = tls13_client_build_finished(cli_st, cfin_buf, 0u64);
+        if cfin_len != 64i64 { return 11u64; }
+        let cfin_plen: u64 = mem::load_u16_be(cfin_buf, 9u64) as u64;
+        let cfin_dec: i64 = tls13_open_record(srv_st, cfin_buf, 6u64, cfin_plen, dec_hs, 0u64, rtype);
+        if cfin_dec != 36i64 || rtype[0u64] != TLS_REC_HANDSHAKE { return 12u64; }
+        if tls13_server_verify_client_finished(srv_st, dec_hs, 0u64, 36u64) != 0i64 { return 13u64; }
+
+        // 5. Verify BOTH sides export identical 32-byte RFC 8446 `EXPORTER-slipstream-v1`!
+        let mut cexp: MutSlice<u8> = a.alloc_slice::<u8>(32u64);
+        let mut sexp: MutSlice<u8> = a.alloc_slice::<u8>(32u64);
+        tls13_export_keying_material(cli_st, "EXPORTER-slipstream-v1", cexp, 0u64);
+        tls13_export_keying_material(srv_st, "EXPORTER-slipstream-v1", sexp, 0u64);
+        if !crypto_sha256::ct_eq(cexp, 0u64, sexp, 0u64, 32u64) { return 14u64; }
+
+        // 6. Bidirectional encrypted ApplicationData roundtrip!
+        let mut wire: MutSlice<u8> = a.alloc_slice::<u8>(256u64);
+        let mut plain: MutSlice<u8> = a.alloc_slice::<u8>(256u64);
+        let w1: i64 = tls13_seal_record(cli_st, TLS_REC_APPDATA, "hello slipstream tls13!", 0u64, 23u64, wire, 0u64);
+        if w1 != 45i64 { return 15u64; }
+        let p1: i64 = tls13_open_record(srv_st, wire, 0u64, 40u64, plain, 0u64, rtype);
+        if p1 != 23i64 || rtype[0u64] != TLS_REC_APPDATA { return 16u64; }
+        if !crypto_sha256::ct_eq(plain, 0u64, "hello slipstream tls13!", 0u64, 23u64) { return 17u64; }
+
+        let w2: i64 = tls13_seal_record(srv_st, TLS_REC_APPDATA, "pong from raisin slipd", 0u64, 22u64, wire, 0u64);
+        if w2 != 44i64 { return 18u64; }
+        let p2: i64 = tls13_open_record(cli_st, wire, 0u64, 39u64, plain, 0u64, rtype);
+        if p2 != 22i64 || rtype[0u64] != TLS_REC_APPDATA { return 19u64; }
+        if !crypto_sha256::ct_eq(plain, 0u64, "pong from raisin slipd", 0u64, 22u64) { return 20u64; }
+    }
+    return 0u64;
+}

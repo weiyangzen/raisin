@@ -535,6 +535,39 @@ impl X86Asm {
         self.emit_mem_sib(src.lo(), base, idx, 1, 0);
     }
 
+    pub fn mov_load64_sib_disp(&mut self, dst: Reg, base: Reg, idx: Reg, disp: i32) {
+        self.rex(true, dst.hi(), idx.hi(), base.hi());
+        self.emit(0x8B);
+        self.emit_mem_sib(dst.lo(), base, idx, 1, disp);
+    }
+    pub fn mov_store64_sib_disp(&mut self, base: Reg, idx: Reg, disp: i32, src: Reg) {
+        self.rex(true, src.hi(), idx.hi(), base.hi());
+        self.emit(0x89);
+        self.emit_mem_sib(src.lo(), base, idx, 1, disp);
+    }
+    pub fn mov_load32_sib_disp(&mut self, dst: Reg, base: Reg, idx: Reg, disp: i32) {
+        self.rex(false, dst.hi(), idx.hi(), base.hi());
+        self.emit(0x8B);
+        self.emit_mem_sib(dst.lo(), base, idx, 1, disp);
+    }
+    pub fn mov_store32_sib_disp(&mut self, base: Reg, idx: Reg, disp: i32, src: Reg) {
+        self.rex(false, src.hi(), idx.hi(), base.hi());
+        self.emit(0x89);
+        self.emit_mem_sib(src.lo(), base, idx, 1, disp);
+    }
+    pub fn movzx_load16_sib_disp(&mut self, dst: Reg, base: Reg, idx: Reg, disp: i32) {
+        self.rex(false, dst.hi(), idx.hi(), base.hi());
+        self.emit(0x0F);
+        self.emit(0xB7);
+        self.emit_mem_sib(dst.lo(), base, idx, 1, disp);
+    }
+    pub fn mov_store16_sib_disp(&mut self, base: Reg, idx: Reg, disp: i32, src: Reg) {
+        self.emit(0x66);
+        self.rex(false, src.hi(), idx.hi(), base.hi());
+        self.emit(0x89);
+        self.emit_mem_sib(src.lo(), base, idx, 1, disp);
+    }
+
     pub fn mov_load_sib(&mut self, dst: Reg, base: Reg, idx: Reg, scale: u8, elem_bytes: u32) {
         match elem_bytes {
             1 => {
@@ -578,11 +611,31 @@ impl X86Asm {
     }
 
     pub fn add_rr(&mut self, dst: Reg, src: Reg) { self.alu_rr(0x01, dst, src, true); }
+    pub fn adc_rr(&mut self, dst: Reg, src: Reg) { self.alu_rr(0x11, dst, src, true); }
     pub fn sub_rr(&mut self, dst: Reg, src: Reg) { self.alu_rr(0x29, dst, src, true); }
     pub fn and_rr(&mut self, dst: Reg, src: Reg) { self.alu_rr(0x21, dst, src, true); }
     pub fn or_rr(&mut self, dst: Reg, src: Reg)  { self.alu_rr(0x09, dst, src, true); }
     pub fn xor_rr(&mut self, dst: Reg, src: Reg) { self.alu_rr(0x31, dst, src, true); }
     pub fn cmp_rr(&mut self, a: Reg, b: Reg)     { self.alu_rr(0x39, a, b, true); }
+
+    /// `add dst64, qword ptr [base + disp]` (`REX.W 03 /r`)
+    pub fn add_rm64(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(true, dst.hi(), 0, base.hi());
+        self.emit(0x03);
+        self.emit_mem_disp(dst.lo(), base, disp);
+    }
+    /// `adc dst64, qword ptr [base + disp]` (`REX.W 13 /r`)
+    pub fn adc_rm64(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(true, dst.hi(), 0, base.hi());
+        self.emit(0x13);
+        self.emit_mem_disp(dst.lo(), base, disp);
+    }
+    /// `lea dst64, [src + src*4]` (fast 1-cycle multiply by 5; `src != Rsp`)
+    pub fn lea_mul5(&mut self, dst: Reg, src: Reg) {
+        self.rex(true, dst.hi(), src.hi(), src.hi());
+        self.emit(0x8D);
+        self.emit_mem_sib(dst.lo(), src, src, 4, 0);
+    }
 
     pub fn add_rr32(&mut self, dst: Reg, src: Reg) { self.alu_rr(0x01, dst, src, false); }
     pub fn sub_rr32(&mut self, dst: Reg, src: Reg) { self.alu_rr(0x29, dst, src, false); }
@@ -594,13 +647,16 @@ impl X86Asm {
         self.emit(0xC0 | (src.lo() << 3) | dst.lo());
     }
 
-    pub fn add_ri32(&mut self, dst: Reg, imm: i32) { self.alu_ri(0, dst, imm); }
-    pub fn sub_ri32(&mut self, dst: Reg, imm: i32) { self.alu_ri(5, dst, imm); }
-    pub fn cmp_ri32(&mut self, dst: Reg, imm: i32) { self.alu_ri(7, dst, imm); }
-    pub fn and_ri32(&mut self, dst: Reg, imm: i32) { self.alu_ri(4, dst, imm); }
+    pub fn add_ri32(&mut self, dst: Reg, imm: i32) { self.alu_ri_w(0, dst, imm, true); }
+    pub fn or_ri32(&mut self, dst: Reg, imm: i32)  { self.alu_ri_w(1, dst, imm, true); }
+    pub fn adc_ri32(&mut self, dst: Reg, imm: i32) { self.alu_ri_w(2, dst, imm, true); }
+    pub fn and_ri32(&mut self, dst: Reg, imm: i32) { self.alu_ri_w(4, dst, imm, true); }
+    pub fn sub_ri32(&mut self, dst: Reg, imm: i32) { self.alu_ri_w(5, dst, imm, true); }
+    pub fn xor_ri32(&mut self, dst: Reg, imm: i32) { self.alu_ri_w(6, dst, imm, true); }
+    pub fn cmp_ri32(&mut self, dst: Reg, imm: i32) { self.alu_ri_w(7, dst, imm, true); }
 
-    fn alu_ri(&mut self, ext: u8, dst: Reg, imm: i32) {
-        self.rex(true, 0, 0, dst.hi());
+    pub fn alu_ri_w(&mut self, ext: u8, dst: Reg, imm: i32, w64: bool) {
+        self.rex(w64, 0, 0, dst.hi());
         if (-128..=127).contains(&imm) {
             self.emit(0x83);
             self.emit(0xC0 | (ext << 3) | dst.lo());
@@ -723,6 +779,43 @@ impl X86Asm {
         self.rex(false, 0, 0, dst.hi());
         self.emit(0x0F);
         self.emit(0xC8 + dst.lo());
+    }
+
+    /// 64-bit byte-swap (`REX.W [REX.B] 0F C8+r`).
+    pub fn bswap64(&mut self, dst: Reg) {
+        self.rex(true, 0, 0, dst.hi());
+        self.emit(0x0F);
+        self.emit(0xC8 + dst.lo());
+    }
+
+    /// `rep movsb` (`F3 A4`): copy `RCX` bytes from `[RSI]` to `[RDI]` (direction controlled by DF).
+    pub fn rep_movsb(&mut self) {
+        self.emit(0xF3);
+        self.emit(0xA4);
+    }
+
+    /// `rep stosq` (`F3 48 AB`): store `RAX` into `RCX` 8-byte qwords at `[RDI]`.
+    pub fn rep_stosq(&mut self) {
+        self.emit(0xF3);
+        self.emit(0x48);
+        self.emit(0xAB);
+    }
+
+    /// `std` (`FD`): set direction flag (backward string move).
+    pub fn std_flag(&mut self) {
+        self.emit(0xFD);
+    }
+
+    /// `cld` (`FC`): clear direction flag (forward string move; MUST always be restored before return!).
+    pub fn cld_flag(&mut self) {
+        self.emit(0xFC);
+    }
+
+    /// 64-bit decrement: `dec r64` (`REX.W [REX.B] FF /1`).
+    pub fn dec_r64(&mut self, dst: Reg) {
+        self.rex(true, 0, 0, dst.hi());
+        self.emit(0xFF);
+        self.emit(0xC8 | dst.lo());
     }
 
     /// Unsigned 64x64 -> 128-bit multiply `RDX:RAX = RAX * src` (`REX.W F7 /4`), setting `CF=OF=1` iff `RDX != 0`.
@@ -1201,6 +1294,213 @@ impl X86Asm {
         self.evex(1, 2, 2, true, zmm, 0, 0, base as u8, 0, false);
         self.emit(0x7F);
         self.emit_evex_mem_disp(zmm & 7, base, disp, 64);
+    }
+    pub fn vmovdqu64_load_sib_disp_zmm(&mut self, zmm: u8, base: Reg, idx: Reg, disp: i32) {
+        self.evex(1, 2, 2, true, zmm, 0, idx as u8, base as u8, 0, false);
+        self.emit(0x6F);
+        self.emit_evex_mem_sib(zmm & 7, base, idx, 1, disp, 64);
+    }
+    pub fn vmovdqu64_store_sib_disp_zmm(&mut self, base: Reg, idx: Reg, disp: i32, zmm: u8) {
+        self.evex(1, 2, 2, true, zmm, 0, idx as u8, base as u8, 0, false);
+        self.emit(0x7F);
+        self.emit_evex_mem_sib(zmm & 7, base, idx, 1, disp, 64);
+    }
+    /// AVX-512 register-register move: `vmovdqa64 zmm_dst, zmm_src` (`EVEX.512.66.0F.W1 6F /r`)
+    pub fn vmovdqa64_rr_zmm(&mut self, dst: u8, src: u8) {
+        if dst == src { return; }
+        self.evex_reg(1, 1, 2, true, dst, 0, src, 0, false);
+        self.emit(0x6F);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+    /// AVX-512 packed 32-bit left rotate: `vprold zmm_dst, zmm_src, imm8` (`EVEX.512.66.0F.W0 72 /1 ib`)
+    /// NOTE: `dst` is encoded in EVEX.vvvv+V', ModRM.reg = /1, `src` in ModRM.rm+B+X!
+    pub fn vprold_zmm(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.evex_reg(1, 1, 2, false, 1, dst, src, 0, false);
+        self.emit(0x72);
+        self.emit(0xC0 | (1 << 3) | (src & 7));
+        self.emit(imm8);
+    }
+    /// AVX-512 intra-lane 32-bit shuffle: `vpshufd zmm_dst, zmm_src, imm8` (`EVEX.512.66.0F.W0 70 /r ib`)
+    pub fn vpshufd_zmm(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.evex_reg(1, 1, 2, false, dst, 0, src, 0, false);
+        self.emit(0x70);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+        self.emit(imm8);
+    }
+    /// AVX-512 128-bit lane shuffle: `vshufi32x4 zmm_dst, zmm_src1, zmm_src2, imm8` (`EVEX.512.66.0F3A.W0 43 /r ib`)
+    pub fn vshufi32x4_zmm(&mut self, dst: u8, src1: u8, src2: u8, imm8: u8) {
+        self.evex_reg(3, 1, 2, false, dst, src1, src2, 0, false);
+        self.emit(0x43);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+        self.emit(imm8);
+    }
+    /// AVX-512 64-bit unsigned 32x32->64 multiply: `vpmuludq zmm_dst, zmm_src1, zmm_src2` (`EVEX.512.66.0F.W1 F4 /r`)
+    pub fn vpmuludq_zmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.evex_reg(1, 1, 2, true, dst, src1, src2, 0, false);
+        self.emit(0xF4);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+    /// AVX-512 64-bit packed add: `vpaddq zmm_dst, zmm_src1, zmm_src2` (`EVEX.512.66.0F.W1 D4 /r`)
+    pub fn vpaddq_zmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.evex_reg(1, 1, 2, true, dst, src1, src2, 0, false);
+        self.emit(0xD4);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+    /// AVX-512 64-bit packed AND: `vpandq zmm_dst, zmm_src1, zmm_src2` (`EVEX.512.66.0F.W1 DB /r`)
+    pub fn vpandq_zmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.evex_reg(1, 1, 2, true, dst, src1, src2, 0, false);
+        self.emit(0xDB);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+    /// AVX-512 64-bit packed OR: `vporq zmm_dst, zmm_src1, zmm_src2` (`EVEX.512.66.0F.W1 EB /r`)
+    pub fn vporq_zmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.evex_reg(1, 1, 2, true, dst, src1, src2, 0, false);
+        self.emit(0xEB);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+    /// AVX-512 unpack low/high 64-bit integers per 128-bit lane: `vpunpck{l,h}qdq zmm_dst, zmm_src1, zmm_src2`
+    pub fn vpunpcklqdq_zmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.evex_reg(1, 1, 2, true, dst, src1, src2, 0, false);
+        self.emit(0x6C);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+    pub fn vpunpckhqdq_zmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.evex_reg(1, 1, 2, true, dst, src1, src2, 0, false);
+        self.emit(0x6D);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+    /// AVX-512 packed 64-bit logical right shift: `vpsrlq zmm_dst, zmm_src, imm8` (`EVEX.512.66.0F.W1 73 /2 ib`)
+    pub fn vpsrlq_imm_zmm(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.evex_reg(1, 1, 2, true, 2, dst, src, 0, false);
+        self.emit(0x73);
+        self.emit(0xC0 | (2 << 3) | (src & 7));
+        self.emit(imm8);
+    }
+    /// AVX-512 packed 64-bit logical left shift: `vpsllq zmm_dst, zmm_src, imm8` (`EVEX.512.66.0F.W1 73 /6 ib`)
+    pub fn vpsllq_imm_zmm(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.evex_reg(1, 1, 2, true, 6, dst, src, 0, false);
+        self.emit(0x73);
+        self.emit(0xC0 | (6 << 3) | (src & 7));
+        self.emit(imm8);
+    }
+    /// AVX-512 GPR broadcast: `vpbroadcastq zmm_dst, r64` (`EVEX.512.66.0F38.W1 7C /r`)
+    pub fn vpbroadcastq_zmm_r64(&mut self, dst: u8, src: Reg) {
+        self.evex_reg(2, 1, 2, true, dst, 0, src as u8, 0, false);
+        self.emit(0x7C);
+        self.emit(0xC0 | ((dst & 7) << 3) | src.lo());
+    }
+
+    // ---- 128-bit SSE2 / SSSE3 / SHA-NI (`xmm0..xmm15`) ----
+
+    pub fn movdqu_load_disp_xmm(&mut self, xmm: u8, base: Reg, disp: i32) {
+        self.emit(0xF3);
+        self.rex(false, (xmm >> 3) & 1, 0, base.hi());
+        self.emit(0x0F); self.emit(0x6F);
+        self.emit_mem_disp(xmm & 7, base, disp);
+    }
+    pub fn movdqu_store_disp_xmm(&mut self, base: Reg, disp: i32, xmm: u8) {
+        self.emit(0xF3);
+        self.rex(false, (xmm >> 3) & 1, 0, base.hi());
+        self.emit(0x0F); self.emit(0x7F);
+        self.emit_mem_disp(xmm & 7, base, disp);
+    }
+    pub fn movdqu_load_sib_disp_xmm(&mut self, xmm: u8, base: Reg, idx: Reg, disp: i32) {
+        self.emit(0xF3);
+        self.rex(false, (xmm >> 3) & 1, idx.hi(), base.hi());
+        self.emit(0x0F); self.emit(0x6F);
+        self.emit_mem_sib(xmm & 7, base, idx, 1, disp);
+    }
+    pub fn movdqu_store_sib_disp_xmm(&mut self, base: Reg, idx: Reg, disp: i32, xmm: u8) {
+        self.emit(0xF3);
+        self.rex(false, (xmm >> 3) & 1, idx.hi(), base.hi());
+        self.emit(0x0F); self.emit(0x7F);
+        self.emit_mem_sib(xmm & 7, base, idx, 1, disp);
+    }
+    pub fn movdqa_rr_xmm(&mut self, dst: u8, src: u8) {
+        if dst == src { return; }
+        self.emit(0x66);
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F); self.emit(0x6F);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+    pub fn pshufb_xmm(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F); self.emit(0x38); self.emit(0x00);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+    pub fn pshufd_xmm(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.emit(0x66);
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F); self.emit(0x70);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+        self.emit(imm8);
+    }
+    pub fn palignr_xmm(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.emit(0x66);
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F); self.emit(0x3A); self.emit(0x0F);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+        self.emit(imm8);
+    }
+    pub fn paddd_xmm(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F); self.emit(0xFE);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+    pub fn punpcklqdq_xmm(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F); self.emit(0x6C);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+    pub fn punpckhqdq_xmm(&mut self, dst: u8, src: u8) {
+        self.emit(0x66);
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F); self.emit(0x6D);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+    /// SHA-NI: `sha256rnds2 xmm_dst, xmm_src, <xmm0>` (`NP [REX] 0F 38 CB /r` — MUST NOT have `0x66`!)
+    pub fn sha256rnds2_xmm(&mut self, dst: u8, src: u8) {
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F); self.emit(0x38); self.emit(0xCB);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+    /// SHA-NI: `sha256msg1 xmm_dst, xmm_src` (`NP [REX] 0F 38 CC /r` — MUST NOT have `0x66`!)
+    pub fn sha256msg1_xmm(&mut self, dst: u8, src: u8) {
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F); self.emit(0x38); self.emit(0xCC);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+    /// SHA-NI: `sha256msg2 xmm_dst, xmm_src` (`NP [REX] 0F 38 CD /r` — MUST NOT have `0x66`!)
+    pub fn sha256msg2_xmm(&mut self, dst: u8, src: u8) {
+        self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1);
+        self.emit(0x0F); self.emit(0x38); self.emit(0xCD);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+
+    // ---- AVX2 256-bit VEX Unaligned Integer Moves ----
+
+    pub fn vmovdqu_load_disp_ymm(&mut self, ymm: u8, base: Reg, disp: i32) {
+        self.vex3(1, 2, true, false, ymm, 0, 0, base as u8);
+        self.emit(0x6F);
+        self.emit_mem_disp(ymm & 7, base, disp);
+    }
+    pub fn vmovdqu_store_disp_ymm(&mut self, base: Reg, disp: i32, ymm: u8) {
+        self.vex3(1, 2, true, false, ymm, 0, 0, base as u8);
+        self.emit(0x7F);
+        self.emit_mem_disp(ymm & 7, base, disp);
+    }
+    pub fn vmovdqu_load_sib_disp_ymm(&mut self, ymm: u8, base: Reg, idx: Reg, disp: i32) {
+        self.vex3(1, 2, true, false, ymm, 0, idx as u8, base as u8);
+        self.emit(0x6F);
+        self.emit_mem_sib(ymm & 7, base, idx, 1, disp);
+    }
+    pub fn vmovdqu_store_sib_disp_ymm(&mut self, base: Reg, idx: Reg, disp: i32, ymm: u8) {
+        self.vex3(1, 2, true, false, ymm, 0, idx as u8, base as u8);
+        self.emit(0x7F);
+        self.emit_mem_sib(ymm & 7, base, idx, 1, disp);
     }
 
     /// `vsqrtps dst, src` (EVEX.512.0F.W0 51 /r)

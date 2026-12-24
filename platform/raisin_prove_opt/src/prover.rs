@@ -1238,7 +1238,7 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
                 for bb in &f.blocks {
                     for inst in &bb.insts {
                         match inst {
-                            MirInst::ArenaReset { arena, .. } => {
+                            MirInst::ArenaReset { arena, .. } | MirInst::ArenaDestroy { arena, .. } => {
                                 if let Some(pis) = amap.get(arena) {
                                     rset.extend(pis.iter().copied());
                                 }
@@ -1312,8 +1312,13 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
             i,
             MirInst::Load { .. } | MirInst::Store { .. } | MirInst::SimdLoad { .. } | MirInst::SimdStore { .. }
             | MirInst::ByteLoadLe { .. } | MirInst::ByteStoreLe { .. } | MirInst::BitRot { .. }
+            | MirInst::ByteLoadBe { .. } | MirInst::ByteStoreBe { .. } | MirInst::MulHiU64 { .. }
+            | MirInst::MemCopy { .. }
+            | MirInst::Sha256Compress { .. }
+            | MirInst::ChaCha20Xor { .. }
+            | MirInst::Poly1305Blocks { .. }
             | MirInst::Call { .. } | MirInst::ArenaInit { .. } | MirInst::ArenaAllocSlice { .. }
-            | MirInst::ArenaAllocTable { .. } | MirInst::ArenaReset { .. } | MirInst::LeaseEnter { .. }
+            | MirInst::ArenaAllocTable { .. } | MirInst::ArenaReset { .. } | MirInst::ArenaDestroy { .. } | MirInst::LeaseEnter { .. }
             | MirInst::LeaseExit { .. } | MirInst::SliceLen { .. } | MirInst::DisjointCheck { .. }
             | MirInst::RodataSlice { .. } | MirInst::SubSlice { .. } | MirInst::OsCall { .. }
             | MirInst::AggregateMake { .. } | MirInst::AggregateGet { .. } | MirInst::InoutWriteBack { .. }
@@ -1966,7 +1971,7 @@ fn prove_fn(
                         }
                     }
                 }
-                MirInst::ArenaReset { arena, region_name, span } => {
+                MirInst::ArenaReset { arena, region_name, span } | MirInst::ArenaDestroy { arena, region_name, span } => {
                     // F02: Resolve ALL dynamic region origins from `env.region_origins[arena]`, NOT just static region_name!
                     let mut targets = env.region_origins.get(arena).cloned().unwrap_or_default();
                     let rn_set = regions.intern(region_name);
@@ -2216,7 +2221,8 @@ fn prove_fn(
                         ));
                     }
                 }
-                MirInst::ByteLoadLe { dst, base, byte_off, width, bounds, span } => {
+                MirInst::ByteLoadLe { dst, base, byte_off, width, bounds, span }
+                | MirInst::ByteLoadBe { dst, base, byte_off, width, bounds, span } => {
                     summary.total_mem_ops += 1;
                     if let Some(rn) = env.is_handle_reset(*base, &regions) {
                         errs.push(Diagnostic::err(
@@ -2249,7 +2255,8 @@ fn prove_fn(
                     };
                     env.insert_interval(*dst, Interval { lo: 0, hi });
                 }
-                MirInst::ByteStoreLe { base, byte_off, width, bounds, span, .. } => {
+                MirInst::ByteStoreLe { base, byte_off, width, bounds, span, .. }
+                | MirInst::ByteStoreBe { base, byte_off, width, bounds, span, .. } => {
                     summary.total_mem_ops += 1;
                     if let Some(rn) = env.is_handle_reset(*base, &regions) {
                         errs.push(Diagnostic::err(
@@ -2274,6 +2281,73 @@ fn prove_fn(
                             *span,
                         ).with_hint("Prove `off + width <= buf.len` via `requires(...)` or a loop/if guard (or use `@verify(checked)`)."));
                     }
+                }
+                MirInst::MemCopy { dst, dst_buf, src_buf, span, .. } => {
+                    if let Some(rn) = env.is_handle_reset(*dst_buf, &regions) {
+                        errs.push(Diagnostic::err(
+                            "E_ARENA_USE_AFTER_RESET",
+                            format!("mem::copy dst @{} handle used after arena.reset()", rn),
+                            *span,
+                        ));
+                    }
+                    if let Some(rn) = env.is_handle_reset(*src_buf, &regions) {
+                        errs.push(Diagnostic::err(
+                            "E_ARENA_USE_AFTER_RESET",
+                            format!("mem::copy src @{} handle used after arena.reset()", rn),
+                            *span,
+                        ));
+                    }
+                    env.kill_vreg_mode(*dst, legacy_prover);
+                    env.insert_interval(*dst, Interval { lo: -22, hi: i64::MAX as i128 });
+                }
+                MirInst::Sha256Compress { dst, st, data, span, .. } => {
+                    if let Some(rn) = env.is_handle_reset(*st, &regions) {
+                        errs.push(Diagnostic::err(
+                            "E_ARENA_USE_AFTER_RESET",
+                            format!("crypto::sha256_compress st @{} handle used after arena.reset()", rn),
+                            *span,
+                        ));
+                    }
+                    if let Some(rn) = env.is_handle_reset(*data, &regions) {
+                        errs.push(Diagnostic::err(
+                            "E_ARENA_USE_AFTER_RESET",
+                            format!("crypto::sha256_compress data @{} handle used after arena.reset()", rn),
+                            *span,
+                        ));
+                    }
+                    env.kill_vreg_mode(*dst, legacy_prover);
+                    env.insert_interval(*dst, Interval { lo: -22, hi: i64::MAX as i128 });
+                }
+                MirInst::ChaCha20Xor { dst, key, nonce, inp, out, span, .. } => {
+                    for (label, vr) in [("key", *key), ("nonce", *nonce), ("inp", *inp), ("out", *out)] {
+                        if let Some(rn) = env.is_handle_reset(vr, &regions) {
+                            errs.push(Diagnostic::err(
+                                "E_ARENA_USE_AFTER_RESET",
+                                format!("crypto::chacha20_xor {} @{} handle used after arena.reset()", label, rn),
+                                *span,
+                            ));
+                        }
+                    }
+                    env.kill_vreg_mode(*dst, legacy_prover);
+                    env.insert_interval(*dst, Interval { lo: -22, hi: i64::MAX as i128 });
+                }
+                MirInst::Poly1305Blocks { dst, st, data, span, .. } => {
+                    if let Some(rn) = env.is_handle_reset(*st, &regions) {
+                        errs.push(Diagnostic::err(
+                            "E_ARENA_USE_AFTER_RESET",
+                            format!("crypto::poly1305_blocks st @{} handle used after arena.reset()", rn),
+                            *span,
+                        ));
+                    }
+                    if let Some(rn) = env.is_handle_reset(*data, &regions) {
+                        errs.push(Diagnostic::err(
+                            "E_ARENA_USE_AFTER_RESET",
+                            format!("crypto::poly1305_blocks data @{} handle used after arena.reset()", rn),
+                            *span,
+                        ));
+                    }
+                    env.kill_vreg_mode(*dst, legacy_prover);
+                    env.insert_interval(*dst, Interval { lo: -22, hi: i64::MAX as i128 });
                 }
                 MirInst::OsCall { dst, args, span, .. } => {
                     if effect_rank(EffectKind::Io) > effect_rank(f.effect) {
@@ -2730,7 +2804,7 @@ fn transfer_block_readonly(
             MirInst::SimdLoad { dst, .. } => {
                 env.kill_vreg_mode(*dst, legacy_prover);
             }
-            MirInst::ByteLoadLe { dst, width, .. } => {
+            MirInst::ByteLoadLe { dst, width, .. } | MirInst::ByteLoadBe { dst, width, .. } => {
                 env.kill_vreg_mode(*dst, legacy_prover);
                 let hi = match *width {
                     2 => 65535i128,
@@ -2739,7 +2813,14 @@ fn transfer_block_readonly(
                 };
                 env.insert_interval(*dst, Interval { lo: 0, hi });
             }
-            MirInst::ByteStoreLe { .. } => {}
+            MirInst::ByteStoreLe { .. } | MirInst::ByteStoreBe { .. } => {}
+            MirInst::MemCopy { dst, .. }
+            | MirInst::Sha256Compress { dst, .. }
+            | MirInst::ChaCha20Xor { dst, .. }
+            | MirInst::Poly1305Blocks { dst, .. } => {
+                env.kill_vreg_mode(*dst, legacy_prover);
+                env.insert_interval(*dst, Interval { lo: -22, hi: i64::MAX as i128 });
+            }
             MirInst::SubSlice { dst, len_dst, base, lo, hi, elem, .. } => {
                 apply_subslice_transfer(env, *dst, *len_dst, *base, *lo, *hi, *elem, legacy_prover);
             }
@@ -2765,7 +2846,7 @@ fn transfer_block_readonly(
                     env.set_region_origins(*dst, merged);
                 }
             }
-            MirInst::ArenaReset { arena, region_name, .. } => {
+            MirInst::ArenaReset { arena, region_name, .. } | MirInst::ArenaDestroy { arena, region_name, .. } => {
                 let mut targets = env.region_origins.get(arena).cloned().unwrap_or_default();
                 let rn_set = regions.intern(region_name);
                 targets.union_in_place(&rn_set);
@@ -2908,6 +2989,10 @@ fn transfer_single_inst_non_diag(
             env.kill_vreg_mode(*dst, legacy_prover);
             let hi = if *is_u64 { u64::MAX as i128 } else { u32::MAX as i128 };
             env.insert_interval(*dst, Interval { lo: 0, hi });
+        }
+        MirInst::MulHiU64 { dst, .. } => {
+            env.kill_vreg_mode(*dst, legacy_prover);
+            env.insert_interval(*dst, Interval { lo: 0, hi: u64::MAX as i128 });
         }
         MirInst::Copy { dst, src, .. } => {
             if *dst == *src { return; }

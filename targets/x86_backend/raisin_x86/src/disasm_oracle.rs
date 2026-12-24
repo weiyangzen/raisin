@@ -801,4 +801,106 @@ fn main() -> i32 effect(io) {
             assert!(joined.contains("mul"), "expected unsigned mul for mmsg stride*count overflow check:\n{}", joined);
         }
     }
+
+    #[test]
+    fn oracle_decodes_v07_shani_avx512_chacha_and_memcopy_ops() {
+        let mut a = X86Asm::new();
+        let mut expected: Vec<(&'static str, &'static str)> = Vec::new();
+
+        // SHA-NI & SSE2/SSSE3 ops (including xmm8..xmm15 REX edges + NO 0x66 on SHA-NI!)
+        a.movdqu_load_disp_xmm(10, Reg::R10, 256); expected.push(("movdqu", "xmm10"));
+        a.movdqu_store_disp_xmm(Reg::Rdi, 16, 9); expected.push(("movdqu", "xmm9"));
+        a.movdqu_load_sib_disp_xmm(3, Reg::Rsi, Reg::Rcx, -16); expected.push(("movdqu", "xmm3"));
+        a.movdqu_store_sib_disp_xmm(Reg::Rdi, Reg::Rcx, -32, 2); expected.push(("movdqu", "xmm2"));
+        a.movdqa_rr_xmm(8, 1); expected.push(("movdqa", "xmm8"));
+        a.pshufb_xmm(3, 10); expected.push(("pshufb", "xmm10"));
+        a.pshufd_xmm(1, 7, 0xB1); expected.push(("pshufd", "xmm1"));
+        a.palignr_xmm(7, 5, 4); expected.push(("palignr", "xmm7"));
+        a.paddd_xmm(0, 3); expected.push(("paddd", "xmm0"));
+        a.punpcklqdq_xmm(7, 1); expected.push(("punpcklqdq", "xmm7"));
+        a.punpckhqdq_xmm(2, 1); expected.push(("punpckhqdq", "xmm2"));
+        a.sha256rnds2_xmm(2, 1); expected.push(("sha256rnds2", "xmm2"));
+        a.sha256rnds2_xmm(9, 8); expected.push(("sha256rnds2", "xmm9"));
+        a.sha256msg1_xmm(3, 4); expected.push(("sha256msg1", "xmm3"));
+        a.sha256msg1_xmm(11, 12); expected.push(("sha256msg1", "xmm11"));
+        a.sha256msg2_xmm(6, 5); expected.push(("sha256msg2", "xmm6"));
+        a.sha256msg2_xmm(14, 15); expected.push(("sha256msg2", "xmm14"));
+
+        // AVX2 YMM unaligned integer loads/stores (incl. negative SIB disp)
+        a.vmovdqu_load_disp_ymm(0, Reg::Rsi, 0); expected.push(("vmovdqu", "ymm0"));
+        a.vmovdqu_load_sib_disp_ymm(1, Reg::Rsi, Reg::Rcx, -32); expected.push(("vmovdqu", "ymm1"));
+        a.vmovdqu_store_disp_ymm(Reg::Rdi, 0, 0); expected.push(("vmovdqu", "ymm0"));
+        a.vmovdqu_store_sib_disp_ymm(Reg::Rdi, Reg::Rcx, -32, 1); expected.push(("vmovdqu", "ymm1"));
+
+        // AVX-512 ChaCha20 & MemCopy ops across zmm0..zmm31 (testing EVEX.V', EVEX.X, EVEX.B, EVEX.R'!)
+        a.vmovdqa64_rr_zmm(15, 22); expected.push(("vmovdqa64", "zmm22"));
+        a.vmovdqu64_load_sib_disp_zmm(3, Reg::Rsi, Reg::Rcx, -64); expected.push(("vmovdqu64", "zmm3"));
+        a.vmovdqu64_store_sib_disp_zmm(Reg::Rdi, Reg::Rcx, -128, 2); expected.push(("vmovdqu64", "zmm2"));
+        a.vprold_zmm(3, 3, 16); expected.push(("vprold", "zmm3"));
+        a.vprold_zmm(15, 15, 12); expected.push(("vprold", "zmm15"));
+        a.vprold_zmm(19, 25, 8); expected.push(("vprold", "zmm19"));
+        a.vprold_zmm(28, 31, 7); expected.push(("vprold", "zmm28"));
+        a.vpshufd_zmm(1, 1, 0x39); expected.push(("vpshufd", "zmm1"));
+        a.vpshufd_zmm(26, 29, 0x93); expected.push(("vpshufd", "zmm26"));
+        a.vshufi32x4_zmm(25, 0, 1, 0x44); expected.push(("vshufi32x4", "zmm25"));
+        a.vshufi32x4_zmm(28, 14, 15, 0xEE); expected.push(("vshufi32x4", "zmm28"));
+        a.vshufi32x4_zmm(3, 27, 28, 0xDD); expected.push(("vshufi32x4", "zmm3"));
+        // AVX-512 8-way Poly1305 radix-2^26 ops across zmm0..zmm31
+        a.vpmuludq_zmm(19, 0, 10); expected.push(("vpmuludq", "zmm19"));
+        a.vpmuludq_zmm(23, 4, 28); expected.push(("vpmuludq", "zmm23"));
+        a.vpaddq_zmm(19, 19, 29); expected.push(("vpaddq", "zmm29"));
+        a.vpandq_zmm(0, 19, 5); expected.push(("vpandq", "zmm5"));
+        a.vporq_zmm(28, 28, 6); expected.push(("vporq", "zmm28"));
+        a.vpunpcklqdq_zmm(26, 24, 25); expected.push(("vpunpcklqdq", "zmm26"));
+        a.vpunpckhqdq_zmm(27, 24, 25); expected.push(("vpunpckhqdq", "zmm27"));
+        a.vpsrlq_imm_zmm(29, 19, 26); expected.push(("vpsrlq", "zmm29"));
+        a.vpsllq_imm_zmm(30, 27, 12); expected.push(("vpsllq", "zmm30"));
+        a.vpbroadcastq_zmm_r64(10, Reg::Rax); expected.push(("vpbroadcastq", "zmm10"));
+        a.vpbroadcastq_zmm_r64(18, Reg::R11); expected.push(("vpbroadcastq", "zmm18"));
+
+        // Scalar SIB+disp helpers for MemCopy
+        a.mov_load64_sib_disp(Reg::R10, Reg::Rsi, Reg::Rcx, -8); expected.push(("mov", "r10"));
+        a.mov_store64_sib_disp(Reg::Rdi, Reg::Rcx, -16, Reg::R11); expected.push(("mov", "r11"));
+        a.mov_load32_sib_disp(Reg::Rdx, Reg::Rsi, Reg::Rcx, -4); expected.push(("mov", "edx"));
+        a.mov_store32_sib_disp(Reg::Rdi, Reg::Rcx, -4, Reg::Rdx); expected.push(("mov", "edx"));
+        a.movzx_load16_sib_disp(Reg::Rax, Reg::Rsi, Reg::Rcx, -2); expected.push(("movzx", "eax"));
+        a.mov_store16_sib_disp(Reg::Rdi, Reg::Rcx, -2, Reg::Rax); expected.push(("mov", "ax"));
+        // Poly1305 MUL+ADC & immediate bitwise ALU helpers
+        a.adc_rr(Reg::R9, Reg::Rdx); expected.push(("adc", "r9"));
+        a.adc_ri32(Reg::R10, 0); expected.push(("adc", "r10"));
+        a.add_rm64(Reg::R8, Reg::Rsi, 0); expected.push(("add", "r8"));
+        a.adc_rm64(Reg::R9, Reg::Rsi, 8); expected.push(("adc", "r9"));
+        a.adc_rm64(Reg::R10, Reg::Rsp, 40); expected.push(("adc", "r10"));
+        a.lea_mul5(Reg::Rdx, Reg::Rax); expected.push(("lea", "rdx"));
+        a.or_ri32(Reg::R12, 0x10); expected.push(("or", "r12"));
+        a.xor_ri32(Reg::R13, 0xFF); expected.push(("xor", "r13"));
+        a.alu_ri_w(4, Reg::R14, 0xFFFF, false); expected.push(("and", "r14d"));
+        a.vzeroupper(); expected.push(("vzeroupper", ""));
+        a.ret(); expected.push(("ret", ""));
+
+        a.finalize().unwrap();
+        let obj = wrap_asm_as_obj(a, "oracle_v07_crypto");
+        let insns = disassemble_and_check_clean(&obj, "v07_crypto");
+        assert_eq!(
+            insns.len(),
+            expected.len(),
+            "v0.7 crypto instruction count mismatch!\ngot:\n{}",
+            insns.join("\n")
+        );
+        for (i, ((exp_mnem, exp_sub), got)) in expected.iter().zip(insns.iter()).enumerate() {
+            let g = norm_ws(got);
+            assert!(
+                g.starts_with(exp_mnem),
+                "v0.7 insn #{}: expected mnemonic `{}`, got `{}`",
+                i, exp_mnem, g
+            );
+            if !exp_sub.is_empty() {
+                assert!(
+                    g.contains(exp_sub),
+                    "v0.7 insn #{}: expected operand `{}` in `{}`",
+                    i, exp_sub, g
+                );
+            }
+        }
+    }
 }
