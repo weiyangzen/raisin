@@ -16,18 +16,29 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use asm_x86::CpuTarget;
-use elf64::{emit_elf64_exec, emit_elf64_obj};
+use asm_x86::{CpuFeatures, CpuTarget};
+use elf64::{emit_c_header, emit_elf64_exec, emit_elf64_exec_opts, emit_elf64_obj};
+#[cfg(test)]
 use lower_x86::compile_module_x86;
+use lower_x86::compile_module_x86_with_features;
 use raisin_core::{
-    compile_file_to_mir_with_stdlib, eval_fn, lex, load_program_from_file, lower_module, parse,
-    EvalHeap, LoadedProgram, SourceMap,
+    compile_file_to_mir_with_stdlib, eval_fn_with_config, lex, load_program_from_file,
+    lower_module, parse, render_diagnostics, EvalConfig, EvalHeap, LoadedProgram, SourceMap,
 };
 use raisin_prove_opt::{optimize_module, prove_module, sha256_hex, IncrementalCache, OptLevel};
 use raisin_tt::{
     batch::dedup_obligations, check_batch_parallel, export_to_lean4, generate_benchmark_suite,
     obligations_from_mir, ProofObligation,
 };
+
+const CODEGEN_ABI_VERSION: &str = "v0.9-abi1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmitMode {
+    Elf,
+    Obj,
+    Header,
+}
 
 #[derive(Debug, Clone)]
 pub struct CheckOpts {
@@ -42,7 +53,11 @@ pub struct BuildOpts {
     pub output: Option<String>,
     pub opt: OptLevel,
     pub cpu: CpuTarget,
+    pub features: CpuFeatures,
+    pub emit_mode: EmitMode,
     pub emit_obj: bool,
+    pub emit_header: Option<String>,
+    pub symbols: bool,
     pub cache_dir: Option<PathBuf>,
     pub stdlib: Option<PathBuf>,
     pub xray: bool,
@@ -87,21 +102,81 @@ fn parse_opt_val(v: &str) -> Result<OptLevel, String> {
     }
 }
 
-fn parse_cpu_val(v: &str) -> Result<CpuTarget, String> {
+fn parse_cpu_val(v: &str) -> Result<(CpuTarget, CpuFeatures), String> {
     match v {
-        "scalar" => Ok(CpuTarget::Scalar),
-        "avx2" => Ok(CpuTarget::Avx2),
-        "avx512" => Ok(CpuTarget::Avx512),
-        _ => Err(format!("invalid --cpu value `{}` (expected scalar|avx2|avx512)", v)),
+        "auto" => Ok(CpuFeatures::detect_host()),
+        "scalar" => Ok((CpuTarget::Scalar, CpuFeatures::from_target(CpuTarget::Scalar))),
+        "avx2" => Ok((CpuTarget::Avx2, CpuFeatures::from_target(CpuTarget::Avx2))),
+        "avx512" => Ok((CpuTarget::Avx512, CpuFeatures::from_target(CpuTarget::Avx512))),
+        _ => Err(format!("invalid --cpu value `{}` (expected auto|scalar|avx2|avx512)", v)),
     }
 }
 
-fn parse_emit_val(v: &str) -> Result<bool, String> {
+fn parse_emit_val(v: &str) -> Result<EmitMode, String> {
     match v {
-        "obj" => Ok(true),
-        "elf" | "bin" => Ok(false),
-        _ => Err(format!("invalid --emit value `{}` (expected elf|bin|obj)", v)),
+        "obj" => Ok(EmitMode::Obj),
+        "elf" | "bin" => Ok(EmitMode::Elf),
+        "header" | "h" => Ok(EmitMode::Header),
+        _ => Err(format!("invalid --emit value `{}` (expected elf|bin|obj|header)", v)),
     }
+}
+
+/// Comment- and string-literal-safe detector for top-level `import` declarations (#13).
+fn source_has_import(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        let b = bytes[i];
+        // Line comment `// ...`
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' { i += 1; }
+            continue;
+        }
+        // Block comment `/* ... */`
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') { i += 1; }
+            i = (i + 2).min(n);
+            continue;
+        }
+        // String literal `"..."` or byte literal `b"..."`
+        if b == b'"' {
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' { i += 2; continue; }
+                if bytes[i] == b'"' { i += 1; break; }
+                i += 1;
+            }
+            continue;
+        }
+        // Identifier scan
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
+            if &src[start..i] == "import" {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Build the compiler-versioned, feature-aware incremental cache key (#13).
+pub fn build_cache_key_salt(opt: OptLevel, features: CpuFeatures, emit_mode: EmitMode, symbols: bool) -> String {
+    format!(
+        "raisin-{}|{}|{}|{:?}|{:x}|{:?}|{}|",
+        env!("CARGO_PKG_VERSION"),
+        CODEGEN_ABI_VERSION,
+        env!("RAISIN_COMPILER_FINGERPRINT"),
+        opt,
+        features.bits(),
+        emit_mode,
+        symbols
+    )
 }
 
 pub fn parse_check_args(args: &[String]) -> Result<CheckOpts, String> {
@@ -138,8 +213,11 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOpts, String> {
     let mut input: Option<String> = None;
     let mut output: Option<String> = None;
     let mut opt = OptLevel::O3;
-    let mut cpu = CpuTarget::Avx512;
-    let mut emit_obj = false;
+    let mut features = CpuFeatures::from_target(CpuTarget::Avx512);
+    let mut feature_specs: Vec<String> = Vec::new();
+    let mut emit_mode = EmitMode::Elf;
+    let mut emit_header: Option<String> = None;
+    let mut symbols = false;
     let mut cache_dir: Option<PathBuf> = None;
     let mut stdlib: Option<PathBuf> = None;
     let mut xray = false;
@@ -158,11 +236,26 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOpts, String> {
             }
             "--cpu" => {
                 let v = take_val(args, &mut i, inline, flag)?;
-                cpu = parse_cpu_val(v)?;
+                let (_, f) = parse_cpu_val(v)?;
+                features = f;
+            }
+            "--cpu-features" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                feature_specs.push(v.to_string());
             }
             "--emit" => {
                 let v = take_val(args, &mut i, inline, flag)?;
-                emit_obj = parse_emit_val(v)?;
+                emit_mode = parse_emit_val(v)?;
+            }
+            "--emit-header" => {
+                let v = take_val(args, &mut i, inline, flag)?;
+                emit_header = Some(v.to_string());
+            }
+            "--symbols" => {
+                if inline.is_some() {
+                    return Err("--symbols does not take a value".into());
+                }
+                symbols = true;
             }
             "--cache-dir" => {
                 let v = take_val(args, &mut i, inline, flag)?;
@@ -188,8 +281,26 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOpts, String> {
         }
         i += 1;
     }
+    for spec in &feature_specs {
+        features.apply_spec(spec)?;
+    }
+    let cpu = features.effective_target();
     let input = input.ok_or_else(|| "missing input .rsn file".to_string())?;
-    Ok(BuildOpts { input, output, opt, cpu, emit_obj, cache_dir, stdlib, xray })
+    let emit_obj = emit_mode == EmitMode::Obj;
+    Ok(BuildOpts {
+        input,
+        output,
+        opt,
+        cpu,
+        features,
+        emit_mode,
+        emit_obj,
+        emit_header,
+        symbols,
+        cache_dir,
+        stdlib,
+        xray,
+    })
 }
 
 pub fn parse_prove_args(args: &[String]) -> Result<ProveOpts, String> {
@@ -267,7 +378,7 @@ fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
         eprintln!(
-            "Usage:\n  raisin check <file.rsn|dir> [--json] [--stdlib DIR]\n  raisin build <file.rsn> [-o <out>] [--opt O0|O2|O3] [--cpu avx512|avx2|scalar] [--emit elf|bin|obj] [--cache-dir DIR] [--stdlib DIR] [--xray]\n  raisin prove [<file.rsn|dir>] [--bench N] [--threads T] [--export-lean PATH] [--stdlib DIR]\n  raisin test [<file.rsn|dir>...] [--diff] [--cpu auto|scalar|avx2|avx512|all] [--stdlib DIR] [--seed N] [--rand-count N] [--json] [--json-out PATH]\n  raisin bench [--repo-root DIR] [--cpu auto|avx512|avx2|scalar] [--suite all|b1|exec|b7] [--tag TAG] [--out-json PATH] [--xray-md PATH]\n  raisin table [--input Label=PATH]... [--peer Tag=PATH]... [--rattle-antt PATH] [--formal-json PATH] [--lint-file PATH] [--verify] [--out PATH]\n  raisin xray <file.rsn> [--opt O0|O2|O3] [--cpu avx512|avx2|scalar] [--stdlib DIR]\n  raisin run <file.rsn> [--opt O0|O2|O3] [--cpu avx512|avx2|scalar] [--stdlib DIR] [--ref]"
+            "Usage:\n  raisin check <file.rsn|dir> [--json] [--stdlib DIR]\n  raisin build <file.rsn> [-o <out>] [--opt O0|O2|O3] [--cpu auto|avx512|avx2|scalar] [--cpu-features SPEC] [--emit elf|bin|obj|header] [--emit-header PATH] [--symbols] [--cache-dir DIR] [--stdlib DIR] [--xray]\n  raisin prove [<file.rsn|dir>] [--bench N] [--threads T] [--export-lean PATH] [--stdlib DIR]\n  raisin test [<file.rsn|dir>...] [--diff] [--cpu auto|scalar|avx2|avx512|all] [--cpu-features SPEC] [--recursion-limit N] [--stdlib DIR] [--seed N] [--rand-count N] [--json] [--json-out PATH]\n  raisin bench [--repo-root DIR] [--cpu auto|avx512|avx2|scalar] [--suite all|b1|exec|b7] [--tag TAG] [--out-json PATH] [--xray-md PATH]\n  raisin table [--input Label=PATH]... [--peer Tag=PATH]... [--rattle-antt PATH] [--formal-json PATH] [--lint-file PATH] [--verify] [--out PATH]\n  raisin xray <file.rsn> [--opt O0|O2|O3] [--cpu auto|avx512|avx2|scalar] [--cpu-features SPEC] [--stdlib DIR]\n  raisin run <file.rsn> [--opt O0|O2|O3] [--cpu auto|avx512|avx2|scalar] [--cpu-features SPEC] [--recursion-limit N] [--stdlib DIR] [--ref]"
         );
         std::process::exit(2);
     }
@@ -336,22 +447,24 @@ fn cmd_build(args: &[String]) {
         eprintln!("argument error: {}", e);
         std::process::exit(2);
     });
-    let out_path = opts.output.unwrap_or_else(|| if opts.emit_obj { "out.o".into() } else { "a.out".into() });
+    let out_path = opts.output.unwrap_or_else(|| match opts.emit_mode {
+        EmitMode::Obj => "out.o".into(),
+        EmitMode::Header => "out.h".into(),
+        EmitMode::Elf => "a.out".into(),
+    });
     let src = fs::read_to_string(&opts.input).unwrap_or_else(|e| {
         eprintln!("read {}: {}", opts.input, e);
         std::process::exit(1);
     });
 
-    let has_imports = src.contains("import ");
+    let has_imports = source_has_import(&src);
     let t_total = Instant::now();
-    // v0.3: Authenticated incremental cache salted with semantic compiler version, target, opt, emit mode.
-    // Single-file fast path hashes `src` directly (preserving sub-millisecond B1 speed); multi-file imports
-    // load the transitive DAG first and hash every resolved file so edits to imported modules never return stale cache.
+    // v0.9 (#13): Authenticated incremental cache salted with Cargo package version, CODEGEN_ABI_VERSION,
+    // compile-time source fingerprint (build.rs), opt level, exact CpuFeatures bitmask, emit mode, and --symbols.
+    let salt = build_cache_key_salt(opts.opt, opts.features, opts.emit_mode, opts.symbols);
     let mut preloaded_imports: Option<(LoadedProgram, u128)> = None;
     let cache_key = if !has_imports {
-        sha256_hex(
-            format!("raisin-v0.4|{:?}|{:?}|{}|{}", opts.opt, opts.cpu, opts.emit_obj, src).as_bytes(),
-        )
+        sha256_hex(format!("{}{}", salt, src).as_bytes())
     } else {
         let tl = Instant::now();
         let loaded = match load_program_from_file(Path::new(&opts.input), opts.stdlib.as_deref()) {
@@ -359,7 +472,7 @@ fn cmd_build(args: &[String]) {
             Err((es, sm)) => exit_diags_with_map(&es, Some(&sm), opts.xray),
         };
         let load_us = tl.elapsed().as_micros();
-        let mut combined = format!("raisin-v0.4|{:?}|{:?}|{}|", opts.opt, opts.cpu, opts.emit_obj);
+        let mut combined = salt;
         for sf in &loaded.source_map.files {
             combined.push_str(&sf.path);
             combined.push('\0');
@@ -370,15 +483,17 @@ fn cmd_build(args: &[String]) {
         preloaded_imports = Some((loaded, load_us));
         k
     };
-    if let Some(ref cdir) = opts.cache_dir {
-        let cache = IncrementalCache::open(cdir);
-        if let Some(cached_bytes) = cache.get(&cache_key) {
-            write_output(&out_path, &cached_bytes, !opts.emit_obj);
-            let total_us = t_total.elapsed().as_micros();
-            if opts.xray {
-                println!("{{\"cache_hit\":true,\"total_us\":{},\"out_bytes\":{}}}", total_us, cached_bytes.len());
+    if opts.emit_header.is_none() {
+        if let Some(ref cdir) = opts.cache_dir {
+            let cache = IncrementalCache::open(cdir);
+            if let Some(cached_bytes) = cache.get(&cache_key) {
+                write_output(&out_path, &cached_bytes, opts.emit_mode == EmitMode::Elf);
+                let total_us = t_total.elapsed().as_micros();
+                if opts.xray {
+                    println!("{{\"cache_hit\":true,\"total_us\":{},\"out_bytes\":{}}}", total_us, cached_bytes.len());
+                }
+                return;
             }
-            return;
         }
     }
 
@@ -409,16 +524,36 @@ fn cmd_build(args: &[String]) {
     let proof_sum = match prove_module(&mut mir) { Ok(s) => s, Err(es) => exit_diags_with_map(&es, Some(&sm), opts.xray) };
     let prove_us = t3.elapsed().as_micros();
 
-    // Whole-program reachability dead-function elimination: for ET_EXEC keep only functions reachable
-    // from `main`/`@export`; for ET_REL (`--emit obj`) & `--xray` keep primary-file non-`@test` defs too!
-    let _pruned_fns = raisin_prove_opt::prune_unreachable_funcs_mode(&mut mir, opts.emit_obj || opts.xray);
+    let keep_primary_exports = opts.emit_obj || opts.xray || opts.emit_mode == EmitMode::Header || opts.emit_header.is_some();
+    let _pruned_fns = raisin_prove_opt::prune_unreachable_funcs_mode(&mut mir, keep_primary_exports);
+
+    // v0.9 (#9): C99 header emission (`--emit header` or `--emit-header <PATH>`)
+    if opts.emit_mode == EmitMode::Header {
+        let header_src = emit_c_header(&mir).unwrap_or_else(|e| {
+            eprintln!("header error: {}", e);
+            std::process::exit(1);
+        });
+        write_output(&out_path, header_src.as_bytes(), false);
+        if let Some(ref cdir) = opts.cache_dir {
+            let cache = IncrementalCache::open(cdir);
+            cache.put(&cache_key, header_src.as_bytes());
+        }
+        return;
+    }
+    if let Some(ref hpath) = opts.emit_header {
+        let header_src = emit_c_header(&mir).unwrap_or_else(|e| {
+            eprintln!("header error: {}", e);
+            std::process::exit(1);
+        });
+        write_output(hpath, header_src.as_bytes(), false);
+    }
 
     let t4 = Instant::now();
     let opt_stats = optimize_module(&mut mir, opts.opt);
     let opt_us = t4.elapsed().as_micros();
 
     let t5 = Instant::now();
-    let compiled = compile_module_x86(&mir, opts.cpu, opts.opt).unwrap_or_else(|e| {
+    let compiled = compile_module_x86_with_features(&mir, opts.features, opts.opt).unwrap_or_else(|e| {
         eprintln!("codegen error: {}", e);
         std::process::exit(1);
     });
@@ -428,15 +563,17 @@ fn cmd_build(args: &[String]) {
     let out_bytes = if opts.emit_obj {
         emit_elf64_obj(&compiled)
     } else {
-        emit_elf64_exec(&compiled).unwrap_or_else(|e| {
-            eprintln!("elf64 error: {}", e);
+        emit_elf64_exec_opts(&compiled, opts.symbols).unwrap_or_else(|e| {
+            eprintln!("{}", e);
             std::process::exit(1);
         })
     };
     write_output(&out_path, &out_bytes, !opts.emit_obj);
-    if let Some(ref cdir) = opts.cache_dir {
-        let cache = IncrementalCache::open(cdir);
-        cache.put(&cache_key, &out_bytes);
+    if opts.emit_header.is_none() {
+        if let Some(ref cdir) = opts.cache_dir {
+            let cache = IncrementalCache::open(cdir);
+            cache.put(&cache_key, &out_bytes);
+        }
     }
     let elf_us = t6.elapsed().as_micros();
     let total_us = t_total.elapsed().as_micros();
@@ -444,7 +581,8 @@ fn cmd_build(args: &[String]) {
     let vec_loops: usize = compiled.funcs.iter().map(|f| f.vectorized_loops).sum();
     if opts.xray {
         println!(
-            "{{\"cache_hit\":false,\"lex_us\":{},\"parse_us\":{},\"mir_us\":{},\"prove_us\":{},\"opt_us\":{},\"codegen_us\":{},\"elf_us\":{},\"total_us\":{},\"code_bytes\":{},\"out_bytes\":{},\"static_proven_ops\":{},\"total_mem_ops\":{},\"strength_reduced\":{},\"vectorized_loops\":{}}}",
+            "{{\"cache_hit\":false,\"cpu\":\"{:?}\",\"features\":\"{}\",\"lex_us\":{},\"parse_us\":{},\"mir_us\":{},\"prove_us\":{},\"opt_us\":{},\"codegen_us\":{},\"elf_us\":{},\"total_us\":{},\"code_bytes\":{},\"out_bytes\":{},\"static_proven_ops\":{},\"total_mem_ops\":{},\"strength_reduced\":{},\"vectorized_loops\":{}}}",
+            opts.cpu, opts.features.format_summary(),
             lex_us, parse_us, mir_us, prove_us, opt_us, codegen_us, elf_us, total_us,
             compiled.code.len(), out_bytes.len(), proof_sum.static_proven_ops, proof_sum.total_mem_ops,
             opt_stats.strength_reduced, vec_loops
@@ -510,9 +648,11 @@ fn cmd_xray(args: &[String]) {
 fn cmd_run(args: &[String]) {
     let mut input: Option<String> = None;
     let mut opt = OptLevel::O3;
-    let mut cpu = CpuTarget::Avx512;
+    let mut features = CpuFeatures::detect_host().1;
+    let mut feature_specs: Vec<String> = Vec::new();
     let mut stdlib: Option<PathBuf> = None;
     let mut use_ref = false;
+    let mut recursion_limit = EvalConfig::default().max_recursion_depth;
     let mut i = 0;
     while i < args.len() {
         let (flag, inline) = split_flag(&args[i]);
@@ -523,7 +663,18 @@ fn cmd_run(args: &[String]) {
             }
             "--cpu" => {
                 let v = take_val(args, &mut i, inline, flag).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
-                cpu = parse_cpu_val(v).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+                features = parse_cpu_val(v).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); }).1;
+            }
+            "--cpu-features" => {
+                let v = take_val(args, &mut i, inline, flag).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+                feature_specs.push(v.to_string());
+            }
+            "--recursion-limit" => {
+                let v = take_val(args, &mut i, inline, flag).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+                recursion_limit = v.parse::<usize>().ok().filter(|&n| n >= 1).unwrap_or_else(|| {
+                    eprintln!("invalid --recursion-limit `{}` (expected integer >= 1)", v);
+                    std::process::exit(2);
+                });
             }
             "--stdlib" => {
                 let v = take_val(args, &mut i, inline, flag).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
@@ -541,23 +692,37 @@ fn cmd_run(args: &[String]) {
         }
         i += 1;
     }
+    for spec in &feature_specs {
+        if let Err(e) = features.apply_spec(spec) {
+            eprintln!("argument error: {}", e);
+            std::process::exit(2);
+        }
+    }
     let file = input.unwrap_or_else(|| { eprintln!("missing input .rsn file"); std::process::exit(2); });
     let (mut mir, sm) = match compile_file_to_mir_with_stdlib(Path::new(&file), stdlib.as_deref()) {
         Ok(v) => v,
         Err((es, sm)) => exit_diags_with_map(&es, Some(&sm), false),
     };
     let _ = match prove_module(&mut mir) { Ok(s) => s, Err(es) => exit_diags_with_map(&es, Some(&sm), false) };
+    if !mir.funcs.iter().any(|f| f.name == "main") {
+        eprintln!(
+            "error[E_NO_MAIN]: cannot run `{}` because no `fn main` was found\n  = hint: add `fn main() -> i32`, or use `raisin build --emit obj` for libraries / `raisin test` for `@test` modules",
+            file
+        );
+        std::process::exit(1);
+    }
     optimize_module(&mut mir, opt);
     if use_ref || !(cfg!(target_os = "linux") && cfg!(target_arch = "x86_64")) {
         let mut heap = EvalHeap::default();
-        match eval_fn(&mir, "main", &[], &mut heap) {
+        let cfg = EvalConfig { max_recursion_depth: recursion_limit, ..EvalConfig::default() };
+        match eval_fn_with_config(&mir, "main", &[], &mut heap, cfg) {
             Ok(v) => println!("{:?}", v),
             Err(e) => { eprintln!("trap: {:?}", e); std::process::exit(1); }
         }
         return;
     }
-    let compiled = compile_module_x86(&mir, cpu, opt).unwrap_or_else(|e| { eprintln!("codegen error: {}", e); std::process::exit(1); });
-    let elf = emit_elf64_exec(&compiled).unwrap_or_else(|e| { eprintln!("elf64 error: {}", e); std::process::exit(1); });
+    let compiled = compile_module_x86_with_features(&mir, features, opt).unwrap_or_else(|e| { eprintln!("codegen error: {}", e); std::process::exit(1); });
+    let elf = emit_elf64_exec(&compiled).unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(1); });
     let bin = std::env::temp_dir().join(format!("raisin_run_{}", std::process::id()));
     write_output(&bin.to_string_lossy(), &elf, true);
     let st = std::process::Command::new(&bin).status().unwrap_or_else(|e| { eprintln!("exec failed: {}", e); std::process::exit(1); });
@@ -575,11 +740,19 @@ fn write_output(path: &str, bytes: &[u8], make_exec: bool) {
 }
 
 fn exit_diags_with_map(diags: &[raisin_core::Diagnostic], sm: Option<&SourceMap>, json: bool) -> ! {
+    if !json {
+        if let Some(map) = sm {
+            eprintln!("{}", render_diagnostics(diags, map));
+            std::process::exit(1);
+        }
+    }
+    let mut seen: std::collections::HashSet<(String, u32, u32, u32, String)> = std::collections::HashSet::new();
     for d in diags {
+        if !seen.insert((d.code.to_string(), d.span.file_id, d.span.line, d.span.col, d.message.clone())) {
+            continue;
+        }
         if json {
             eprintln!("{}", d.to_json());
-        } else if let Some(map) = sm {
-            eprintln!("{}", d.format_with_source(map));
         } else {
             eprintln!("{}:{}:{}: {}", d.code, d.span.line, d.span.col, d.message);
         }
@@ -1085,5 +1258,68 @@ fn mix_nm(a: inout Arena, ext: MutSlice<f32>, n: u64) -> void
             assert!(d_b5.contains("vfmadd") && d_b5.contains("vfmsub"),
                 "X86-005 B5 ({:?}) must emit vfmadd + vfmsub:\n{}", cpu, d_b5);
         }
+    }
+
+    #[test]
+    fn v09_cli_cache_symbols_header_features_and_no_main_guards() {
+        use raisin_core::compile_to_mir;
+
+        // #10: Missing `fn main` MUST return E_NO_MAIN on ET_EXEC (never jump into helper offset 0!)
+        let lib_src = "module m_lib;\n@export(\"lib_add\")\nfn lib_add(a: u64, b: u64) -> u64 effect(pure) { return a +% b; }\n";
+        let mut mir_lib = compile_to_mir(lib_src).unwrap();
+        prove_module(&mut mir_lib).unwrap();
+        let comp_lib = compile_module_x86(&mir_lib, CpuTarget::Avx2, OptLevel::O3).unwrap();
+        let err = emit_elf64_exec(&comp_lib).unwrap_err();
+        assert!(err.contains("E_NO_MAIN"), "expected E_NO_MAIN, got: {}", err);
+
+        // #9: C99 header emission reflects exact SysV ABI for primitives, Slice<T>, inout u64
+        let abi_src = r#"
+module m_abi_hdr;
+struct Vec2 { x: f32, y: f32 }
+@export("c_scale")
+fn c_scale(xs: Slice<f32>, out: inout MutSlice<f32>, cnt: inout u64, tbl: Table<Vec2>) -> i32 effect(pure) {
+    return 0i32;
+}
+"#;
+        let mir_abi = compile_to_mir(abi_src).unwrap();
+        let hdr = emit_c_header(&mir_abi).unwrap();
+        assert!(hdr.contains("int32_t c_scale("), "header missing export decl:\n{}", hdr);
+        assert!(hdr.contains("const float* xs_ptr, uint64_t xs_len"), "header missing Slice pair:\n{}", hdr);
+        assert!(hdr.contains("float* out_ptr, uint64_t out_len"), "header missing MutSlice pair:\n{}", hdr);
+        assert!(hdr.contains("uint64_t* cnt"), "header missing inout pointer:\n{}", hdr);
+        assert!(hdr.contains("void* const* tbl_cols, uint64_t tbl_len"), "header missing Table pair:\n{}", hdr);
+
+        // #9: `--symbols` emits valid ET_EXEC with 7 section headers (.symtab/.strtab/.shstrtab) and _start + main
+        let main_src = "module m_sym;\nfn helper(x: u64) -> u64 effect(pure) { return x +% 1u64; }\nfn main() -> u64 effect(pure) { return helper(41u64); }\n";
+        let mut mir_sym = compile_to_mir(main_src).unwrap();
+        prove_module(&mut mir_sym).unwrap();
+        let comp_sym = compile_module_x86(&mir_sym, CpuTarget::Avx2, OptLevel::O3).unwrap();
+        let exec_sym = emit_elf64_exec_opts(&comp_sym, true).unwrap();
+        let e_shnum = u16::from_le_bytes([exec_sym[60], exec_sym[61]]);
+        assert_eq!(e_shnum, 7, "--symbols ET_EXEC must emit 7 section headers");
+        assert!(exec_sym.windows(7).any(|w| w == b".symtab"), "missing .symtab");
+        assert!(exec_sym.windows(6).any(|w| w == b"_start"), "missing _start symbol");
+        assert!(exec_sym.windows(6).any(|w| w == b"helper"), "missing helper symbol");
+
+        // #13: Comment-safe import detection + distinct versioned cache salt
+        assert!(!source_has_import("module m;\n// import fake;\n/* import block */\nfn main() -> i32 effect(pure) { let s = b\"import x\"; return 0i32; }\n"));
+        assert!(source_has_import("module m;\nimport std::net;\nfn main() -> i32 effect(pure) { return 0i32; }\n"));
+        let f_skx = {
+            let mut f = CpuFeatures::from_target(CpuTarget::Avx512);
+            f.apply_spec("-sha,-vpclmul").unwrap();
+            f
+        };
+        let s1 = build_cache_key_salt(OptLevel::O3, CpuFeatures::from_target(CpuTarget::Avx512), EmitMode::Elf, false);
+        let s2 = build_cache_key_salt(OptLevel::O3, f_skx, EmitMode::Elf, false);
+        let s3 = build_cache_key_salt(OptLevel::O3, CpuFeatures::from_target(CpuTarget::Avx512), EmitMode::Elf, true);
+        assert_ne!(s1, s2, "distinct CpuFeatures must produce distinct cache keys");
+        assert_ne!(s1, s3, "--symbols must produce a distinct cache key");
+        assert!(s1.contains(env!("RAISIN_COMPILER_FINGERPRINT")), "cache key must embed build.rs compiler fingerprint");
+
+        // #7: Flag-order independent `--cpu-features` parsing
+        let args: Vec<String> = ["--cpu-features=-sha", "--cpu=avx512", "foo.rsn", "--symbols", "--emit=elf"]
+            .iter().map(|s| s.to_string()).collect();
+        let parsed = parse_build_args(&args).unwrap();
+        assert!(parsed.features.avx512 && !parsed.features.sha_ni && parsed.symbols);
     }
 }

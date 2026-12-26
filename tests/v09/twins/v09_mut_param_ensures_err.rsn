@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_POSTCONDITION_UNPROVEN")
+module tests::v09::twins::v09_mut_param_ensures_err;
+// Carbon P0-TRAP #3: mutating by-value `mut x` MUST NOT satisfy `ensures(result >= x)`!
+fn evil(mut x: u64) -> u64 effect(pure)
+    ensures(result >= x)
+{
+    x = 0u64;
+    return 0u64;
+}

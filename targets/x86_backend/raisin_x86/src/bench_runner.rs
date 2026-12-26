@@ -49,17 +49,12 @@ fn take_val<'a>(args: &'a [String], i: &mut usize, inline: Option<&'a str>, flag
 }
 
 fn detect_cpu_flag() -> String {
-    if let Ok(info) = fs::read_to_string("/proc/cpuinfo") {
-        let low = info.to_ascii_lowercase();
-        if low.contains("avx512f") && low.contains("avx512bw") {
-            return "avx512".into();
-        }
-        if low.contains("avx2") {
-            return "avx2".into();
-        }
-        return "scalar".into();
+    let (target, _) = crate::asm_x86::CpuFeatures::detect_host();
+    match target {
+        crate::asm_x86::CpuTarget::Avx512 => "avx512".into(),
+        crate::asm_x86::CpuTarget::Avx2 => "avx2".into(),
+        crate::asm_x86::CpuTarget::Scalar => "scalar".into(),
     }
-    "avx512".into()
 }
 
 pub fn parse_bench_args(args: &[String]) -> Result<BenchOpts, String> {

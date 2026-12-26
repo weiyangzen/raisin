@@ -27,6 +27,7 @@ pub enum Attr {
     Inline(Span),
     Unroll(u32, Span),
     SimdWidth(u32, Span),
+    MustUse(Span),
     Test(Span),
     ExpectTrap(Span),
     ExpectErr { code: String, line: Option<u32>, col: Option<u32>, span: Span },

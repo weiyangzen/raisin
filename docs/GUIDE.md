@@ -68,7 +68,9 @@ Raisin has **no silent mixed-width integer promotions** (a top source of C bugs)
 - **Wrapping vs standard ops**:
   - Use `+%`, `-%`, `*%` when you explicitly want modular two's-complement wraparound (hashes, CRCs, counters).
   - Use `+`, `-`, `*` for arithmetic; signed `i32`/`i64` right shift `>>` is arithmetic (sign-preserving), unsigned `u8`/`u32`/`u64` `>>` is logical (zero-filling).
-- **Strict booleans**: `if` and `while` conditions **must** be `bool` (`if x != 0u32`, never `if x`), and `&&` / `||` / `!` operate strictly on `bool` (bitwise NOT is `~x`).
+- **Strict booleans & short-circuit logic**: `if` and `while` conditions **must** be `bool` (`if x != 0u32`, never `if x`), and `&&` / `||` / `!` operate strictly on `bool` with true **short-circuit CFG evaluation** (`if i < s.len && s[i] == 42u64` never evaluates `s[i]` when `i >= s.len`, and `d == 0u64 || (x / d) > 5u64` never divides by zero). Bitwise NOT is `~x`.
+- **Bidirectional local integer literal inference (`v0.9`)**: Unannotated integer literals infer width from peer operands in comparisons and arithmetic (`0 == n_u32`, `1 +% x_u32`), while top-level `const` declarations strictly enforce exact declared types and representable ranges (rejecting silent truncation like `const X: u8 = 300;` with `E_LIT_OVERFLOW` and mixed suffixes with `E_TYPE_MISMATCH`).
+- **`@must_use` return enforcement (`v0.9`)**: Annotate functions or `impl` methods with `@must_use` so callers ignoring a return value fail compile-time check with `E_UNUSED_MUST_USE` (explicitly discard with `let _ = f();`).
 
 ### 3.2 Variables, Constants, Byte-Strings, Slices & Sub-Slices
 - **Immutable by default**: `let x: u64 = 10u64;` vs mutable `let mut acc: u64 = 0u64;`.
@@ -147,7 +149,7 @@ loop {                         // Infinite loop (TUI / state-machine loops)
 ### 3.5 Gradual Verification: `@verify(strict)` vs `@verify(checked)`
 You **never** have to drop safety to prototype quickly:
 
-- **`@verify(strict)` (default)**: The `<3 ms` static prover must mathematically prove every slice/table/SIMD index is in bounds and every division cannot divide by zero or overflow `INT_MIN / -1`. Result: **zero runtime bounds checks**.
+- **`@verify(strict)` (default)**: The `<3 ms` static prover must mathematically prove every slice/table/SIMD index is in bounds and every division cannot divide by zero or overflow `INT_MIN / -1`. Result: **zero runtime bounds checks**. In `v0.9`, contracts support constant folding (`requires(s.len >= 4 * 4)`), monotone 2D row-major indexing (`requires(buf.len >= w * h) requires(x < w) requires(y < h)` proves `buf[y * w + x]` without an explicit `w > 0`), tail sub-slice length propagation (`s[6..]`), struct-field contracts (`requires(self.cells.len >= self.w * self.h)`), and by-value `mut`-parameter entry snapshots in `ensures(...)`.
   ```rust
   fn sum(n: u64, s: Slice<u32>) -> u32 effect(pure) requires(s.len >= n) {
       let mut acc: u32 = 0u32;
@@ -184,7 +186,8 @@ fn process(src: Slice<u32>, dst: inout MutSlice<u32>, scratch: inout Arena) -> u
 
 ### 3.8 Effects & C FFI
 - Every function declares its effect: `effect(pure)` (deterministic, no I/O), `effect(mem)` (external memory FFI), or `effect(io)` (full I/O). A `pure` function cannot call `mem`/`io` (`E_EFFECT_VIOLATION`).
-- **Export to C / Rust**: tag `@export("my_c_symbol")`, compile with `raisin build file.rsn --emit obj -o file.o`, and link directly with `gcc` / `clang` / `rustc`.
+- **Export to C / Rust (`v0.9`)**: tag `@export("my_c_symbol")`, emit a matching C99 header with `--emit header -o my_lib.h` (or alongside object emission via `--emit obj --emit-header my_lib.h`), and link PIE-cleanly (`ET_REL` includes `.note.GNU-stack`) with `cc -fPIE -pie`.
+- **Orthogonal x86-64 ISA Flags & Symbols (`v0.9`)**: pass `--cpu auto|scalar|avx2|avx512` and fine-grained `--cpu-features +sha,-vpclmul` (e.g. Skylake-SP `--cpu avx512 --cpu-features -sha,-vpclmul`, EPYC Zen 2/3 `--cpu avx2 --cpu-features +sha`, or pure baseline `--cpu scalar` with zero SSE4.2/AVX ops). Add `--symbols` on `ET_EXEC` builds to include `.symtab`/`.strtab` (`_start` + every function) for `nm`/`objdump`/`perf`. Use `--recursion-limit <N>` (default `8192` iterative heap frames) on `raisin run --ref` and `raisin test`.
 - **Import from C**: declare `extern "C" fn helper(x: u64) -> u64 effect(io);` (`ET_REL` emits standard `R_X86_64_PLT32` relocations). If two slices came from `extern "C"`, call `disjoint_check(a, b);` before passing both to `inout` parameters.
 
 ### 3.9 Embedded Proofs (`RaisinTT`) & Built-In Testing
@@ -219,6 +222,9 @@ fn process(src: Slice<u32>, dst: inout MutSlice<u32>, scratch: inout Arena) -> u
 | `E_IMPORT_CYCLE` | Circular `import` dependency between `.rsn` modules. | Move shared declarations into a lower acyclic module. |
 | `E_BINOP_TYPE_MISMATCH` | Mixed integer widths (e.g. `u8 + u64` or unsuffixed mismatch). | Add explicit suffix (`1u64`) or cast (`(a as u64) +% b`). |
 | `E_MATCH_NON_EXHAUSTIVE` | `match` on an `enum` or integer missed a variant / `_` arm. | Handle every enum variant explicitly, or add `_ => { ... }` for integers. |
+| `E_NO_MAIN` | Built an executable (`ET_EXEC`) or ran `raisin run` on a library/test file with no `fn main`. | Add `fn main() -> i32`, or use `raisin build --emit obj` / `raisin test`. |
+| `E_UNUSED_MUST_USE` | Discarded the return value of a `@must_use` function or method. | Bind and inspect the result, or explicitly acknowledge via `let _ = call();`. |
+| `E_CONTRACT_UNSUPPORTED` | Used an unsupported shape in `requires`/`ensures` (e.g. `inout` param or symbolic `*%`). | Use non-wrapping `*`/`+`/`-` in contracts and by-value parameters in `ensures`. |
 
 ---
 

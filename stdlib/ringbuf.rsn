@@ -41,6 +41,7 @@ impl<T> RingBuf<T> {
         return self.count >= self.cap;
     }
 
+    @must_use
     @verify(checked)
     fn push(inout self, val: T) -> bool effect(pure) {
         if self.count >= self.cap {

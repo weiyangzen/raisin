@@ -26,6 +26,7 @@ DECIDE v03_general_purpose_surface=rodata_subslice_import_sroa_payload_generics_
 DECIDE self_hosting_bootstrap=3stage_bitexact_fixedpoint_rsn_compiler because compiling bootstrap/raisin_self in .rsn across Stage-0(Rust)->Stage-1(.rsn)->Stage-2(.rsn)==Stage-3(.rsn) proves real language completeness and eliminates hidden host-compiler crutches; else unverifiable self-hosting claims
 DECIDE sota_perf_envelope=linear_scan_regalloc_plus_dense_compile_plus_b1_to_b10 because eliminating 22%-32% loop-body stack spills, hoisting 64-bit consts/broadcasts, 4-way CRC folding, and zero-HashMap parallel compile close every gap against rustc/gcc -O3 (B1-B10) and AnTT/Lean; else leaving B6/B5 behind gcc/rustc
 DECIDE v04_hygiene_inout_tui_patterns=module_scoped_symbols_general_inout_tui_syscalls_and_impl_generics because real external .rsn programs (interactive TUI/games, multi-module apps, builders/FSMs/Result-Option) require cross-module const/fn/struct/enum hygiene, CWD-independent --stdlib discovery, true scalar/enum/field inout write-back with prover/opt invalidation, strict nonzero @test failure, freestanding clock_gettime/nanosleep/ppoll/ioctl syscalls, and zero-cost impl methods + generic Option/Result + loop/or-patterns; else silent miscompiles and toy single-file ergonomics
+DECIDE v09_issue_refactor_hardening=short_circuit_cfg_strict_const_orthogonal_isa_avx2_4block_rfc8489_20b_stun_and_prover_contracts because community issues #6-#18 expose critical soundness (eager &&/||, unchecked const, missing-main ET_EXEC), portability (Avx512-coupled SHA-NI SIGILL, AVX2 scalar ChaCha20), interop (20B Chromium STUN rejected), and prover/DX gaps (contract folding, callee ensures, monotone a*w+b, RefEval depth 64, v0.4 cache salt, trap diagnostics) locked via 1-round Carbon Grill (docs/grills/carbon_grill_v09_refactor.md)
 ```
 
 ## Checklist
@@ -105,4 +106,15 @@ DECIDE v04_hygiene_inout_tui_patterns=module_scoped_symbols_general_inout_tui_sy
   - budget: loc<1800
   - est_loc: 950
   - estimate_basis: wave6_v06_50249.json Zen 5 ablation & formal receipt (~240 LOC) + verified unified per-column medal GRAND_TABLE_V06.md (~180 LOC) + README.md v0.6 highlights (~420 LOC) + zero-.py/31-gate M-007.sh (~110 LOC)
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [M-011] Wave-10 `v0.9` Community Issue Refactor & Hardening Closure (`#6`–`#21`, Carbon-Locked `docs/V09_REFACTOR_BLUEPRINT.md`): Execute Full v0.9 Platform, x86-64 ISA/AVX2/CLI, and Lean 4.29 Formal Verification Stack (`plt#PLT-011` + `x86#X86-011` + `ver#VER-011`), Record Verified Verification & Benchmark Receipt (`verify/waves/wave10_v09_multi_host.json`), Render & Mechanically Lint Unified Per-Column Medal `verify/GRAND_TABLE_V09.md` (`raisin table --lint-file`), Update `docs/GUIDE.md` & `README.md`, Preserve `M-001.sh`–`M-010.sh` / `VER-007.sh`–`VER-010.sh` / `formal/coverage_obligations.json` Untouched & Green (`0` `.py`, `0` Crates, `0` `IoUring`, `0` `sorry`), and Certify Full `b3ehive` Stack
+  - layer: L23
+  - depends_on: [M-007, x86#X86-011, ver#VER-011]
+  - owned_paths: verify/waves/wave10_v09_multi_host.json, verify/GRAND_TABLE_V09.md, docs/GUIDE.md, README.md, verify/gates/M-011.sh
+  - oracle: verify/gates/M-011.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 1050
+  - estimate_basis: wave10_v09_multi_host.json verification/silicon receipt (~240 LOC) + verified unified per-column medal GRAND_TABLE_V09.md (~180 LOC) + docs/GUIDE.md & README.md v0.9 updates (~490 LOC) + M-011.sh gate chaining M-010/M-009 & b3ehive stack validation (~140 LOC)
   - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]

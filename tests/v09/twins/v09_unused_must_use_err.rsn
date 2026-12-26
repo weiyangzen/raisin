@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_UNUSED_MUST_USE")
+module tests::v09::twins::v09_unused_must_use_err;
+@must_use
+fn important() -> u64 effect(pure) { return 1u64; }
+fn f() -> u64 effect(pure) {
+    important();
+    return 0u64;
+}

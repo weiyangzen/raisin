@@ -12,9 +12,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use raisin_core::{
-    compile_file_to_mir, compile_file_to_mir_with_stdlib, compile_to_mir, eval_fn, lex,
-    lower_module, parse, resolve_stdlib_dir, AliasClass, BinOp, EvalHeap, MirBlock, MirInst,
-    MirTerm, MirType, PrimType, Val,
+    compile_file_to_mir, compile_file_to_mir_with_stdlib, compile_to_mir, eval_fn,
+    eval_fn_with_config, lex, lower_module, parse, render_diagnostics, resolve_stdlib_dir,
+    AliasClass, BinOp, EvalConfig, EvalHeap, MirBlock, MirInst, MirTerm, MirType, PrimType,
+    SourceMap, Val,
 };
 use raisin_prove_opt::{
     optimize_module, optimize_module_with_config, prove_module, DbmVerdict, Interval, OptLevel,
@@ -2058,6 +2059,243 @@ fn m134() -> MutationResult {
     }
 }
 
+// ============================================================================
+// Wave-10 v0.9 Issue-Remediation Exact-Code Twin & Parity Cases (M135..M144)
+// ============================================================================
+
+fn m135() -> MutationResult {
+    // #14: Short-circuit `&&` / `||` avoids trapping RHS & rejects non-bool operands with E_LOGIC_NON_BOOL!
+    let sc_src = r#"
+module m135_sc;
+@verify(checked)
+fn guarded_read(s: Slice<u64>, i: u64) -> u64 effect(pure) {
+    if i < s.len && s[i] == 42u64 {
+        return 1u64;
+    }
+    return 0u64;
+}
+@verify(checked)
+fn guarded_or(d: u64, x: u64) -> u64 effect(pure) {
+    if d == 0u64 || (x / d) > 10u64 {
+        return 1u64;
+    }
+    return 0u64;
+}
+fn run() -> u64 effect(pure) {
+    arena ws(4096u64) {
+        let mut s: MutSlice<u64> = ws.alloc_slice::<u64>(2u64);
+        s[0u64] = 42u64;
+        s[1u64] = 7u64;
+        let a: u64 = guarded_read(s, 0u64);
+        let b: u64 = guarded_read(s, 5u64); // OOB RHS MUST NOT execute!
+        let c: u64 = guarded_or(0u64, 100u64); // div-by-zero RHS MUST NOT execute!
+        let d: u64 = guarded_or(5u64, 20u64);  // 20/5=4 <= 10 -> 0
+        if a == 1u64 && b == 0u64 && c == 1u64 && d == 0u64 { return 0u64; }
+        return 1u64;
+    }
+}
+"#;
+    let r_twin = check_twin_rejects(
+        135,
+        "v09_logic_non_bool",
+        "module m135_ok; fn f(a: bool, b: bool) -> bool effect(pure) { return a && b; }",
+        "module m135_err; fn f(a: bool, b: u64) -> bool effect(pure) { return a && b; }",
+        "E_LOGIC_NON_BOOL",
+    );
+    let mut run_ok = false;
+    let mut r_detail = String::new();
+    if let Ok(mut mir) = compile_to_mir(sc_src) {
+        if prove_module(&mut mir).is_ok() {
+            let mut m3 = mir.clone();
+            optimize_module(&mut m3, OptLevel::O3);
+            let mut h0 = EvalHeap::default();
+            let mut h3 = EvalHeap::default();
+            let v0 = eval_fn(&mir, "run", &[], &mut h0);
+            let v3 = eval_fn(&m3, "run", &[], &mut h3);
+            run_ok = v0 == Ok(Val::Int(0)) && v3 == Ok(Val::Int(0));
+            r_detail = format!("v0={:?} v3={:?}", v0, v3);
+        }
+    }
+    MutationResult {
+        id: 135,
+        name: "v09_short_circuit_and_or_trap_avoidance_and_typecheck",
+        killed: r_twin.killed && run_ok,
+        detail: format!("run=({}) twin=({})", r_detail, r_twin.detail),
+    }
+}
+
+fn m136() -> MutationResult {
+    // #18: Strict const type/range checking (overflow, negative unsigned, mixed suffix) + i32::MIN/i64::MIN
+    let r_ov = check_twin_rejects(
+        136,
+        "v09_const_u8_overflow",
+        "module m136a_ok; const X: u8 = 255; fn f() -> u8 effect(pure) { return X; }",
+        "module m136a_err; const X: u8 = 300; fn f() -> u8 effect(pure) { return X; }",
+        "E_LIT_OVERFLOW",
+    );
+    let r_mix = check_twin_rejects(
+        136,
+        "v09_const_mixed_suffix",
+        "module m136b_ok; const X: u64 = 1u64 + 2u64; fn f() -> u64 effect(pure) { return X; }",
+        "module m136b_err; const X: u64 = 1u32 + 2u64; fn f() -> u64 effect(pure) { return X; }",
+        "E_TYPE_MISMATCH",
+    );
+    let min_src = "module m136_min; const A: i32 = -2147483648; const B: i64 = -9223372036854775808; fn f() -> i64 effect(pure) { return (A as i64) +% B; }";
+    let min_ok = compile_to_mir(min_src).is_ok();
+    MutationResult {
+        id: 136,
+        name: "v09_strict_const_range_type_and_signed_min",
+        killed: r_ov.killed && r_mix.killed && min_ok,
+        detail: format!("ov=({}) mix=({}) min_ok={}", r_ov.detail, r_mix.detail, min_ok),
+    }
+}
+
+fn m137() -> MutationResult {
+    // #11/#16: Contract constant folding, by-value `mut` entry snapshot, and E_CONTRACT_UNSUPPORTED on inout & symbolic *%
+    let r_mut = check_twin_rejects(
+        137,
+        "v09_mut_param_entry_snapshot",
+        "module m137a_ok; fn f(mut n: u64) -> u64 effect(pure) ensures(result == n) { let orig: u64 = n; n = n +% 1u64; return orig; }",
+        "module m137a_err; fn f(mut n: u64) -> u64 effect(pure) ensures(result == n) { n = n +% 1u64; return n; }",
+        "E_POSTCONDITION_UNPROVEN",
+    );
+    let r_inout = check_twin_rejects(
+        137,
+        "v09_inout_in_ensures_rejected",
+        "module m137b_ok; fn f(x: u64) -> u64 effect(pure) ensures(result == x) { return x; }",
+        "module m137b_err; fn f(x: inout u64) -> u64 effect(pure) ensures(result == x) { x = x +% 1u64; return x; }",
+        "E_CONTRACT_UNSUPPORTED",
+    );
+    let r_wrap = check_twin_rejects(
+        137,
+        "v09_symbolic_mulwrap_contract_rejected",
+        "module m137c_ok; fn f(s: Slice<u8>, w: u64, h: u64, x: u64, y: u64) -> u8 effect(pure) requires(s.len >= w * h) requires(x < w) requires(y < h) { return s[y * w + x]; }",
+        "module m137c_err; fn f(s: Slice<u8>, w: u64, h: u64, x: u64, y: u64) -> u8 effect(pure) requires(s.len >= w *% h) requires(x < w) requires(y < h) { return s[y * w + x]; }",
+        "E_CONTRACT_UNSUPPORTED",
+    );
+    let r_fold = compile_to_mir("module m137d_ok; fn f(s: Slice<u8>) -> u8 effect(pure) requires(s.len >= 4 * 4) { return s[15u64]; }")
+        .and_then(|mut m| prove_module(&mut m).map(|_| ()))
+        .is_ok();
+    MutationResult {
+        id: 137,
+        name: "v09_contract_folding_mut_snapshot_and_unsupported_rejection",
+        killed: r_mut.killed && r_inout.killed && r_wrap.killed && r_fold,
+        detail: format!("mut=({}) inout=({}) wrap=({}) fold={}", r_mut.detail, r_inout.detail, r_wrap.detail, r_fold),
+    }
+}
+
+fn m138() -> MutationResult {
+    // #12: Row-major 2D indexing `y * w + x` proven in @verify(strict) WITHOUT explicit `w > 0`; negative twin rejects OOB
+    let r = check_twin_rejects(
+        138,
+        "v09_row_major_2d_strict_bounds",
+        "module m138_ok; @verify(strict) fn get2d(buf: Slice<u8>, w: u64, h: u64, x: u64, y: u64) -> u8 effect(pure) requires(buf.len >= w * h) requires(x < w) requires(y < h) { return buf[y * w + x]; }",
+        "module m138_err; @verify(strict) fn get2d(buf: Slice<u8>, w: u64, h: u64, x: u64, y: u64) -> u8 effect(pure) requires(buf.len >= w * h) requires(x <= w) requires(y < h) { return buf[y * w + x]; }",
+        "E_BOUNDS_UNPROVEN",
+    );
+    MutationResult { id: 138, name: "v09_row_major_2d_indexing_monotone_product_bound", killed: r.killed, detail: r.detail }
+}
+
+fn m139() -> MutationResult {
+    // #20: Constant-start tail sub-slice `s[6..]` propagates exact `sub.len` interval (`s.len - 6`)!
+    let r = check_twin_rejects(
+        139,
+        "v09_tail_subslice_len_propagation",
+        "module m139_ok; @verify(strict) fn tail_byte(s: Slice<u8>) -> u8 effect(pure) requires(s.len >= 10) { let t: Slice<u8> = s[6u64..]; return t[3u64]; }",
+        "module m139_err; @verify(strict) fn tail_byte(s: Slice<u8>) -> u8 effect(pure) requires(s.len >= 10) { let t: Slice<u8> = s[6u64..]; return t[4u64]; }",
+        "E_BOUNDS_UNPROVEN",
+    );
+    MutationResult { id: 139, name: "v09_tail_subslice_const_start_interval_propagation", killed: r.killed, detail: r.detail }
+}
+
+fn m140() -> MutationResult {
+    // #21: Struct-field contracts (`self.cells.len >= self.w * self.h`) prove `Grid::at` in `@verify(strict)`!
+    let r = check_twin_rejects(
+        140,
+        "v09_struct_field_contract_grid",
+        "module m140_ok; struct Grid { w: u64, h: u64, cells: Slice<u8> } impl Grid { @verify(strict) fn at(self, x: u64, y: u64) -> u8 effect(pure) requires(self.cells.len >= self.w * self.h) requires(x < self.w) requires(y < self.h) { return self.cells[y * self.w + x]; } }",
+        "module m140_err; struct Grid { w: u64, h: u64, cells: Slice<u8> } impl Grid { @verify(strict) fn at(self, x: u64, y: u64) -> u8 effect(pure) requires(self.cells.len >= self.w * self.h) requires(x < self.w) requires(y <= self.h) { return self.cells[y * self.w + x]; } }",
+        "E_BOUNDS_UNPROVEN",
+    );
+    MutationResult { id: 140, name: "v09_struct_field_contracts_grid_strict_bounds", killed: r.killed, detail: r.detail }
+}
+
+fn m141() -> MutationResult {
+    // #8: `@must_use` enforces handling on calls & methods (`E_UNUSED_MUST_USE`) + bidirectional int-literal inference!
+    let r_mu = check_twin_rejects(
+        141,
+        "v09_must_use_enforced",
+        "module m141_ok; @must_use fn probe(x: u32) -> bool effect(pure) { return 0 == x; } fn caller(n: u32) -> u32 effect(pure) { let _ = probe(1 +% n); return n; }",
+        "module m141_err; @must_use fn probe(x: u32) -> bool effect(pure) { return 0 == x; } fn caller(n: u32) -> u32 effect(pure) { probe(1 +% n); return n; }",
+        "E_UNUSED_MUST_USE",
+    );
+    MutationResult { id: 141, name: "v09_must_use_and_bidirectional_int_literal_inference", killed: r_mu.killed, detail: r_mu.detail }
+}
+
+fn m142() -> MutationResult {
+    // #17: Iterative heap-frame `RefEval` executes depth-1500 recursion cleanly and enforces custom limit cleanly!
+    let src = "module m142_rec; fn sum_down(n: u64) -> u64 effect(pure) { if n == 0u64 { return 0u64; } return n +% sum_down(n -% 1u64); } fn run() -> u64 effect(pure) { return sum_down(1500u64); }";
+    let mut killed = false;
+    let mut detail = String::new();
+    if let Ok(mut mir) = compile_to_mir(src) {
+        if prove_module(&mut mir).is_ok() {
+            let mut h1 = EvalHeap::default();
+            let v_ok = eval_fn(&mir, "run", &[], &mut h1);
+            let mut h2 = EvalHeap::default();
+            let v_lim = eval_fn_with_config(&mir, "run", &[], &mut h2, EvalConfig { max_recursion_depth: 64, max_steps: 10_000_000 });
+            let exp = 1500u64 * 1501u64 / 2u64; // 1125750
+            killed = v_ok == Ok(Val::Int(exp)) && v_lim.is_err();
+            detail = format!("depth1500={:?} (exp {}) lim64_err={}", v_ok, exp, v_lim.is_err());
+        }
+    }
+    MutationResult { id: 142, name: "v09_iterative_ref_eval_deep_recursion_and_limit", killed, detail }
+}
+
+fn m143() -> MutationResult {
+    // #15: Parser trailing-semicolon recovery produces zero duplicate E_PARSE_EXPR & render_diagnostics deduplicates!
+    let bad = "module m143_semi;\nfn f(x: u64) -> u64 effect(pure) {\n    return x + ;\n}\n";
+    let mut sm = SourceMap::new();
+    sm.add_file("m143_semi.rsn", bad);
+    let toks = lex(bad).unwrap();
+    let diags = parse(bad, &toks).unwrap_err();
+    let rendered = render_diagnostics(&diags, &sm);
+    let parse_expr_cnt = rendered.matches("E_PARSE_EXPR").count();
+    let killed = parse_expr_cnt == 1;
+    MutationResult {
+        id: 143,
+        name: "v09_parser_trailing_semi_recovery_and_diag_dedup",
+        killed,
+        detail: format!("parse_expr_rendered_count={} raw_len={}", parse_expr_cnt, diags.len()),
+    }
+}
+
+fn m144() -> MutationResult {
+    // #6: RFC 8489 20-byte plain STUN Binding + 40-byte FINGERPRINT + fail-closed unauthenticated MI parity!
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cand1 = manifest_dir.join("../../../stdlib/webrtc_stun.rsn");
+    let stun_path = if cand1.exists() { cand1 } else { PathBuf::from("stdlib/webrtc_stun.rsn") };
+    let stdlib_dir = stun_path.parent().map(Path::to_path_buf);
+    let mut killed = false;
+    let detail: String;
+    match compile_file_to_mir_with_stdlib(&stun_path, stdlib_dir.as_deref()) {
+        Ok((mut mir0, _)) => match prove_module(&mut mir0) {
+            Ok(_) => {
+                let mut mir3 = mir0.clone();
+                optimize_module(&mut mir3, OptLevel::O3);
+                let mut h0 = EvalHeap::default();
+                let mut h3 = EvalHeap::default();
+                let r0 = eval_fn(&mir0, "test_v09_rfc8489_chromium_20b_plain_and_tlv_stun", &[], &mut h0);
+                let r3 = eval_fn(&mir3, "test_v09_rfc8489_chromium_20b_plain_and_tlv_stun", &[], &mut h3);
+                killed = r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0));
+                detail = format!("O0={:?} O3={:?}", r0, r3);
+            }
+            Err(es) => detail = format!("prove failed: {:?}", es),
+        },
+        Err((es, _)) => detail = format!("compile failed: {:?}", es),
+    }
+    MutationResult { id: 144, name: "v09_rfc8489_stun_20b_plain_and_tlv_parity", killed, detail }
+}
+
 pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 1, name: "unproven_oob_load", run: m01 },
     RegressionCase { id: 2, name: "off_by_one_inclusive_loop", run: m02 },
@@ -2193,6 +2431,16 @@ pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 132, name: "v06_opt3_fast_prover_dbm_cycles_overflow_129_and_interval", run: m132 },
     RegressionCase { id: 133, name: "v06_opt3_rpo_and_vreg_flags_kill_on_redef_twins", run: m133 },
     RegressionCase { id: 134, name: "v06_regcrypto_net_rsn_inlined_blake3_siphash_parity", run: m134 },
+    RegressionCase { id: 135, name: "v09_short_circuit_and_or_trap_avoidance_and_typecheck", run: m135 },
+    RegressionCase { id: 136, name: "v09_strict_const_range_type_and_signed_min", run: m136 },
+    RegressionCase { id: 137, name: "v09_contract_folding_mut_snapshot_and_unsupported_rejection", run: m137 },
+    RegressionCase { id: 138, name: "v09_row_major_2d_indexing_monotone_product_bound", run: m138 },
+    RegressionCase { id: 139, name: "v09_tail_subslice_const_start_interval_propagation", run: m139 },
+    RegressionCase { id: 140, name: "v09_struct_field_contracts_grid_strict_bounds", run: m140 },
+    RegressionCase { id: 141, name: "v09_must_use_and_bidirectional_int_literal_inference", run: m141 },
+    RegressionCase { id: 142, name: "v09_iterative_ref_eval_deep_recursion_and_limit", run: m142 },
+    RegressionCase { id: 143, name: "v09_parser_trailing_semi_recovery_and_diag_dedup", run: m143 },
+    RegressionCase { id: 144, name: "v09_rfc8489_stun_20b_plain_and_tlv_parity", run: m144 },
 ];
 
 pub fn parse_expect_err_header(src: &str) -> Option<(String, Option<usize>, Option<usize>)> {

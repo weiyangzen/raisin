@@ -650,4 +650,74 @@ fn driver(x: u64) -> u64 effect(pure) {
         assert!(pe_ok.proves_diff_fast(1, 4, -4));
         assert!(!pe_ok.proves_diff_fast(1, 4, -5));
     }
+
+    #[test]
+    fn v09_prover_contracts_short_circuit_row_major_tail_subslice_and_struct_fields() {
+        // 1. Positive comprehensive file: #11, #12, #14, #16, #17, #18, #20, #21 all prove in @verify(strict)
+        //    and execute identically in RefEval(O0) == RefEval(O3)!
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let pos_path = root.join("tests/v09/pos_v09_core_prover_features.rsn");
+        let (mut mir_o0, sm) = compile_file_to_mir_with_stdlib(&pos_path, Some(&root.join("stdlib")))
+            .unwrap_or_else(|(e, s)| panic!("compile pos_v09 failed:\n{}", render_diagnostics(&e, &s)));
+        prove_module(&mut mir_o0)
+            .unwrap_or_else(|e| panic!("prove pos_v09 failed:\n{}", render_diagnostics(&e, &sm)));
+        let mut mir_o3 = mir_o0.clone();
+        optimize_module(&mut mir_o3, OptLevel::O3);
+        let mut h0 = EvalHeap::default();
+        let mut h3 = EvalHeap::default();
+        assert_eq!(eval_fn(&mir_o0, "test_v09_all_core_and_prover_features", &[], &mut h0).unwrap(), Val::Int(0));
+        assert_eq!(eval_fn(&mir_o3, "test_v09_all_core_and_prover_features", &[], &mut h3).unwrap(), Val::Int(0));
+
+        // 2. #6 RFC 8489 Chromium 20B plain + 28B FINGERPRINT + sequential TLV + fail-closed MI-SHA256 STUN test!
+        let stun_path = root.join("stdlib/webrtc_stun.rsn");
+        let (mut smir, ssm) = compile_file_to_mir_with_stdlib(&stun_path, Some(&root.join("stdlib")))
+            .unwrap_or_else(|(e, s)| panic!("compile webrtc_stun failed:\n{}", render_diagnostics(&e, &s)));
+        prove_module(&mut smir)
+            .unwrap_or_else(|e| panic!("prove webrtc_stun failed:\n{}", render_diagnostics(&e, &ssm)));
+        let mut sh = EvalHeap::default();
+        assert_eq!(eval_fn(&smir, "test_v09_rfc8489_chromium_20b_plain_and_tlv_stun", &[], &mut sh).unwrap(), Val::Int(0));
+        assert_eq!(eval_fn(&smir, "test_v08_fast_vs_base_bit_exact_and_edge_lengths", &[], &mut sh).unwrap(), Val::Int(0));
+
+        // 3. Carbon P0-TRAP #3: by-value `mut x` mutation MUST NOT prove `ensures(result >= x)`!
+        let evil_mut = r#"
+module evil_mut;
+fn evil(mut x: u64) -> u64 effect(pure) ensures(result >= x) {
+    x = 0u64;
+    return 0u64;
+}
+"#;
+        let mut emir = compile_to_mir(evil_mut).expect("compile evil_mut");
+        let eerrs = prove_module(&mut emir).expect_err("evil_mut MUST fail postcondition");
+        assert!(eerrs.iter().any(|d| d.code == "E_POSTCONDITION_UNPROVEN"), "got {:?}", eerrs);
+
+        // 4. Carbon P0-TRAP #3: `inout` parameter referenced in `ensures(...)` MUST emit E_CONTRACT_UNSUPPORTED!
+        let evil_inout = r#"
+module evil_inout;
+fn bad(x: inout u64) -> u64 effect(pure) ensures(x == 0) {
+    x = 0u64;
+    return 0u64;
+}
+"#;
+        let ioerrs = compile_to_mir(evil_inout).expect_err("inout in ensures rejected");
+        assert!(ioerrs.iter().any(|d| d.code == "E_CONTRACT_UNSUPPORTED"), "got {:?}", ioerrs);
+
+        // 5. #12 Unsigned overflow diagnostic MUST NOT print a negative lower bound!
+        let ov_src = r#"
+module ov;
+fn mul_u64(a: u64, b: u64) -> u64 effect(pure) {
+    return a * b;
+}
+"#;
+        let mut ovmir = compile_to_mir(ov_src).expect("compile ov");
+        let overrs = prove_module(&mut ovmir).expect_err("strict u64 mul overflow");
+        assert!(overrs.iter().any(|d| d.code == "E_ARITH_OVERFLOW" && d.message.contains("[0,")), "got {:?}", overrs);
+
+        // 6. #16 ConstBool ensures (`ensures(result == true)`) + negative twin (`ensures(result == 5)` returning 4)!
+        let ok_bool = "module b; fn ok() -> bool effect(pure) ensures(result == true) { return true; }";
+        let mut bmir = compile_to_mir(ok_bool).expect("compile ok_bool");
+        prove_module(&mut bmir).expect("prove ok_bool");
+        let bad_const = "module b2; fn bad() -> u64 effect(pure) ensures(result == 5) { return 4; }";
+        let mut b2mir = compile_to_mir(bad_const).expect("compile bad_const");
+        assert!(prove_module(&mut b2mir).unwrap_err().iter().any(|d| d.code == "E_POSTCONDITION_UNPROVEN"));
+    }
 }

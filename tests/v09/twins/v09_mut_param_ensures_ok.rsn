@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v09::twins::v09_mut_param_ensures_ok;
+fn good(mut x: u64) -> u64 effect(pure)
+    ensures(result >= x)
+{
+    let orig: u64 = x;
+    x = 0u64;
+    return orig;
+}

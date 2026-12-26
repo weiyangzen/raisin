@@ -1,0 +1,128 @@
+{
+  "_license": "SPDX-License-Identifier: LicenseRef-MITNC-1.0",
+  "release": "v0.9",
+  "wave": "wave10_v09_issue_refactor_hardening",
+  "status": "PASS",
+  "carbon_grill": {
+    "artifact": "docs/grills/carbon_grill_v09_refactor.md",
+    "rounds": 1,
+    "p0_found_and_resolved": 7,
+    "p1_found_and_resolved": 5,
+    "p2_noted": 2,
+    "verdict": "LOCKED"
+  },
+  "issues_addressed": {
+    "closed_full": [6, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
+    "phased_v09_landed": [7, 8, 9]
+  },
+  "formal_assurance": {
+    "lean_version": "4.29.0",
+    "new_spec": "formal/Specs/V09Soundness.lean",
+    "v09_public_theorems": 24,
+    "lean_public_theorem_count": 580,
+    "sorry_count": 0,
+    "custom_axiom_count": 0,
+    "regression_passed": 144,
+    "regression_total": 144,
+    "disk_twins_passed": 76,
+    "disk_twins_total": 76,
+    "live_pass_mutants_killed": 78,
+    "live_pass_mutants_total": 78,
+    "survivors": 0,
+    "composite_score": 100.00,
+    "axioms_clean": true
+  },
+  "local_host_verification": {
+    "host": "macos/aarch64 (Apple Silicon)",
+    "raisin_core_unit_tests": "17/17 PASS",
+    "raisin_prove_opt_unit_tests": "17/17 PASS",
+    "raisin_x86_unit_and_disasm_oracle_tests": "27/27 PASS",
+    "raisin_test_diff_files_scanned": 191,
+    "raisin_test_diff_ref_tests": 333,
+    "raisin_test_diff_ref_traps": 36,
+    "raisin_test_diff_theorems": "109ok/5rej",
+    "raisin_test_diff_rand": 30,
+    "raisin_test_diff_cache_tamper": 4,
+    "failures": 0
+  },
+  "lan_hosts_reachability_note": {
+    "sansha-249": "unreachable (SSH ConnectTimeout=3 from current network)",
+    "sansha-165": "unreachable (SSH ConnectTimeout=3 from current network)",
+    "sansha-55": "unreachable (SSH ConnectTimeout=3 from current network)"
+  },
+  "x86_64_silicon_verification": {
+    "host": "95.169.166.5",
+    "cpu": "AMD Ryzen 9 7950X 16-Core Processor (Zen 4, Linux 6.12.122+deb13-amd64)",
+    "cpu_flags": ["pclmulqdq", "sse4_2", "avx2", "avx512f", "sha_ni", "vpclmulqdq"],
+    "runs_per_profile": 3,
+    "parity_hash_all_8_binaries": 3361434086,
+    "parity_sink_all_8_binaries": 58376,
+    "parity_diff_bytes": 0,
+    "profiles_verified_o0_o2_o3_and_symbols": [
+      "b_avx512",
+      "b_skx (-sha,-vpclmul)",
+      "b_avx2_sha (+sha)",
+      "b_avx2",
+      "b_scalar (0 avx/sha/pclmul/crc32)",
+      "b_avx512_sym (--symbols)",
+      "b_avx2_o0",
+      "b_avx2_o2"
+    ],
+    "medians": {
+      "avx512_full": {
+        "cross_compile_ms": 88.32,
+        "bin_kib": 228.0,
+        "chacha20_16k_mbs": 6112.8,
+        "aead_1200b_mbs": 2969.2,
+        "sha256_1k_mbs": 1767.2,
+        "crc32c_1228b_gbs": 45.54,
+        "stun20_plain_mps": 100.42
+      },
+      "avx512_symbols": {
+        "cross_compile_ms": 84.27,
+        "bin_kib": 230.8,
+        "chacha20_16k_mbs": 6434.4,
+        "aead_1200b_mbs": 3051.3,
+        "sha256_1k_mbs": 1776.0,
+        "crc32c_1228b_gbs": 46.04,
+        "stun20_plain_mps": 116.21
+      },
+      "skylake_sp_safe": {
+        "cross_compile_ms": 88.62,
+        "bin_kib": 220.0,
+        "chacha20_16k_mbs": 6372.1,
+        "aead_1200b_mbs": 3071.3,
+        "sha256_1k_mbs": 262.6,
+        "crc32c_1228b_gbs": 13.30,
+        "stun20_plain_mps": 108.55
+      },
+      "avx2_plus_sha": {
+        "cross_compile_ms": 71.87,
+        "bin_kib": 156.0,
+        "chacha20_16k_mbs": 3257.0,
+        "aead_1200b_mbs": 1408.3,
+        "sha256_1k_mbs": 2469.6,
+        "crc32c_1228b_gbs": 13.30,
+        "stun20_plain_mps": 91.47
+      },
+      "avx2_default": {
+        "cross_compile_ms": 75.98,
+        "bin_kib": 148.0,
+        "chacha20_16k_mbs": 3224.3,
+        "aead_1200b_mbs": 1384.9,
+        "sha256_1k_mbs": 266.2,
+        "crc32c_1228b_gbs": 13.14,
+        "stun20_plain_mps": 109.57
+      },
+      "scalar_pure": {
+        "cross_compile_ms": 63.59,
+        "bin_kib": 140.0,
+        "chacha20_16k_mbs": 524.9,
+        "aead_1200b_mbs": 444.1,
+        "sha256_1k_mbs": 268.6,
+        "crc32c_1228b_gbs": 0.15,
+        "stun20_plain_mps": 109.71
+      }
+    }
+  }
+}

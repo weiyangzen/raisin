@@ -15,7 +15,7 @@ pub use ast::{
     AstArena, Attr, BinOp, ConstDef, EffectKind, ImplBlock, ImportDecl, MatchArm, MatchPat,
     TheoremDef, TheoremGoal, TheoremTactic, UnaryOp, VerifyMode,
 };
-pub use diag::{default_fix_hint, Diagnostic, SourceFile, SourceMap, Span};
+pub use diag::{default_fix_hint, render_diagnostics, Diagnostic, SourceFile, SourceMap, Span};
 pub use lexer::{decode_byte_char, decode_str_bytes, lex, lex_with_file, Token, TokenKind};
 pub use mir::{
     is_value_inout_ty, lower_module, AlignProof, AliasClass, BlockId, BoundsProof, ContractExpr,
@@ -28,7 +28,7 @@ pub use module_loader::{
     LoadedProgram,
 };
 pub use parser::{parse, parse_with_file};
-pub use ref_eval::{crc32c_sw_u64, crc32c_sw_u8, eval_fn, EvalHeap, OsHostState, Val, VirtualUdpSocket};
+pub use ref_eval::{crc32c_sw_u64, crc32c_sw_u8, eval_fn, eval_fn_with_config, EvalConfig, EvalHeap, OsHostState, Val, VirtualUdpSocket};
 
 pub fn compile_to_mir(src: &str) -> Result<MirModule, Vec<Diagnostic>> {
     let tokens = lex(src)?;
@@ -609,5 +609,118 @@ fn run() -> u64 effect(io) {
         let nmir = compile_to_mir(net_src).expect("compile v05_net_sim");
         let mut nheap = EvalHeap::default();
         assert_eq!(eval_fn(&nmir, "run", &[], &mut nheap).unwrap(), Val::Int(0));
+    }
+
+    #[test]
+    fn v09_strict_const_short_circuit_must_use_lit_infer_parse_recovery_and_deep_refeval() {
+        // 1. #18 Strict const type & range checking (negatives + signed MIN positive)
+        let bad_consts = [
+            ("module c1; const X: u64 = b\"xy\"; fn f() -> u64 effect(pure) { return 0u64; }", "E_TYPE_MISMATCH"),
+            ("module c2; const X: u64 = 1u8; fn f() -> u64 effect(pure) { return 0u64; }", "E_TYPE_MISMATCH"),
+            ("module c3; const X: bool = 1u64; fn f() -> u64 effect(pure) { return 0u64; }", "E_TYPE_MISMATCH"),
+            ("module c4; const X: Slice<u64> = b\"\\x07\"; fn f() -> u64 effect(pure) { return 0u64; }", "E_TYPE_MISMATCH"),
+            ("module c5; const X: u8 = 300; fn f() -> u64 effect(pure) { return 0u64; }", "E_LIT_OVERFLOW"),
+            ("module c6; const X: u64 = 1u64 + 2u8; fn f() -> u64 effect(pure) { return 0u64; }", "E_TYPE_MISMATCH"),
+        ];
+        for (src, exp) in bad_consts {
+            let errs = compile_to_mir(src).expect_err(src);
+            assert!(errs.iter().any(|d| d.code == exp), "expected {} for `{}`, got {:?}", exp, src, errs);
+        }
+        let ok_const = r#"
+module c_ok;
+const MIN32: i32 = -2147483648i32;
+const MIN64: i64 = -9223372036854775808i64;
+const BYTES: Slice<u8> = b"ok";
+const SUM: u64 = 10 + 20u64;
+fn f() -> u64 effect(pure) {
+    if MIN32 < 0i32 && MIN64 < 0i64 && SUM == 30 && 2 == BYTES.len { return 0u64; }
+    return 1u64;
+}
+"#;
+        let cmir = compile_to_mir(ok_const).expect("signed MIN & bidirectional lit infer const");
+        let mut h = EvalHeap::default();
+        assert_eq!(eval_fn(&cmir, "f", &[], &mut h).unwrap(), Val::Int(0));
+
+        // 2. #14 Short-circuit && / || (side-effect probe + OOB avoidance in value & cond contexts)
+        let sc_src = r#"
+module sc;
+fn bump(n: inout u64, ret: bool) -> bool effect(pure) {
+    n = n +% 1u64;
+    return ret;
+}
+@verify(checked)
+fn test_sc() -> u64 effect(pure) {
+    let mut hits: u64 = 0;
+    if false && bump(hits, true) { return 1; }
+    if hits != 0 { return 2; }
+    if true || bump(hits, false) {
+        if hits != 0 { return 3; }
+    }
+    let v1: bool = false && bump(hits, true);
+    let v2: bool = true || bump(hits, false);
+    if v1 || !v2 || hits != 0 { return 4; }
+    arena a(64u64) {
+        let mut s: MutSlice<u8> = a.alloc_slice::<u8>(4u64);
+        s[0] = 9u8;
+        let i: u64 = 4;
+        if i < s.len && s[i] == 9u8 { return 5; }
+        if i >= s.len || s[i] == 9u8 {
+            return 0;
+        }
+    }
+    return 6;
+}
+"#;
+        let scmir = compile_to_mir(sc_src).expect("compile short-circuit");
+        let mut sh = EvalHeap::default();
+        assert_eq!(eval_fn(&scmir, "test_sc", &[], &mut sh).unwrap(), Val::Int(0));
+
+        // 3. #17 Iterative heap-frame RefEval deep recursion (500 frames >> old 64 limit!) + configurable cap
+        let rec_src = r#"
+module rec;
+fn sum_down(n: u64) -> u64 effect(pure) {
+    if n == 0 { return 0; }
+    return n +% sum_down(n -% 1);
+}
+"#;
+        let rmir = compile_to_mir(rec_src).expect("compile deep recursion");
+        let mut rh = EvalHeap::default();
+        assert_eq!(eval_fn(&rmir, "sum_down", &[Val::Int(500)], &mut rh).unwrap(), Val::Int(125250));
+        let capped = eval_fn_with_config(
+            &rmir,
+            "sum_down",
+            &[Val::Int(50)],
+            &mut rh,
+            EvalConfig { max_recursion_depth: 10, max_steps: 100_000 },
+        );
+        assert!(capped.unwrap_err().contains("recursion limit"));
+
+        // 4. #15 Parser `;` recovery emits ONLY 1 `E_PARSE_EXPR` on `let x: u64 = ;`
+        let bad_p = "module p;\nfn main() -> u64 effect(pure) {\n    let x: u64 = ;\n    return 0u64;\n}\n";
+        let perrs = compile_to_mir(bad_p).expect_err("parse err");
+        assert_eq!(perrs.len(), 1, "expected exactly 1 parse diagnostic, got {:?}", perrs);
+        assert_eq!(perrs[0].code, "E_PARSE_EXPR");
+
+        // 5. #8 `@must_use` rejects discarded Call and MethodCall, accepts `let _ = ...`
+        let mu_bad = r#"
+module mu;
+struct Boxed { v: u64 }
+impl Boxed {
+    @must_use
+    fn check(self) -> bool effect(pure) { return self.v > 0; }
+}
+@must_use
+fn ping() -> u64 effect(pure) { return 1; }
+fn caller() -> u64 effect(pure) {
+    ping();
+    let b: Boxed = Boxed { v: 1 };
+    b.check();
+    return 0;
+}
+"#;
+        let mu_errs = compile_to_mir(mu_bad).expect_err("must_use err");
+        assert_eq!(mu_errs.iter().filter(|d| d.code == "E_UNUSED_MUST_USE").count(), 2);
+        let mu_ok = mu_bad.replace("ping();", "let _ = ping();").replace("b.check();", "let _ = b.check();");
+        compile_to_mir(&mu_ok).expect("let _ = acknowledges @must_use");
     }
 }

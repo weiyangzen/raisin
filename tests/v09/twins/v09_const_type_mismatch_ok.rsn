@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v09::twins::v09_const_type_mismatch_ok;
+const OK: Slice<u8> = b"xy";
+fn f() -> u64 effect(pure) { return OK.len; }

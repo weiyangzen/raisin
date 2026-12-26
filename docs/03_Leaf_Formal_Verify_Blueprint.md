@@ -100,3 +100,14 @@ budget_enforcement: empirical
   - est_loc: 1350
   - estimate_basis: incremental delta over VER-007: formal/Specs/V06Soundness.lean & lakefile.toml (~560 LOC) + raisin_verify regression (>=134 cases) & mutate (>=70 live pass mutants + v0.6 score markers) (~650 LOC) + gate VER-008.sh (~140 LOC)
   - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
+
+- [x] [VER-011] Lean 4.29 `v0.9` Soundness Proofs (`formal/Specs/V09Soundness.lean`), Extended Regression Twins & Live Pass-Mutation Suite (`formal/`, `targets/formal_verify/raisin_verify/`): Mechanize in `formal/Specs/V09Soundness.lean` (`0 sorry`, `0 axiom`, Standard Axioms `{propext, Classical.choice, Quot.sound}` Only, `>= 20` Public Theorems) with Negative Sensitivity Counterexamples: (1) Short-Circuit `&&`/`||` CFG Equivalence & Trap-Avoidance vs Eager-Trap Counterexample (`#14`); (2) Strict `const` Type/Range Soundness vs `300 % 256 = 44` Truncation Counterexample (`#18`); (3) Contract Constant Folding, By-Value `mut`-Param Entry Snapshot & Call-Site `ensures` Injection Soundness vs Mutated-Param/`inout` Unsoundness Counterexamples (`#11`, `#16`); (4) Non-Wrapping Monotone Row-Major `y * w + x < len` & Zero-Overflow Bound (`w > 0` Derived From `x < w`) vs `MulWrap` (`2^32 *% 2^32 = 0`) & `w = 0` Counterexamples (`#12`); (5) Orthogonal `CpuFeatures` Feature-Gate Safety on Skylake-SP (`avx512=true, sha_ni=false`) vs Monolithic-Gate Illegal-Instruction Counterexample (`#7`); Preserve `formal/coverage_obligations.json` & `VER-007.sh`–`VER-010.sh` Untouched While Extending `raisin-verify` Regression & Live Pass-Mutation Suite (`0` Survivors, `100.00/100`)
+  - layer: L22
+  - depends_on: [VER-008, plt#PLT-011]
+  - owned_paths: formal/Specs/V09Soundness.lean, formal/lakefile.toml, targets/formal_verify/raisin_verify/, verify/gates/VER-011.sh
+  - oracle: verify/gates/VER-011.sh
+  - tier: T3
+  - budget: loc<2200
+  - est_loc: 1250
+  - estimate_basis: incremental delta over VER-008: formal/Specs/V09Soundness.lean & lakefile.toml (~460 LOC) + raisin_verify v0.9 regression twins & live pass-mutant cases (~670 LOC) + gate VER-011.sh (~120 LOC)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]

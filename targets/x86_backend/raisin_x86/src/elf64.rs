@@ -9,6 +9,7 @@
 
 use crate::asm_x86::{Reg, X86Asm};
 use crate::lower_x86::CompiledModule;
+use raisin_core::{MirModule, MirType, PrimType};
 
 const BASE_VADDR: u64 = 0x40_0000;
 const TEXT_FILE_OFF: u64 = 0x1000;
@@ -17,9 +18,21 @@ const BSS_SIZE: u64 = 0x1000;
 
 /// Emit a directly runnable freestanding Linux x86-64 ELF64 executable (zero external linker!).
 /// `_start` saves `[rsp]` (`argc`) and `rsp + 8` (`argv`) into `.bss` while keeping `rsp % 16 == 0`,
-/// invokes `main` (or function 0), and exits via `SYS_exit_group(rax)`.
+/// invokes `main`, and exits via `SYS_exit_group(rax)`.
+/// v0.9 (#10): Rejects `main`-less modules with `E_NO_MAIN` instead of jumping to offset 0!
 pub fn emit_elf64_exec(compiled: &CompiledModule) -> Result<Vec<u8>, String> {
-    let target_off = compiled.main_offset.unwrap_or(0);
+    emit_elf64_exec_opts(compiled, false)
+}
+
+/// v0.9 (#9, #10): Emit freestanding Linux x86-64 ELF64 executable, optionally appending
+/// `.symtab`/`.strtab`/`.shstrtab` + section headers (`with_symbols = true`) for `nm`/`gdb`/`perf`.
+pub fn emit_elf64_exec_opts(compiled: &CompiledModule, with_symbols: bool) -> Result<Vec<u8>, String> {
+    let Some(target_off) = compiled.main_offset else {
+        return Err(
+            "E_NO_MAIN: executable build requires a `main` function (use `--emit obj` for libraries or `raisin test` for test modules)"
+                .into(),
+        );
+    };
     let mut stub = X86Asm::new();
     // Linux kernel enters `_start` with `rsp % 16 == 0`, `[rsp] == argc`, `rsp + 8 == argv`.
     stub.mov_load64(Reg::Rax, Reg::Rsp, 0);
@@ -38,12 +51,20 @@ pub fn emit_elf64_exec(compiled: &CompiledModule) -> Result<Vec<u8>, String> {
     let rel = (stub_len + target_off) as isize - (call_pos + 5) as isize;
     stub.code[call_pos + 1..call_pos + 5].copy_from_slice(&(rel as i32).to_le_bytes());
 
-    emit_elf64_exec_with_stub(compiled, &stub)
+    emit_elf64_exec_with_stub_opts(compiled, &stub, with_symbols)
 }
 
 /// Shared 3-segment ELF64 `ET_EXEC` builder accepting a pre-assembled `_start` stub.
 /// Patches all RIP-relative `.rodata` and `.bss` disp32 relocations across both `stub` and `compiled`.
 pub fn emit_elf64_exec_with_stub(compiled: &CompiledModule, stub: &X86Asm) -> Result<Vec<u8>, String> {
+    emit_elf64_exec_with_stub_opts(compiled, stub, false)
+}
+
+pub fn emit_elf64_exec_with_stub_opts(
+    compiled: &CompiledModule,
+    stub: &X86Asm,
+    with_symbols: bool,
+) -> Result<Vec<u8>, String> {
     if !compiled.reloc_calls.is_empty() {
         let syms: Vec<&str> = compiled.reloc_calls.iter().map(|(_, s)| s.as_str()).collect();
         return Err(format!("F21: refusing to emit static ET_EXEC with unresolved external call(s): {:?}", syms));
@@ -128,7 +149,196 @@ pub fn emit_elf64_exec_with_stub(compiled: &CompiledModule, stub: &X86Asm) -> Re
 
     elf[TEXT_FILE_OFF as usize..TEXT_FILE_OFF as usize + text.len()].copy_from_slice(&text);
     elf[rodata_file_off as usize..rodata_file_off as usize + rodata_bytes.len()].copy_from_slice(&rodata_bytes);
+
+    // v0.9 (#9 Carbon P0-TRAP #7): Opt-in `--symbols` appends `.symtab`/`.strtab`/`.shstrtab`
+    // and section headers with exact virtual `st_value = text_vaddr + stub_len + fi.offset`.
+    if with_symbols {
+        let mut shstrtab = vec![0u8];
+        let sh_text = push_cstr(&mut shstrtab, ".text");
+        let sh_rodata = push_cstr(&mut shstrtab, ".rodata");
+        let sh_bss = push_cstr(&mut shstrtab, ".bss");
+        let sh_symtab = push_cstr(&mut shstrtab, ".symtab");
+        let sh_strtab = push_cstr(&mut shstrtab, ".strtab");
+        let sh_shstrtab = push_cstr(&mut shstrtab, ".shstrtab");
+
+        let mut strtab = vec![0u8];
+        let mut symtab = vec![0u8; 24]; // STN_UNDEF (index 0)
+        // Global `_start` symbol at exact `e_entry = text_vaddr`
+        let start_name = push_cstr(&mut strtab, "_start");
+        let mut s_start = [0u8; 24];
+        put_u32(&mut s_start, 0, start_name);
+        s_start[4] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
+        put_u16(&mut s_start, 6, 1); // .text section index
+        put_u64(&mut s_start, 8, text_vaddr);
+        put_u64(&mut s_start, 16, stub_len as u64);
+        symtab.extend_from_slice(&s_start);
+
+        for fi in &compiled.funcs {
+            let name_off = push_cstr(&mut strtab, &fi.export_sym);
+            let mut sym = [0u8; 24];
+            put_u32(&mut sym, 0, name_off);
+            sym[4] = (1 << 4) | 2; // STB_GLOBAL | STT_FUNC
+            put_u16(&mut sym, 6, 1); // .text
+            put_u64(&mut sym, 8, text_vaddr + (stub_len as u64) + (fi.offset as u64));
+            put_u64(&mut sym, 16, fi.size as u64);
+            symtab.extend_from_slice(&sym);
+        }
+
+        align_vec(&mut elf, 8);
+        let sym_off = elf.len();
+        elf.extend_from_slice(&symtab);
+        let sym_sz = symtab.len();
+
+        let str_off = elf.len();
+        elf.extend_from_slice(&strtab);
+        let str_sz = strtab.len();
+
+        let shstr_off = elf.len();
+        elf.extend_from_slice(&shstrtab);
+        let shstr_sz = shstrtab.len();
+
+        align_vec(&mut elf, 8);
+        let shoff = elf.len();
+        // 7 section headers: 0=NULL, 1=.text, 2=.rodata, 3=.bss, 4=.symtab, 5=.strtab, 6=.shstrtab
+        let mut shdrs = vec![0u8; 7 * 64];
+        write_shdr_vaddr(&mut shdrs, 1, sh_text, 1, 6, text_vaddr, TEXT_FILE_OFF as usize, text.len(), 0, 0, 16, 0);
+        write_shdr_vaddr(&mut shdrs, 2, sh_rodata, 1, 2, rodata_vaddr, rodata_file_off as usize, rodata_bytes.len(), 0, 0, 16, 0);
+        write_shdr_vaddr(&mut shdrs, 3, sh_bss, 8, 3, bss_vaddr, bss_file_off as usize, BSS_SIZE as usize, 0, 0, 16, 0);
+        write_shdr_vaddr(&mut shdrs, 4, sh_symtab, 2, 0, 0, sym_off, sym_sz, 5, 1, 8, 24);
+        write_shdr_vaddr(&mut shdrs, 5, sh_strtab, 3, 0, 0, str_off, str_sz, 0, 0, 1, 0);
+        write_shdr_vaddr(&mut shdrs, 6, sh_shstrtab, 3, 0, 0, shstr_off, shstr_sz, 0, 0, 1, 0);
+        elf.extend_from_slice(&shdrs);
+
+        put_u64(&mut elf, 40, shoff as u64); // e_shoff
+        put_u16(&mut elf, 60, 7);            // e_shnum
+        put_u16(&mut elf, 62, 6);            // e_shstrndx
+    }
     Ok(elf)
+}
+
+fn c_prim_type(p: PrimType) -> Result<&'static str, String> {
+    match p {
+        PrimType::Void => Ok("void"),
+        PrimType::Bool => Ok("bool"),
+        PrimType::U8 => Ok("uint8_t"),
+        PrimType::I32 => Ok("int32_t"),
+        PrimType::U32 => Ok("uint32_t"),
+        PrimType::I64 => Ok("int64_t"),
+        PrimType::U64 => Ok("uint64_t"),
+        PrimType::F32 => Ok("float"),
+        PrimType::F64 => Ok("double"),
+    }
+}
+
+fn c_slice_struct_name(elem: PrimType, is_mut: bool) -> Result<String, String> {
+    let tag = match elem {
+        PrimType::U8 => "u8",
+        PrimType::I32 => "i32",
+        PrimType::U32 => "u32",
+        PrimType::I64 => "i64",
+        PrimType::U64 => "u64",
+        PrimType::F32 => "f32",
+        PrimType::F64 => "f64",
+        PrimType::Bool => "bool",
+        PrimType::Void => return Err("E_EXPORT_HEADER_ABI: Slice<void> is not valid in C ABI".into()),
+    };
+    Ok(if is_mut { format!("raisin_mut_slice_{}", tag) } else { format!("raisin_slice_{}", tag) })
+}
+
+/// v0.9 (#9 Carbon P0-TRAP #7): Emit C99/C11 `.h` header for all `@export("sym")` functions matching
+/// Raisin's exact SysV `compute_fn_abi` (`Slice<T>` -> `(ptr, len)` 2-arg / 2-field return struct,
+/// `Table<S>` -> `(void* const* cols, uint64_t len)`, `inout Prim` -> `T*`).
+pub fn emit_c_header(mir: &MirModule) -> Result<String, String> {
+    let mut typedefs: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut decls: Vec<String> = Vec::new();
+
+    for f in &mir.funcs {
+        let Some(ref sym) = f.export_sym else { continue; };
+        let ret_str = match &f.ret_ty {
+            MirType::Prim(p) => c_prim_type(*p)?.to_string(),
+            MirType::Enum(en) if mir.enums.get(en).is_none_or(|e| e.max_payload_slots == 0) => "uint32_t".into(),
+            MirType::Slice { elem, .. } => {
+                let sname = c_slice_struct_name(*elem, false)?;
+                let ct = c_prim_type(*elem)?;
+                typedefs.insert(sname.clone(), format!("typedef struct {{ const {}* ptr; uint64_t len; }} {};", ct, sname));
+                sname
+            }
+            MirType::MutSlice { elem, .. } => {
+                let sname = c_slice_struct_name(*elem, true)?;
+                let ct = c_prim_type(*elem)?;
+                typedefs.insert(sname.clone(), format!("typedef struct {{ {}* ptr; uint64_t len; }} {};", ct, sname));
+                sname
+            }
+            other => {
+                return Err(format!(
+                    "E_EXPORT_HEADER_ABI: @export(\"{}\") return type {:?} cannot be represented as a flat C99 ABI header prototype",
+                    sym, other
+                ));
+            }
+        };
+
+        let mut c_params: Vec<String> = Vec::new();
+        for p in &f.params {
+            match &p.ty {
+                MirType::Prim(pt) if *pt != PrimType::Void => {
+                    let ct = c_prim_type(*pt)?;
+                    if p.is_inout {
+                        c_params.push(format!("{}* {}", ct, p.name));
+                    } else {
+                        c_params.push(format!("{} {}", ct, p.name));
+                    }
+                }
+                MirType::Enum(en) if mir.enums.get(en).is_none_or(|e| e.max_payload_slots == 0) => {
+                    if p.is_inout {
+                        c_params.push(format!("uint32_t* {}", p.name));
+                    } else {
+                        c_params.push(format!("uint32_t {}", p.name));
+                    }
+                }
+                MirType::Slice { elem, .. } => {
+                    let ct = c_prim_type(*elem)?;
+                    c_params.push(format!("const {}* {}_ptr", ct, p.name));
+                    c_params.push(format!("uint64_t {}_len", p.name));
+                }
+                MirType::MutSlice { elem, .. } => {
+                    let ct = c_prim_type(*elem)?;
+                    c_params.push(format!("{}* {}_ptr", ct, p.name));
+                    c_params.push(format!("uint64_t {}_len", p.name));
+                }
+                MirType::Table { .. } => {
+                    c_params.push(format!("void* const* {}_cols", p.name));
+                    c_params.push(format!("uint64_t {}_len", p.name));
+                }
+                other => {
+                    return Err(format!(
+                        "E_EXPORT_HEADER_ABI: @export(\"{}\") parameter '{}' ({:?}) cannot be represented as a flat C99 ABI header prototype",
+                        sym, p.name, other
+                    ));
+                }
+            }
+        }
+        let plist = if c_params.is_empty() { "void".into() } else { c_params.join(", ") };
+        decls.push(format!("{} {}({});", ret_str, sym, plist));
+    }
+
+    let mut out = String::new();
+    out.push_str("/* Auto-generated by Raisin (--emit header). Do not edit. */\n");
+    out.push_str("#pragma once\n\n");
+    out.push_str("#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n");
+    out.push_str("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
+    for td in typedefs.values() {
+        out.push_str(td);
+        out.push('\n');
+    }
+    if !typedefs.is_empty() {
+        out.push('\n');
+    }
+    for d in &decls {
+        out.push_str(d);
+        out.push('\n');
+    }
+    out.push_str("\n#ifdef __cplusplus\n}\n#endif\n");
+    Ok(out)
 }
 
 /// Emit a standard Linux x86-64 relocatable ELF64 object file (`ET_REL`, `.o`)
@@ -336,11 +546,16 @@ fn write_phdr(buf: &mut [u8], off: usize, p_type: u32, p_flags: u32, p_offset: u
 
 #[allow(clippy::too_many_arguments)]
 fn write_shdr(buf: &mut [u8], idx: usize, name: u32, ty: u32, flags: u64, off: usize, size: usize, link: u32, info: u32, align: u64, entsize: u64) {
+    write_shdr_vaddr(buf, idx, name, ty, flags, 0, off, size, link, info, align, entsize);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_shdr_vaddr(buf: &mut [u8], idx: usize, name: u32, ty: u32, flags: u64, vaddr: u64, off: usize, size: usize, link: u32, info: u32, align: u64, entsize: u64) {
     let b = idx * 64;
     put_u32(buf, b, name);
     put_u32(buf, b + 4, ty);
     put_u64(buf, b + 8, flags);
-    put_u64(buf, b + 16, 0);
+    put_u64(buf, b + 16, vaddr);
     put_u64(buf, b + 24, off as u64);
     put_u64(buf, b + 32, size as u64);
     put_u32(buf, b + 40, link);

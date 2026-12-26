@@ -144,6 +144,15 @@ const SHA256_K_U32: [u32; 64] = [
 ];
 
 pub fn compile_module_x86(module: &MirModule, cpu: CpuTarget, opt: OptLevel) -> Result<CompiledModule, String> {
+    compile_module_x86_with_features(module, CpuFeatures::from_target(cpu), opt)
+}
+
+pub fn compile_module_x86_with_features(
+    module: &MirModule,
+    features: CpuFeatures,
+    opt: OptLevel,
+) -> Result<CompiledModule, String> {
+    let cpu = features.effective_target();
     // Pack `.rodata` blobs 16-byte aligned with exact deterministic offsets
     let mut rodata = Vec::new();
     let mut rodata_offsets = Vec::with_capacity(module.rodata.len() + 2);
@@ -203,6 +212,25 @@ pub fn compile_module_x86(module: &MirModule, cpu: CpuTarget, opt: OptLevel) -> 
         // Offset +96 (16B): CTR_STEP_16 = [16, 0, 0, 0]
         rodata.extend_from_slice(&16u32.to_le_bytes());
         rodata.extend_from_slice(&[0u8; 12]);
+        // v0.9 (#7): AVX2 256-bit YMM ChaCha20 masks & lane-step constants (offsets +112..+240)
+        // Offset +112 (32B): AVX2_ROTL16_MASK
+        let rotl16: [u8; 16] = [2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13];
+        rodata.extend_from_slice(&rotl16);
+        rodata.extend_from_slice(&rotl16);
+        // Offset +144 (32B): AVX2_ROTL8_MASK
+        let rotl8: [u8; 16] = [3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14];
+        rodata.extend_from_slice(&rotl8);
+        rodata.extend_from_slice(&rotl8);
+        // Offset +176 (32B): AVX2_CTR_22 = [2,0,0,0 | 2,0,0,0]
+        for _ in 0..2 {
+            rodata.extend_from_slice(&2u32.to_le_bytes());
+            rodata.extend_from_slice(&[0u8; 12]);
+        }
+        // Offset +208 (32B): AVX2_CTR_44 = [4,0,0,0 | 4,0,0,0]
+        for _ in 0..2 {
+            rodata.extend_from_slice(&4u32.to_le_bytes());
+            rodata.extend_from_slice(&[0u8; 12]);
+        }
     }
     if uses_crc32_ieee {
         while rodata.len() % 16 != 0 { rodata.push(0); }
@@ -232,7 +260,7 @@ pub fn compile_module_x86(module: &MirModule, cpu: CpuTarget, opt: OptLevel) -> 
         let lbl = fn_labels[&f.name];
         asm.bind_label(lbl);
 
-        let (used_avx, vectorized_loops) = lower_fn(&mut asm, f, module, &fn_labels, crypto_ro, cpu, opt)?;
+        let (used_avx, vectorized_loops) = lower_fn(&mut asm, f, module, &fn_labels, crypto_ro, cpu, features, opt)?;
         let end_lbl = asm.new_label();
         asm.bind_label(end_lbl);
         fn_spans.push((lbl, end_lbl));
@@ -311,6 +339,8 @@ struct FnLayout {
     slice_const_len: Vec<Option<u64>>,
     /// True if a 64-bit ConstInt was LICM-hoisted into a unique loop preheader (63a Cycle 3 #4!)
     hoisted_consts: Vec<bool>,
+    /// v0.9 (#19): Function-wide VReg use counts (instructions + terminators) gating fused `cmp+jcc` & CMOV!
+    vreg_use_counts: Vec<u32>,
     frame_size: i32,
 }
 
@@ -652,6 +682,32 @@ impl FnLayout {
         }
 
         // Pre-detect pure total `CMOV` multi-way diamond chains BEFORE linear scan
+        // v0.9 (#19): Count total uses of every VReg across ALL blocks (instructions + terminators)
+        // so `fused_branch_cmp` and `detect_cmov_chain` NEVER elide a `Binary` comparison with >1 uses!
+        let mut vreg_use_counts = vec![0u32; n];
+        for b in &f.blocks {
+            for inst in &b.insts {
+                for_each_mir_use(inst, |u| {
+                    if (u as usize) < n {
+                        vreg_use_counts[u as usize] = vreg_use_counts[u as usize].saturating_add(1);
+                    }
+                });
+            }
+            match b.term {
+                MirTerm::Branch { cond, .. } => {
+                    if (cond as usize) < n {
+                        vreg_use_counts[cond as usize] = vreg_use_counts[cond as usize].saturating_add(1);
+                    }
+                }
+                MirTerm::Return(Some(rv)) => {
+                    if (rv as usize) < n {
+                        vreg_use_counts[rv as usize] = vreg_use_counts[rv as usize].saturating_add(1);
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let mut cmov_chains: HashMap<BlockId, CmovChain> = HashMap::new();
         let mut cmov_skip: HashSet<BlockId> = HashSet::new();
         for info in inv_by_preheader.values() {
@@ -660,7 +716,7 @@ impl FnLayout {
         if opt == OptLevel::O3 && !has_specialized_loop {
             for b in &f.blocks {
                 if cmov_skip.contains(&b.id) { continue; }
-                if let Some(chain) = detect_cmov_chain(f, b.id, &const_imm) {
+                if let Some(chain) = detect_cmov_chain(f, b.id, &const_imm, &vreg_use_counts) {
                     for &sb in &chain.absorbed_blocks {
                         cmov_skip.insert(sb);
                     }
@@ -729,6 +785,7 @@ impl FnLayout {
                 const_imm,
                 slice_const_len,
                 hoisted_consts,
+                vreg_use_counts,
                 frame_size,
             },
             live_out: alloc.live_out,
@@ -828,6 +885,7 @@ fn lower_fn(
     fn_labels: &HashMap<String, usize>,
     crypto_ro: CryptoRodata,
     cpu: CpuTarget,
+    features: CpuFeatures,
     opt: OptLevel,
 ) -> Result<(bool, usize), String> {
     // Detect specialized vector loops (Auto-SoA AVX-512/AVX2) AND 3-way hardware CRC32C loops (O3 only!)
@@ -1182,8 +1240,8 @@ fn lower_fn(
         }
 
         if let Some(cinfo) = crc_loop_headers.get(&bid) {
-            emit_crc_fast_loop_wrapper(asm, &layout, cinfo, cpu, &bb_labels);
-            if cpu == CpuTarget::Avx512 {
+            emit_crc_fast_loop_wrapper(asm, &layout, cinfo, features, &bb_labels);
+            if features.avx512 && features.vpclmul {
                 used_avx = true;
             }
             continue;
@@ -1192,7 +1250,7 @@ fn lower_fn(
         // Check if this block ends with a fused pure total CMOV diamond chain!
         if let Some(chain) = cmov_chains.get(&bid) {
             for inst in &blk.insts[..chain.prefix_len] {
-                lower_inst(asm, inst, f, module, &layout, fn_labels, crypto_ro, cpu, &mut used_avx)?;
+                lower_inst(asm, inst, f, module, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
             }
             emit_branchless_cmov_chain(asm, &layout, chain);
             let m = thread_target(chain.merge_bb);
@@ -1205,7 +1263,7 @@ fn lower_fn(
         // Inverted bottom-tested loop preheader (63a Cycle 3 #4 & #5!)
         if let Some(inv) = inv_by_preheader.get(&bid) {
             for inst in &blk.insts {
-                lower_inst(asm, inst, f, module, &layout, fn_labels, crypto_ro, cpu, &mut used_avx)?;
+                lower_inst(asm, inst, f, module, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
             }
             if let Some(consts) = hoisted_at_bb.get(&bid) {
                 for &(r, val) in consts {
@@ -1226,7 +1284,7 @@ fn lower_fn(
         if let Some(inv) = inv_by_latch.get(&bid) {
             let lim = blk.insts.len().saturating_sub(inv.strip_tail_insts);
             for inst in &blk.insts[..lim] {
-                lower_inst(asm, inst, f, module, &layout, fn_labels, crypto_ro, cpu, &mut used_avx)?;
+                lower_inst(asm, inst, f, module, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
             }
             if next_bid == Some(inv.body_bb) {
                 // Rotated latch immediately preceding `body_bb`: `add iv, 1; cmp iv, end; jae exit` (falls into body!)
@@ -1266,10 +1324,16 @@ fn lower_fn(
         }
 
         // Check for fused Compare + Branch (`cmp lhs, rhs; jcc`)!
+        // v0.9 (#19): Strictly require `vreg_use_counts[dst] == 1` so multi-use comparison flags
+        // (e.g. `let flag = n < 5; if flag {} if flag { ... }`) are ALWAYS materialized!
         let mut fused_branch_cmp = None;
         if let MirTerm::Branch { cond, then_bb, else_bb } = blk.term {
             if let Some(MirInst::Binary { dst, op, lhs, rhs, ty, .. }) = blk.insts.last() {
-                if *dst == cond && ty.is_int() && matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                if *dst == cond
+                    && layout.vreg_use_counts.get(*dst as usize).copied().unwrap_or(2) == 1
+                    && ty.is_int()
+                    && matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+                {
                     fused_branch_cmp = Some((*op, *lhs, *rhs, *ty, thread_target(then_bb), thread_target(else_bb)));
                 }
             }
@@ -1418,7 +1482,7 @@ fn lower_fn(
                                 dst: *x, op: *op, lhs: fl, rhs: fr, ty: *ty,
                                 no_overflow_proven: *no_overflow_proven,
                             };
-                            lower_inst(asm, &fused_inst, f, module, &layout, fn_labels, crypto_ro, cpu, &mut used_avx)?;
+                            lower_inst(asm, &fused_inst, f, module, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
                             ii = next_ops_idx[1] + 1;
                             continue;
                         }
@@ -1437,13 +1501,13 @@ fn lower_fn(
                         let fused_inst = MirInst::BitRot {
                             dst: *x, val: *val, count: *count, is_left: *is_left, is_u64: *is_u64,
                         };
-                        lower_inst(asm, &fused_inst, f, module, &layout, fn_labels, crypto_ro, cpu, &mut used_avx)?;
+                        lower_inst(asm, &fused_inst, f, module, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
                         ii = next_ops_idx[1] + 1;
                         continue;
                     }
                 }
             }
-            lower_inst(asm, &blk.insts[ii], f, module, &layout, fn_labels, crypto_ro, cpu, &mut used_avx)?;
+            lower_inst(asm, &blk.insts[ii], f, module, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
             ii += 1;
         }
         // Emit LICM constants hoisted into a non-inverted preheader
@@ -1643,6 +1707,7 @@ fn lower_inst(
     fn_labels: &HashMap<String, usize>,
     crypto_ro: CryptoRodata,
     cpu: CpuTarget,
+    features: CpuFeatures,
     used_avx: &mut bool,
 ) -> Result<(), String> {
     match inst {
@@ -2392,15 +2457,42 @@ fn lower_inst(
             asm.vmovups_store_disp_zmm(Reg::Rbp, layout.slot_off[*dst as usize], 0);
         }
         MirInst::Crc32c { dst, acc, val, is_u64 } => {
-            let areg = layout.read_gpr(asm, *acc, Reg::Rax);
-            let vreg = layout.read_gpr(asm, *val, Reg::Rcx);
-            let target = match layout.reg_map[*dst as usize] {
-                Some(d) if d != vreg => d,
-                _ => Reg::Rax,
-            };
-            asm.mov_rr(target, areg);
-            if *is_u64 { asm.crc32c_u64(target, vreg); } else { asm.crc32c_u8(target, vreg); }
-            layout.write_gpr(asm, *dst, target);
+            if features.crc32 {
+                let areg = layout.read_gpr(asm, *acc, Reg::Rax);
+                let vreg = layout.read_gpr(asm, *val, Reg::Rcx);
+                let target = match layout.reg_map[*dst as usize] {
+                    Some(d) if d != vreg => d,
+                    _ => Reg::Rax,
+                };
+                asm.mov_rr(target, areg);
+                if *is_u64 { asm.crc32c_u64(target, vreg); } else { asm.crc32c_u8(target, vreg); }
+                layout.write_gpr(asm, *dst, target);
+            } else {
+                // v0.9 (#7): Pure baseline x86-64 branchless Castagnoli CRC32C when `!features.crc32` (0 SSE4.2 ops!)
+                let areg = layout.read_gpr(asm, *acc, Reg::Rax);
+                asm.mov_rr32(Reg::Rax, areg);
+                let vreg = layout.read_gpr(asm, *val, Reg::Rcx);
+                if vreg != Reg::Rcx { asm.mov_rr(Reg::Rcx, vreg); }
+                asm.push(Reg::R8);
+                asm.push(Reg::R9);
+                asm.mov_ri64(Reg::Rdx, 0x82F6_3B78u64);
+                asm.mov_ri64(Reg::R8, if *is_u64 { 64 } else { 8 });
+                let sw_lp = asm.new_label();
+                asm.bind_label(sw_lp);
+                asm.mov_rr32(Reg::R9, Reg::Rax);
+                asm.xor_rr32(Reg::R9, Reg::Rcx);
+                asm.and_ri32(Reg::R9, 1);
+                asm.neg_r(Reg::R9, false);
+                asm.and_rr(Reg::R9, Reg::Rdx);
+                asm.shift_imm(5, Reg::Rax, 1, false);
+                asm.xor_rr32(Reg::Rax, Reg::R9);
+                asm.shift_imm(5, Reg::Rcx, 1, true);
+                asm.dec_r64(Reg::R8);
+                asm.jcc(Cond::Ne, sw_lp);
+                asm.pop(Reg::R9);
+                asm.pop(Reg::R8);
+                layout.write_gpr(asm, *dst, Reg::Rax);
+            }
         }
         MirInst::ArenaAllocSlice { dst, arena, elem, len, .. } => {
             let areg = layout.read_gpr(asm, *arena, Reg::Rax);
@@ -3426,7 +3518,7 @@ fn lower_inst(
                 .ok_or_else(|| "Sha256Compress missing data len_slot".to_string())?;
             let ro_id = crypto_ro.sha256_ro_id
                 .ok_or_else(|| "Sha256Compress missing static rodata table".to_string())?;
-            emit_sha256_compress(asm, layout, *dst, *st, st_loff, *data, data_loff, *off, *blocks, ro_id, cpu);
+            emit_sha256_compress(asm, layout, *dst, *st, st_loff, *data, data_loff, *off, *blocks, ro_id, features);
         }
         MirInst::ChaCha20Xor { dst, key, nonce, counter, inp, in_off, out, out_off, len, .. } => {
             let &k_loff = layout.len_slot.get(key)
@@ -3443,7 +3535,7 @@ fn lower_inst(
                 asm, layout, *dst,
                 *key, k_loff, *nonce, n_loff, *counter,
                 *inp, in_loff, *in_off, *out, out_loff, *out_off, *len,
-                ro_id, cpu, used_avx,
+                ro_id, features, used_avx,
             );
         }
         MirInst::Poly1305Blocks { dst, st, data, off, blocks, hibit, .. } => {
@@ -3459,7 +3551,7 @@ fn lower_inst(
                 .ok_or_else(|| "Crc32Slice missing data len_slot".to_string())?;
             emit_crc32_slice(
                 asm, layout, *dst, *seed, *data, data_loff, *off, *len, *is_ieee,
-                crypto_ro.crc32_ieee_ro_id, cpu, used_avx,
+                crypto_ro.crc32_ieee_ro_id, features, used_avx,
             )?;
         }
         MirInst::AeadChaCha20Poly1305 {
@@ -3488,7 +3580,7 @@ fn lower_inst(
                 *inp, in_loff, *in_off, *len,
                 *out, out_loff, *out_off,
                 *tag, t_loff, *tag_off,
-                *is_open, ro_id, cpu, used_avx,
+                *is_open, ro_id, cpu, features, used_avx,
             );
         }
         MirInst::LeaseEnter { .. } | MirInst::LeaseExit { .. }
@@ -4027,7 +4119,8 @@ fn emit_fast_memcopy(
     layout.write_gpr(asm, dst, Reg::Rax);
 }
 
-/// Hardware SHA-NI (`CpuTarget::Avx512`) + compact scalar fallback (`Scalar|Avx2`) for `crypto::sha256_compress`.
+/// Hardware SHA-NI (`features.sha_ni`, decoupled from AVX-512 in v0.9 #7) + compact scalar fallback
+/// for `crypto::sha256_compress`.
 #[allow(clippy::too_many_arguments)]
 fn emit_sha256_compress(
     asm: &mut X86Asm,
@@ -4040,7 +4133,7 @@ fn emit_sha256_compress(
     off: VReg,
     blocks: VReg,
     ro_id: u32,
-    cpu: CpuTarget,
+    features: CpuFeatures,
 ) {
     let ret_einval = asm.new_label();
     let ret_zero = asm.new_label();
@@ -4080,7 +4173,7 @@ fn emit_sha256_compress(
     asm.mov_rr(Reg::R9, Reg::Rcx); // save original blocks count for return value
     asm.lea_rip_rodata(Reg::R10, ro_id); // [r10+0..256] = K256[0..64] LE, [r10+256..272] = BSWAP_MASK
 
-    if cpu == CpuTarget::Avx512 {
+    if features.sha_ni {
         // R3-3: Exact 8-byte load/store on st[0..32] and msg[0..64] eliminates all 8B->16B STLF aborts!
         asm.movdqu_load_disp_xmm(10, Reg::R10, 256);
         asm.movq_load_xmm(1, Reg::Rdi, 0);
@@ -4302,8 +4395,325 @@ fn emit_sha256_compress(
     layout.write_gpr(asm, dst, Reg::Rax);
 }
 
-/// Hardware AVX-512 16-block (1,024B/iter) + 4-block tail (`CpuTarget::Avx512`) and compact scalar fallback
-/// (`Scalar|Avx2`) for `crypto::chacha20_xor`. 100% in-place safe (`inp == out`)!
+/// v0.9 (#7): AVX2 4-block (256B/iter) + 2-block (128B) + 1-block XMM ChaCha20 XOR engine.
+/// Strict 16-YMM register allocation (`ymm0..7` dual groups, `ymm8..9` shift temps, `ymm10..11`
+/// `vpshufb` rotl16/rotl8 masks, `ymm12..15` base state) with ZERO spills inside the 10-round loop!
+/// Entry: `rsi=inp`, `rdi=out`, `rcx=len`, `r8=key`, `r9=nonce`, `r10d=init_ctr`, `r11=chacha20_ro`.
+/// Exit:  `rax=orig_len`, `rsp` unchanged.
+fn emit_chacha20_avx2_xor_loop(asm: &mut X86Asm) {
+    let done_avx2 = asm.new_label();
+    asm.sub_ri32(Reg::Rsp, 80);
+    asm.mov_store64(Reg::Rsp, 64, Reg::Rcx);
+    asm.test_rr(Reg::Rcx, Reg::Rcx);
+    asm.jcc(Cond::E, done_avx2);
+
+    // Load rotl16/rotl8 masks + base state rows into ymm10..ymm15
+    asm.vmovdqu_load_disp_ymm(10, Reg::R11, 112); // ROTL16_MASK
+    asm.vmovdqu_load_disp_ymm(11, Reg::R11, 144); // ROTL8_MASK
+    asm.vbroadcasti128_ymm(12, Reg::R11, 0);      // Row 0 ("expand 32-byte k")
+    asm.vbroadcasti128_ymm(13, Reg::R8, 0);       // Row 1 (key[0..16])
+    asm.vbroadcasti128_ymm(14, Reg::R8, 16);      // Row 2 (key[16..32])
+    asm.mov_store32(Reg::Rsp, 0, Reg::R10);
+    asm.mov_load64(Reg::Rax, Reg::R9, 0);
+    asm.mov_store64(Reg::Rsp, 4, Reg::Rax);
+    asm.mov_load32(Reg::Rax, Reg::R9, 8);
+    asm.mov_store32(Reg::Rsp, 12, Reg::Rax);
+    asm.vbroadcasti128_ymm(15, Reg::Rsp, 0);
+    asm.vmovdqu_load_disp_ymm(8, Reg::R11, 16);   // [0,0,0,0 | 1,0,0,0]
+    asm.vpi32_bin_ymm(0xFE, 15, 15, 8);           // ymm15 = [ctr+0, n0, n1, n2 | ctr+1, n0, n1, n2]
+    asm.mov_rr(Reg::R8, Reg::R11);                // preserve chacha20_ro base in r8
+
+    let emit_avx2_qr_groups = |asm: &mut X86Asm, ng: u8| {
+        for g in 0..ng { let b = g * 4; asm.vpi32_bin_ymm(0xFE, b, b, b + 1); }
+        for g in 0..ng { let b = g * 4; asm.vpi32_bin_ymm(0xEF, b + 3, b + 3, b); }
+        for g in 0..ng { let b = g * 4; asm.vpshufb_ymm(b + 3, b + 3, 10); }
+
+        for g in 0..ng { let b = g * 4; asm.vpi32_bin_ymm(0xFE, b + 2, b + 2, b + 3); }
+        for g in 0..ng { let b = g * 4; asm.vpi32_bin_ymm(0xEF, b + 1, b + 1, b + 2); }
+        for g in 0..ng {
+            let b = g * 4;
+            asm.vpslld_imm_ymm(8, b + 1, 12);
+            asm.vpsrld_imm_ymm(9, b + 1, 20);
+            asm.vpi32_bin_ymm(0xEB, b + 1, 8, 9);
+        }
+
+        for g in 0..ng { let b = g * 4; asm.vpi32_bin_ymm(0xFE, b, b, b + 1); }
+        for g in 0..ng { let b = g * 4; asm.vpi32_bin_ymm(0xEF, b + 3, b + 3, b); }
+        for g in 0..ng { let b = g * 4; asm.vpshufb_ymm(b + 3, b + 3, 11); }
+
+        for g in 0..ng { let b = g * 4; asm.vpi32_bin_ymm(0xFE, b + 2, b + 2, b + 3); }
+        for g in 0..ng { let b = g * 4; asm.vpi32_bin_ymm(0xEF, b + 1, b + 1, b + 2); }
+        for g in 0..ng {
+            let b = g * 4;
+            asm.vpslld_imm_ymm(8, b + 1, 7);
+            asm.vpsrld_imm_ymm(9, b + 1, 25);
+            asm.vpi32_bin_ymm(0xEB, b + 1, 8, 9);
+        }
+    };
+
+    let emit_avx2_unpack_xor_128 = |asm: &mut X86Asm, b: u8, disp: i32| {
+        asm.vperm2i128_ymm(8, b, b + 1, 0x20);     // blk0[0..32]
+        asm.vperm2i128_ymm(9, b + 2, b + 3, 0x20); // blk0[32..64]
+        asm.vperm2i128_ymm(b, b, b + 1, 0x31);     // blk1[0..32]
+        asm.vperm2i128_ymm(b + 2, b + 2, b + 3, 0x31); // blk1[32..64]
+        asm.vmovdqu_load_disp_ymm(b + 1, Reg::Rsi, disp);
+        asm.vmovdqu_load_disp_ymm(b + 3, Reg::Rsi, disp + 32);
+        asm.vpi32_bin_ymm(0xEF, 8, 8, b + 1);
+        asm.vpi32_bin_ymm(0xEF, 9, 9, b + 3);
+        asm.vmovdqu_load_disp_ymm(b + 1, Reg::Rsi, disp + 64);
+        asm.vmovdqu_load_disp_ymm(b + 3, Reg::Rsi, disp + 96);
+        asm.vpi32_bin_ymm(0xEF, b, b, b + 1);
+        asm.vpi32_bin_ymm(0xEF, b + 2, b + 2, b + 3);
+        asm.vmovdqu_store_disp_ymm(Reg::Rdi, disp, 8);
+        asm.vmovdqu_store_disp_ymm(Reg::Rdi, disp + 32, 9);
+        asm.vmovdqu_store_disp_ymm(Reg::Rdi, disp + 64, b);
+        asm.vmovdqu_store_disp_ymm(Reg::Rdi, disp + 96, b + 2);
+    };
+
+    let lp4 = asm.new_label();
+    let dr4 = asm.new_label();
+    let chk_2blk = asm.new_label();
+    let dr2 = asm.new_label();
+    let chk_1blk = asm.new_label();
+    let dr1 = asm.new_label();
+    let tail_lt64 = asm.new_label();
+    let xor_byte_lp = asm.new_label();
+
+    // 1. 4-block (256B/iter) dual-group AVX2 loop
+    asm.cmp_ri32(Reg::Rcx, 256);
+    asm.jcc(Cond::B, chk_2blk);
+    asm.bind_label(lp4);
+    asm.vmovdqa_rr_ymm(0, 12);
+    asm.vmovdqa_rr_ymm(1, 13);
+    asm.vmovdqa_rr_ymm(2, 14);
+    asm.vmovdqa_rr_ymm(3, 15);
+    asm.vmovdqa_rr_ymm(4, 12);
+    asm.vmovdqa_rr_ymm(5, 13);
+    asm.vmovdqa_rr_ymm(6, 14);
+    asm.vmovdqu_load_disp_ymm(8, Reg::R8, 176); // CTR_22
+    asm.vpi32_bin_ymm(0xFE, 7, 15, 8);
+    asm.mov_ri64(Reg::R11, 10);
+    asm.bind_label(dr4);
+    emit_avx2_qr_groups(asm, 2);
+    for g in 0..2u8 {
+        let b = g * 4;
+        asm.vpshufd_ymm(b + 1, b + 1, 0x39);
+        asm.vpshufd_ymm(b + 2, b + 2, 0x4E);
+        asm.vpshufd_ymm(b + 3, b + 3, 0x93);
+    }
+    emit_avx2_qr_groups(asm, 2);
+    for g in 0..2u8 {
+        let b = g * 4;
+        asm.vpshufd_ymm(b + 1, b + 1, 0x93);
+        asm.vpshufd_ymm(b + 2, b + 2, 0x4E);
+        asm.vpshufd_ymm(b + 3, b + 3, 0x39);
+    }
+    asm.dec_r64(Reg::R11);
+    asm.jcc(Cond::Ne, dr4);
+
+    // Group A (blocks 0,1)
+    asm.vpi32_bin_ymm(0xFE, 0, 0, 12);
+    asm.vpi32_bin_ymm(0xFE, 1, 1, 13);
+    asm.vpi32_bin_ymm(0xFE, 2, 2, 14);
+    asm.vpi32_bin_ymm(0xFE, 3, 3, 15);
+    emit_avx2_unpack_xor_128(asm, 0, 0);
+    // Group B (blocks 2,3)
+    asm.vmovdqu_load_disp_ymm(8, Reg::R8, 176);
+    asm.vpi32_bin_ymm(0xFE, 8, 15, 8);
+    asm.vpi32_bin_ymm(0xFE, 4, 4, 12);
+    asm.vpi32_bin_ymm(0xFE, 5, 5, 13);
+    asm.vpi32_bin_ymm(0xFE, 6, 6, 14);
+    asm.vpi32_bin_ymm(0xFE, 7, 7, 8);
+    emit_avx2_unpack_xor_128(asm, 4, 128);
+
+    asm.vmovdqu_load_disp_ymm(8, Reg::R8, 208); // CTR_44
+    asm.vpi32_bin_ymm(0xFE, 15, 15, 8);
+    asm.add_ri32(Reg::Rsi, 256);
+    asm.add_ri32(Reg::Rdi, 256);
+    asm.sub_ri32(Reg::Rcx, 256);
+    asm.cmp_ri32(Reg::Rcx, 256);
+    asm.jcc(Cond::Ae, lp4);
+
+    // 2. 2-block (128B) AVX2 tail
+    asm.bind_label(chk_2blk);
+    asm.cmp_ri32(Reg::Rcx, 128);
+    asm.jcc(Cond::B, chk_1blk);
+    asm.vmovdqa_rr_ymm(0, 12);
+    asm.vmovdqa_rr_ymm(1, 13);
+    asm.vmovdqa_rr_ymm(2, 14);
+    asm.vmovdqa_rr_ymm(3, 15);
+    asm.mov_ri64(Reg::R11, 10);
+    asm.bind_label(dr2);
+    emit_avx2_qr_groups(asm, 1);
+    asm.vpshufd_ymm(1, 1, 0x39);
+    asm.vpshufd_ymm(2, 2, 0x4E);
+    asm.vpshufd_ymm(3, 3, 0x93);
+    emit_avx2_qr_groups(asm, 1);
+    asm.vpshufd_ymm(1, 1, 0x93);
+    asm.vpshufd_ymm(2, 2, 0x4E);
+    asm.vpshufd_ymm(3, 3, 0x39);
+    asm.dec_r64(Reg::R11);
+    asm.jcc(Cond::Ne, dr2);
+    asm.vpi32_bin_ymm(0xFE, 0, 0, 12);
+    asm.vpi32_bin_ymm(0xFE, 1, 1, 13);
+    asm.vpi32_bin_ymm(0xFE, 2, 2, 14);
+    asm.vpi32_bin_ymm(0xFE, 3, 3, 15);
+    emit_avx2_unpack_xor_128(asm, 0, 0);
+    asm.vmovdqu_load_disp_ymm(8, Reg::R8, 176); // CTR_22
+    asm.vpi32_bin_ymm(0xFE, 15, 15, 8);
+    asm.add_ri32(Reg::Rsi, 128);
+    asm.add_ri32(Reg::Rdi, 128);
+    asm.sub_ri32(Reg::Rcx, 128);
+
+    // 3. 1-block (64B + <64B) VEX.128 XMM tail (reuses low 128-bit lanes of ymm10..ymm15, zero transpose!)
+    let emit_xmm_qr = |asm: &mut X86Asm| {
+        asm.vpi32_bin_xmm(0xFE, 0, 0, 1);
+        asm.vpi32_bin_xmm(0xEF, 3, 3, 0);
+        asm.vpshufb_xmm(3, 3, 10);
+        asm.vpi32_bin_xmm(0xFE, 2, 2, 3);
+        asm.vpi32_bin_xmm(0xEF, 1, 1, 2);
+        asm.vpslld_imm_xmm(8, 1, 12);
+        asm.vpsrld_imm_xmm(9, 1, 20);
+        asm.vpi32_bin_xmm(0xEB, 1, 8, 9);
+        asm.vpi32_bin_xmm(0xFE, 0, 0, 1);
+        asm.vpi32_bin_xmm(0xEF, 3, 3, 0);
+        asm.vpshufb_xmm(3, 3, 11);
+        asm.vpi32_bin_xmm(0xFE, 2, 2, 3);
+        asm.vpi32_bin_xmm(0xEF, 1, 1, 2);
+        asm.vpslld_imm_xmm(8, 1, 7);
+        asm.vpsrld_imm_xmm(9, 1, 25);
+        asm.vpi32_bin_xmm(0xEB, 1, 8, 9);
+    };
+
+    asm.bind_label(chk_1blk);
+    asm.test_rr(Reg::Rcx, Reg::Rcx);
+    asm.jcc(Cond::E, done_avx2);
+    asm.vmovdqa_rr_xmm(0, 12);
+    asm.vmovdqa_rr_xmm(1, 13);
+    asm.vmovdqa_rr_xmm(2, 14);
+    asm.vmovdqa_rr_xmm(3, 15);
+    asm.mov_ri64(Reg::R11, 10);
+    asm.bind_label(dr1);
+    emit_xmm_qr(asm);
+    asm.vpshufd_xmm(1, 1, 0x39);
+    asm.vpshufd_xmm(2, 2, 0x4E);
+    asm.vpshufd_xmm(3, 3, 0x93);
+    emit_xmm_qr(asm);
+    asm.vpshufd_xmm(1, 1, 0x93);
+    asm.vpshufd_xmm(2, 2, 0x4E);
+    asm.vpshufd_xmm(3, 3, 0x39);
+    asm.dec_r64(Reg::R11);
+    asm.jcc(Cond::Ne, dr1);
+    asm.vpi32_bin_xmm(0xFE, 0, 0, 12);
+    asm.vpi32_bin_xmm(0xFE, 1, 1, 13);
+    asm.vpi32_bin_xmm(0xFE, 2, 2, 14);
+    asm.vpi32_bin_xmm(0xFE, 3, 3, 15);
+    asm.vmovdqu_load_disp_xmm(8, Reg::R8, 32); // [1, 0, 0, 0]
+    asm.vpi32_bin_xmm(0xFE, 15, 15, 8);
+
+    asm.cmp_ri32(Reg::Rcx, 64);
+    asm.jcc(Cond::B, tail_lt64);
+    asm.vmovdqu_load_disp_xmm(4, Reg::Rsi, 0);
+    asm.vmovdqu_load_disp_xmm(5, Reg::Rsi, 16);
+    asm.vmovdqu_load_disp_xmm(6, Reg::Rsi, 32);
+    asm.vmovdqu_load_disp_xmm(7, Reg::Rsi, 48);
+    asm.vpi32_bin_xmm(0xEF, 0, 0, 4);
+    asm.vpi32_bin_xmm(0xEF, 1, 1, 5);
+    asm.vpi32_bin_xmm(0xEF, 2, 2, 6);
+    asm.vpi32_bin_xmm(0xEF, 3, 3, 7);
+    asm.vmovdqu_store_disp_xmm(Reg::Rdi, 0, 0);
+    asm.vmovdqu_store_disp_xmm(Reg::Rdi, 16, 1);
+    asm.vmovdqu_store_disp_xmm(Reg::Rdi, 32, 2);
+    asm.vmovdqu_store_disp_xmm(Reg::Rdi, 48, 3);
+    asm.add_ri32(Reg::Rsi, 64);
+    asm.add_ri32(Reg::Rdi, 64);
+    asm.sub_ri32(Reg::Rcx, 64);
+    asm.jmp(chk_1blk);
+
+    asm.bind_label(tail_lt64);
+    asm.vmovdqu_store_disp_xmm(Reg::Rsp, 0, 0);
+    asm.vmovdqu_store_disp_xmm(Reg::Rsp, 16, 1);
+    asm.vmovdqu_store_disp_xmm(Reg::Rsp, 32, 2);
+    asm.vmovdqu_store_disp_xmm(Reg::Rsp, 48, 3);
+    asm.lea_disp(Reg::R10, Reg::Rsp, 0);
+    asm.xor_rr32(Reg::R9, Reg::R9);
+    asm.bind_label(xor_byte_lp);
+    asm.mov_load_sib(Reg::Rax, Reg::Rsi, Reg::R9, 1, 1);
+    asm.mov_load_sib(Reg::Rdx, Reg::R10, Reg::R9, 1, 1);
+    asm.xor_rr32(Reg::Rax, Reg::Rdx);
+    asm.mov_store_sib(Reg::Rdi, Reg::R9, 1, Reg::Rax, 1);
+    asm.add_ri32(Reg::R9, 1);
+    asm.cmp_rr(Reg::R9, Reg::Rcx);
+    asm.jcc(Cond::B, xor_byte_lp);
+
+    asm.bind_label(done_avx2);
+    asm.mov_load64(Reg::Rax, Reg::Rsp, 64);
+    asm.add_ri32(Reg::Rsp, 80);
+}
+
+/// v0.9 (#7): Single-block VEX.128 XMM Poly1305 OTK generator (`ctr=0`) for AVX2 AEAD.
+/// Reads `[rsp+112]=key_ptr`, `[rsp+120]=nonce_ptr`; writes `otk[0..32]` to `[rsp+176..208]`.
+fn emit_chacha20_avx2_otk(asm: &mut X86Asm, ro_id: u32) {
+    asm.lea_rip_rodata(Reg::R11, ro_id);
+    asm.mov_load64(Reg::R8, Reg::Rsp, 112); // key
+    asm.mov_load64(Reg::R9, Reg::Rsp, 120); // nonce
+    asm.vmovdqu_load_disp_xmm(10, Reg::R11, 112); // ROTL16_MASK
+    asm.vmovdqu_load_disp_xmm(11, Reg::R11, 144); // ROTL8_MASK
+    asm.vmovdqu_load_disp_xmm(12, Reg::R11, 0);   // Row 0
+    asm.vmovdqu_load_disp_xmm(13, Reg::R8, 0);    // Row 1
+    asm.vmovdqu_load_disp_xmm(14, Reg::R8, 16);   // Row 2
+    asm.xor_rr32(Reg::Rax, Reg::Rax);
+    asm.mov_store32(Reg::Rsp, 240, Reg::Rax);
+    asm.mov_load64(Reg::Rax, Reg::R9, 0);
+    asm.mov_store64(Reg::Rsp, 244, Reg::Rax);
+    asm.mov_load32(Reg::Rax, Reg::R9, 8);
+    asm.mov_store32(Reg::Rsp, 252, Reg::Rax);
+    asm.vmovdqu_load_disp_xmm(15, Reg::Rsp, 240);
+
+    asm.vmovdqa_rr_xmm(0, 12);
+    asm.vmovdqa_rr_xmm(1, 13);
+    asm.vmovdqa_rr_xmm(2, 14);
+    asm.vmovdqa_rr_xmm(3, 15);
+    let dr_otk = asm.new_label();
+    asm.mov_ri64(Reg::R11, 10);
+    asm.bind_label(dr_otk);
+    for step in 0..2 {
+        asm.vpi32_bin_xmm(0xFE, 0, 0, 1);
+        asm.vpi32_bin_xmm(0xEF, 3, 3, 0);
+        asm.vpshufb_xmm(3, 3, 10);
+        asm.vpi32_bin_xmm(0xFE, 2, 2, 3);
+        asm.vpi32_bin_xmm(0xEF, 1, 1, 2);
+        asm.vpslld_imm_xmm(8, 1, 12);
+        asm.vpsrld_imm_xmm(9, 1, 20);
+        asm.vpi32_bin_xmm(0xEB, 1, 8, 9);
+        asm.vpi32_bin_xmm(0xFE, 0, 0, 1);
+        asm.vpi32_bin_xmm(0xEF, 3, 3, 0);
+        asm.vpshufb_xmm(3, 3, 11);
+        asm.vpi32_bin_xmm(0xFE, 2, 2, 3);
+        asm.vpi32_bin_xmm(0xEF, 1, 1, 2);
+        asm.vpslld_imm_xmm(8, 1, 7);
+        asm.vpsrld_imm_xmm(9, 1, 25);
+        asm.vpi32_bin_xmm(0xEB, 1, 8, 9);
+        if step == 0 {
+            asm.vpshufd_xmm(1, 1, 0x39);
+            asm.vpshufd_xmm(2, 2, 0x4E);
+            asm.vpshufd_xmm(3, 3, 0x93);
+        } else {
+            asm.vpshufd_xmm(1, 1, 0x93);
+            asm.vpshufd_xmm(2, 2, 0x4E);
+            asm.vpshufd_xmm(3, 3, 0x39);
+        }
+    }
+    asm.dec_r64(Reg::R11);
+    asm.jcc(Cond::Ne, dr_otk);
+    asm.vpi32_bin_xmm(0xFE, 0, 0, 12);
+    asm.vpi32_bin_xmm(0xFE, 1, 1, 13);
+    asm.vmovdqu_store_disp_xmm(Reg::Rsp, 176, 0);
+    asm.vmovdqu_store_disp_xmm(Reg::Rsp, 192, 1);
+}
+
+/// Hardware AVX-512 16-block (1,024B/iter), AVX2 4-block (256B/iter, v0.9 #7), and scalar fallback
+/// for `crypto::chacha20_xor`. 100% in-place safe (`inp == out`)!
 #[allow(clippy::too_many_arguments)]
 fn emit_chacha20_xor(
     asm: &mut X86Asm,
@@ -4322,7 +4732,7 @@ fn emit_chacha20_xor(
     out_off: VReg,
     len: VReg,
     ro_id: u32,
-    cpu: CpuTarget,
+    features: CpuFeatures,
     used_avx: &mut bool,
 ) {
     let ret_einval = asm.new_label();
@@ -4379,7 +4789,7 @@ fn emit_chacha20_xor(
     if r_ctr != Reg::R10 { asm.mov_rr32(Reg::R10, r_ctr); }
     asm.lea_rip_rodata(Reg::R11, ro_id);
 
-    if cpu == CpuTarget::Avx512 {
+    if features.avx512 {
         *used_avx = true;
         // Stack scratch (272B, 16B-aligned): [rsp+0..256] = 256B tail keystream, [rsp+256] = orig_len
         asm.sub_ri32(Reg::Rsp, 272);
@@ -4565,8 +4975,12 @@ fn emit_chacha20_xor(
         asm.mov_load64(Reg::Rax, Reg::Rsp, 256);
         asm.add_ri32(Reg::Rsp, 272);
         asm.jmp(done);
+    } else if features.avx2 {
+        *used_avx = true;
+        emit_chacha20_avx2_xor_loop(asm);
+        asm.jmp(done);
     } else {
-        // Compact baseline x86-64 RFC 8439 fallback (for --cpu scalar and --cpu avx2)
+        // Compact baseline x86-64 RFC 8439 fallback (for --cpu scalar)
         // [rsp+0..64] = init state, [rsp+64..128] = working state, [rsp+128] = orig_len
         asm.sub_ri32(Reg::Rsp, 144);
         asm.mov_store64(Reg::Rsp, 128, Reg::Rcx);
@@ -5535,7 +5949,7 @@ fn emit_crc32_slice(
     len: VReg,
     is_ieee: bool,
     ieee_ro_id: Option<u32>,
-    cpu: CpuTarget,
+    features: CpuFeatures,
     used_avx: &mut bool,
 ) -> Result<(), String> {
     let trap = asm.new_label();
@@ -5568,9 +5982,9 @@ fn emit_crc32_slice(
         let ro_id = ieee_ro_id.ok_or_else(|| "Crc32Slice(ieee) missing static LUT rodata".to_string())?;
         asm.mov_rr(Reg::Rsi, Reg::Rcx);
         asm.lea_rip_rodata(Reg::R11, ro_id);
-        crc_fold::emit_crc32_ieee_fast(asm, cpu);
+        crc_fold::emit_crc32_ieee_fast(asm, features);
     } else {
-        if cpu == CpuTarget::Avx512 {
+        if features.avx512 && features.vpclmul {
             *used_avx = true;
         }
         // Save trailing 0..7 byte count across fast qword CRC loop
@@ -5581,28 +5995,52 @@ fn emit_crc32_slice(
         asm.mov_rr(Reg::Rsi, Reg::Rcx);
         asm.shift_imm(5, Reg::Rsi, 3, true); // rsi = len >> 3 (n_qwords)
 
-        crc_fold::emit_crc32c_u64_fast_loop(asm, cpu);
+        crc_fold::emit_crc32c_u64_fast_loop(asm, features);
 
-        // R3-2: Fast 4-byte `crc32` dword tail before 0..3 byte tail (eliminates 4-iter loop on 1,228B SCTP!)
-        let btail_no4 = asm.new_label();
         let btail_lp = asm.new_label();
         let btail_done = asm.new_label();
         asm.mov_load64(Reg::Rcx, Reg::Rsp, 0);
         asm.add_ri32(Reg::Rsp, 16);
-        asm.cmp_ri32(Reg::Rcx, 4);
-        asm.jcc(Cond::B, btail_no4);
-        asm.crc32c_u32_disp(Reg::Rax, Reg::Rdi, 0);
-        asm.add_ri32(Reg::Rdi, 4);
-        asm.sub_ri32(Reg::Rcx, 4);
-        asm.bind_label(btail_no4);
-        asm.bind_label(btail_lp);
-        asm.test_rr(Reg::Rcx, Reg::Rcx);
-        asm.jcc(Cond::E, btail_done);
-        asm.mov_load8_zero(Reg::Rdx, Reg::Rdi, 0);
-        asm.crc32c_u8(Reg::Rax, Reg::Rdx);
-        asm.add_ri32(Reg::Rdi, 1);
-        asm.dec_r64(Reg::Rcx);
-        asm.jmp(btail_lp);
+        if features.crc32 {
+            // R3-2: Fast 4-byte `crc32` dword tail before 0..3 byte tail (eliminates 4-iter loop on 1,228B SCTP!)
+            let btail_no4 = asm.new_label();
+            asm.cmp_ri32(Reg::Rcx, 4);
+            asm.jcc(Cond::B, btail_no4);
+            asm.crc32c_u32_disp(Reg::Rax, Reg::Rdi, 0);
+            asm.add_ri32(Reg::Rdi, 4);
+            asm.sub_ri32(Reg::Rcx, 4);
+            asm.bind_label(btail_no4);
+            asm.bind_label(btail_lp);
+            asm.test_rr(Reg::Rcx, Reg::Rcx);
+            asm.jcc(Cond::E, btail_done);
+            asm.mov_load8_zero(Reg::Rdx, Reg::Rdi, 0);
+            asm.crc32c_u8(Reg::Rax, Reg::Rdx);
+            asm.add_ri32(Reg::Rdi, 1);
+            asm.dec_r64(Reg::Rcx);
+            asm.jmp(btail_lp);
+        } else {
+            // Pure baseline x86-64 software Castagnoli 0..7B tail (0 SSE4.2 ops!)
+            let bit_lp = asm.new_label();
+            asm.mov_ri64(Reg::R10, 0x82F6_3B78u64);
+            asm.bind_label(btail_lp);
+            asm.test_rr(Reg::Rcx, Reg::Rcx);
+            asm.jcc(Cond::E, btail_done);
+            asm.mov_load8_zero(Reg::Rdx, Reg::Rdi, 0);
+            asm.xor_rr32(Reg::Rax, Reg::Rdx);
+            asm.mov_ri64(Reg::R8, 8);
+            asm.bind_label(bit_lp);
+            asm.mov_rr32(Reg::Rdx, Reg::Rax);
+            asm.and_ri32(Reg::Rdx, 1);
+            asm.neg_r(Reg::Rdx, false);
+            asm.and_rr(Reg::Rdx, Reg::R10);
+            asm.shift_imm(5, Reg::Rax, 1, false);
+            asm.xor_rr32(Reg::Rax, Reg::Rdx);
+            asm.dec_r64(Reg::R8);
+            asm.jcc(Cond::Ne, bit_lp);
+            asm.add_ri32(Reg::Rdi, 1);
+            asm.dec_r64(Reg::Rcx);
+            asm.jmp(btail_lp);
+        }
         asm.bind_label(btail_done);
     }
 
@@ -5643,6 +6081,7 @@ fn emit_aead_chacha20_poly1305(
     is_open: bool,
     ro_id: u32,
     cpu: CpuTarget,
+    features: CpuFeatures,
     used_avx: &mut bool,
 ) {
     let ret_einval = asm.new_label();
@@ -5763,7 +6202,7 @@ fn emit_aead_chacha20_poly1305(
     let poly_start = asm.new_label();
     let defer_decrypt_entry = asm.new_label();
 
-    if cpu == CpuTarget::Avx512 {
+    if features.avx512 {
         *used_avx = true;
         let emit_qr_groups = |asm: &mut X86Asm, ng: u8| {
             for g in 0..ng { let b = g * 4; asm.vpi32_bin_zmm(0xFE, b, b, b + 1); }
@@ -6138,8 +6577,35 @@ fn emit_aead_chacha20_poly1305(
             asm.vpi32_bin_zmm(0xFE, 22, 21, 23);
             asm.jmp(loop16_more);
         }
+    } else if features.avx2 {
+        // v0.9 (#7): Hardware AVX2 4-block (256B/iter) ChaCha20 + XMM OTK for AEAD seal & open!
+        *used_avx = true;
+        emit_chacha20_avx2_otk(asm, ro_id);
+        let load_avx2_aead_args = |asm: &mut X86Asm| {
+            asm.mov_load64(Reg::Rsi, Reg::Rsp, 144);
+            asm.mov_load64(Reg::Rdi, Reg::Rsp, 152);
+            asm.mov_load64(Reg::Rcx, Reg::Rsp, 32);
+            asm.mov_load64(Reg::R8, Reg::Rsp, 112);
+            asm.mov_load64(Reg::R9, Reg::Rsp, 120);
+            asm.mov_ri64(Reg::R10, 1);
+            asm.lea_rip_rodata(Reg::R11, ro_id);
+        };
+        if !is_open {
+            load_avx2_aead_args(asm);
+            emit_chacha20_avx2_xor_loop(asm);
+            asm.jmp(poly_start);
+        } else {
+            asm.mov_ri64(Reg::Rax, 1);
+            asm.mov_store64(Reg::Rsp, 24, Reg::Rax);
+            asm.jmp(poly_start);
+            asm.bind_label(defer_decrypt_entry);
+            load_avx2_aead_args(asm);
+            emit_chacha20_avx2_xor_loop(asm);
+            asm.mov_ri64(Reg::Rax, 1);
+            asm.jmp(done);
+        }
     } else {
-        // Compact scalar ChaCha20 fallback (`--cpu scalar | --cpu avx2`)
+        // Compact scalar ChaCha20 fallback (`--cpu scalar`)
         // Helper sub-frame `[rsp+0..128]` inside nested 144B stack frame:
         //   [rsp+0..64] = init state, [rsp+64..128] = working state
         let emit_scalar_chacha_call = |asm: &mut X86Asm, init_ctr: u32, only_otk: bool| {
@@ -8834,7 +9300,26 @@ fn safe_imm32_from_slice(const_imm: &[Option<u64>], vr: VReg, ty: PrimType) -> O
     }
 }
 
-fn detect_cmov_chain(f: &MirFn, start_bb: BlockId, const_imm: &[Option<u64>]) -> Option<CmovChain> {
+fn detect_cmov_chain(f: &MirFn, start_bb: BlockId, const_imm: &[Option<u64>], vreg_use_counts: &[u32]) -> Option<CmovChain> {
+    // v0.9: Count CFG predecessors so `cmov_skip` NEVER absorbs a shared block (e.g. short-circuit `&&`/`||`
+    // false-merge block with multiple incoming edges)!
+    let mut pred_counts = vec![0u32; f.blocks.len()];
+    for blk in &f.blocks {
+        match blk.term {
+            MirTerm::Goto(t) => {
+                if let Some(c) = pred_counts.get_mut(t as usize) { *c += 1; }
+            }
+            MirTerm::Branch { then_bb, else_bb, .. } => {
+                if let Some(c) = pred_counts.get_mut(then_bb as usize) { *c += 1; }
+                if let Some(c) = pred_counts.get_mut(else_bb as usize) { *c += 1; }
+            }
+            _ => {}
+        }
+    }
+    let single_pred = |bb: BlockId| -> bool {
+        bb != 0 && bb != start_bb && pred_counts.get(bb as usize).copied().unwrap_or(0) == 1
+    };
+
     let mut cur_bb = start_bb;
     let mut op_vreg: Option<VReg> = None;
     let mut op_w64: Option<bool> = None;
@@ -8847,9 +9332,16 @@ fn detect_cmov_chain(f: &MirFn, start_bb: BlockId, const_imm: &[Option<u64>]) ->
     loop {
         let blk = f.blocks.get(cur_bb as usize)?;
         let MirTerm::Branch { cond, then_bb, else_bb } = blk.term else { return None; };
-        // Must end with `cond = (op == const_k)`
+        if then_bb == else_bb || !single_pred(then_bb) || !single_pred(else_bb) {
+            return None;
+        }
+        // Must end with single-use `cond = (op == const_k)` (v0.9 #19: NEVER drop multi-use `cond`!)
         let (cmp_idx, lhs, k_val, w64) = match blk.insts.last() {
-            Some(MirInst::Binary { dst, op: BinOp::Eq, lhs, rhs, ty, .. }) if *dst == cond && ty.is_int() => {
+            Some(MirInst::Binary { dst, op: BinOp::Eq, lhs, rhs, ty, .. })
+                if *dst == cond
+                    && vreg_use_counts.get(*dst as usize).copied().unwrap_or(2) == 1
+                    && ty.is_int() =>
+            {
                 let k = safe_imm32_from_slice(const_imm, *rhs, *ty)?;
                 let w = !matches!(ty, PrimType::I32 | PrimType::U32 | PrimType::U8);
                 (blk.insts.len() - 1, *lhs, k, w)
@@ -8872,6 +9364,7 @@ fn detect_cmov_chain(f: &MirFn, start_bb: BlockId, const_imm: &[Option<u64>]) ->
         let MirTerm::Goto(raw_m_bb) = tblk.term else { return None; };
         let mut tramps = Vec::new();
         let m_bb = resolve_empty_goto(f, raw_m_bb, &mut tramps);
+        if !tramps.iter().all(|&t| single_pred(t)) { return None; }
         if !tblk.insts.iter().all(is_pure_total_inst) || tblk.insts.is_empty() { return None; }
         let MirInst::Copy { dst: arm_dst, src: arm_res, .. } = tblk.insts.last()? else { return None; };
         if let Some(t) = target_vreg {
@@ -8898,7 +9391,7 @@ fn detect_cmov_chain(f: &MirFn, start_bb: BlockId, const_imm: &[Option<u64>]) ->
             MirTerm::Goto(raw_em) => {
                 let mut e_tramps = Vec::new();
                 let em = resolve_empty_goto(f, raw_em, &mut e_tramps);
-                if Some(em) != merge_bb { return None; }
+                if Some(em) != merge_bb || !e_tramps.iter().all(|&t| single_pred(t)) { return None; }
                 if !eblk.insts.iter().all(is_pure_total_inst) || eblk.insts.is_empty() { return None; }
                 let MirInst::Copy { dst: edst, src: eres, .. } = eblk.insts.last()? else { return None; };
                 if Some(*edst) != target_vreg { return None; }
@@ -8922,6 +9415,9 @@ fn detect_cmov_chain(f: &MirFn, start_bb: BlockId, const_imm: &[Option<u64>]) ->
     if arms.len() < 2 { return None; }
     let op = op_vreg?;
     let target = target_vreg?;
+    if let Some(m) = merge_bb {
+        if absorbed.contains(&m) { return None; }
+    }
     // 63a Cycle 3 #3: strictly forbid discriminator/destination aliasing (`target == op`) or mutating `op`!
     if target == op { return None; }
     for arm in &arms {
@@ -9152,7 +9648,7 @@ fn detect_crc32c_u64_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
     Some(CrcLoopInfo { body_bb, exit_bb, iv, end, data_base, crc_var: crc_var? })
 }
 
-fn emit_crc_fast_loop_wrapper(asm: &mut X86Asm, layout: &FnLayout, info: &CrcLoopInfo, cpu: CpuTarget, bb_labels: &[usize]) {
+fn emit_crc_fast_loop_wrapper(asm: &mut X86Asm, layout: &FnLayout, info: &CrcLoopInfo, features: CpuFeatures, bb_labels: &[usize]) {
     // X86-005: Cycle-breaking parallel move for (data_base -> Rdi, iv -> Rcx, end -> Rsi, crc_var -> Rax)
     // eliminates the latent `rdi` overwrite when a source VReg lives in Rdi/Rsi/Rcx!
     let targets = [
@@ -9184,7 +9680,7 @@ fn emit_crc_fast_loop_wrapper(asm: &mut X86Asm, layout: &FnLayout, info: &CrcLoo
     asm.shift_imm(4, Reg::Rcx, 3, true); // start * 8
     asm.add_rr(Reg::Rdi, Reg::Rcx);
 
-    emit_crc32c_u64_fast_loop(asm, cpu);
+    emit_crc32c_u64_fast_loop(asm, features);
 
     layout.write_gpr(asm, info.crc_var, Reg::Rax);
     let end_fin = layout.read_gpr(asm, info.end, Reg::Rsi);

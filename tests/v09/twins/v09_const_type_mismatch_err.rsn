@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_TYPE_MISMATCH")
+module tests::v09::twins::v09_const_type_mismatch_err;
+const BAD: u64 = b"xy";
+fn f() -> u64 effect(pure) { return 0u64; }

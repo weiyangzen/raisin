@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_LIT_OVERFLOW")
+module tests::v09::twins::v09_const_overflow_err;
+const BAD: u8 = 300;
+fn f() -> u64 effect(pure) { return 0u64; }

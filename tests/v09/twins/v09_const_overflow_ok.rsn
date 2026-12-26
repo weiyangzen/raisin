@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v09::twins::v09_const_overflow_ok;
+const OK: u8 = 255;
+fn f() -> u64 effect(pure) { return OK as u64; }

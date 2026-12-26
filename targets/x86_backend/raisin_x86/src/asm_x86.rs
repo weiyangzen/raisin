@@ -32,6 +32,173 @@ pub enum CpuTarget {
     Avx512,
 }
 
+/// v0.9 (#7): Orthogonal x86-64 ISA feature gates decoupling SHA-NI, PCLMUL, VPCLMUL, CRC32C,
+/// AVX2, and AVX-512 so Skylake-SP (`avx512` without `sha_ni`) never SIGILLs and EPYC Zen 2/3
+/// (`avx2 + sha_ni`) unlocks full hardware SHA-NI + AVX2 ChaCha20/AEAD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuFeatures {
+    pub avx2: bool,
+    pub avx512: bool,
+    pub sha_ni: bool,
+    pub pclmul: bool,
+    pub vpclmul: bool,
+    pub crc32: bool,
+}
+
+impl CpuFeatures {
+    pub const fn from_target(cpu: CpuTarget) -> Self {
+        match cpu {
+            CpuTarget::Scalar => Self {
+                avx2: false,
+                avx512: false,
+                sha_ni: false,
+                pclmul: false,
+                vpclmul: false,
+                crc32: false,
+            },
+            CpuTarget::Avx2 => Self {
+                avx2: true,
+                avx512: false,
+                sha_ni: false,
+                pclmul: true,
+                vpclmul: false,
+                crc32: true,
+            },
+            CpuTarget::Avx512 => Self {
+                avx2: true,
+                avx512: true,
+                sha_ni: true,
+                pclmul: true,
+                vpclmul: true,
+                crc32: true,
+            },
+        }
+    }
+
+    pub const fn effective_target(self) -> CpuTarget {
+        if self.avx512 {
+            CpuTarget::Avx512
+        } else if self.avx2 {
+            CpuTarget::Avx2
+        } else {
+            CpuTarget::Scalar
+        }
+    }
+
+    pub const fn bits(self) -> u32 {
+        (self.avx2 as u32)
+            | ((self.avx512 as u32) << 1)
+            | ((self.sha_ni as u32) << 2)
+            | ((self.pclmul as u32) << 3)
+            | ((self.vpclmul as u32) << 4)
+            | ((self.crc32 as u32) << 5)
+    }
+
+    pub fn apply_spec(&mut self, spec: &str) -> Result<(), String> {
+        for raw in spec.split(',') {
+            let tok = raw.trim();
+            if tok.is_empty() { continue; }
+            let (enable, name) = if let Some(rest) = tok.strip_prefix('+') {
+                (true, rest)
+            } else if let Some(rest) = tok.strip_prefix('-') {
+                (false, rest)
+            } else {
+                return Err(format!("invalid --cpu-features token `{}` (expected +feat or -feat)", tok));
+            };
+            match name {
+                "sha" | "sha_ni" | "shani" => self.sha_ni = enable,
+                "avx2" => {
+                    self.avx2 = enable;
+                    if !enable {
+                        self.avx512 = false;
+                        self.vpclmul = false;
+                    }
+                }
+                "avx512" | "avx512f" => {
+                    self.avx512 = enable;
+                    if enable {
+                        self.avx2 = true;
+                        self.crc32 = true;
+                    } else {
+                        self.vpclmul = false;
+                    }
+                }
+                "pclmul" | "pclmulqdq" => self.pclmul = enable,
+                "vpclmul" | "vpclmulqdq" => {
+                    self.vpclmul = enable;
+                    if enable {
+                        self.pclmul = true;
+                    }
+                }
+                "crc32" | "sse4_2" | "sse4.2" => self.crc32 = enable,
+                _ => {
+                    return Err(format!(
+                        "unknown CPU feature `{}` (expected sha|avx2|avx512|pclmul|vpclmul|crc32)",
+                        name
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Unified host `/proc/cpuinfo` feature detection using exact `.split_whitespace()` token matching.
+    pub fn detect_host() -> (CpuTarget, Self) {
+        if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
+            let mut has_avx2 = false;
+            let mut has_avx512f = false;
+            let mut has_avx512bw = false;
+            let mut has_avx512vl = false;
+            let mut has_bmi2 = false;
+            let mut has_sha = false;
+            let mut has_pclmul = false;
+            let mut has_vpclmul = false;
+            let mut has_sse42 = false;
+            for line in info.lines() {
+                if let Some(rest) = line.strip_prefix("flags") {
+                    if let Some((_, rhs)) = rest.split_once(':') {
+                        for flag in rhs.split_whitespace() {
+                            match flag {
+                                "avx2" => has_avx2 = true,
+                                "avx512f" => has_avx512f = true,
+                                "avx512bw" => has_avx512bw = true,
+                                "avx512vl" => has_avx512vl = true,
+                                "bmi2" => has_bmi2 = true,
+                                "sha_ni" => has_sha = true,
+                                "pclmulqdq" => has_pclmul = true,
+                                "vpclmulqdq" => has_vpclmul = true,
+                                "sse4_2" => has_sse42 = true,
+                                _ => {}
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            let avx512 = has_avx512f && has_avx512bw && has_avx512vl && has_bmi2;
+            let feats = Self {
+                avx2: has_avx2 || avx512,
+                avx512,
+                sha_ni: has_sha,
+                pclmul: has_pclmul,
+                vpclmul: avx512 && has_vpclmul,
+                crc32: has_sse42,
+            };
+            return (feats.effective_target(), feats);
+        }
+        let f = Self::from_target(CpuTarget::Avx2);
+        (CpuTarget::Avx2, f)
+    }
+
+    pub fn format_summary(self) -> String {
+        format!(
+            "avx512={} avx2={} sha={} vpclmul={} pclmul={} crc32={}",
+            self.avx512 as u8, self.avx2 as u8, self.sha_ni as u8,
+            self.vpclmul as u8, self.pclmul as u8, self.crc32 as u8
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FixupKind {
     Jmp,
@@ -1865,5 +2032,114 @@ impl X86Asm {
         self.vaddps_xmm(dst_xmm, dst_xmm, tmp_xmm);
         self.vhaddps_xmm(dst_xmm, dst_xmm, dst_xmm);
         self.vhaddps_xmm(dst_xmm, dst_xmm, dst_xmm);
+    }
+
+    // ---- v0.9 (#7): AVX2 256-bit YMM & VEX.128 XMM Integer/Shuffle Encoders (ChaCha20/AEAD) ----
+
+    /// `vpshufb dst, src1, src2` (VEX.256.66.0F38.WIG 00 /r)
+    pub fn vpshufb_ymm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex3(2, 1, true, false, dst, src1, 0, src2);
+        self.emit(0x00);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+    /// `vpshufb dst, src1, src2` (VEX.128.66.0F38.WIG 00 /r)
+    pub fn vpshufb_xmm(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex3(2, 1, false, false, dst, src1, 0, src2);
+        self.emit(0x00);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+    /// `vpslld dst, src, imm8` (VEX.256.66.0F.WIG 72 /6 ib; dst in vvvv, src in r/m)
+    pub fn vpslld_imm_ymm(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.vex3(1, 1, true, false, 0, dst, 0, src);
+        self.emit(0x72);
+        self.emit(0xC0 | (6 << 3) | (src & 7));
+        self.emit(imm8);
+    }
+    /// `vpsrld dst, src, imm8` (VEX.256.66.0F.WIG 72 /2 ib; dst in vvvv, src in r/m)
+    pub fn vpsrld_imm_ymm(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.vex3(1, 1, true, false, 0, dst, 0, src);
+        self.emit(0x72);
+        self.emit(0xC0 | (2 << 3) | (src & 7));
+        self.emit(imm8);
+    }
+    /// `vpslld dst, src, imm8` (VEX.128.66.0F.WIG 72 /6 ib)
+    pub fn vpslld_imm_xmm(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.vex3(1, 1, false, false, 0, dst, 0, src);
+        self.emit(0x72);
+        self.emit(0xC0 | (6 << 3) | (src & 7));
+        self.emit(imm8);
+    }
+    /// `vpsrld dst, src, imm8` (VEX.128.66.0F.WIG 72 /2 ib)
+    pub fn vpsrld_imm_xmm(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.vex3(1, 1, false, false, 0, dst, 0, src);
+        self.emit(0x72);
+        self.emit(0xC0 | (2 << 3) | (src & 7));
+        self.emit(imm8);
+    }
+    /// `vpshufd dst, src, imm8` (VEX.256.66.0F.WIG 70 /r ib)
+    pub fn vpshufd_ymm(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.vex3(1, 1, true, false, dst, 0, 0, src);
+        self.emit(0x70);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+        self.emit(imm8);
+    }
+    /// `vpshufd dst, src, imm8` (VEX.128.66.0F.WIG 70 /r ib)
+    pub fn vpshufd_xmm(&mut self, dst: u8, src: u8, imm8: u8) {
+        self.vex3(1, 1, false, false, dst, 0, 0, src);
+        self.emit(0x70);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+        self.emit(imm8);
+    }
+    /// `vbroadcasti128 ymm, [base + disp]` (VEX.256.66.0F38.W0 5A /r)
+    pub fn vbroadcasti128_ymm(&mut self, dst_ymm: u8, base: Reg, disp: i32) {
+        self.vex3(2, 1, true, false, dst_ymm, 0, 0, base as u8);
+        self.emit(0x5A);
+        self.emit_mem_disp(dst_ymm & 7, base, disp);
+    }
+    /// `vperm2i128 dst, src1, src2, imm8` (VEX.256.66.0F3A.W0 46 /r ib)
+    pub fn vperm2i128_ymm(&mut self, dst: u8, src1: u8, src2: u8, imm8: u8) {
+        self.vex3(3, 1, true, false, dst, src1, 0, src2);
+        self.emit(0x46);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+        self.emit(imm8);
+    }
+    /// `vinserti128 dst, src1, src2_xmm, imm8` (VEX.256.66.0F3A.W0 38 /r ib)
+    pub fn vinserti128_ymm(&mut self, dst: u8, src1: u8, src2_xmm: u8, imm8: u8) {
+        self.vex3(3, 1, true, false, dst, src1, 0, src2_xmm);
+        self.emit(0x38);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2_xmm & 7));
+        self.emit(imm8 & 1);
+    }
+    /// VEX.128 integer 32-bit XMM ops (`vpaddd` 0xFE, `vpand` 0xDB, `vpor` 0xEB, `vpxor` 0xEF)
+    pub fn vpi32_bin_xmm(&mut self, opcode: u8, dst: u8, src1: u8, src2: u8) {
+        self.vex3(1, 1, false, false, dst, src1, 0, src2);
+        self.emit(opcode);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+    /// `vmovdqa dst, src` (VEX.256.66.0F.WIG 6F /r)
+    pub fn vmovdqa_rr_ymm(&mut self, dst: u8, src: u8) {
+        if dst == src { return; }
+        self.vex3(1, 1, true, false, dst, 0, 0, src);
+        self.emit(0x6F);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+    /// `vmovdqa dst, src` (VEX.128.66.0F.WIG 6F /r)
+    pub fn vmovdqa_rr_xmm(&mut self, dst: u8, src: u8) {
+        if dst == src { return; }
+        self.vex3(1, 1, false, false, dst, 0, 0, src);
+        self.emit(0x6F);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
+    /// `vmovdqu xmm, [base + disp]` (VEX.128.F3.0F.WIG 6F /r)
+    pub fn vmovdqu_load_disp_xmm(&mut self, xmm: u8, base: Reg, disp: i32) {
+        self.vex3(1, 2, false, false, xmm, 0, 0, base as u8);
+        self.emit(0x6F);
+        self.emit_mem_disp(xmm & 7, base, disp);
+    }
+    /// `vmovdqu [base + disp], xmm` (VEX.128.F3.0F.WIG 7F /r)
+    pub fn vmovdqu_store_disp_xmm(&mut self, base: Reg, disp: i32, xmm: u8) {
+        self.vex3(1, 2, false, false, xmm, 0, 0, base as u8);
+        self.emit(0x7F);
+        self.emit_mem_disp(xmm & 7, base, disp);
     }
 }

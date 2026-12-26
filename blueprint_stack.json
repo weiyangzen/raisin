@@ -78,7 +78,8 @@
     "raisin_v05_native_net_mem_rot",
     "raisin_v06_inline_regcrypto_fastprover",
     "raisin_v07_crypto_simd_dce_disp32",
-    "raisin_v071_native_lean4_kernel"
+    "raisin_v071_native_lean4_kernel",
+    "raisin_v09_issue_refactor_hardening"
   ],
   "boundaries": {
     "platform_root": "platform",

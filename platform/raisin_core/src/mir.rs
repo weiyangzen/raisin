@@ -264,6 +264,10 @@ pub enum ContractExpr {
     Int(i128),
     Var(String),
     Len(String),
+    /// v0.9 (#21): Struct parameter field reference (`self.w`).
+    Field(String, String),
+    /// v0.9 (#21): Slice-typed struct parameter field length (`self.cells.len`).
+    FieldLen(String, String),
     Bin(BinOp, Box<ContractExpr>, Box<ContractExpr>),
 }
 
@@ -555,6 +559,7 @@ pub struct MirFn {
     pub export_sym: Option<String>,
     pub unroll_hint: Option<u32>,
     pub simd_width_hint: Option<u32>,
+    pub must_use: bool,
     pub is_test: bool,
     pub expect_trap: bool,
     pub expect_err: Option<(String, Option<u32>, Option<u32>)>,
@@ -600,6 +605,7 @@ enum ConstVal {
 struct FnSig {
     params: Vec<(MirType, bool)>,
     ret_ty: MirType,
+    must_use: bool,
 }
 
 /// Lower an `AstArena` into typechecked, Auto-SoA-flattened `MirModule`.
@@ -698,7 +704,7 @@ pub fn lower_module(ast: &AstArena) -> Result<MirModule, Vec<Diagnostic>> {
         enums.insert(e.name.clone(), MirEnumLayout { enum_name: e.name.clone(), variants, max_payload_slots });
     }
 
-    // 1c. Evaluate module-level `const` declarations.
+    // 1c. Evaluate module-level `const` declarations with strict type & range checking (#18).
     let mut const_vals: FastMap<&str, ConstVal> = HashMap::with_hasher(BuildHasherDefault::default());
     for c in &ast.consts {
         if const_vals.contains_key(c.name.as_str()) {
@@ -707,6 +713,14 @@ pub fn lower_module(ast: &AstArena) -> Result<MirModule, Vec<Diagnostic>> {
         }
         let cty = resolve_type_full(&c.ty, &structs, &struct_layouts, &enum_defs, Provenance::Owned(0), &mut errs);
         if let Some(cv) = eval_const_expr(ast, c.value, &cty, &const_vals, &mut rodata, &mut rodata_dedup, &mut errs) {
+            if !const_val_matches_type(&cv, &cty) {
+                errs.push(Diagnostic::err(
+                    "E_TYPE_MISMATCH",
+                    format!("const '{}' type mismatch: declared {:?}, got {:?}", c.name, cty, const_val_type(&cv)),
+                    c.span,
+                ));
+                continue;
+            }
             const_vals.insert(c.name.as_str(), cv);
         }
     }
@@ -763,9 +777,10 @@ pub fn lower_module(ast: &AstArena) -> Result<MirModule, Vec<Diagnostic>> {
             ptys.push((t, p.is_inout));
         }
         let rty = resolve_type_full(&f.ret, &structs, &struct_layouts, &enum_defs, Provenance::Owned(0), &mut errs);
+        let must_use = f.attrs.iter().any(|a| matches!(a, Attr::MustUse(_)));
         let fid = fn_sigs.len();
         fn_id_map.insert(f.name.as_str(), fid);
-        fn_sigs.push(FnSig { params: ptys, ret_ty: rty });
+        fn_sigs.push(FnSig { params: ptys, ret_ty: rty, must_use });
     }
 
     // 3. Lower each function to FlatSSA-MIR.
@@ -923,6 +938,77 @@ fn try_flatten_soa_struct<'a>(
     true
 }
 
+fn const_val_type(cv: &ConstVal) -> MirType {
+    match cv {
+        ConstVal::Int(p, _) | ConstVal::Float(p, _) => MirType::Prim(*p),
+        ConstVal::Bool(_) => MirType::Prim(PrimType::Bool),
+        ConstVal::Bytes(_, _) => MirType::Slice { elem: PrimType::U8, region: None, prov: Provenance::Owned(0) },
+    }
+}
+
+fn const_val_matches_type(cv: &ConstVal, expected: &MirType) -> bool {
+    match (cv, expected) {
+        (ConstVal::Int(p, _), MirType::Prim(ep)) => p == ep && ep.is_int(),
+        (ConstVal::Float(p, _), MirType::Prim(ep)) => p == ep && ep.is_float(),
+        (ConstVal::Bool(_), MirType::Prim(PrimType::Bool)) => true,
+        (ConstVal::Bytes(_, _), MirType::Slice { elem: PrimType::U8, .. }) => true,
+        _ => false,
+    }
+}
+
+fn prim_int_max_u64(p: PrimType) -> u64 {
+    match p {
+        PrimType::U8 => u8::MAX as u64,
+        PrimType::U32 => u32::MAX as u64,
+        PrimType::I32 => i32::MAX as u64,
+        PrimType::I64 => i64::MAX as u64,
+        _ => u64::MAX,
+    }
+}
+
+fn prim_int_bounds_i128(p: PrimType) -> (i128, i128) {
+    match p {
+        PrimType::U8 => (0, u8::MAX as i128),
+        PrimType::U32 => (0, u32::MAX as i128),
+        PrimType::I32 => (i32::MIN as i128, i32::MAX as i128),
+        PrimType::I64 => (i64::MIN as i128, i64::MAX as i128),
+        PrimType::U64 => (0, u64::MAX as i128),
+        _ => (0, 0),
+    }
+}
+
+fn const_int_to_i128(p: PrimType, bits: u64) -> i128 {
+    match p {
+        PrimType::U8 => (bits as u8) as i128,
+        PrimType::U32 => (bits as u32) as i128,
+        PrimType::I32 => (bits as i32) as i128,
+        PrimType::I64 => (bits as i64) as i128,
+        PrimType::U64 => bits as i128,
+        _ => bits as i128,
+    }
+}
+
+fn wrap_const_int(p: PrimType, val: i128) -> u64 {
+    match p {
+        PrimType::U8 => (val as u8) as u64,
+        PrimType::U32 => (val as u32) as u64,
+        PrimType::I32 => (val as i32 as u32) as u64,
+        PrimType::I64 => (val as i64) as u64,
+        PrimType::U64 => val as u64,
+        _ => val as u64,
+    }
+}
+
+fn is_unsuffixed_const_int(ast: &AstArena, eid: ExprId) -> bool {
+    match &ast.expr(eid).kind {
+        ExprKind::IntLit { suffix: None, .. } => true,
+        ExprKind::Unary { op: UnaryOp::Neg, expr } => {
+            matches!(ast.expr(*expr).kind, ExprKind::IntLit { suffix: None, .. })
+        }
+        _ => false,
+    }
+}
+
 fn eval_const_expr(
     ast: &AstArena,
     eid: ExprId,
@@ -935,10 +1021,24 @@ fn eval_const_expr(
     let node = ast.expr(eid);
     match &node.kind {
         ExprKind::IntLit { value, suffix } => {
-            let p = suffix.as_deref().and_then(PrimType::from_name).unwrap_or_else(|| match expected_ty {
-                MirType::Prim(hp) if hp.is_int() => *hp,
-                _ => PrimType::U64,
-            });
+            let p = if let Some(suf) = suffix.as_deref() {
+                match PrimType::from_name(suf) {
+                    Some(sp) if sp.is_int() => sp,
+                    _ => {
+                        errs.push(Diagnostic::err("E_LIT_SUFFIX", format!("invalid integer literal suffix '{}' in const", suf), node.span));
+                        return None;
+                    }
+                }
+            } else {
+                match expected_ty {
+                    MirType::Prim(hp) if hp.is_int() => *hp,
+                    _ => PrimType::U64,
+                }
+            };
+            if *value > prim_int_max_u64(p) {
+                errs.push(Diagnostic::err("E_LIT_OVERFLOW", format!("integer literal {} overflows {:?} in const", value, p), node.span));
+                return None;
+            }
             Some(ConstVal::Int(p, *value))
         }
         ExprKind::FloatLit { value, is_f32 } => {
@@ -960,10 +1060,56 @@ fn eval_const_expr(
             }
         }
         ExprKind::Unary { op, expr } => {
+            // Special-case signed MIN negated literals like `-2147483648i32` / `-9223372036854775808i64` (#18).
+            if *op == UnaryOp::Neg {
+                if let ExprKind::IntLit { value, suffix } = &ast.expr(*expr).kind {
+                    let p = if let Some(suf) = suffix.as_deref() {
+                        match PrimType::from_name(suf) {
+                            Some(sp) if sp.is_int() => sp,
+                            _ => {
+                                errs.push(Diagnostic::err("E_LIT_SUFFIX", format!("invalid integer literal suffix '{}' in const", suf), node.span));
+                                return None;
+                            }
+                        }
+                    } else {
+                        match expected_ty {
+                            MirType::Prim(hp) if hp.is_int() => *hp,
+                            _ => PrimType::I64,
+                        }
+                    };
+                    if !p.is_signed() {
+                        errs.push(Diagnostic::err("E_UNARY_INVALID_TYPE", format!("cannot negate unsigned {:?} literal in const", p), node.span));
+                        return None;
+                    }
+                    let max_neg = match p {
+                        PrimType::I32 => (i32::MAX as u64) + 1,
+                        PrimType::I64 => (i64::MAX as u64) + 1,
+                        _ => 0,
+                    };
+                    if *value > max_neg {
+                        errs.push(Diagnostic::err("E_LIT_OVERFLOW", format!("negated integer literal -{} overflows {:?} in const", value, p), node.span));
+                        return None;
+                    }
+                    let neg_bits = if p == PrimType::I32 {
+                        ((*value as u32).wrapping_neg()) as u64
+                    } else {
+                        value.wrapping_neg()
+                    };
+                    return Some(ConstVal::Int(p, neg_bits));
+                }
+            }
             let v = eval_const_expr(ast, *expr, expected_ty, consts, rodata, rodata_dedup, errs)?;
             match (*op, v) {
-                (UnaryOp::Neg, ConstVal::Int(p, x)) if p.is_signed() => Some(ConstVal::Int(p, x.wrapping_neg())),
-                (UnaryOp::BitNot, ConstVal::Int(p, x)) => Some(ConstVal::Int(p, !x)),
+                (UnaryOp::Neg, ConstVal::Int(p, x)) if p.is_signed() => {
+                    let v128 = -const_int_to_i128(p, x);
+                    let (lo, hi) = prim_int_bounds_i128(p);
+                    if v128 < lo || v128 > hi {
+                        errs.push(Diagnostic::err("E_LIT_OVERFLOW", format!("negation overflows {:?} in const", p), node.span));
+                        return None;
+                    }
+                    Some(ConstVal::Int(p, wrap_const_int(p, v128)))
+                }
+                (UnaryOp::BitNot, ConstVal::Int(p, x)) => Some(ConstVal::Int(p, wrap_const_int(p, !const_int_to_i128(p, x)))),
                 (UnaryOp::Not, ConstVal::Bool(b)) => Some(ConstVal::Bool(!b)),
                 (UnaryOp::Neg, ConstVal::Float(PrimType::F32, bits)) => Some(ConstVal::Float(PrimType::F32, (-f32::from_bits(bits as u32)).to_bits() as u64)),
                 (UnaryOp::Neg, ConstVal::Float(PrimType::F64, bits)) => Some(ConstVal::Float(PrimType::F64, (-f64::from_bits(bits)).to_bits())),
@@ -974,29 +1120,111 @@ fn eval_const_expr(
             }
         }
         ExprKind::Binary { op, lhs, rhs } => {
-            let lv = eval_const_expr(ast, *lhs, expected_ty, consts, rodata, rodata_dedup, errs)?;
-            let rv = eval_const_expr(ast, *rhs, expected_ty, consts, rodata, rodata_dedup, errs)?;
-            if let (ConstVal::Int(p, a), ConstVal::Int(_, b)) = (lv, rv) {
-                let res = match op {
-                    BinOp::Add | BinOp::AddWrap => a.wrapping_add(b),
-                    BinOp::Sub | BinOp::SubWrap => a.wrapping_sub(b),
-                    BinOp::Mul | BinOp::MulWrap => a.wrapping_mul(b),
-                    BinOp::Div if b != 0 => if p.is_signed() { ((a as i64).wrapping_div(b as i64)) as u64 } else { a / b },
-                    BinOp::Rem if b != 0 => if p.is_signed() { ((a as i64).wrapping_rem(b as i64)) as u64 } else { a % b },
-                    BinOp::BitAnd => a & b,
-                    BinOp::BitOr => a | b,
-                    BinOp::BitXor => a ^ b,
-                    BinOp::Shl => a.wrapping_shl((b & 63) as u32),
-                    BinOp::Shr => a.wrapping_shr((b & 63) as u32),
-                    _ => {
-                        errs.push(Diagnostic::err("E_CONST_EVAL", "unsupported binary op in const expression", node.span));
+            let (lv, rv) = if is_unsuffixed_const_int(ast, *lhs) && !is_unsuffixed_const_int(ast, *rhs) {
+                let rv = eval_const_expr(ast, *rhs, expected_ty, consts, rodata, rodata_dedup, errs)?;
+                let r_ty = const_val_type(&rv);
+                let lv = eval_const_expr(ast, *lhs, &r_ty, consts, rodata, rodata_dedup, errs)?;
+                (lv, rv)
+            } else {
+                let lv = eval_const_expr(ast, *lhs, expected_ty, consts, rodata, rodata_dedup, errs)?;
+                let l_ty = const_val_type(&lv);
+                let rv = eval_const_expr(ast, *rhs, &l_ty, consts, rodata, rodata_dedup, errs)?;
+                (lv, rv)
+            };
+            match (lv, rv) {
+                (ConstVal::Int(p1, a), ConstVal::Int(p2, b)) => {
+                    if p1 != p2 {
+                        errs.push(Diagnostic::err(
+                            "E_TYPE_MISMATCH",
+                            format!("const binary op {:?} requires matching integer types, got {:?} and {:?}", op, p1, p2),
+                            node.span,
+                        ));
                         return None;
                     }
-                };
-                Some(ConstVal::Int(p, res))
-            } else {
-                errs.push(Diagnostic::err("E_CONST_EVAL", "non-integer binary op in const expression", node.span));
-                None
+                    let ai = const_int_to_i128(p1, a);
+                    let bi = const_int_to_i128(p1, b);
+                    let (lo, hi) = prim_int_bounds_i128(p1);
+                    let check_range = |v: i128, errs: &mut Vec<Diagnostic>| -> Option<ConstVal> {
+                        if v < lo || v > hi {
+                            errs.push(Diagnostic::err("E_LIT_OVERFLOW", format!("const expression result {} overflows {:?}", v, p1), node.span));
+                            None
+                        } else {
+                            Some(ConstVal::Int(p1, wrap_const_int(p1, v)))
+                        }
+                    };
+                    match op {
+                        BinOp::Add => check_range(ai.saturating_add(bi), errs),
+                        BinOp::Sub => check_range(ai.saturating_sub(bi), errs),
+                        BinOp::Mul => {
+                            let Some(prod) = ai.checked_mul(bi) else {
+                                errs.push(Diagnostic::err("E_LIT_OVERFLOW", format!("const multiplication overflows {:?}", p1), node.span));
+                                return None;
+                            };
+                            check_range(prod, errs)
+                        }
+                        BinOp::AddWrap => Some(ConstVal::Int(p1, wrap_const_int(p1, ai.wrapping_add(bi)))),
+                        BinOp::SubWrap => Some(ConstVal::Int(p1, wrap_const_int(p1, ai.wrapping_sub(bi)))),
+                        BinOp::MulWrap => Some(ConstVal::Int(p1, wrap_const_int(p1, ai.wrapping_mul(bi)))),
+                        BinOp::Div if bi != 0 => {
+                            if p1.is_signed() && ai == lo && bi == -1 {
+                                errs.push(Diagnostic::err("E_LIT_OVERFLOW", format!("const division overflows {:?}", p1), node.span));
+                                return None;
+                            }
+                            Some(ConstVal::Int(p1, wrap_const_int(p1, ai / bi)))
+                        }
+                        BinOp::Rem if bi != 0 => {
+                            if p1.is_signed() && ai == lo && bi == -1 {
+                                Some(ConstVal::Int(p1, 0))
+                            } else {
+                                Some(ConstVal::Int(p1, wrap_const_int(p1, ai % bi)))
+                            }
+                        }
+                        BinOp::BitAnd => Some(ConstVal::Int(p1, wrap_const_int(p1, ai & bi))),
+                        BinOp::BitOr => Some(ConstVal::Int(p1, wrap_const_int(p1, ai | bi))),
+                        BinOp::BitXor => Some(ConstVal::Int(p1, wrap_const_int(p1, ai ^ bi))),
+                        BinOp::Shl => {
+                            let sh = (b & if matches!(p1, PrimType::I32 | PrimType::U32) { 31 } else if p1 == PrimType::U8 { 7 } else { 63 }) as u32;
+                            Some(ConstVal::Int(p1, wrap_const_int(p1, (a.wrapping_shl(sh)) as i128)))
+                        }
+                        BinOp::Shr => {
+                            let sh = (b & if matches!(p1, PrimType::I32 | PrimType::U32) { 31 } else if p1 == PrimType::U8 { 7 } else { 63 }) as u32;
+                            let res = if p1.is_signed() {
+                                if p1 == PrimType::I32 { ((a as i32) >> sh) as u32 as u64 } else { ((a as i64) >> sh) as u64 }
+                            } else {
+                                a.wrapping_shr(sh)
+                            };
+                            Some(ConstVal::Int(p1, wrap_const_int(p1, const_int_to_i128(p1, res))))
+                        }
+                        BinOp::Eq => Some(ConstVal::Bool(ai == bi)),
+                        BinOp::Ne => Some(ConstVal::Bool(ai != bi)),
+                        BinOp::Lt => Some(ConstVal::Bool(ai < bi)),
+                        BinOp::Le => Some(ConstVal::Bool(ai <= bi)),
+                        BinOp::Gt => Some(ConstVal::Bool(ai > bi)),
+                        BinOp::Ge => Some(ConstVal::Bool(ai >= bi)),
+                        _ => {
+                            errs.push(Diagnostic::err("E_CONST_EVAL", "unsupported binary op in const expression", node.span));
+                            None
+                        }
+                    }
+                }
+                (ConstVal::Bool(a), ConstVal::Bool(b)) => match op {
+                    BinOp::And => Some(ConstVal::Bool(a && b)),
+                    BinOp::Or => Some(ConstVal::Bool(a || b)),
+                    BinOp::Eq => Some(ConstVal::Bool(a == b)),
+                    BinOp::Ne => Some(ConstVal::Bool(a != b)),
+                    _ => {
+                        errs.push(Diagnostic::err("E_CONST_EVAL", "unsupported boolean op in const expression", node.span));
+                        None
+                    }
+                },
+                (lv_other, rv_other) => {
+                    errs.push(Diagnostic::err(
+                        "E_TYPE_MISMATCH",
+                        format!("invalid operands {:?} and {:?} for binary op {:?} in const expression", const_val_type(&lv_other), const_val_type(&rv_other), op),
+                        node.span,
+                    ));
+                    None
+                }
             }
         }
         _ => {
@@ -1315,6 +1543,8 @@ struct FnLower<'a> {
     cur_bb: BlockId,
     next_alias: u32,
     cur_ret_ty: MirType,
+    /// v0.9 (#8): Tracks whether the immediately lowered expression was a non-void `@must_use` call.
+    last_expr_must_use: Option<(String, Span)>,
 }
 
 impl<'a> FnLower<'a> {
@@ -1352,6 +1582,7 @@ impl<'a> FnLower<'a> {
             cur_bb: 0,
             next_alias: 1,
             cur_ret_ty: MirType::Prim(PrimType::Void),
+            last_expr_must_use: None,
         }
     }
 
@@ -1404,6 +1635,7 @@ impl<'a> FnLower<'a> {
         let mut export_sym = None;
         let mut unroll_hint = None;
         let mut simd_width_hint = None;
+        let mut must_use = false;
         let mut is_test = false;
         let mut expect_trap = false;
         let mut expect_err = None;
@@ -1415,6 +1647,7 @@ impl<'a> FnLower<'a> {
                 Attr::Unroll(u, _) => unroll_hint = Some(*u),
                 Attr::SimdWidth(w, _) => simd_width_hint = Some(*w),
                 Attr::Inline(_) => {}
+                Attr::MustUse(_) => must_use = true,
                 Attr::Test(_) => is_test = true,
                 Attr::ExpectTrap(_) => expect_trap = true,
                 Attr::ExpectErr { code, line, col, .. } => expect_err = Some((code.clone(), *line, *col)),
@@ -1439,7 +1672,16 @@ impl<'a> FnLower<'a> {
             } else if p.is_inout && is_value_inout_ty(&ty) {
                 self.inout_value_params.push((vreg, ty.clone()));
             }
-            self.vars.push((p.name.as_str(), vreg, p.is_mut || p.is_inout));
+            // v0.9 (#16 Carbon P0-TRAP #3): keep by-value `mut` parameter `p.vreg` as an immutable entry
+            // snapshot by copying into a mutable local vreg so `ensures(...)` always references pre-call values!
+            let var_vreg = if p.is_mut && !p.is_inout && !matches!(ty, MirType::Struct(_)) {
+                let lv = self.alloc_vreg(ty.clone(), Some(&p.name));
+                self.emit(MirInst::Copy { dst: lv, src: vreg, ty: ty.clone() });
+                lv
+            } else {
+                vreg
+            };
+            self.vars.push((p.name.as_str(), var_vreg, p.is_mut || p.is_inout));
             let alias_class = if p.is_inout { AliasClass::NoAlias(alias_id) } else { AliasClass::MayAlias };
             params.push(MirParam {
                 name: p.name.clone(),
@@ -1461,7 +1703,18 @@ impl<'a> FnLower<'a> {
         let ret_ty = resolve_type_full(&f.ret, self.structs, self.struct_layouts, self.enums, Provenance::Owned(0), self.errs);
         self.cur_ret_ty = ret_ty.clone();
         let requires: Vec<ContractExpr> = f.requires.iter().map(|&e| self.lower_contract(e)).collect();
-        let ensures: Vec<ContractExpr> = f.ensures.iter().map(|&e| self.lower_contract(e)).collect();
+        let ensures: Vec<ContractExpr> = f.ensures.iter().map(|&e| {
+            let sp = self.ast.expr(e).span;
+            let ce = self.lower_contract(e);
+            if let Some(io_name) = contract_refs_inout_param(&ce, &params) {
+                self.errs.push(Diagnostic::err(
+                    "E_CONTRACT_UNSUPPORTED",
+                    format!("ensures contract cannot reference inout parameter '{}' (post-state aliasing unsupported in v0.9)", io_name),
+                    sp,
+                ));
+            }
+            ce
+        }).collect();
 
         for &s in &f.body {
             self.lower_stmt(s);
@@ -1519,6 +1772,7 @@ impl<'a> FnLower<'a> {
             export_sym,
             unroll_hint,
             simd_width_hint,
+            must_use,
             is_test,
             expect_trap,
             expect_err,
@@ -1577,15 +1831,38 @@ impl<'a> FnLower<'a> {
                 ContractExpr::Int(v)
             }
             ExprKind::Ident(s) => {
-                if let Some(ConstVal::Int(_, v)) = self.const_vals.get(s.as_str()) {
-                    ContractExpr::Int(*v as i128)
+                if let Some(cv) = self.const_vals.get(s.as_str()) {
+                    match cv {
+                        ConstVal::Int(p, v) => ContractExpr::Int(const_int_to_i128(*p, *v)),
+                        ConstVal::Bool(b) => ContractExpr::Bool(*b),
+                        _ => ContractExpr::Var(s.clone()),
+                    }
                 } else {
                     ContractExpr::Var(s.clone())
                 }
             }
             ExprKind::Field { base, field } if field == "len" => {
+                match &self.ast.expr(*base).kind {
+                    ExprKind::Ident(s) => ContractExpr::Len(s.clone()),
+                    // v0.9 (#21): Support `self.cells.len` (slice-typed struct parameter field length).
+                    ExprKind::Field { base: inner, field: inner_field } => {
+                        if let ExprKind::Ident(s) = &self.ast.expr(*inner).kind {
+                            ContractExpr::FieldLen(s.clone(), inner_field.clone())
+                        } else {
+                            self.errs.push(Diagnostic::err("E_CONTRACT_UNSUPPORTED", "unsupported nested field expression in contract", sp));
+                            ContractExpr::Bool(false)
+                        }
+                    }
+                    _ => {
+                        self.errs.push(Diagnostic::err("E_CONTRACT_UNSUPPORTED", "unsupported field expression in contract", sp));
+                        ContractExpr::Bool(false)
+                    }
+                }
+            }
+            // v0.9 (#21): Support `self.w`, `self.h`, etc. (struct parameter field reference).
+            ExprKind::Field { base, field } => {
                 if let ExprKind::Ident(s) = &self.ast.expr(*base).kind {
-                    ContractExpr::Len(s.clone())
+                    ContractExpr::Field(s.clone(), field.clone())
                 } else {
                     self.errs.push(Diagnostic::err("E_CONTRACT_UNSUPPORTED", "unsupported field expression in contract", sp));
                     ContractExpr::Bool(false)
@@ -1594,6 +1871,69 @@ impl<'a> FnLower<'a> {
             ExprKind::Binary { op, lhs, rhs } => {
                 let l = self.lower_contract(*lhs);
                 let r = self.lower_contract(*rhs);
+                // v0.9 (#11): Deterministically fold constant-only arithmetic in contracts
+                // (including constant wrapping ops like `LEVEL_CAP *% 8u64` and `A +% B`).
+                if let (ContractExpr::Int(a), ContractExpr::Int(b)) = (&l, &r) {
+                    let folded = match op {
+                        BinOp::Add => a.checked_add(*b),
+                        BinOp::Sub => a.checked_sub(*b),
+                        BinOp::Mul => a.checked_mul(*b),
+                        BinOp::AddWrap => {
+                            if *a >= 0 && *b >= 0 && *a <= u64::MAX as i128 && *b <= u64::MAX as i128 {
+                                Some((*a as u64).wrapping_add(*b as u64) as i128)
+                            } else {
+                                a.checked_add(*b)
+                            }
+                        }
+                        BinOp::SubWrap => {
+                            if *a >= 0 && *b >= 0 && *a <= u64::MAX as i128 && *b <= u64::MAX as i128 {
+                                Some((*a as u64).wrapping_sub(*b as u64) as i128)
+                            } else {
+                                a.checked_sub(*b)
+                            }
+                        }
+                        BinOp::MulWrap => {
+                            if *a >= 0 && *b >= 0 && *a <= u64::MAX as i128 && *b <= u64::MAX as i128 {
+                                Some((*a as u64).wrapping_mul(*b as u64) as i128)
+                            } else {
+                                a.checked_mul(*b)
+                            }
+                        }
+                        BinOp::Div if *b != 0 => a.checked_div(*b),
+                        BinOp::Rem if *b != 0 => a.checked_rem(*b),
+                        BinOp::BitAnd => Some(*a & *b),
+                        BinOp::BitOr => Some(*a | *b),
+                        BinOp::BitXor => Some(*a ^ *b),
+                        BinOp::Shl if *b >= 0 && *b < 64 => Some(*a << (*b as u32)),
+                        BinOp::Shr if *b >= 0 && *b < 64 => Some(*a >> (*b as u32)),
+                        _ => None,
+                    };
+                    if let Some(v) = folded {
+                        return ContractExpr::Int(v);
+                    }
+                    if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+                        let bval = match op {
+                            BinOp::Eq => a == b,
+                            BinOp::Ne => a != b,
+                            BinOp::Lt => a < b,
+                            BinOp::Le => a <= b,
+                            BinOp::Gt => a > b,
+                            BinOp::Ge => a >= b,
+                            _ => false,
+                        };
+                        return ContractExpr::Bool(bval);
+                    }
+                }
+                // Carbon P0-TRAP #4: Symbolic (non-constant) wrapping arithmetic (`*%`, `+%`, `-%`)
+                // MUST NEVER witness mathematical inequalities in contracts (e.g., `2^32 *% 2^32 == 0`).
+                if matches!(op, BinOp::MulWrap | BinOp::AddWrap | BinOp::SubWrap) {
+                    self.errs.push(Diagnostic::err(
+                        "E_CONTRACT_UNSUPPORTED",
+                        format!("symbolic wrapping operator {:?} is not allowed in contracts; use non-wrapping arithmetic (`*`, `+`, `-`) so wraparound cannot bypass bounds", op),
+                        sp,
+                    ));
+                    return ContractExpr::Bool(false);
+                }
                 ContractExpr::Bin(*op, Box::new(l), Box::new(r))
             }
             ExprKind::Unary { op: UnaryOp::Neg, expr } => {
@@ -1601,8 +1941,13 @@ impl<'a> FnLower<'a> {
                     let v = self.validate_contract_int_lit(*value, suffix.as_deref(), true, sp);
                     ContractExpr::Int(v)
                 } else {
-                    self.errs.push(Diagnostic::err("E_CONTRACT_UNSUPPORTED", "only negated integer literals are supported in contracts", sp));
-                    ContractExpr::Bool(false)
+                    let inner = self.lower_contract(*expr);
+                    if let ContractExpr::Int(v) = inner {
+                        ContractExpr::Int(-v)
+                    } else {
+                        self.errs.push(Diagnostic::err("E_CONTRACT_UNSUPPORTED", "only negated constant integers are supported in contracts", sp));
+                        ContractExpr::Bool(false)
+                    }
                 }
             }
             _ => {
@@ -1664,18 +2009,12 @@ impl<'a> FnLower<'a> {
                 self.lower_assign(*target, *op, *value, st.span);
             }
             StmtKind::If { cond, then_body, else_body } => {
-                let c = self.lower_expr(*cond, Some(&MirType::Prim(PrimType::Bool)));
-                if self.vreg_types[c as usize] != MirType::Prim(PrimType::Bool) {
-                    self.errs.push(Diagnostic::err(
-                        "E_COND_NOT_BOOL",
-                        format!("if condition must have type bool, got {:?}", self.vreg_types[c as usize]),
-                        st.span,
-                    ));
-                }
                 let then_bb = self.new_block();
                 let else_bb = self.new_block();
                 let merge_bb = self.new_block();
-                self.terminate(MirTerm::Branch { cond: c, then_bb, else_bb });
+                // v0.9 (#14): Direct CFG short-circuit condition lowering preserves lhs & rhs
+                // path refinements into `then_bb` and `else_bb` without an intervening `merge_bb`!
+                self.lower_cond(*cond, then_bb, else_bb, "E_COND_NOT_BOOL", st.span);
 
                 self.cur_bb = then_bb;
                 let saved_then = self.vars.len();
@@ -1803,15 +2142,8 @@ impl<'a> FnLower<'a> {
                 self.terminate(MirTerm::Goto(header_bb));
 
                 self.cur_bb = header_bb;
-                let c = self.lower_expr(*cond, Some(&MirType::Prim(PrimType::Bool)));
-                if self.vreg_types[c as usize] != MirType::Prim(PrimType::Bool) {
-                    self.errs.push(Diagnostic::err(
-                        "E_COND_NOT_BOOL",
-                        format!("while condition must have type bool, got {:?}", self.vreg_types[c as usize]),
-                        st.span,
-                    ));
-                }
-                self.terminate(MirTerm::Branch { cond: c, then_bb: body_bb, else_bb: exit_bb });
+                // v0.9 (#14): Direct CFG short-circuit condition lowering for `while a && b`.
+                self.lower_cond(*cond, body_bb, exit_bb, "E_COND_NOT_BOOL", st.span);
 
                 self.cur_bb = body_bb;
                 let saved_scope = self.vars.len();
@@ -2193,7 +2525,15 @@ impl<'a> FnLower<'a> {
                 }
             }
             StmtKind::ExprStmt { expr } => {
+                self.last_expr_must_use = None;
                 let _ = self.lower_expr(*expr, None);
+                if let Some((cname, csp)) = self.last_expr_must_use.take() {
+                    self.errs.push(Diagnostic::err(
+                        "E_UNUSED_MUST_USE",
+                        format!("unused return value of @must_use function '{}'", cname),
+                        csp,
+                    ));
+                }
             }
         }
     }
@@ -2520,7 +2860,75 @@ impl<'a> FnLower<'a> {
         }
     }
 
+    /// v0.9 (#14): Control-flow short-circuit condition lowering directly to `(true_bb, false_bb)`.
+    /// Preserves lhs & rhs branch refinements for `prover.rs` without an intervening `merge_bb`,
+    /// while anchoring `E_LOGIC_NON_BOOL` at the exact binary operator span `sp`.
+    fn lower_cond(
+        &mut self,
+        eid: ExprId,
+        true_bb: BlockId,
+        false_bb: BlockId,
+        err_code: &'static str,
+        err_span: Span,
+    ) {
+        let node = self.ast.expr(eid);
+        let sp = node.span;
+        match &node.kind {
+            ExprKind::Binary { op: BinOp::And, lhs, rhs } => {
+                let mid_bb = self.new_block();
+                self.lower_cond(*lhs, mid_bb, false_bb, "E_LOGIC_NON_BOOL", sp);
+                self.cur_bb = mid_bb;
+                self.lower_cond(*rhs, true_bb, false_bb, "E_LOGIC_NON_BOOL", sp);
+                return;
+            }
+            ExprKind::Binary { op: BinOp::Or, lhs, rhs } => {
+                let mid_bb = self.new_block();
+                self.lower_cond(*lhs, true_bb, mid_bb, "E_LOGIC_NON_BOOL", sp);
+                self.cur_bb = mid_bb;
+                self.lower_cond(*rhs, true_bb, false_bb, "E_LOGIC_NON_BOOL", sp);
+                return;
+            }
+            ExprKind::Unary { op: UnaryOp::Not, expr }
+                if matches!(
+                    self.ast.expr(*expr).kind,
+                    ExprKind::Binary {
+                        op: BinOp::And
+                            | BinOp::Or
+                            | BinOp::Eq
+                            | BinOp::Ne
+                            | BinOp::Lt
+                            | BinOp::Le
+                            | BinOp::Gt
+                            | BinOp::Ge,
+                        ..
+                    } | ExprKind::Unary { op: UnaryOp::Not, .. }
+                ) =>
+            {
+                self.lower_cond(*expr, false_bb, true_bb, "E_UNARY_INVALID_TYPE", sp);
+                return;
+            }
+            _ => {}
+        }
+        let c = self.lower_expr(eid, Some(&MirType::Prim(PrimType::Bool)));
+        if self.vreg_types[c as usize] != MirType::Prim(PrimType::Bool) {
+            let dup = self
+                .errs
+                .last()
+                .is_some_and(|d| d.code == err_code && d.span == err_span);
+            if !dup {
+                let msg = if err_code == "E_LOGIC_NON_BOOL" {
+                    format!("logical op requires bool operands, got {:?}", self.vreg_types[c as usize])
+                } else {
+                    format!("condition must have type bool, got {:?}", self.vreg_types[c as usize])
+                };
+                self.errs.push(Diagnostic::err(err_code, msg, err_span));
+            }
+        }
+        self.terminate(MirTerm::Branch { cond: c, then_bb: true_bb, else_bb: false_bb });
+    }
+
     fn lower_expr(&mut self, eid: ExprId, hint: Option<&MirType>) -> VReg {
+        self.last_expr_must_use = None;
         let node = self.ast.expr(eid);
         let sp = node.span;
         match &node.kind {
@@ -2695,12 +3103,41 @@ impl<'a> FnLower<'a> {
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 let op = *op;
+                // v0.9 (#14): Value-context short-circuit lowering via 3-block CFG diamond!
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    let true_bb = self.new_block();
+                    let false_bb = self.new_block();
+                    let merge_bb = self.new_block();
+                    let res = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
+                    self.lower_cond(eid, true_bb, false_bb, "E_LOGIC_NON_BOOL", sp);
+                    self.cur_bb = true_bb;
+                    self.emit(MirInst::ConstBool { dst: res, val: true });
+                    self.terminate(MirTerm::Goto(merge_bb));
+                    self.cur_bb = false_bb;
+                    self.emit(MirInst::ConstBool { dst: res, val: false });
+                    self.terminate(MirTerm::Goto(merge_bb));
+                    self.cur_bb = merge_bb;
+                    self.last_expr_must_use = None;
+                    return res;
+                }
                 let is_cmp = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
-                let l_hint = if is_cmp { None } else if matches!(op, BinOp::And | BinOp::Or) { Some(&MirType::Prim(PrimType::Bool)) } else { hint };
-                let lr = self.lower_expr(*lhs, l_hint);
-                let lty = self.vreg_types[lr as usize].clone();
-                let rr = self.lower_expr(*rhs, Some(&lty));
-                let rty = self.vreg_types[rr as usize].clone();
+                // v0.9 (#8): Bidirectional local unsuffixed integer literal inference (e.g. `0 == n_u32`, `1 +% x_u32`).
+                let (lr, lty, rr, rty) = if is_unsuffixed_const_int(self.ast, *lhs) && !is_unsuffixed_const_int(self.ast, *rhs) {
+                    let r_hint = if is_cmp { None } else { hint };
+                    let rr = self.lower_expr(*rhs, r_hint);
+                    let rty = self.vreg_types[rr as usize].clone();
+                    let lr = self.lower_expr(*lhs, Some(&rty));
+                    let lty = self.vreg_types[lr as usize].clone();
+                    (lr, lty, rr, rty)
+                } else {
+                    let l_hint = if is_cmp { None } else { hint };
+                    let lr = self.lower_expr(*lhs, l_hint);
+                    let lty = self.vreg_types[lr as usize].clone();
+                    let rr = self.lower_expr(*rhs, Some(&lty));
+                    let rty = self.vreg_types[rr as usize].clone();
+                    (lr, lty, rr, rty)
+                };
+                self.last_expr_must_use = None;
                 // F03: Enforce binary operand type equality (rejects mixed-width `10u8 / 256u64`!)
                 if lty != rty {
                     self.errs.push(Diagnostic::err(
@@ -4594,7 +5031,9 @@ impl<'a> FnLower<'a> {
             }
             (MirType::Prim(PrimType::U64), false)
         };
-        let dst = if ret_ty == MirType::Prim(PrimType::Void) {
+        let call_must_use = self.fn_id_map.get(callee).is_some_and(|&fid| self.fn_sigs[fid].must_use);
+        let is_non_void = ret_ty != MirType::Prim(PrimType::Void);
+        let dst = if !is_non_void {
             None
         } else {
             Some(self.alloc_vreg(ret_ty.clone(), None))
@@ -4603,7 +5042,28 @@ impl<'a> FnLower<'a> {
         for (agg_vr, orig_struct_vr, sn) in inout_struct_writebacks {
             self.copy_agg_into_existing_sroa(agg_vr, orig_struct_vr, &sn);
         }
+        if call_must_use && is_non_void {
+            self.last_expr_must_use = Some((callee.to_string(), sp));
+        } else {
+            self.last_expr_must_use = None;
+        }
         dst.unwrap_or_else(|| self.alloc_vreg(MirType::Prim(PrimType::Void), None))
+    }
+}
+
+fn contract_refs_inout_param(ce: &ContractExpr, params: &[MirParam]) -> Option<String> {
+    match ce {
+        ContractExpr::Var(s) | ContractExpr::Len(s) | ContractExpr::Field(s, _) | ContractExpr::FieldLen(s, _) => {
+            if params.iter().any(|p| p.is_inout && p.name == *s) {
+                Some(s.clone())
+            } else {
+                None
+            }
+        }
+        ContractExpr::Bin(_, l, r) => {
+            contract_refs_inout_param(l, params).or_else(|| contract_refs_inout_param(r, params))
+        }
+        ContractExpr::Bool(_) | ContractExpr::Int(_) => None,
     }
 }
 

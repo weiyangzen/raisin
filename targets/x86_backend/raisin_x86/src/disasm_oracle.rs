@@ -718,7 +718,8 @@ fn main() -> i32 effect(io) {
 
     #[test]
     fn oracle_verifies_v05_elf_emission_for_byte_mem_rot_net_and_all_11_syscalls() {
-        // 1. Compile stdlib/net.rsn + tests/v05/pos_byte_mem_rot.rsn into real ET_EXEC & ET_REL!
+        // 1. Compile main-less library/test modules stdlib/net.rsn + tests/v05/pos_byte_mem_rot.rsn:
+        //    v0.9 (#10) requires ET_EXEC to fail cleanly with E_NO_MAIN while ET_REL disassembles cleanly!
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
         for rel in ["stdlib/net.rsn", "tests/v05/pos_byte_mem_rot.rsn"] {
             let p = repo_root.join(rel);
@@ -728,9 +729,8 @@ fn main() -> i32 effect(io) {
             optimize_module(&mut mir, OptLevel::O3);
             let compiled = compile_module_x86(&mir, CpuTarget::Avx2, OptLevel::O3)
                 .unwrap_or_else(|e| panic!("codegen {:?}: {}", p, e));
-            let exec = emit_elf64_exec(&compiled).expect("ET_EXEC emission");
-            assert_eq!(&exec[0..4], b"\x7fELF");
-            assert_eq!(u16::from_le_bytes([exec[56], exec[57]]), 3);
+            let err = emit_elf64_exec(&compiled).expect_err("main-less module must fail ET_EXEC with E_NO_MAIN");
+            assert!(err.contains("E_NO_MAIN"), "expected E_NO_MAIN for {}, got: {}", rel, err);
             let obj = emit_elf64_obj(&compiled);
             let insns = disassemble_and_check_clean(&obj, &rel.replace(['/', '.'], "_"));
             let joined = insns.join("\n");
@@ -985,6 +985,134 @@ fn main() -> i32 effect(io) {
                 assert!(joined.contains("vpclmulqdq"), "expected vpclmulqdq for AVX-512 CRC32C slice");
                 assert!(joined.contains("pclmulqdq"), "expected pclmulqdq for IEEE CRC32");
             }
+        }
+    }
+
+    #[test]
+    fn oracle_verifies_v09_avx2_chacha_isa_decoupling_pure_scalar_and_issue19_multiuse() {
+        use crate::asm_x86::CpuFeatures;
+        use crate::lower_x86::compile_module_x86_with_features;
+
+        // 1. Decode every new v0.9 VEX.256 YMM & VEX.128 XMM ChaCha20 encoder directly!
+        let mut a = X86Asm::new();
+        let mut expected: Vec<(&'static str, &'static str)> = Vec::new();
+        a.vpshufb_ymm(3, 3, 10); expected.push(("vpshufb", "ymm10"));
+        a.vpshufb_xmm(3, 3, 11); expected.push(("vpshufb", "xmm11"));
+        a.vpslld_imm_ymm(8, 5, 12); expected.push(("vpslld", "ymm8"));
+        a.vpsrld_imm_ymm(9, 5, 20); expected.push(("vpsrld", "ymm9"));
+        a.vpslld_imm_xmm(8, 1, 7); expected.push(("vpslld", "xmm8"));
+        a.vpsrld_imm_xmm(9, 1, 25); expected.push(("vpsrld", "xmm9"));
+        a.vpshufd_ymm(6, 6, 0x4E); expected.push(("vpshufd", "ymm6"));
+        a.vpshufd_xmm(2, 2, 0x39); expected.push(("vpshufd", "xmm2"));
+        a.vbroadcasti128_ymm(12, Reg::R11, 0); expected.push(("vbroadcasti128", "ymm12"));
+        a.vbroadcasti128_ymm(14, Reg::R8, 16); expected.push(("vbroadcasti128", "ymm14"));
+        a.vperm2i128_ymm(8, 0, 1, 0x20); expected.push(("vperm2i128", "ymm8"));
+        a.vperm2i128_ymm(4, 4, 5, 0x31); expected.push(("vperm2i128", "ymm4"));
+        a.vinserti128_ymm(7, 7, 3, 1); expected.push(("vinserti128", "ymm7"));
+        a.vpi32_bin_xmm(0xFE, 0, 0, 12); expected.push(("vpaddd", "xmm12"));
+        a.vpi32_bin_xmm(0xEF, 3, 3, 0); expected.push(("vpxor", "xmm3"));
+        a.vpi32_bin_xmm(0xEB, 1, 8, 9); expected.push(("vpor", "xmm9"));
+        a.vmovdqa_rr_ymm(4, 12); expected.push(("vmovdqa", "ymm12"));
+        a.vmovdqa_rr_xmm(2, 14); expected.push(("vmovdqa", "xmm14"));
+        a.vmovdqu_load_disp_xmm(15, Reg::Rsp, 240); expected.push(("vmovdqu", "xmm15"));
+        a.vmovdqu_store_disp_xmm(Reg::Rdi, 48, 3); expected.push(("vmovdqu", "xmm3"));
+        a.vzeroupper(); expected.push(("vzeroupper", ""));
+        a.ret(); expected.push(("ret", ""));
+        a.finalize().unwrap();
+        let obj = wrap_asm_as_obj(a, "oracle_v09_avx2_ops");
+        let insns = disassemble_and_check_clean(&obj, "v09_avx2_ops");
+        assert_eq!(insns.len(), expected.len(), "v0.9 AVX2 op count mismatch:\n{}", insns.join("\n"));
+        for (i, ((exp_mnem, exp_sub), got)) in expected.iter().zip(insns.iter()).enumerate() {
+            let g = norm_ws(got);
+            assert!(g.starts_with(exp_mnem), "v0.9 insn #{}: expected `{}`, got `{}`", i, exp_mnem, g);
+            if !exp_sub.is_empty() {
+                assert!(g.contains(exp_sub), "v0.9 insn #{}: expected `{}` in `{}`", i, exp_sub, g);
+            }
+        }
+
+        // 2. #7 ISA decoupling matrix across Skylake-SP, Zen2/3 EPYC, and Pure Baseline Scalar!
+        let src_crypto = r#"
+module m_v09_isa;
+fn main() -> i32 effect(pure) {
+    arena ws(4096u64) {
+        let mut st: MutSlice<u8> = ws.alloc_slice::<u8>(32u64);
+        let mut msg: MutSlice<u8> = ws.alloc_slice::<u8>(1024u64);
+        let mut k: MutSlice<u8> = ws.alloc_slice::<u8>(32u64);
+        let mut n: MutSlice<u8> = ws.alloc_slice::<u8>(12u64);
+        let mut aad: MutSlice<u8> = ws.alloc_slice::<u8>(12u64);
+        let mut out: MutSlice<u8> = ws.alloc_slice::<u8>(1024u64);
+        let mut tag: MutSlice<u8> = ws.alloc_slice::<u8>(16u64);
+        let _h: i64 = crypto::sha256_compress(st, msg, 0u64, 2u64);
+        let _x: i64 = crypto::chacha20_xor(k, n, 1u32, msg, 0u64, out, 0u64, 1024u64);
+        let _a: i64 = crypto::aead_chacha20_poly1305_seal(k, 0u64, n, 0u64, aad, 0u64, 12u64, msg, 0u64, 1024u64, out, 0u64, tag, 0u64);
+        let c1: u32 = crc::crc32c_slice(0xFFFFFFFFu32, msg, 0u64, 1024u64);
+        let c2: u32 = crc32c_u8(c1, 0xABu8);
+        let c3: u32 = crc::crc32_ieee(c2, msg, 0u64, 128u64);
+        if c3 == 0u32 { return 1i32; }
+    }
+    return 0i32;
+}
+"#;
+        let mut mir = compile_to_mir(src_crypto).unwrap();
+        prove_module(&mut mir).unwrap();
+        optimize_module(&mut mir, OptLevel::O3);
+
+        // (a) Skylake-SP profile: AVX-512 without SHA-NI and without VPCLMUL
+        let mut f_skx = CpuFeatures::from_target(CpuTarget::Avx512);
+        f_skx.apply_spec("-sha,-vpclmul").unwrap();
+        let c_skx = compile_module_x86_with_features(&mir, f_skx, OptLevel::O3).unwrap();
+        let d_skx = disassemble_and_check_clean(&emit_elf64_obj(&c_skx), "v09_skx").join("\n");
+        assert!(d_skx.contains("zmm"), "Skylake-SP must still use AVX-512 ZMM");
+        assert!(!d_skx.contains("sha256rnds2"), "Skylake-SP (-sha) MUST NOT emit sha256rnds2!");
+        assert!(!d_skx.contains("vpclmulqdq"), "Skylake-SP (-vpclmul) MUST NOT emit vpclmulqdq!");
+
+        // (b) EPYC Zen 2/3 profile: AVX2 + SHA-NI (unlocks both SHA-NI AND AVX2 4-block ChaCha20!)
+        let mut f_epyc = CpuFeatures::from_target(CpuTarget::Avx2);
+        f_epyc.apply_spec("+sha").unwrap();
+        let c_epyc = compile_module_x86_with_features(&mir, f_epyc, OptLevel::O3).unwrap();
+        let d_epyc = disassemble_and_check_clean(&emit_elf64_obj(&c_epyc), "v09_epyc").join("\n");
+        assert!(d_epyc.contains("sha256rnds2"), "AVX2 +sha MUST emit hardware SHA-NI sha256rnds2!");
+        assert!(d_epyc.contains("vpshufb") && d_epyc.contains("ymm"), "AVX2 MUST emit 256-bit YMM ChaCha20!");
+        assert!(!d_epyc.contains("zmm"), "AVX2 MUST NOT emit ZMM instructions!");
+
+        // (c) Pure Baseline x86-64 Scalar profile: ZERO AVX/AVX-512/SHA-NI/PCLMUL/CRC32 instructions!
+        let f_sc = CpuFeatures::from_target(CpuTarget::Scalar);
+        let c_sc = compile_module_x86_with_features(&mir, f_sc, OptLevel::O3).unwrap();
+        let d_sc = disassemble_and_check_clean(&emit_elf64_obj(&c_sc), "v09_scalar").join("\n");
+        assert!(!d_sc.contains("crc32"), "Pure --cpu scalar MUST NOT emit SSE4.2 crc32!");
+        assert!(!d_sc.contains("pclmulqdq"), "Pure --cpu scalar MUST NOT emit pclmulqdq!");
+        assert!(!d_sc.contains("sha256rnds2"), "Pure --cpu scalar MUST NOT emit sha256rnds2!");
+        assert!(!d_sc.contains("ymm") && !d_sc.contains("zmm"), "Pure --cpu scalar MUST NOT emit AVX/AVX-512!");
+
+        // 3. #19: Multi-use comparison flag across branches AND CMOV diamonds MUST NOT elide `setcc`!
+        let src_issue19 = r#"
+module m_issue19;
+fn multiuse_branch(n: u64) -> u64 effect(pure) {
+    let flag: bool = n < 5u64;
+    if flag {}
+    if flag { return 1u64; }
+    return 0u64;
+}
+fn multiuse_cmov(a: u64, b: u64) -> u64 effect(pure) {
+    let flag: bool = a == b;
+    let mut r: u64 = 0u64;
+    if flag { r = 10u64; } else { r = 20u64; }
+    if flag { r = r +% 5u64; }
+    return r;
+}
+"#;
+        for opt in [OptLevel::O0, OptLevel::O2, OptLevel::O3] {
+            let mut m19 = compile_to_mir(src_issue19).unwrap();
+            prove_module(&mut m19).unwrap();
+            optimize_module(&mut m19, opt);
+            let c19 = compile_module_x86(&m19, CpuTarget::Avx2, opt).unwrap();
+            let insns19 = disassemble_and_check_clean(&emit_elf64_obj(&c19), &format!("v09_i19_{:?}", opt));
+            let joined19 = insns19.join("\n");
+            assert!(
+                joined19.contains("setb") && joined19.contains("sete"),
+                "#19 ({:?}): multi-use comparison flags MUST materialize setb + sete (never elided!):\n{}",
+                opt, joined19
+            );
         }
     }
 }

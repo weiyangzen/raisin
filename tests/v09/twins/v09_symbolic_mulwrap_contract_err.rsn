@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_CONTRACT_UNSUPPORTED")
+module tests::v09::twins::v09_symbolic_mulwrap_contract_err;
+// Carbon P0-TRAP #4: symbolic `*%` MUST be rejected in contracts (prevents 2^32 *% 2^32 == 0 bypass!)
+fn bad(t: Slice<u8>, w: u64, h: u64, x: u64, y: u64) -> u8 effect(pure)
+    requires(x < w)
+    requires(y < h)
+    requires(w *% h <= t.len)
+{
+    return t[y * w + x];
+}

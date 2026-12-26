@@ -14,8 +14,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use raisin_core::{
-    compile_file_to_mir, compile_to_mir, eval_fn, is_value_inout_ty, lex, lower_module, parse,
-    AliasClass, BinOp, BoundsProof, EvalHeap, MirInst, MirModule, MirTerm, OsOp, PrimType, UnaryOp,
+    compile_file_to_mir, compile_to_mir, eval_fn, eval_fn_with_config, is_value_inout_ty, lex,
+    lower_module, parse, AliasClass, BinOp, BoundsProof, EvalConfig, EvalHeap, MirInst, MirModule,
+    MirTerm, OsOp, PrimType, UnaryOp, Val,
 };
 use raisin_prove_opt::{
     optimize_module, optimize_module_with_config, prove_module, DbmVerdict, OptLevel, PassConfig,
@@ -1042,6 +1043,107 @@ fn caller(a: inout MutSlice<u32>, b: Slice<u32>) -> u32
     };
     push(&mut results, "MUT-70", "v06_prover", "v06_opt3_1hop_bypass_phase1_cycle_and_overflow", k70);
 
+    // ---- Wave-10 v0.9 Live Compiler-Pass Mutants (MUT-71..MUT-78) ----
+    // MUT-71 (#14): Mutant checking eager evaluation vs short-circuit CFG for `i < s.len && s[i] == 1`
+    let k71 = {
+        let src = "module mut71; @verify(checked) fn f(s: Slice<u64>, i: u64) -> bool effect(pure) { return i < s.len && s[i] == 1u64; }";
+        let mut mir = compile_to_mir(src).unwrap();
+        prove_module(&mut mir).unwrap();
+        let has_branch = mir.funcs[0].blocks.iter().any(|b| matches!(b.term, MirTerm::Branch { .. }));
+        let mut h = EvalHeap::default();
+        let sv = h.alloc_slice_from_bytes(PrimType::U64, vec![0u8; 8]);
+        let res = eval_fn(&mir, "f", &[sv, Val::Int(99)], &mut h);
+        if has_branch && res == Ok(Val::Bool(false)) {
+            Some("short-circuit CFG Branch avoids OOB trap on i=99 (eager mutant traps)".into())
+        } else { None }
+    };
+    push(&mut results, "MUT-71", "v09_mir", "v09_eager_short_circuit_and_mutant", k71);
+
+    // MUT-72 (#18): Mutant silently truncating out-of-range `const X: u8 = 300` to 44
+    let k72 = match compile_to_mir("module mut72; const X: u8 = 300; fn f() -> u8 effect(pure) { return X; }") {
+        Err(es) if es.iter().any(|d| d.code == "E_LIT_OVERFLOW") => {
+            Some("strict const evaluator rejects 300: u8 with E_LIT_OVERFLOW".into())
+        }
+        _ => None,
+    };
+    push(&mut results, "MUT-72", "v09_mir", "v09_const_u8_silent_truncation_mutant", k72);
+
+    // MUT-73 (#12): Mutant dropping ProductBound / row-major `y * w + x < len` transfer in strict prover
+    let k73 = {
+        let ok_src = "module mut73; @verify(strict) fn f(buf: Slice<u8>, w: u64, h: u64, x: u64, y: u64) -> u8 effect(pure) requires(buf.len >= w * h) requires(x < w) requires(y < h) { return buf[y * w + x]; }";
+        let mut mir = compile_to_mir(ok_src).unwrap();
+        match prove_module(&mut mir) {
+            Ok(ps) if ps.static_proven_ops >= 1 && ps.unproven_ops == 0 => {
+                Some("monotone ProductBound proves row-major y*w+x in @verify(strict)".into())
+            }
+            _ => None,
+        }
+    };
+    push(&mut results, "MUT-73", "v09_prover", "v09_drop_row_major_product_bound_mutant", k73);
+
+    // MUT-74 (#11/#12): Mutant accepting symbolic wrapping `*%` inside `requires`
+    let k74 = {
+        let bad = "module mut74; fn f(s: Slice<u8>, w: u64, h: u64) -> u8 effect(pure) requires(s.len >= w *% h) { return s[0u64]; }";
+        let err = compile_to_mir(bad).and_then(|mut m| prove_module(&mut m).map(|_| ()));
+        match err {
+            Err(es) if es.iter().any(|d| d.code == "E_CONTRACT_UNSUPPORTED") => {
+                Some("symbolic MulWrap in requires rejected with E_CONTRACT_UNSUPPORTED".into())
+            }
+            _ => None,
+        }
+    };
+    push(&mut results, "MUT-74", "v09_prover", "v09_allow_symbolic_mulwrap_contract_mutant", k74);
+
+    // MUT-75 (#20): Mutant clobbering SliceLen interval to U64_CANON instead of inheriting slice_lens[slice]
+    let k75 = {
+        let ok = "module mut75; @verify(strict) fn f(s: Slice<u8>) -> u8 effect(pure) requires(s.len >= 10) { let t: Slice<u8> = s[6u64..]; return t[3u64]; }";
+        let mut mir = compile_to_mir(ok).unwrap();
+        match prove_module(&mut mir) {
+            Ok(ps) if ps.static_proven_ops >= 1 && ps.unproven_ops == 0 => {
+                Some("SliceLen inherits sub-slice interval [4, ..] proving t[3] statically".into())
+            }
+            _ => None,
+        }
+    };
+    push(&mut results, "MUT-75", "v09_prover", "v09_clobber_subslice_len_interval_mutant", k75);
+
+    // MUT-76 (#21): Mutant dropping struct-field synthetic VRegs in prover
+    let k76 = {
+        let ok = "module mut76; struct Grid { w: u64, h: u64, cells: Slice<u8> } impl Grid { @verify(strict) fn at(self, x: u64, y: u64) -> u8 effect(pure) requires(self.cells.len >= self.w * self.h) requires(x < self.w) requires(y < self.h) { return self.cells[y * self.w + x]; } }";
+        let mut mir = compile_to_mir(ok).unwrap();
+        match prove_module(&mut mir) {
+            Ok(ps) if ps.static_proven_ops >= 1 && ps.unproven_ops == 0 => {
+                Some("struct-field synthetic VRegs prove Grid::at self.cells[y*self.w+x]".into())
+            }
+            _ => None,
+        }
+    };
+    push(&mut results, "MUT-76", "v09_prover", "v09_drop_struct_field_contract_vregs_mutant", k76);
+
+    // MUT-77 (#8): Mutant skipping @must_use check on bare function/method call statements
+    let k77 = match compile_to_mir("module mut77; @must_use fn f() -> u64 effect(pure) { return 1u64; } fn g() -> void effect(pure) { f(); }") {
+        Err(es) if es.iter().any(|d| d.code == "E_UNUSED_MUST_USE") => {
+            Some("unused @must_use call rejected with E_UNUSED_MUST_USE".into())
+        }
+        _ => None,
+    };
+    push(&mut results, "MUT-77", "v09_mir", "v09_drop_must_use_check_mutant", k77);
+
+    // MUT-78 (#17): Mutant clamping RefEval recursion depth to 64 (kills deep recursion > 64)
+    let k78 = {
+        let src = "module mut78; fn cd(n: u64) -> u64 effect(pure) { if n == 0u64 { return 0u64; } return cd(n -% 1u64); }";
+        let mut mir = compile_to_mir(src).unwrap();
+        prove_module(&mut mir).unwrap();
+        let mut h1 = EvalHeap::default();
+        let ok = eval_fn(&mir, "cd", &[Val::Int(512)], &mut h1) == Ok(Val::Int(0));
+        let mut h2 = EvalHeap::default();
+        let clamped = eval_fn_with_config(&mir, "cd", &[Val::Int(512)], &mut h2, EvalConfig { max_recursion_depth: 64, max_steps: 10_000_000 }).is_err();
+        if ok && clamped {
+            Some("iterative RefEval succeeds at depth=512 while depth-64 clamp mutant traps".into())
+        } else { None }
+    };
+    push(&mut results, "MUT-78", "v09_ref_eval", "v09_clamp_ref_eval_recursion_depth_64", k78);
+
     let total_mutants = results.len();
     let killed = results.iter().filter(|r| r.killed).count();
     let survivors = total_mutants - killed;
@@ -1217,6 +1319,18 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         "buggy_1hop_without_consistency_bypasses_neg_cycle",
         "blake3_g_two_addr_eq_ref",
         "blake3_msg_schedule_round0_to_round6_exact",
+        "short_and_false_skips_rhs_trap",
+        "buggy_eager_and_traps_on_false_lhs",
+        "strict_const_u8_preserves_exact_value",
+        "buggy_u8_truncation_collides_300_with_44",
+        "byval_mut_param_entry_snapshot_sound",
+        "struct_field_contract_bounds_sound",
+        "row_major_no_u64_overflow",
+        "buggy_mulwrap_2pow32_wraps_to_zero",
+        "cpu_features_gate_sound_all_insns",
+        "buggy_monolithic_avx512_sigills_skylake_sp",
+        "fused_cmp_single_use_preserves_semantics",
+        "buggy_elide_multiuse_cmp_corrupts_second_branch",
     ];
     let found_fid = fidelity_markers.iter().filter(|m| has_thm(m)).count();
 

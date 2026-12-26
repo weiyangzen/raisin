@@ -109,9 +109,11 @@ impl<'a> Parser<'a> {
             match self.kind() {
                 TokenKind::KwImport => {
                     if let Some(imp) = self.parse_import() { self.arena.imports.push(imp); }
+                    else if self.kind() == TokenKind::Semi { self.bump(); }
                 }
                 TokenKind::KwConst => {
                     if let Some(c) = self.parse_const() { self.arena.consts.push(c); }
+                    else if self.kind() == TokenKind::Semi { self.bump(); }
                 }
                 TokenKind::KwStruct => {
                     if let Some(s) = self.parse_struct() { self.arena.structs.push(s); }
@@ -124,6 +126,7 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::KwExtern => {
                     if let Some(ex) = self.parse_extern_fn() { self.arena.externs.push(ex); }
+                    else if self.kind() == TokenKind::Semi { self.bump(); }
                 }
                 TokenKind::KwFn => {
                     if let Some(f) = self.parse_fn(attrs) { self.arena.funcs.push(f); }
@@ -211,6 +214,7 @@ impl<'a> Parser<'a> {
             match name.as_str() {
                 "fast_math" => out.push(Attr::FastMath(st)),
                 "inline" => out.push(Attr::Inline(st)),
+                "must_use" => out.push(Attr::MustUse(st)),
                 "verify" => {
                     let _ = self.expect(TokenKind::LParen);
                     let mode = if let Some((m, _)) = self.expect_ident() {
@@ -631,7 +635,11 @@ impl<'a> Parser<'a> {
         let mut stmts = Vec::new();
         while self.kind() != TokenKind::RBrace && self.kind() != TokenKind::Eof {
             let before = self.pos;
-            if let Some(s) = self.parse_stmt() { stmts.push(s); }
+            if let Some(s) = self.parse_stmt() {
+                stmts.push(s);
+            } else if self.kind() == TokenKind::Semi {
+                self.bump();
+            }
             if self.pos == before { self.bump(); }
         }
         self.expect(TokenKind::RBrace)?;

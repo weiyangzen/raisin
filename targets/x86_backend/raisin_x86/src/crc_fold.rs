@@ -68,23 +68,60 @@ pub fn pclmul_shift_const(n_bytes: usize) -> u32 {
     c
 }
 
-/// Emit the optimal hardware CRC32C loop for `cpu`:
-/// - `CpuTarget::Avx512`: 4×64B ZMM `vpclmulqdq` parallel folding (256 B/iter, `>= 64` qwords)
-///   followed by 3-way `K=64` + 4× tail + 1× tail.
-/// - `CpuTarget::Avx2 | CpuTarget::Scalar`: 4-way `K=1024` qwords (32 KiB/stride) hardware `crc32` +
-///   `pclmulqdq` folding (`>= 4096` qwords) followed by 3-way `K=64` + 4× tail + 1× tail.
-///
-/// Inputs on entry: `data_ptr` in `Reg::Rdi`, `n_qwords` in `Reg::Rsi`, `seed_crc` in `Reg::Rax`.
-/// Result returned in `Reg::Rax` (32-bit CRC32C, zero-extended).
-/// Preserves callee-saved registers (`rbx, rbp, r12..r15, rsp`).
-/// Clobbers: `rax, rcx, rdx, rdi, rsi, r8, r9, r10, r11, xmm0..xmm3` (and `zmm0..zmm12` on `Avx512`).
-pub fn emit_crc32c_u64_fast_loop(asm: &mut X86Asm, cpu: CpuTarget) {
-    if cpu == CpuTarget::Avx512 {
-        emit_avx512_vpclmul_256b_fast_path(asm);
-    } else {
-        emit_4way_k1024_crc_fast_path(asm);
+/// Emit the optimal CRC32C loop gated strictly by orthogonal `CpuFeatures` (v0.9 #7):
+/// - `features.avx512 && features.vpclmul`: 4×64B ZMM `vpclmulqdq` (256 B/iter) + 3-way `K=64` + tails.
+/// - `features.crc32 && features.pclmul`: 4-way `K=1024` + 3-way `K=64` + `crc32q` tails.
+/// - `features.crc32 && !features.pclmul`: pure `crc32q` qword loop (no `pclmulqdq`).
+/// - `!features.crc32` (pure `--cpu scalar`): pure baseline x86-64 software Castagnoli loop (zero `crc32q`!).
+pub fn emit_crc32c_u64_fast_loop(asm: &mut X86Asm, features: CpuFeatures) {
+    if !features.crc32 {
+        // Pure baseline x86-64 software Castagnoli (0x82F63B78) over `rsi` qwords (= `rsi * 8` bytes).
+        // Advances `rdi += rsi * 8` and returns updated 32-bit CRC in `eax`.
+        let q_lp = asm.new_label();
+        let q_done = asm.new_label();
+        let bit_lp = asm.new_label();
+        asm.mov_ri64(Reg::R10, 0x82F6_3B78u64);
+        asm.shift_imm(4, Reg::Rsi, 3, true); // rsi = byte count
+        asm.bind_label(q_lp);
+        asm.test_rr(Reg::Rsi, Reg::Rsi);
+        asm.jcc(Cond::E, q_done);
+        asm.mov_load8_zero(Reg::Rdx, Reg::Rdi, 0);
+        asm.xor_rr32(Reg::Rax, Reg::Rdx);
+        asm.mov_ri64(Reg::Rcx, 8);
+        asm.bind_label(bit_lp);
+        asm.mov_rr32(Reg::Rdx, Reg::Rax);
+        asm.and_ri32(Reg::Rdx, 1);
+        asm.neg_r(Reg::Rdx, false);
+        asm.and_rr(Reg::Rdx, Reg::R10);
+        asm.shift_imm(5, Reg::Rax, 1, false);
+        asm.xor_rr32(Reg::Rax, Reg::Rdx);
+        asm.dec_r64(Reg::Rcx);
+        asm.jcc(Cond::Ne, bit_lp);
+        asm.add_ri32(Reg::Rdi, 1);
+        asm.dec_r64(Reg::Rsi);
+        asm.jmp(q_lp);
+        asm.bind_label(q_done);
+        return;
     }
-    emit_3way_k64_and_tails(asm);
+    if features.avx512 && features.vpclmul {
+        emit_avx512_vpclmul_256b_fast_path(asm);
+        emit_3way_k64_and_tails(asm);
+    } else if features.pclmul {
+        emit_4way_k1024_crc_fast_path(asm);
+        emit_3way_k64_and_tails(asm);
+    } else {
+        // Hardware SSE4.2 `crc32q` without PCLMULQDQ
+        let lp = asm.new_label();
+        let done = asm.new_label();
+        asm.bind_label(lp);
+        asm.test_rr(Reg::Rsi, Reg::Rsi);
+        asm.jcc(Cond::E, done);
+        asm.crc32c_u64_disp(Reg::Rax, Reg::Rdi, 0);
+        asm.add_ri32(Reg::Rdi, 8);
+        asm.dec_r64(Reg::Rsi);
+        asm.jmp(lp);
+        asm.bind_label(done);
+    }
 }
 
 /// AVX-512 4×64-byte (`256 B/iter` = 32 qwords/iter) `vpclmulqdq` parallel folding fast path!
@@ -438,11 +475,11 @@ pub fn build_crc32_ieee_lut() -> [u32; 256] {
 ///
 /// Inputs: `rdi` = data ptr, `rsi` = byte len, `eax` = seed CRC, `r11` = `&IEEE_LUT[0]` (rodata).
 /// Output: `eax` = updated raw CRC-32 state. Clobbers `rax, rcx, rdx, rdi, rsi, r8, r9, r10, xmm0..xmm4`.
-pub fn emit_crc32_ieee_fast(asm: &mut X86Asm, cpu: CpuTarget) {
+pub fn emit_crc32_ieee_fast(asm: &mut X86Asm, features: CpuFeatures) {
     let lut_loop = asm.new_label();
     let done = asm.new_label();
 
-    if cpu != CpuTarget::Scalar {
+    if features.pclmul {
         // Intel Whitepaper Reflected IEEE 802.3 (`0xEDB88320`) Constants:
         //   16B fold: rk3 = x^160 mod P (reflected 33b) = 0x1_7519_97d0, rk4 = x^96 mod P = 0x0_ccaa_009e
         //   128->64->32 Barrett: rk5 = x^64 mod P = 0x1_63cd_6124,

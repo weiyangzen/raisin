@@ -20,12 +20,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use crate::asm_x86::{CpuTarget, Reg, X86Asm};
+use crate::asm_x86::{CpuFeatures, CpuTarget, Reg, X86Asm};
 use crate::elf64::{emit_elf64_exec, emit_elf64_exec_with_stub, emit_elf64_obj};
-use crate::lower_x86::{compile_module_x86, CompiledModule};
+use crate::lower_x86::{compile_module_x86_with_features, CompiledModule};
 use raisin_core::{
-    compile_file_to_mir_with_stdlib, eval_fn, lex, lower_module, parse, EvalHeap, MirFn, MirModule,
-    MirType, PrimType, Val,
+    compile_file_to_mir_with_stdlib, eval_fn_with_config, lex, lower_module, parse,
+    render_diagnostics, EvalConfig, EvalHeap, MirFn, MirModule, MirType, PrimType, SourceMap, Val,
 };
 use raisin_prove_opt::{optimize_module, prove_module, sha256_hex, IncrementalCache, OptLevel};
 use raisin_tt::{batch::dedup_obligations, check_batch_parallel, obligations_from_mir};
@@ -35,6 +35,8 @@ pub struct TestOpts {
     pub paths: Vec<String>,
     pub diff: bool,
     pub cpu_mode: String, // auto | scalar | avx2 | avx512 | all
+    pub cpu_features: Vec<String>,
+    pub recursion_limit: usize,
     pub stdlib: Option<PathBuf>,
     pub json: bool,
     pub json_out: Option<String>,
@@ -71,6 +73,8 @@ pub fn parse_test_args(args: &[String]) -> Result<TestOpts, String> {
     let mut paths = Vec::new();
     let mut diff = false;
     let mut cpu_mode = "auto".to_string();
+    let mut cpu_features: Vec<String> = Vec::new();
+    let mut recursion_limit = EvalConfig::default().max_recursion_depth;
     let mut stdlib: Option<PathBuf> = None;
     let mut json = false;
     let mut json_out = None;
@@ -107,6 +111,14 @@ pub fn parse_test_args(args: &[String]) -> Result<TestOpts, String> {
                 }
                 cpu_mode = v;
             }
+            "--cpu-features" => {
+                cpu_features.push(need_val("--cpu-features")?);
+            }
+            "--recursion-limit" => {
+                let v = need_val("--recursion-limit")?;
+                recursion_limit = v.parse::<usize>().ok().filter(|&n| n >= 1)
+                    .ok_or_else(|| format!("invalid --recursion-limit `{}` (expected integer >= 1)", v))?;
+            }
             "--json-out" => {
                 json_out = Some(need_val("--json-out")?);
             }
@@ -130,29 +142,74 @@ pub fn parse_test_args(args: &[String]) -> Result<TestOpts, String> {
         paths.push("stdlib".into());
         paths.push("tests".into());
     }
-    Ok(TestOpts { paths, diff, cpu_mode, stdlib, json, json_out, seed, rand_count })
+    Ok(TestOpts {
+        paths,
+        diff,
+        cpu_mode,
+        cpu_features,
+        recursion_limit,
+        stdlib,
+        json,
+        json_out,
+        seed,
+        rand_count,
+    })
 }
 
-fn detect_host_cpus(mode: &str) -> Vec<CpuTarget> {
+fn intersect_host(base: CpuFeatures, host: CpuFeatures) -> CpuFeatures {
+    CpuFeatures {
+        avx2: base.avx2 && host.avx2,
+        avx512: base.avx512 && host.avx512,
+        sha_ni: base.sha_ni && host.sha_ni,
+        pclmul: base.pclmul && host.pclmul,
+        vpclmul: base.vpclmul && host.vpclmul,
+        crc32: base.crc32 && host.crc32,
+    }
+}
+
+fn detect_host_cpus(mode: &str, specs: &[String]) -> Result<Vec<(CpuTarget, CpuFeatures)>, String> {
     let is_linux_x86 = cfg!(all(target_os = "linux", target_arch = "x86_64"));
     if !is_linux_x86 {
-        return Vec::new();
+        // Still validate specs even when cross-compiling on macOS/ARM64
+        let mut probe = CpuFeatures::from_target(CpuTarget::Avx2);
+        for s in specs { probe.apply_spec(s)?; }
+        return Ok(Vec::new());
     }
-    let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    let has_avx2 = cpuinfo.contains(" avx2");
-    let has_avx512 = cpuinfo.contains(" avx512f") && cpuinfo.contains(" vpclmulqdq");
-    match mode {
-        "scalar" => vec![CpuTarget::Scalar],
-        "avx2" => if has_avx2 { vec![CpuTarget::Avx2] } else { vec![CpuTarget::Scalar] },
-        "avx512" => if has_avx512 { vec![CpuTarget::Avx512] } else if has_avx2 { vec![CpuTarget::Avx2] } else { vec![CpuTarget::Scalar] },
+    let (_, host) = CpuFeatures::detect_host();
+    let mut raw: Vec<CpuFeatures> = match mode {
+        "scalar" => vec![CpuFeatures::from_target(CpuTarget::Scalar)],
+        "avx2" => {
+            if host.avx2 { vec![intersect_host(CpuFeatures::from_target(CpuTarget::Avx2), host)] }
+            else { vec![CpuFeatures::from_target(CpuTarget::Scalar)] }
+        }
+        "avx512" => {
+            if host.avx512 { vec![intersect_host(CpuFeatures::from_target(CpuTarget::Avx512), host)] }
+            else if host.avx2 { vec![intersect_host(CpuFeatures::from_target(CpuTarget::Avx2), host)] }
+            else { vec![CpuFeatures::from_target(CpuTarget::Scalar)] }
+        }
         "all" | "auto" => {
-            let mut v = vec![CpuTarget::Scalar];
-            if has_avx2 { v.push(CpuTarget::Avx2); }
-            if has_avx512 { v.push(CpuTarget::Avx512); }
+            let mut v = vec![CpuFeatures::from_target(CpuTarget::Scalar)];
+            if host.avx2 {
+                let mut f2 = intersect_host(CpuFeatures::from_target(CpuTarget::Avx2), host);
+                // Unlock host SHA-NI on AVX2-only EPYC/Zen2-3 boxes too!
+                f2.sha_ni = host.sha_ni;
+                v.push(f2);
+            }
+            if host.avx512 {
+                v.push(intersect_host(CpuFeatures::from_target(CpuTarget::Avx512), host));
+            }
             v
         }
-        _ => vec![CpuTarget::Scalar],
+        _ => vec![CpuFeatures::from_target(CpuTarget::Scalar)],
+    };
+    let mut out = Vec::with_capacity(raw.len());
+    for f in &mut raw {
+        for s in specs {
+            f.apply_spec(s)?;
+        }
+        out.push((f.effective_target(), *f));
     }
+    Ok(out)
 }
 
 fn cpu_name(c: CpuTarget) -> &'static str {
@@ -337,10 +394,12 @@ fn compile_and_prove_source(src: &str) -> Result<MirModule, Vec<raisin_core::Dia
 fn compile_and_prove_file(
     path: &Path,
     stdlib_override: Option<&Path>,
-) -> Result<MirModule, Vec<raisin_core::Diagnostic>> {
-    let (mut mir, _sm) = compile_file_to_mir_with_stdlib(path, stdlib_override).map_err(|(es, _)| es)?;
-    prove_module(&mut mir)?;
-    Ok(mir)
+) -> Result<(MirModule, SourceMap), (Vec<raisin_core::Diagnostic>, SourceMap)> {
+    let (mut mir, sm) = compile_file_to_mir_with_stdlib(path, stdlib_override)?;
+    if let Err(es) = prove_module(&mut mir) {
+        return Err((es, sm));
+    }
+    Ok((mir, sm))
 }
 
 fn parse_header_expect_err(src: &str) -> Option<(String, Option<u32>, Option<u32>)> {
@@ -365,8 +424,9 @@ fn parse_header_expect_err(src: &str) -> Option<(String, Option<u32>, Option<u32
 
 fn verify_one_module(
     path: &Path,
-    native_cpus: &[CpuTarget],
+    native_cpus: &[(CpuTarget, CpuFeatures)],
     stdlib_override: Option<&Path>,
+    eval_cfg: EvalConfig,
     tmp_dir: &Path,
     report: &mut TestReport,
 ) {
@@ -385,7 +445,7 @@ fn verify_one_module(
         let res = compile_and_prove_file(path, stdlib_override);
         match res {
             Ok(_) => report.failures.push(format!("{}: expected error {}, but compiled cleanly!", disp, exp_code)),
-            Err(diags) => {
+            Err((diags, _sm)) => {
                 let matched = diags.iter().any(|d| {
                     d.code == exp_code
                         && exp_line.map(|l| d.span.line == l).unwrap_or(true)
@@ -401,10 +461,10 @@ fn verify_one_module(
     }
 
     report.positive_modules += 1;
-    let base_mir = match compile_and_prove_file(path, stdlib_override) {
-        Ok(m) => m,
-        Err(es) => {
-            report.failures.push(format!("{}: compile/prove failed: {:?}", disp, es));
+    let (base_mir, _sm) = match compile_and_prove_file(path, stdlib_override) {
+        Ok(v) => v,
+        Err((es, sm)) => {
+            report.failures.push(format!("{}: compile/prove failed:\n{}", disp, render_diagnostics(&es, &sm)));
             return;
         }
     };
@@ -443,19 +503,23 @@ fn verify_one_module(
     let test_fns: Vec<&MirFn> = base_mir.funcs.iter().filter(|f| f.is_test && f.params.is_empty()).collect();
 
     // Always cross-compile O3 ET_REL for every supported CPU target (even on non-x86 hosts!)
-    let compile_targets = if native_cpus.is_empty() {
-        vec![CpuTarget::Scalar, CpuTarget::Avx2, CpuTarget::Avx512]
+    let compile_targets: Vec<(CpuTarget, CpuFeatures)> = if native_cpus.is_empty() {
+        vec![
+            (CpuTarget::Scalar, CpuFeatures::from_target(CpuTarget::Scalar)),
+            (CpuTarget::Avx2, CpuFeatures::from_target(CpuTarget::Avx2)),
+            (CpuTarget::Avx512, CpuFeatures::from_target(CpuTarget::Avx512)),
+        ]
     } else {
         native_cpus.to_vec()
     };
 
     let mut compiled_matrix: Vec<(OptLevel, CpuTarget, CompiledModule)> = Vec::new();
     for &(opt, mir) in &[(OptLevel::O0, &mir_o0), (OptLevel::O2, &mir_o2), (OptLevel::O3, &mir_o3)] {
-        for &cpu in &compile_targets {
+        for &(cpu, feats) in &compile_targets {
             if !cpu_supports_module(cpu, max_simd) {
                 continue;
             }
-            match compile_module_x86(mir, cpu, opt) {
+            match compile_module_x86_with_features(mir, feats, opt) {
                 Ok(cm) => {
                     let _obj = emit_elf64_obj(&cm);
                     compiled_matrix.push((opt, cpu, cm));
@@ -472,9 +536,9 @@ fn verify_one_module(
         let mut h0 = EvalHeap::default();
         let mut h2 = EvalHeap::default();
         let mut h3 = EvalHeap::default();
-        let r0 = eval_fn(&mir_o0, &tf.name, &[], &mut h0);
-        let r2 = eval_fn(&mir_o2, &tf.name, &[], &mut h2);
-        let r3 = eval_fn(&mir_o3, &tf.name, &[], &mut h3);
+        let r0 = eval_fn_with_config(&mir_o0, &tf.name, &[], &mut h0, eval_cfg);
+        let r2 = eval_fn_with_config(&mir_o2, &tf.name, &[], &mut h2, eval_cfg);
+        let r3 = eval_fn_with_config(&mir_o3, &tf.name, &[], &mut h3, eval_cfg);
 
         if tf.expect_trap {
             report.ref_trap_runs += 3;
@@ -503,9 +567,15 @@ fn verify_one_module(
             }
         } else {
             report.ref_test_runs += 3;
-            let (Ok(v0), Ok(v2), Ok(v3)) = (r0, r2, r3) else {
-                report.failures.push(format!("{}::{}: @test trapped unexpectedly in RefEval", disp, tf.name));
-                continue;
+            let (v0, v2, v3) = match (r0, r2, r3) {
+                (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+                (e0, e2, e3) => {
+                    report.failures.push(format!(
+                        "{}::{}: @test trapped unexpectedly in RefEval (O0={:?}, O2={:?}, O3={:?})",
+                        disp, tf.name, e0, e2, e3
+                    ));
+                    continue;
+                }
             };
             if !vals_bit_equal(&v0, &v2) || !vals_bit_equal(&v0, &v3) {
                 report.failures.push(format!(
@@ -577,7 +647,7 @@ fn main() -> u64 effect(pure) {
         return;
     };
     optimize_module(&mut mir, OptLevel::O3);
-    let Ok(cm) = compile_module_x86(&mir, CpuTarget::Avx2, OptLevel::O3) else {
+    let Ok(cm) = compile_module_x86_with_features(&mir, CpuFeatures::from_target(CpuTarget::Avx2), OptLevel::O3) else {
         report.failures.push("cache probe codegen failed".into());
         return;
     };
@@ -638,7 +708,8 @@ fn main() -> u64 effect(pure) {
 fn run_seeded_random_diff(
     seed: u64,
     count: usize,
-    native_cpus: &[CpuTarget],
+    native_cpus: &[(CpuTarget, CpuFeatures)],
+    eval_cfg: EvalConfig,
     tmp_dir: &Path,
     report: &mut TestReport,
 ) {
@@ -750,9 +821,9 @@ fn run_rand_{idx}() -> u64 effect(pure) {{
         let mut h2 = EvalHeap::default();
         let mut h3 = EvalHeap::default();
         let (Ok(v0), Ok(v2), Ok(v3)) = (
-            eval_fn(&mir0, &fn_name, &[], &mut h0),
-            eval_fn(&mir2, &fn_name, &[], &mut h2),
-            eval_fn(&mir3, &fn_name, &[], &mut h3),
+            eval_fn_with_config(&mir0, &fn_name, &[], &mut h0, eval_cfg),
+            eval_fn_with_config(&mir2, &fn_name, &[], &mut h2, eval_cfg),
+            eval_fn_with_config(&mir3, &fn_name, &[], &mut h3, eval_cfg),
         ) else {
             report.failures.push(format!("rand_{}: RefEval trapped", idx));
             continue;
@@ -763,15 +834,18 @@ fn run_rand_{idx}() -> u64 effect(pure) {{
         }
         let ret_ty = mir0.funcs.iter().find(|f| f.name == fn_name).unwrap().ret_ty.clone();
         let is_fp = matches!(ret_ty, MirType::Prim(PrimType::F32 | PrimType::F64));
-        let cpus_to_check = if native_cpus.is_empty() {
-            vec![CpuTarget::Avx2, CpuTarget::Avx512]
+        let cpus_to_check: Vec<(CpuTarget, CpuFeatures)> = if native_cpus.is_empty() {
+            vec![
+                (CpuTarget::Avx2, CpuFeatures::from_target(CpuTarget::Avx2)),
+                (CpuTarget::Avx512, CpuFeatures::from_target(CpuTarget::Avx512)),
+            ]
         } else {
             native_cpus.to_vec()
         };
         let mut ok_all = true;
         for &(opt, mir) in &[(OptLevel::O0, &mir0), (OptLevel::O2, &mir2), (OptLevel::O3, &mir3)] {
-            for &cpu in &cpus_to_check {
-                let cm = match compile_module_x86(mir, cpu, opt) {
+            for &(cpu, feats) in &cpus_to_check {
+                let cm = match compile_module_x86_with_features(mir, feats, opt) {
                     Ok(c) => c,
                     Err(e) => {
                         report.failures.push(format!("rand_{} ({:?}/{:?}) codegen: {}", idx, opt, cpu, e));
@@ -810,7 +884,7 @@ fn run_rand_{idx}() -> u64 effect(pure) {{
 /// 4. P1-04 mprotect(PROT_NONE) guard-page inactive-lane EVEX `{k1}` masked load/store safety
 /// 5. Caller-provided Arena cursor & Auto-SoA Table column parity
 fn run_linux_silicon_cabi_probes(
-    native_cpus: &[CpuTarget],
+    native_cpus: &[(CpuTarget, CpuFeatures)],
     tmp_dir: &Path,
     report: &mut TestReport,
 ) {
@@ -1087,8 +1161,8 @@ int main(void) {
     for opt in [OptLevel::O0, OptLevel::O2, OptLevel::O3] {
         let mut mir = base_mir.clone();
         optimize_module(&mut mir, opt);
-        for &cpu in native_cpus {
-            let cm = match compile_module_x86(&mir, cpu, opt) {
+        for &(cpu, feats) in native_cpus {
+            let cm = match compile_module_x86_with_features(&mir, feats, opt) {
                 Ok(c) => c,
                 Err(e) => {
                     report.failures.push(format!("silicon_probes codegen ({:?}/{:?}): {}", opt, cpu, e));
@@ -1101,8 +1175,9 @@ int main(void) {
                 report.failures.push(format!("write silicon .o: {}", e));
                 continue;
             }
+            // v0.9 (#9): Verify PIE-clean link with `.note.GNU-stack` (zero `-no-pie` needed!)
             let cc = Command::new("cc")
-                .args(["-O2", "-no-pie"])
+                .args(["-O2", "-fPIE", "-pie"])
                 .arg(&c_path)
                 .arg(&obj_path)
                 .arg("-o")
@@ -1202,7 +1277,11 @@ pub fn cmd_test(args: &[String]) {
         std::process::exit(2);
     });
     let t0 = Instant::now();
-    let native_cpus = detect_host_cpus(&opts.cpu_mode);
+    let native_cpus = detect_host_cpus(&opts.cpu_mode, &opts.cpu_features).unwrap_or_else(|e| {
+        eprintln!("argument error: {}", e);
+        std::process::exit(2);
+    });
+    let eval_cfg = EvalConfig { max_recursion_depth: opts.recursion_limit, ..EvalConfig::default() };
 
     let mut files = Vec::new();
     for p in &opts.paths {
@@ -1220,19 +1299,19 @@ pub fn cmd_test(args: &[String]) {
     let mut report = TestReport {
         host_os: std::env::consts::OS.to_string(),
         host_arch: std::env::consts::ARCH.to_string(),
-        native_cpus: native_cpus.iter().map(|&c| cpu_name(c).to_string()).collect(),
+        native_cpus: native_cpus.iter().map(|&(c, _)| cpu_name(c).to_string()).collect(),
         files_scanned: files.len(),
         ..Default::default()
     };
 
     verify_twins(&files, &mut report);
     for f in &files {
-        verify_one_module(f, &native_cpus, opts.stdlib.as_deref(), &tmp_dir, &mut report);
+        verify_one_module(f, &native_cpus, opts.stdlib.as_deref(), eval_cfg, &tmp_dir, &mut report);
     }
 
     if opts.diff {
         run_cache_tamper_checks(&tmp_dir, &mut report);
-        run_seeded_random_diff(opts.seed, opts.rand_count, &native_cpus, &tmp_dir, &mut report);
+        run_seeded_random_diff(opts.seed, opts.rand_count, &native_cpus, eval_cfg, &tmp_dir, &mut report);
         run_linux_silicon_cabi_probes(&native_cpus, &tmp_dir, &mut report);
     }
 

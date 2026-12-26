@@ -135,8 +135,25 @@ pub fn default_fix_hint(code: &str) -> Option<&'static str> {
         "E_IMPORT_CYCLE" => Some("Break the circular `import` dependency by moving shared types/helpers into a lower module."),
         "E_EXTERN_ABI_UNSUPPORTED" => Some("Use primitive scalars, `Slice<T>`, `MutSlice<T>`, or `Arena` at `extern \"C\"` boundaries."),
         "E_MATCH_NON_EXHAUSTIVE" => Some("Add the missing enum variant arm(s) or a trailing `_ => { ... }` wildcard arm."),
+        "E_UNUSED_MUST_USE" => Some("Bind the return value (or explicitly discard with `let _ = ...;`)."),
+        "E_NO_MAIN" => Some("Add `fn main() -> u64` for executables, or pass `--emit obj` for libraries / `raisin test` for test modules."),
+        "E_CONTRACT_UNSUPPORTED" => Some("Use supported contract forms (`var`, `s.len`, `self.field`, `self.field.len`, constants, or non-wrapping arithmetic)."),
         _ => None,
     }
+}
+
+/// Render a deduplicated sequence of diagnostics with source carets (preserving first-seen order).
+pub fn render_diagnostics(errs: &[Diagnostic], map: &SourceMap) -> String {
+    let mut out = String::new();
+    let mut seen: std::collections::HashSet<(&'static str, u32, u32, u32, &str)> =
+        std::collections::HashSet::with_capacity(errs.len());
+    for d in errs {
+        let key = (d.code, d.span.file_id, d.span.line, d.span.col, d.message.as_str());
+        if seen.insert(key) {
+            out.push_str(&d.format_with_source(map));
+        }
+    }
+    out
 }
 
 fn escape_json(s: &str) -> String {

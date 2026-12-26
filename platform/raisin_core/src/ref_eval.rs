@@ -286,33 +286,81 @@ impl EvalHeap {
     }
 }
 
-pub fn eval_fn(module: &MirModule, fn_name: &str, args: &[Val], heap: &mut EvalHeap) -> Result<Val, String> {
-    let mut owned = args.to_vec();
-    eval_fn_depth(module, fn_name, &mut owned, heap, 0)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvalConfig {
+    pub max_recursion_depth: usize,
+    pub max_steps: u64,
 }
 
-fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &mut [Val], heap: &mut EvalHeap, depth: usize) -> Result<Val, String> {
-    if depth > 64 { return Err("recursion limit exceeded".into()); }
-    let mf = module.funcs.iter().find(|f| f.name == fn_name)
-        .ok_or_else(|| format!("function '{}' not found", fn_name))?;
-    if args.len() != mf.params.len() {
-        return Err(format!("arity mismatch for '{}': expected {}, got {}", fn_name, mf.params.len(), args.len()));
+impl Default for EvalConfig {
+    fn default() -> Self {
+        Self {
+            max_recursion_depth: 8192,
+            max_steps: 250_000_000,
+        }
     }
+}
+
+struct EvalFrame<'a> {
+    mf: &'a MirFn,
+    regs: Vec<Val>,
+    frame_args: Vec<Val>,
+    bb: usize,
+    ip: usize,
+    caller_dst: Option<VReg>,
+    /// `(callee_param_idx, caller_arg_vreg, is_val_inout)`
+    caller_inout_vregs: Vec<(usize, VReg, bool)>,
+}
+
+fn make_eval_frame<'a>(
+    mf: &'a MirFn,
+    fargs: Vec<Val>,
+    caller_dst: Option<VReg>,
+    caller_inout_vregs: Vec<(usize, VReg, bool)>,
+) -> EvalFrame<'a> {
     let mut regs = vec![Val::Void; mf.vreg_types.len().max(1)];
-    for (p, a) in mf.params.iter().zip(args.iter()) {
+    for (p, a) in mf.params.iter().zip(fargs.iter()) {
         regs[p.vreg as usize] = a.clone();
         if let Some(lv) = p.len_vreg {
             if let Val::Buf { len, .. } = a { regs[lv as usize] = Val::Int(*len); }
         }
     }
+    EvalFrame { mf, regs, frame_args: fargs, bb: 0, ip: 0, caller_dst, caller_inout_vregs }
+}
 
-    let mut bb = 0usize;
+pub fn eval_fn(module: &MirModule, fn_name: &str, args: &[Val], heap: &mut EvalHeap) -> Result<Val, String> {
+    eval_fn_with_config(module, fn_name, args, heap, EvalConfig::default())
+}
+
+pub fn eval_fn_with_config(
+    module: &MirModule,
+    fn_name: &str,
+    args: &[Val],
+    heap: &mut EvalHeap,
+    config: EvalConfig,
+) -> Result<Val, String> {
+    let init_fn = module.funcs.iter().find(|f| f.name == fn_name)
+        .ok_or_else(|| format!("function '{}' not found", fn_name))?;
+    if args.len() != init_fn.params.len() {
+        return Err(format!("arity mismatch for '{}': expected {}, got {}", fn_name, init_fn.params.len(), args.len()));
+    }
+
+    // v0.9 (#17): Iterative explicit heap call-frame stack — eliminates host Rust stack overflow
+    // and supports deep recursion (default 8,192 frames, configurable via `--recursion-limit`).
+    let mut frames: Vec<EvalFrame<'_>> = Vec::with_capacity(16);
+    frames.push(make_eval_frame(init_fn, args.to_vec(), None, Vec::new()));
+
     let mut steps = 0u64;
     loop {
-        steps += 1;
-        if steps > 50_000_000 { return Err("step limit exceeded in RefEval".into()); }
-        let block = &mf.blocks[bb];
-        for inst in &block.insts {
+        let cur_depth = frames.len();
+        let cur = frames.last_mut().expect("non-empty EvalFrame stack");
+        let mf = cur.mf;
+        let block = &mf.blocks[cur.bb];
+        if cur.ip < block.insts.len() {
+            let inst = &block.insts[cur.ip];
+            cur.ip += 1;
+            let regs = &mut cur.regs;
+            let frame_args = &mut cur.frame_args;
             match inst {
                 MirInst::ConstInt { dst, val, .. } => regs[*dst as usize] = Val::Int(*val),
                 MirInst::ConstFloat { dst, ty, bits } => {
@@ -589,7 +637,7 @@ fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &mut [Val], heap: &mut
                     let updated = regs[*val as usize].clone();
                     regs[*param as usize] = updated.clone();
                     if let Some(pi) = mf.params.iter().position(|p| p.vreg == *param) {
-                        args[pi] = updated;
+                        frame_args[pi] = updated;
                     }
                 }
                 MirInst::ByteLoadLe { dst, base, byte_off, width, .. } => {
@@ -979,39 +1027,61 @@ fn eval_fn_depth(module: &MirModule, fn_name: &str, args: &mut [Val], heap: &mut
                     }
                 }
                 MirInst::Call { dst, callee, args: cargs, .. } => {
-                    let mut call_args: Vec<Val> = cargs.iter().map(|r| regs[*r as usize].clone()).collect();
+                    if cur_depth >= config.max_recursion_depth {
+                        return Err(format!("recursion limit exceeded (depth {})", config.max_recursion_depth));
+                    }
+                    let call_args: Vec<Val> = cargs.iter().map(|r| regs[*r as usize].clone()).collect();
                     for a in &call_args {
                         if let Val::Buf { id, .. } = a { heap.check_buf_live(*id)?; }
                     }
-                    let r = eval_fn_depth(module, callee, &mut call_args, heap, depth + 1)?;
-                    // v0.4 (Issue #2): Propagate `InoutWriteBack` mutations for ALL value-inout params
-                    // (scalars, unit/payload enums, and structs), not just `Val::Agg(_)`!
-                    let callee_fn = module.funcs.iter().find(|f| f.name == *callee);
-                    for (idx, (arg_vr, new_val)) in cargs.iter().zip(call_args.into_iter()).enumerate() {
-                        let is_val_inout = callee_fn
-                            .and_then(|cf| cf.params.get(idx))
-                            .is_some_and(|p| p.is_inout && is_value_inout_ty(&p.ty));
-                        if is_val_inout || matches!(new_val, Val::Agg(_)) {
-                            regs[*arg_vr as usize] = new_val;
-                        }
+                    let callee_fn = module.funcs.iter().find(|f| f.name == *callee)
+                        .ok_or_else(|| format!("function '{}' not found", callee))?;
+                    if call_args.len() != callee_fn.params.len() {
+                        return Err(format!("arity mismatch for '{}': expected {}, got {}", callee, callee_fn.params.len(), call_args.len()));
                     }
-                    if let Val::Buf { id, .. } = &r { heap.check_buf_live(*id)?; }
-                    if let Some(d) = dst { regs[*d as usize] = r; }
+                    let caller_inout_vregs: Vec<(usize, VReg, bool)> = cargs.iter().enumerate().map(|(idx, &arg_vr)| {
+                        let is_val_inout = callee_fn.params.get(idx)
+                            .is_some_and(|p| p.is_inout && is_value_inout_ty(&p.ty));
+                        (idx, arg_vr, is_val_inout)
+                    }).collect();
+                    let next_frame = make_eval_frame(callee_fn, call_args, *dst, caller_inout_vregs);
+                    frames.push(next_frame);
                 }
             }
-        }
-        match &block.term {
-            MirTerm::Goto(t) => bb = *t as usize,
-            MirTerm::Branch { cond, then_bb, else_bb } => {
-                let take = match regs[*cond as usize] { Val::Bool(b) => b, Val::Int(i) => i != 0, _ => false };
-                bb = if take { *then_bb as usize } else { *else_bb as usize };
+        } else {
+            steps += 1;
+            if steps > config.max_steps { return Err("step limit exceeded in RefEval".into()); }
+            match &block.term {
+                MirTerm::Goto(t) => {
+                    cur.bb = *t as usize;
+                    cur.ip = 0;
+                }
+                MirTerm::Branch { cond, then_bb, else_bb } => {
+                    let take = match cur.regs[*cond as usize] { Val::Bool(b) => b, Val::Int(i) => i != 0, _ => false };
+                    cur.bb = if take { *then_bb as usize } else { *else_bb as usize };
+                    cur.ip = 0;
+                }
+                MirTerm::Return(r) => {
+                    let rv = r.map(|x| cur.regs[x as usize].clone()).unwrap_or(Val::Void);
+                    if let Val::Buf { id, .. } = &rv { heap.check_buf_live(*id)?; }
+                    let finished = frames.pop().expect("EvalFrame present");
+                    if let Some(parent) = frames.last_mut() {
+                        for (pi, arg_vr, is_val_inout) in finished.caller_inout_vregs {
+                            if let Some(new_val) = finished.frame_args.get(pi) {
+                                if is_val_inout || matches!(new_val, Val::Agg(_)) {
+                                    parent.regs[arg_vr as usize] = new_val.clone();
+                                }
+                            }
+                        }
+                        if let Some(d) = finished.caller_dst {
+                            parent.regs[d as usize] = rv;
+                        }
+                    } else {
+                        return Ok(rv);
+                    }
+                }
+                MirTerm::Trap(msg) => return Err(format!("trap: {}", msg)),
             }
-            MirTerm::Return(r) => {
-                let rv = r.map(|x| regs[x as usize].clone()).unwrap_or(Val::Void);
-                if let Val::Buf { id, .. } = &rv { heap.check_buf_live(*id)?; }
-                return Ok(rv);
-            }
-            MirTerm::Trap(msg) => return Err(format!("trap: {}", msg)),
         }
     }
 }

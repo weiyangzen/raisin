@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v09::pos_v09_core_prover_features;
+
+// #18: Strict const declarations including signed MIN and constant arithmetic
+const ROWS_C: u64 = 6u64;
+const COLS_C: u64 = 8u64;
+const LEVEL_CAP: u64 = 64u64;
+const MIN_I32: i32 = -2147483648i32;
+const MIN_I64: i64 = -9223372036854775808i64;
+const TAG_BYTES: Slice<u8> = b"RAISIN";
+
+// #11: Inline constant arithmetic in requires(...) (including constant wrapping ops)
+fn write_const_contract(buf: MutSlice<u8>) -> u8 effect(pure)
+    requires(buf.len >= LEVEL_CAP *% 8u64)
+{
+    buf[511] = 42u8;
+    return buf[511];
+}
+
+// #14: Short-circuit && and || proving RHS bounds in @verify(strict)!
+fn strict_short_circuit_get(s: Slice<u8>, i: u64) -> u8 effect(pure) {
+    if i < s.len && s[i] == 7u8 {
+        return s[i];
+    }
+    if i >= s.len || s[i] == 0u8 {
+        return 0u8;
+    }
+    return s[i];
+}
+
+fn strict_short_circuit_while(s: Slice<u8>) -> u64 effect(pure) {
+    let mut i: u64 = 0;
+    while i < s.len && s[i] != 0u8 {
+        i = i +% 1;
+    }
+    return i;
+}
+
+// #16: Constant return ensures + slice-length ensures + call-site assumption!
+fn const_five() -> u64 effect(pure)
+    ensures(result == 5)
+{
+    return 5;
+}
+
+fn clamp_index(x: u64, lim: u64) -> u64 effect(pure)
+    requires(lim > 0)
+    ensures(result < lim)
+{
+    if x < lim {
+        return x;
+    }
+    return lim - 1;
+}
+
+fn take_prefix(s: Slice<u8>, n: u64) -> Slice<u8> effect(pure)
+    requires(n <= s.len)
+    ensures(result.len == n)
+{
+    return s[0..n];
+}
+
+fn use_ensures_strict(s: Slice<u8>, x: u64) -> u8 effect(pure)
+    requires(s.len >= 12)
+{
+    let k: u64 = const_five();
+    let idx: u64 = clamp_index(x, s.len);
+    let p: Slice<u8> = take_prefix(s, k);
+    return p[4] +% s[idx];
+}
+
+// #20: Constant-start tail sub-slices in @verify(strict)!
+fn strict_tail_subslice(s: Slice<u8>) -> u64 effect(pure)
+    requires(s.len >= 12)
+{
+    let t1: Slice<u8> = s[6..];
+    let t2: Slice<u8> = s[6..s.len];
+    let k: u64 = 6;
+    let t3: Slice<u8> = s[k..];
+    return t1.len +% t2.len +% t3.len;
+}
+
+// #12: Runtime row-major indexing `t[y * w + x]` & `t[y *% w +% x]` in @verify(strict)!
+fn strict_row_major_at(cells: Slice<u8>, w: u64, h: u64, x: u64, y: u64) -> u8 effect(pure)
+    requires(x < w)
+    requires(y < h)
+    requires(w * h <= cells.len)
+{
+    let a: u8 = cells[y * w + x];
+    let b: u8 = cells[y *% w +% x];
+    return a +% b;
+}
+
+// #12: Transitive lower-bound propagation (`t.len >= n` then `n >= 64`)
+fn strict_transitive_lb(t: Slice<u8>, n: u64) -> u8 effect(pure)
+    requires(t.len >= n)
+    requires(n >= 64)
+{
+    let mut sum: u8 = 0u8;
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            sum = sum +% t[y * 8 + x];
+        }
+    }
+    return sum;
+}
+
+// #21: Struct-field contracts (`self.w`, `self.h`, `self.cells.len`) in @verify(strict)!
+struct Grid {
+    cells: MutSlice<u8>,
+    w: u64,
+    h: u64,
+}
+
+impl Grid {
+    fn at(self, x: u64, y: u64) -> u8 effect(pure)
+        requires(x < self.w)
+        requires(y < self.h)
+        requires(self.w * self.h <= self.cells.len)
+    {
+        return self.cells[y *% self.w +% x];
+    }
+
+    fn width(self) -> u64 effect(pure)
+        requires(self.w > 0)
+        ensures(result > 0)
+    {
+        return self.w;
+    }
+}
+
+// #17: Deep recursion (> 64 frames) in RefEval == Native
+fn rec_triangle(n: u64) -> u64 effect(pure) {
+    if n == 0 { return 0; }
+    return n +% rec_triangle(n -% 1);
+}
+
+// #8: @must_use acknowledged by binding or `let _`
+@must_use
+fn must_use_check(v: u64) -> bool effect(pure) {
+    return 0 < v;
+}
+
+@test
+fn test_v09_all_core_and_prover_features() -> u64 effect(pure) {
+    if MIN_I32 >= 0i32 || MIN_I64 >= 0i64 || TAG_BYTES.len != 6 { return 1; }
+    if ROWS_C * COLS_C != 48 { return 2; }
+
+    // #17 deep recursion (256 frames >> old 64 limit)
+    if rec_triangle(256) != 32896 { return 3; }
+
+    // #8 @must_use + bidirectional literal inference (`0 < v`)
+    let _ = must_use_check(1);
+    if !must_use_check(7) { return 4; }
+
+    arena mem(4096u64) {
+        let mut big: MutSlice<u8> = mem.alloc_slice::<u8>(512u64);
+        if write_const_contract(big) != 42u8 { return 5; }
+
+        let mut s: MutSlice<u8> = mem.alloc_slice::<u8>(16u64);
+        s[0] = 1u8; s[1] = 2u8; s[2] = 7u8; s[3] = 0u8; s[4] = 9u8;
+        if strict_short_circuit_get(s, 2) != 7u8 { return 6; }
+        if strict_short_circuit_get(s, 16) != 0u8 { return 7; }
+        if strict_short_circuit_while(s) != 3 { return 8; }
+        if use_ensures_strict(s, 99) != 9u8 { return 9; }
+        if strict_tail_subslice(s) != 30 { return 10; }
+
+        // #12 + #21: strict row-major + Grid::at + transitive lower bound
+        let mut gbuf: MutSlice<u8> = mem.alloc_slice::<u8>(64u64);
+        for i in 0..64u64 { gbuf[i] = i as u8; }
+        if strict_row_major_at(gbuf, 8, 8, 3, 5) != 86u8 { return 11; }
+        if strict_transitive_lb(gbuf, 64) != 224u8 { return 12; }
+
+        let g: Grid = Grid { cells: gbuf, w: 8, h: 8 };
+        if g.width() != 8 { return 13; }
+        if g.at(3, 5) != 43u8 { return 14; }
+    }
+    return 0;
+}
