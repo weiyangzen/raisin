@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v010::twins::v010_m2_payload_enum_eq_ok;
+// Twin OK: unit-only enum equality remains legal in v0.10 (M2).
+
+enum Mode {
+    Fast,
+    Safe,
+}
+
+fn is_fast(m: Mode) -> bool effect(pure) {
+    return m == Mode::Fast;
+}
+
+fn main() -> i32 effect(pure) {
+    if is_fast(Mode::Fast) && !is_fast(Mode::Safe) {
+        return 0i32;
+    }
+    return 1i32;
+}

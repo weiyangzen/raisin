@@ -111,3 +111,14 @@ budget_enforcement: empirical
   - est_loc: 2300
   - estimate_basis: incremental delta over X86-008: orthogonal CpuFeatures + unified detect_host + crc32q gate (~290 LOC) + VEX.256 YMM encoders + 4-block/2-block/1-block AVX2 ChaCha20 & AEAD + disasm_oracle (~980 LOC) + E_NO_MAIN, .note.GNU-stack, ET_EXEC --symbols vaddr Shdr & --emit header C-ABI (~440 LOC) + build.rs versioned cache salt, --recursion-limit & test_runner trap/caret rendering (~390 LOC) + gate X86-011.sh (~200 LOC)
   - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [X86-012] Raisin `v0.10` Minimalist Backend Sealing (`A1–A12`), Linear-Time `finalize_relaxed` (`P-01`), STLF-Free Direct Param Prologue & Sparse Frames (`P-02`), Natural-Loop LICM (`P-04`), Memory-Operand Bounds/`vzeroupper` (`P-05`) & `u64` Hardware Primitives (`P-06`) (`targets/x86_backend/raisin_x86/`): Execute Cut-1 & Cut-2 x86-64 layers per `docs/V010_MINIMALIST_BLUEPRINT.md`: (1) Seal `A1` (`!no_coalesce.contains(a1)`), `A2+A3` (`f.params` `def_count` init, integer-only CMOV `Copy`, disjoint single-arm writes), `A4` (unified width-exact `emit_typed_mem_load`/`store` for callee/caller/`extern` `inout` & narrow reload), `A5` (9th+ float stack arg flush), `A7+A8+A10` (`detect_host()` build default, `"auto"` bench passthrough, `-pclmul` clears `vpclmul`), `A11` (`E_BAD_MAIN_SIG` + void `xor eax, eax`), and `A12` (`STB_LOCAL` private funcs in `ET_REL` + duplicate `@export` check + C99 keyword escaping in `emit_c_header`); (2) Land `P-01` `O(K*(F+A))` prefix-sum `finalize_relaxed` + `fn_map` + hoisted `pred_counts` + drop `O(B^3)` loop prop; (3) Land `P-02` direct register param prologue (zero STLF) + sparse stack slots; (4) Land `P-04` CHK natural-loop LICM & loop inversion; (5) Land `P-05` single-insn `cmp reg, [rbp+loff]` bounds checks + `vzeroupper` before `Call`/SHA-NI + VEX-clean AVX2 tails; (6) Land `P-06` `simd::eq_mask_u8` (AVX-512 64B `kmovq` / AVX2 32B `vpmovmskb` / scalar), `bit::ctz64` (`tzcnt`/`bsf`), and `mem::prefetch_r0` (`prefetcht0`) with `disasm_oracle` tests + `X86-012.sh`
+  - layer: L25
+  - depends_on: [X86-011, plt#PLT-012]
+  - owned_paths: targets/x86_backend/raisin_x86/src/, verify/gates/X86-012.sh
+  - oracle: verify/gates/X86-012.sh
+  - tier: T3
+  - budget: loc<2200
+  - est_loc: 980
+  - estimate_basis: incremental delta over X86-011: asm_x86 prefix-sum finalize_relaxed + eq_mask_u8/tzcnt/prefetch/vmovss/cmp_rm (~180 LOC) + lower_x86 A1-A5 sealing, P-01 quadratic fixes, P-02 direct prologue & sparse frames, P-04 natural-loop LICM, P-05 vzeroupper/mem-bounds & P-06 emission (~460 LOC) + elf64/main/bench_runner A7/A8/A11/A12 (~140 LOC) + disasm_oracle/unit tests & X86-012.sh (~200 LOC)
+  - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module v010_s3_u8_mul_overflow_ok;
+
+fn mul_u8_safe(s: Slice<u8>, rows: u8, cols: u8) -> u8 effect(pure)
+    requires(rows == 10)
+    requires(cols == 20)
+    requires(s.len >= rows * cols)
+{
+    let y: u8 = 9u8;
+    let p: u8 = y * cols;
+    return p;
+}

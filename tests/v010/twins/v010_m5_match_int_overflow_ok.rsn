@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v010::twins::v010_m5_match_int_overflow_ok;
+// Twin OK (M5): in-range integer match arm patterns compile cleanly.
+
+fn classify_u8(x: u8) -> i32 effect(pure) {
+    match x {
+        0u8 => { return 10i32; }
+        255u8 => { return 20i32; }
+        _ => { return 30i32; }
+    }
+}
+
+fn main() -> i32 effect(pure) {
+    if classify_u8(255u8) == 20i32 {
+        return 0i32;
+    }
+    return 1i32;
+}

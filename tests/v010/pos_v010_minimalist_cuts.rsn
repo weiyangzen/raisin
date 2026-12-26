@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module pos_v010_minimalist_cuts;
+
+import stdlib::webrtc_stun;
+import stdlib::crypto_p256;
+
+// S4: Parenthesized Nat theorem precedence!
+theorem v010_paren_nat_eq : (2 + 3) * 4 == 20 := by refl;
+theorem v010_nested_paren_nat : ((1 + 2) * (3 + 4)) + 5 == 26 := by refl;
+
+struct Inner { x: u64, y: u64 }
+struct Outer { inner: Inner, z: u64 }
+
+// M1: Nested struct field assignment
+@test
+fn test_v010_m1_nested_struct_assign() -> u64 effect(pure) {
+    let mut o: Outer = Outer { inner: Inner { x: 1u64, y: 2u64 }, z: 3u64 };
+    o.inner = Inner { x: 42u64, y: 99u64 };
+    if o.inner.x == 42u64 && o.inner.y == 99u64 && o.z == 3u64 { return 0u64; }
+    return 1u64;
+}
+
+// M3: Open-ended subslice evaluates base strictly ONCE
+fn bump_and_ret(calls: inout u64, s: Slice<u8>) -> Slice<u8> effect(pure) requires(s.len >= 4) {
+    calls = calls +% 1u64;
+    return s;
+}
+
+@verify(checked)
+@test
+fn test_v010_m3_subslice_single_eval() -> u64 effect(pure) {
+    let mut calls: u64 = 0u64;
+    let sub: Slice<u8> = bump_and_ret(calls, "abcdef")[2u64..];
+    if calls == 1u64 && sub.len == 4u64 && sub[0u64] == b'c' { return 0u64; }
+    return 1u64;
+}
+
+// M4: `for` snapshots mutable start/end bounds
+@test
+fn test_v010_m4_for_bound_snapshot() -> u64 effect(pure) {
+    let mut lo: u64 = 1u64;
+    let mut hi: u64 = 6u64;
+    let mut count: u64 = 0u64;
+    for i in lo..hi {
+        count = count +% 1u64;
+        lo = 99u64;
+        hi = 1u64;
+    }
+    if count == 5u64 { return 0u64; }
+    return 1u64;
+}
+
+// M6: AEAD bad-tag zeroing on overlapping sub-slice matches between RefEval & native x86
+@verify(checked)
+@test
+fn test_v010_m6_aead_subslice_overlap() -> u64 effect(pure) {
+    arena a(256u64) {
+        let mut buf: MutSlice<u8> = a.alloc_slice::<u8>(32u64);
+        let mut key: MutSlice<u8> = a.alloc_slice::<u8>(32u64);
+        let mut nonce: MutSlice<u8> = a.alloc_slice::<u8>(12u64);
+        let mut tag: MutSlice<u8> = a.alloc_slice::<u8>(16u64);
+        buf[0u64] = 0xAAu8;
+        let inp: Slice<u8> = buf[0u64..16u64];
+        let rc: i64 = crypto::aead_chacha20_poly1305_open(
+            key, 0u64, nonce, 0u64, tag, 0u64, 0u64,
+            inp, 0u64, 16u64, tag, 0u64, buf, 0u64
+        );
+        if rc == 0i64 && buf[0u64] == 0xAAu8 { return 0u64; }
+    }
+    return 1u64;
+}
+
+// A1 + A2 + A3 + A5: O3 backend non-inlined regressions
+@verify(checked)
+fn id_u64(v: u64) -> u64 effect(pure) {
+    if v == 12345678901234567u64 { return id_u64(v -% 1u64); }
+    return v;
+}
+
+@verify(checked)
+fn id_f32(v: f32) -> f32 effect(pure) {
+    if v == 12345678.0f32 { return id_f32(v - 1.0f32); }
+    return v;
+}
+
+@verify(checked)
+fn id_f64(v: f64) -> f64 effect(pure) {
+    if v == 12345678.0f64 { return id_f64(v - 1.0f64); }
+    return v;
+}
+
+fn a1_loop(n: u64, seed: u64) -> u64 effect(pure) {
+    let mut x: u64 = seed;
+    for i in 1..n {
+        if (i & 1u64) == 1u64 {
+            x = x ^ (0x9e3779b97f4a7c15u64 -% i);
+        } else {
+            x = x +% 1u64;
+        }
+    }
+    return x;
+}
+
+fn a2_sel_slice(op: u64, a: Slice<u8>, b: Slice<u8>) -> u64 effect(pure) {
+    let mut s: Slice<u8> = a;
+    if op == 0u64 { s = a; } else { s = b; }
+    return s.len;
+}
+
+fn a2_sel_f32(op: u64, x: f32) -> f32 effect(pure) {
+    let a: f32 = x + 1.0f32;
+    let b: f32 = x + 2.0f32;
+    let mut r: f32 = 0.0f32;
+    if op == 0u64 { r = a; } else { r = b; }
+    return r;
+}
+
+fn a3_multi_var(op: u64, x: u64) -> u64 effect(pure) {
+    let mut a: u64 = 10u64;
+    let mut b: u64 = 20u64;
+    if op == 0u64 {
+        a = x +% 1u64;
+        b = 100u64;
+    } else {
+        b = 200u64;
+    }
+    return a +% b;
+}
+
+fn a5_sum9(a1: f64, a2: f64, a3: f64, a4: f64, a5: f64, a6: f64, a7: f64, a8: f64, a9: f64) -> f64 effect(pure) {
+    if a1 == 999999.0f64 { return a5_sum9(a1 - 1.0f64, a2, a3, a4, a5, a6, a7, a8, a9); }
+    return a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9;
+}
+
+@test
+fn test_v010_a1_a2_a3_a5_codegen() -> u64 effect(pure) {
+    let r1: u64 = a1_loop(id_u64(6u64), id_u64(1u64));
+    let e1: u64 = ((((1u64 ^ (0x9e3779b97f4a7c15u64 -% 1u64)) +% 1u64) ^ (0x9e3779b97f4a7c15u64 -% 3u64)) +% 1u64) ^ (0x9e3779b97f4a7c15u64 -% 5u64);
+    if r1 != e1 { return 1u64; }
+    if a2_sel_slice(id_u64(1u64), "abcdefghij", "xy") != 2u64 { return 2u64; }
+    if a2_sel_f32(id_u64(1u64), id_f32(10.0f32)) != 12.0f32 { return 3u64; }
+    if a3_multi_var(id_u64(1u64), id_u64(5u64)) != 210u64 { return 4u64; }
+    let x: f64 = id_f64(0.0f64);
+    let s9: f64 = a5_sum9(x+1.0f64, x+2.0f64, x+3.0f64, x+4.0f64, x+5.0f64, x+6.0f64, x+7.0f64, x+8.0f64, x+9.0f64);
+    if s9 != 45.0f64 { return 5u64; }
+    return 0u64;
+}
+
+// P1, P5, P6: Prover algebraic bounds in pure @verify(strict)
+fn p1_gt_len(s: Slice<u8>) -> u8 effect(pure) {
+    if s.len > 3u64 { return s[0u64]; }
+    return 0u8;
+}
+
+fn p5_loop_sub(lo: u64, hi: u64) -> u64 effect(pure) requires(lo <= hi) {
+    let mut s: u64 = 0u64;
+    for i in lo..hi {
+        let d: u64 = i - lo;
+        s = s +% d;
+    }
+    return s;
+}
+
+fn p6_ring_rem(s: Slice<u8>, idx: u64) -> u8 effect(pure) requires(s.len >= 1) {
+    return s[idx % s.len];
+}
+
+@test
+fn test_v010_prover_p1_p5_p6() -> u64 effect(pure) {
+    if p1_gt_len("hello") != b'h' { return 1u64; }
+    if p5_loop_sub(10u64, 15u64) != 10u64 { return 2u64; }
+    if p6_ring_rem("abcd", 7u64) != b'd' { return 3u64; }
+    return 0u64;
+}
+
+// P-03: Granlund-Montgomery constant u64 Div & Rem (simple 2-op & add-indicator 4-op)
+fn div_rem_mix(n: u64) -> u64 effect(pure) {
+    let q10: u64 = n / 10u64;
+    let r10: u64 = n % 10u64;
+    let q7: u64 = n / 7u64;
+    let r7: u64 = n % 7u64;
+    let q3: u64 = n / 3u64;
+    let r1m: u64 = n % 1000003u64;
+    return (q10 *% 10u64 +% r10) ^ (q7 *% 7u64 +% r7) ^ q3 ^ r1m;
+}
+
+@test
+fn test_v010_p03_granlund_div_rem() -> u64 effect(pure) {
+    let v1: u64 = id_u64(18446744073709551615u64); // u64::MAX
+    if v1 / 10u64 != 1844674407370955161u64 { return 1u64; }
+    if v1 % 10u64 != 5u64 { return 2u64; }
+    if v1 / 7u64 != 2635249153387078802u64 { return 3u64; }
+    if v1 % 7u64 != 1u64 { return 4u64; }
+    if div_rem_mix(v1) != (v1 ^ v1 ^ 6148914691236517205u64 ^ 350686u64) { return 5u64; }
+    return 0u64;
+}
+
+// P-06: Zero-MirType u64 hardware primitives (`simd::eq_mask_u8`, `bit::ctz64`, `mem::prefetch_r0`)
+@test
+fn test_v010_p06_eq_mask_ctz_prefetch() -> u64 effect(pure) {
+    if bit::ctz64(id_u64(0u64)) != 64u64 { return 1u64; }
+    if bit::ctz64(id_u64(1u64)) != 0u64 { return 2u64; }
+    if bit::ctz64(id_u64(0x8000000000000000u64)) != 63u64 { return 3u64; }
+    arena a(256u64) {
+        let mut buf: MutSlice<u8> = a.alloc_slice::<u8>(128u64);
+        for i in 0..128u64 { buf[i] = b'a'; }
+        buf[0u64] = b'"';
+        buf[17u64] = b'"';
+        buf[31u64] = b'"';
+        buf[32u64] = b'"';
+        buf[63u64] = b'"';
+        mem::prefetch_r0(buf, 64u64);
+        let mut mask: u64 = simd::eq_mask_u8(buf, 0u64, b'"');
+        let mut sum: u64 = 0u64;
+        let mut cnt: u64 = 0u64;
+        while mask != 0u64 {
+            let pos: u64 = bit::ctz64(mask);
+            sum = sum +% pos;
+            cnt = cnt +% 1u64;
+            mask = mask & (mask -% 1u64);
+        }
+        // Expected positions: 0 + 17 + 31 + 32 + 63 = 143, count = 5
+        if cnt != 5u64 || sum != 143u64 { return 4u64; }
+    }
+    return 0u64;
+}
+
+// B3 + B5: SRTP RFC 8285 RTP header extension cleartext AAD + strict DER ECDSA integer check
+@verify(checked)
+@test
+fn test_v010_b3_srtp_rfc8285_and_b5_der() -> u64 effect(pure) {
+    arena a(4096u64) {
+        // B3: RTP packet with V=2, X=1, CC=0 (0x90) and 8-byte RFC 8285 extension [12..20]
+        let mut key: MutSlice<u8> = a.alloc_slice::<u8>(32u64);
+        let mut salt: MutSlice<u8> = a.alloc_slice::<u8>(12u64);
+        let mut rtp: MutSlice<u8> = a.alloc_slice::<u8>(44u64);
+        let mut srtp: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+        let mut dec: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+        key[0u64] = 0x42u8; salt[0u64] = 0x19u8;
+        rtp[0u64] = 0x90u8; // V=2, X=1, CC=0
+        rtp[12u64] = 0xBEu8; rtp[13u64] = 0xDEu8; rtp[14u64] = 0x00u8; rtp[15u64] = 0x01u8;
+        rtp[16u64] = 0x11u8; rtp[17u64] = 0x22u8; rtp[18u64] = 0x33u8; rtp[19u64] = 0x44u8;
+        rtp[20u64] = 0xABu8; rtp[43u64] = 0xCDu8;
+        let ks: Slice<u8> = key[0u64..32u64];
+        let ss: Slice<u8> = salt[0u64..12u64];
+        let rs: Slice<u8> = rtp[0u64..44u64];
+        let slen: u64 = webrtc_stun::srtp_protect_pkt(ks, 0u64, ss, 0u64, 0u32, rs, 0u64, 32u64, srtp, 0u64);
+        if slen != 60u64 { return 1u64; }
+        // Bytes [12..20] MUST remain cleartext AAD!
+        if srtp[12u64] != 0xBEu8 || srtp[13u64] != 0xDEu8 || srtp[19u64] != 0x44u8 { return 2u64; }
+        let srs: Slice<u8> = srtp[0u64..60u64];
+        let ok: bool = webrtc_stun::srtp_unprotect_pkt(ks, 0u64, ss, 0u64, 0u32, srs, 0u64, 60u64, dec, 0u64);
+        if !ok || dec[20u64] != 0xABu8 || dec[43u64] != 0xCDu8 { return 3u64; }
+
+        // B5: Strict X.690 DER rejects negative high-bit r (0x80 without 0x00 prefix)
+        let mut der: MutSlice<u8> = a.alloc_slice::<u8>(70u64);
+        der[0u64] = 0x30u8; der[1u64] = 68u8;
+        der[2u64] = 0x02u8; der[3u64] = 32u8; der[4u64] = 0x80u8; der[35u64] = 1u8;
+        der[36u64] = 0x02u8; der[37u64] = 32u8; der[38u64] = 0x01u8; der[69u64] = 1u8;
+        let mut ro: MutSlice<u8> = a.alloc_slice::<u8>(32u64);
+        let mut so: MutSlice<u8> = a.alloc_slice::<u8>(32u64);
+        let ds: Slice<u8> = der[0u64..70u64];
+        if crypto_p256::parse_der_ecdsa_sig(ds, 0u64, 70u64, ro, so) { return 4u64; }
+    }
+    return 0u64;
+}
+
+fn test_v010_minimalist_cuts() -> u64 effect(pure) {
+    let mut rc: u64 = 0u64;
+    rc = rc +% test_v010_m1_nested_struct_assign();
+    rc = rc +% test_v010_m3_subslice_single_eval();
+    rc = rc +% test_v010_m4_for_bound_snapshot();
+    rc = rc +% test_v010_m6_aead_subslice_overlap();
+    rc = rc +% test_v010_a1_a2_a3_a5_codegen();
+    rc = rc +% test_v010_prover_p1_p5_p6();
+    rc = rc +% test_v010_p03_granlund_div_rem();
+    rc = rc +% test_v010_p06_eq_mask_ctz_prefetch();
+    rc = rc +% test_v010_b3_srtp_rfc8285_and_b5_der();
+    return rc;
+}
+
+fn main() -> i32 effect(pure) {
+    return test_v010_minimalist_cuts() as i32;
+}

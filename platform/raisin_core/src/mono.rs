@@ -459,7 +459,7 @@ impl<'a> MonoCtx<'a> {
             ExprKind::SubSlice { base, lo, hi } => {
                 self.rewrite_expr_in_place(base);
                 self.rewrite_expr_in_place(lo);
-                self.rewrite_expr_in_place(hi);
+                if let Some(h) = hi { self.rewrite_expr_in_place(h); }
                 ExprKind::SubSlice { base, lo, hi }
             }
             ExprKind::StructLit { name, type_args, fields } => {
@@ -584,7 +584,7 @@ impl<'a> MonoCtx<'a> {
             ExprKind::SubSlice { base, lo, hi } => ExprKind::SubSlice {
                 base: self.clone_expr_subst(base, subst),
                 lo: self.clone_expr_subst(lo, subst),
-                hi: self.clone_expr_subst(hi, subst),
+                hi: hi.map(|h| self.clone_expr_subst(h, subst)),
             },
             ExprKind::StructLit { name, type_args, fields } => ExprKind::StructLit {
                 name,

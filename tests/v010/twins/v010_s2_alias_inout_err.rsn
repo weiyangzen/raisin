@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_BOUNDS_UNPROVEN")
+module tests::v010::twins::v010_s2_alias_inout_err;
+
+fn sneak(a: inout u64, b: u64) -> u64 effect(pure)
+    requires(b == 0)
+    ensures(result == 0)
+    ensures(result == b)
+{
+    a = 1000000u64;
+    return b;
+}
+
+fn oob_strict(buf: Slice<u8>) -> u8 effect(pure) requires(buf.len >= 1) {
+    let mut x: u64 = 0u64;
+    let _r: u64 = sneak(x, x);
+    return buf[x];
+}

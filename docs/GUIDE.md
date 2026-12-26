@@ -225,6 +225,10 @@ fn process(src: Slice<u32>, dst: inout MutSlice<u32>, scratch: inout Arena) -> u
 | `E_NO_MAIN` | Built an executable (`ET_EXEC`) or ran `raisin run` on a library/test file with no `fn main`. | Add `fn main() -> i32`, or use `raisin build --emit obj` / `raisin test`. |
 | `E_UNUSED_MUST_USE` | Discarded the return value of a `@must_use` function or method. | Bind and inspect the result, or explicitly acknowledge via `let _ = call();`. |
 | `E_CONTRACT_UNSUPPORTED` | Used an unsupported shape in `requires`/`ensures` (e.g. `inout` param or symbolic `*%`). | Use non-wrapping `*`/`+`/`-` in contracts and by-value parameters in `ensures`. |
+| `E_BAD_MAIN_SIG` | Declared `fn main` with parameters or an unsupported return type (`ET_EXEC`). | Use `fn main() -> i32`, `fn main() -> u64`, or `fn main() -> void` with zero parameters. |
+| `E_BINOP_INVALID_TYPE` | Applied `==`/`!=` to a payload `enum` or compound arithmetic (`+=`) to a non-numeric type. | Pattern-match payload `enum` variants with `match`, and apply compound arithmetic only to scalars. |
+| `E_CAST_INVALID` | Attempted a direct `f32`/`f64 <-> bool` cast. | Use an explicit comparison (`x != 0.0`) or `if cond { 1.0 } else { 0.0 }`. |
+| `E_DUPLICATE_EXPORT` | Multiple functions shared the same `@export("name")` C symbol. | Assign a unique C symbol name to each `@export(...)` function. |
 
 ---
 
@@ -259,12 +263,17 @@ fn process(src: Slice<u32>, dst: inout MutSlice<u32>, scratch: inout Arena) -> u
    ```
    - Under `@verify(strict)`, the DBM prover proves `off + width <= buf.len` statically (`E_BOUNDS_UNPROVEN` otherwise). Under `@verify(checked)`, wrap-safe checks (`cmp off, len; ja trap; sub; cmp width; jb trap`) catch both OOB and `u64` wraparound attacks with `SIGILL`.
 
-2. **Hardware Bit-Rotates (`bit::rot*`)**:
+2. **Hardware Bit-Rotates & Zero-`MirType` `u64` Hardware Primitives (`v0.5` + `v0.10`)**:
    ```rust
    let r32: u32 = bit::rotr32(x32, 16u32);  // single `ROR r32, imm8` (or `CL` for dynamic shift)
    let l32: u32 = bit::rotl32(x32, k32);    // shift count masked mod 32 (`k & 31`)
    let l64: u64 = bit::rotl64(x64, 13u64);  // single `ROL r64, imm8` (or `CL`)
    let r64: u64 = bit::rotr64(x64, k64);    // shift count masked mod 64 (`k & 63`)
+
+   // v0.10 zero-MirType u64 hardware primitives (AVX-512 64B kmovq / AVX2 2x32B vpmovmskb / Scalar):
+   let mask: u64 = simd::eq_mask_u8(buf, off, b'"'); // requires off + 64 <= buf.len; bit i == (buf[off+i] == b'"')
+   let pos: u64  = bit::ctz64(mask);                 // `tzcnt` (BMI1) or `bsf + cmove 64` (Scalar); ctz64(0) == 64
+   mem::prefetch_r0(table, slot_idx);                // non-faulting `prefetcht0` into L1 for DRAM-bound probes
    ```
 
 3. **Freestanding Linux UDP Batching (`os::udp_*`) & Multi-Worker `SO_REUSEPORT` (`os::fork`/`os::waitpid`)**:

@@ -27,6 +27,7 @@ DECIDE self_hosting_bootstrap=3stage_bitexact_fixedpoint_rsn_compiler because co
 DECIDE sota_perf_envelope=linear_scan_regalloc_plus_dense_compile_plus_b1_to_b10 because eliminating 22%-32% loop-body stack spills, hoisting 64-bit consts/broadcasts, 4-way CRC folding, and zero-HashMap parallel compile close every gap against rustc/gcc -O3 (B1-B10) and AnTT/Lean; else leaving B6/B5 behind gcc/rustc
 DECIDE v04_hygiene_inout_tui_patterns=module_scoped_symbols_general_inout_tui_syscalls_and_impl_generics because real external .rsn programs (interactive TUI/games, multi-module apps, builders/FSMs/Result-Option) require cross-module const/fn/struct/enum hygiene, CWD-independent --stdlib discovery, true scalar/enum/field inout write-back with prover/opt invalidation, strict nonzero @test failure, freestanding clock_gettime/nanosleep/ppoll/ioctl syscalls, and zero-cost impl methods + generic Option/Result + loop/or-patterns; else silent miscompiles and toy single-file ergonomics
 DECIDE v09_issue_refactor_hardening=short_circuit_cfg_strict_const_orthogonal_isa_avx2_4block_rfc8489_20b_stun_and_prover_contracts because community issues #6-#18 expose critical soundness (eager &&/||, unchecked const, missing-main ET_EXEC), portability (Avx512-coupled SHA-NI SIGILL, AVX2 scalar ChaCha20), interop (20B Chromium STUN rejected), and prover/DX gaps (contract folding, callee ensures, monotone a*w+b, RefEval depth 64, v0.4 cache salt, trap diagnostics) locked via 1-round Carbon Grill (docs/grills/carbon_grill_v09_refactor.md)
+DECIDE v010_minimalist_core=single_point_invariants_plus_six_pareto_cuts because 7 single-point invariants seal all 24 live-verified P0 soundness/codegen/ABI/frontend bugs and 6 minimalist compiler cuts (0 new MirType, 0 regalloc rewrite) deliver 5x-15x large-module compile speedups, universal STLF-free prologues, MulHiU64 constant div/rem, natural-loop LICM, memory-operand bounds checks, and u64-bitmask byte-SIMD/ctz/prefetch without LLVM/13-GPR/io_uring complexity
 ```
 
 ## Checklist
@@ -117,4 +118,15 @@ DECIDE v09_issue_refactor_hardening=short_circuit_cfg_strict_const_orthogonal_is
   - budget: loc<1800
   - est_loc: 1050
   - estimate_basis: wave10_v09_multi_host.json verification/silicon receipt (~240 LOC) + verified unified per-column medal GRAND_TABLE_V09.md (~180 LOC) + docs/GUIDE.md & README.md v0.9 updates (~490 LOC) + M-011.sh gate chaining M-010/M-009 & b3ehive stack validation (~140 LOC)
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [M-012] Wave-11 `v0.10` Minimalist High-Leverage Hardening & Pareto Performance Closure (`docs/V010_MINIMALIST_BLUEPRINT.md`): Execute Full v0.10 Minimalist Stack (`plt#PLT-012` + `x86#X86-012` + `ver#VER-012`), Run Live Zen 4 Silicon OFAT Ablation & Parity Verification (`95.169.166.5`: `raisin_lean`/`webrtc_stun` compile speedup, STLF-free prologue, `MulHiU64` constant div/rem, natural-loop LICM, `eq_mask_u8`/`ctz64`/`prefetch_r0` separate-track benchmarks, `0`-byte parity across `Scalar`/`AVX2`/`AVX-512` == `RefEval`), Record `verify/waves/wave11_v010_silicon.json`, Render & Mechanically Lint Unified Per-Column Medal `verify/GRAND_TABLE_V010.md` & `README.md` (`raisin table --lint-file`), Preserve `M-001.sh`–`M-011.sh` / `VER-007.sh`–`VER-011.sh` / `formal/coverage_obligations.json` Untouched & Green (`0` `.py`, `0` Crates, `0` `IoUring`, `0` `sorry`), and Certify Full `b3ehive` Stack
+  - layer: L26
+  - depends_on: [M-011, x86#X86-012, ver#VER-012]
+  - owned_paths: verify/waves/wave11_v010_silicon.json, verify/GRAND_TABLE_V010.md, README.md, docs/GUIDE.md, verify/gates/M-012.sh
+  - oracle: verify/gates/M-012.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 920
+  - estimate_basis: wave11_v010_silicon.json OFAT silicon receipt (~220 LOC) + verified unified per-column medal GRAND_TABLE_V010.md (~160 LOC) + README.md & docs/GUIDE.md v0.10 updates (~420 LOC) + M-012.sh chaining PLT-012/X86-012/VER-012/M-011 & b3ehive validate (~120 LOC)
   - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]

@@ -1144,6 +1144,111 @@ fn caller(a: inout MutSlice<u32>, b: Slice<u32>) -> u32
     };
     push(&mut results, "MUT-78", "v09_ref_eval", "v09_clamp_ref_eval_recursion_depth_64", k78);
 
+    // ========================================================================
+    // Wave-11 v0.10 Minimalist Hardening & Pareto Pass Mutants (MUT-79..MUT-84)
+    // ========================================================================
+
+    // MUT-79 (S1+S3): Mutant re-enabling unchecked `!fits` ProductBound or tautological `min(phi)` u8 check
+    let k79 = {
+        let s3_bad = "module mut79_s3; fn f(s: Slice<u8>, rows: u8, cols: u8) -> u8 effect(pure) requires(rows == 20) requires(cols == 20) requires(s.len >= rows * cols) { let y: u8 = 19u8; return y * cols; }";
+        let s3_err = compile_to_mir(s3_bad).and_then(|mut m| prove_module(&mut m).map(|_| ()));
+        let s1_bad = "module mut79_s1; fn f(buf: Slice<u8>, w: u64, h: u64) -> u8 effect(pure) requires(buf.len >= 16) requires(w >= 4294967296) requires(h >= 4294967296) { let n: u64 = w *% h; if n <= buf.len { return buf[1u64 * w]; } return 0u8; }";
+        let s1_err = compile_to_mir(s1_bad).and_then(|mut m| prove_module(&mut m).map(|_| ()));
+        if matches!(s3_err, Err(ref es) if es.iter().any(|d| d.code == "E_ARITH_OVERFLOW"))
+            && matches!(s1_err, Err(ref es) if es.iter().any(|d| d.code == "E_BOUNDS_UNPROVEN"))
+        {
+            Some("v0.10 S1+S3 rejects wrapping u64 ProductBound & u8 19*20 overflow".into())
+        } else { None }
+    };
+    push(&mut results, "MUT-79", "v010_prover", "v010_unchecked_product_bound_and_u8_min_phi_mutant", k79);
+
+    // MUT-80 (S2+S2-ext2): Mutant binding aliased/mutated call args or struct-field inout in ensures
+    let k80 = {
+        let alias_bad = "module mut80a; fn sneak(a: inout u64, b: u64) -> u64 effect(pure) requires(b == 0) ensures(result == 0) ensures(result == b) { a = 1000000u64; return b; } fn f(buf: Slice<u8>) -> u8 effect(pure) requires(buf.len >= 1) { let mut x: u64 = 0u64; let _r: u64 = sneak(x, x); return buf[x]; }";
+        let sf_bad = "module mut80b; struct Box { v: u64 } fn bad(b: inout Box) -> u64 effect(pure) ensures(result == b.v) { b.v = b.v +% 1u64; return b.v; }";
+        let e1 = compile_to_mir(alias_bad).and_then(|mut m| prove_module(&mut m).map(|_| ()));
+        let e2 = compile_to_mir(sf_bad).and_then(|mut m| prove_module(&mut m).map(|_| ()));
+        if matches!(e1, Err(ref es) if es.iter().any(|d| d.code == "E_BOUNDS_UNPROVEN"))
+            && matches!(e2, Err(ref es) if es.iter().any(|d| d.code == "E_CONTRACT_UNSUPPORTED"))
+        {
+            Some("v0.10 S2 excludes mutated VRegs & rejects struct-field inout in ensures".into())
+        } else { None }
+    };
+    push(&mut results, "MUT-80", "v010_prover", "v010_aliasing_inout_and_extern_inout_stale_fact_mutant", k80);
+
+    // MUT-81 (S4): Mutant dropping parentheses in RaisinTT Nat serializer (turning (2+3)*4 into 2+3*4=14)
+    let k81 = {
+        let ok = compile_to_mir("module mut81_ok; theorem t : (2 + 3) * 4 == 20 := by refl;").unwrap();
+        let bad = compile_to_mir("module mut81_bad; theorem t : (2 + 3) * 4 == 14 := by refl;").unwrap();
+        let b_ok = check_batch_parallel(&obligations_from_mir(&ok), 1);
+        let b_bad = check_batch_parallel(&obligations_from_mir(&bad), 1);
+        if b_ok.passed == 1 && b_bad.passed == 0 && b_bad.failed.len() == 1 {
+            Some("v0.10 S4 parenthesized Nat expr proves (2+3)*4==20 and rejects ==14".into())
+        } else { None }
+    };
+    push(&mut results, "MUT-81", "v010_tt", "v010_flat_nat_precedence_14_eq_20_mutant", k81);
+
+    // MUT-82 (M2+M5+M7): Mutant accepting payload enum `==`, out-of-range match int, or `f64 as bool`
+    let k82 = {
+        let e_m2 = compile_to_mir("module mut82a; enum E { A, B(i64) } fn f(a: E, b: E) -> bool effect(pure) { return a == b; }");
+        let e_m5 = compile_to_mir("module mut82b; fn f(x: u8) -> u64 effect(pure) { match x { 256 => { return 1u64; } _ => { return 0u64; } } }");
+        let e_m7 = compile_to_mir("module mut82c; fn f(x: f64) -> bool effect(pure) { return x as bool; }");
+        if matches!(e_m2, Err(ref es) if es.iter().any(|d| d.code == "E_BINOP_INVALID_TYPE"))
+            && matches!(e_m5, Err(ref es) if es.iter().any(|d| d.code == "E_LIT_OVERFLOW"))
+            && matches!(e_m7, Err(ref es) if es.iter().any(|d| d.code == "E_CAST_INVALID"))
+        {
+            Some("v0.10 M2+M5+M7 reject payload enum ==, match overflow, and float->bool cast".into())
+        } else { None }
+    };
+    push(&mut results, "MUT-82", "v010_mir", "v010_payload_enum_eq_float_bool_cast_match_ov_mutant", k82);
+
+    // MUT-83 (P-03): Mutant dropping Granlund-Montgomery MulHiU64 constant division strength reduction
+    let k83 = {
+        let src = "module mut83; fn f(n: u64) -> u64 effect(pure) { return (n / 10u64) ^ (n % 7u64); }";
+        let mut m0 = compile_to_mir(src).unwrap();
+        prove_module(&mut m0).unwrap();
+        let mut m3 = m0.clone();
+        optimize_module(&mut m3, OptLevel::O3);
+        let has_mulhi = m3.funcs[0].blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::MulHiU64 { .. }));
+        let has_div = m3.funcs[0].blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, MirInst::Binary { op: BinOp::Div | BinOp::Rem, .. }));
+        let mut h0 = EvalHeap::default();
+        let mut h3 = EvalHeap::default();
+        let r0 = eval_fn(&m0, "f", &[Val::Int(u64::MAX)], &mut h0);
+        let r3 = eval_fn(&m3, "f", &[Val::Int(u64::MAX)], &mut h3);
+        if has_mulhi && !has_div && r0.is_ok() && r0 == r3 {
+            Some("v0.10 P-03 rewrites /10 & %7 to MulHiU64 with exact u64::MAX parity".into())
+        } else { None }
+    };
+    push(&mut results, "MUT-83", "v010_opt", "v010_drop_granlund_mulhiu64_const_div_mutant", k83);
+
+    // MUT-84 (P-04+P-06): Mutant dropping Sub diff non-negativity proof or breaking eq_mask_u8/ctz64
+    let k84 = {
+        let src = r#"
+module mut84;
+@verify(strict)
+fn diff_ok(lo: u64, hi: u64) -> u64 effect(pure) requires(lo <= hi) {
+    let mut s: u64 = 0u64;
+    for i in lo..hi { s = s +% (i - lo); }
+    return s;
+}
+fn scan() -> u64 effect(pure) {
+    arena ws(1024u64) {
+        let mut b: MutSlice<u8> = ws.alloc_slice::<u8>(64u64);
+        b[17u64] = 99u8;
+        return bit::ctz64(simd::eq_mask_u8(b, 0u64, 99u8)) +% bit::ctz64(0u64);
+    }
+}
+"#;
+        let mut m0 = compile_to_mir(src).unwrap();
+        let ok_p = prove_module(&mut m0).map(|s| s.unproven_ops == 0).unwrap_or(false);
+        let mut h = EvalHeap::default();
+        let r = eval_fn(&m0, "scan", &[], &mut h);
+        if ok_p && r == Ok(Val::Int(17 + 64)) {
+            Some("v0.10 P-04 proves i-lo in strict mode & P-06 eq_mask_u8+ctz64 exact".into())
+        } else { None }
+    };
+    push(&mut results, "MUT-84", "v010_prover_core", "v010_p04_sub_diff_and_p06_eq_mask_ctz64_mutant", k84);
+
     let total_mutants = results.len();
     let killed = results.iter().filter(|r| r.killed).count();
     let survivors = total_mutants - killed;
@@ -1331,6 +1436,20 @@ pub fn run_formal_score(repo_root: &Path, skip_lean: bool) -> Result<String, Str
         "buggy_monolithic_avx512_sigills_skylake_sp",
         "fused_cmp_single_use_preserves_semantics",
         "buggy_elide_multiuse_cmp_corrupts_second_branch",
+        "checked_mul_product_bound_sound",
+        "buggy_unchecked_mul_wraps_2pow32_to_zero",
+        "buggy_u8_min_phi_forges_overflow_proof",
+        "call_contract_skip_mutated_set_sound",
+        "buggy_aliasing_sneak_forges_strict_oob",
+        "nat_expr_parens_preserve_precedence",
+        "buggy_flat_nat_proves_false_14_eq_20",
+        "cmov_pure_int_single_arm_noninterference",
+        "typed_inout_store32_preserves_adjacent_canary",
+        "buggy_64bit_inout_store_clobbers_canary",
+        "granlund_div_exact_from_error_bound",
+        "granlund_div10_exact_all_u64",
+        "eq_mask_avx2_split_matches_64b",
+        "ctz64_exact_boundaries",
     ];
     let found_fid = fidelity_markers.iter().filter(|m| has_thm(m)).count();
 

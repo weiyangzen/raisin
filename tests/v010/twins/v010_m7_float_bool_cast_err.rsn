@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_CAST_INVALID")
+module tests::v010::twins::v010_m7_float_bool_cast_err;
+// Twin ERR (M7): direct `f64 as bool` cast must be rejected with E_CAST_INVALID.
+
+fn bad_cast(x: f64) -> bool effect(pure) {
+    return x as bool;
+}
+
+fn main() -> i32 effect(pure) {
+    if bad_cast(1.5) {
+        return 1i32;
+    }
+    return 0i32;
+}

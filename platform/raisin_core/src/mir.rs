@@ -428,6 +428,25 @@ pub enum MirInst {
         lhs: VReg,
         rhs: VReg,
     },
+    /// v0.10 (P-06): Hardware 64-bit count-trailing-zeros (`tzcnt`/`bsf`, returns 64 on 0, `effect(pure)`).
+    BitCtz64 {
+        dst: VReg,
+        src: VReg,
+    },
+    /// v0.10 (P-06): Portable 64-byte byte-equality bitmask (`vpbroadcastb+vpcmpeqb+kmovq`/`vpmovmskb`, returns `u64` mask, `effect(pure)`).
+    SimdEqMaskU8 {
+        dst: VReg,
+        base: VReg,
+        byte_off: VReg,
+        needle: VReg,
+        bounds: BoundsProof,
+        span: Span,
+    },
+    /// v0.10 (P-06): Hardware non-faulting read prefetch hint (`prefetcht0 [base + byte_off]`, `effect(pure)`).
+    Prefetch {
+        base: VReg,
+        byte_off: VReg,
+    },
     /// v0.7: Overlap-safe runtime-bounds-checked byte copy (`memmove`, `effect(pure)`, returns `len as i64` or `-22`).
     MemCopy {
         dst: VReg,
@@ -1174,7 +1193,8 @@ fn eval_const_expr(
                         }
                         BinOp::Rem if bi != 0 => {
                             if p1.is_signed() && ai == lo && bi == -1 {
-                                Some(ConstVal::Int(p1, 0))
+                                errs.push(Diagnostic::err("E_LIT_OVERFLOW", format!("const remainder overflows {:?}", p1), node.span));
+                                return None;
                             } else {
                                 Some(ConstVal::Int(p1, wrap_const_int(p1, ai % bi)))
                             }
@@ -1309,10 +1329,10 @@ fn format_nat_expr(ast: &AstArena, eid: ExprId, errs: &mut Vec<Diagnostic>) -> O
     match &n.kind {
         ExprKind::IntLit { value, .. } => Some(value.to_string()),
         ExprKind::Binary { op: BinOp::Add | BinOp::AddWrap, lhs, rhs } => {
-            Some(format!("{} + {}", format_nat_expr(ast, *lhs, errs)?, format_nat_expr(ast, *rhs, errs)?))
+            Some(format!("({} + {})", format_nat_expr(ast, *lhs, errs)?, format_nat_expr(ast, *rhs, errs)?))
         }
         ExprKind::Binary { op: BinOp::Mul | BinOp::MulWrap, lhs, rhs } => {
-            Some(format!("{} * {}", format_nat_expr(ast, *lhs, errs)?, format_nat_expr(ast, *rhs, errs)?))
+            Some(format!("({} * {})", format_nat_expr(ast, *lhs, errs)?, format_nat_expr(ast, *rhs, errs)?))
         }
         _ => {
             errs.push(Diagnostic::err("E_THEOREM_NAT_EXPR", "refl theorem supports Nat literals with + and *", n.span));
@@ -2037,14 +2057,20 @@ impl<'a> FnLower<'a> {
             StmtKind::ForRange { var, start, end, inclusive, step, body, .. } => {
                 // F01: Validate start, end, and step strictly as U64 via ordinary expression lowering,
                 // AND materialize an immutable U64 snapshot `step_r` before zero-check & latch!
-                let s_r = self.lower_expr(*start, Some(&MirType::Prim(PrimType::U64)));
-                if self.vreg_types[s_r as usize] != MirType::Prim(PrimType::U64) {
-                    self.errs.push(Diagnostic::err("E_LOOP_TYPE_MISMATCH", format!("for-range start must have type u64, got {:?}", self.vreg_types[s_r as usize]), st.span));
+                // v0.10 (M4): Snapshot both `start` and `end` into immutable U64 VRegs so mutating
+                // bound variables inside the loop body cannot alter trip count or prover `start_iv`!
+                let s_raw = self.lower_expr(*start, Some(&MirType::Prim(PrimType::U64)));
+                if self.vreg_types[s_raw as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_LOOP_TYPE_MISMATCH", format!("for-range start must have type u64, got {:?}", self.vreg_types[s_raw as usize]), st.span));
                 }
-                let e_r = self.lower_expr(*end, Some(&MirType::Prim(PrimType::U64)));
-                if self.vreg_types[e_r as usize] != MirType::Prim(PrimType::U64) {
-                    self.errs.push(Diagnostic::err("E_LOOP_TYPE_MISMATCH", format!("for-range end must have type u64, got {:?}", self.vreg_types[e_r as usize]), st.span));
+                let s_r = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                self.emit(MirInst::Copy { dst: s_r, src: s_raw, ty: MirType::Prim(PrimType::U64) });
+                let e_raw = self.lower_expr(*end, Some(&MirType::Prim(PrimType::U64)));
+                if self.vreg_types[e_raw as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_LOOP_TYPE_MISMATCH", format!("for-range end must have type u64, got {:?}", self.vreg_types[e_raw as usize]), st.span));
                 }
+                let e_r = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                self.emit(MirInst::Copy { dst: e_r, src: e_raw, ty: MirType::Prim(PrimType::U64) });
                 let (step_lit, step_r) = match step {
                     None => {
                         let r = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
@@ -2289,19 +2315,17 @@ impl<'a> FnLower<'a> {
                                         saw_wild = true;
                                         has_wildcard = true;
                                     }
-                                    MatchPat::Int(iv) => {
+                                    MatchPat::Int { value, neg, suffix, overflow } => {
                                         if enum_name_opt.is_some() {
                                             self.errs.push(Diagnostic::err("E_MATCH_PATTERN", "integer pattern used on enum scrutinee", arm.span));
                                             continue;
                                         }
-                                        if !seen_tags.insert(*iv) {
-                                            self.errs.push(Diagnostic::err("E_MATCH_DUP_ARM", format!("duplicate integer match arm {}", iv), arm.span));
-                                        }
-                                        let mask_v = match cmp_ty {
-                                            PrimType::U8 => (*iv as u64) & 0xFF,
-                                            PrimType::I32 | PrimType::U32 => (*iv as u64) & 0xFFFF_FFFF,
-                                            _ => *iv as u64,
+                                        let Some(mask_v) = self.validate_match_int_pat(*value, *neg, suffix.as_deref(), *overflow, cmp_ty, arm.span) else {
+                                            continue;
                                         };
+                                        if !seen_tags.insert(mask_v as i64) {
+                                            self.errs.push(Diagnostic::err("E_MATCH_DUP_ARM", format!("duplicate integer match arm {}", if *neg { format!("-{}", value) } else { value.to_string() }), arm.span));
+                                        }
                                         let c_reg = self.alloc_vreg(MirType::Prim(cmp_ty), None);
                                         self.emit(MirInst::ConstInt { dst: c_reg, ty: cmp_ty, val: mask_v });
                                         let eq_r = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
@@ -2380,18 +2404,19 @@ impl<'a> FnLower<'a> {
                                 self.cur_bb = next_bb;
                             }
                         }
-                        MatchPat::Int(iv) => {
+                        MatchPat::Int { value, neg, suffix, overflow } => {
                             if enum_name_opt.is_some() {
                                 self.errs.push(Diagnostic::err("E_MATCH_PATTERN", "integer pattern used on enum scrutinee", arm.span));
                                 continue;
                             }
-                            if !seen_tags.insert(*iv) {
-                                self.errs.push(Diagnostic::err("E_MATCH_DUP_ARM", format!("duplicate integer match arm {}", iv), arm.span));
-                            }
-                            let mask_v = match cmp_ty {
-                                PrimType::U8 => (*iv as u64) & 0xFF,
-                                PrimType::I32 | PrimType::U32 => (*iv as u64) & 0xFFFF_FFFF,
-                                _ => *iv as u64,
+                            let mask_v = match self.validate_match_int_pat(*value, *neg, suffix.as_deref(), *overflow, cmp_ty, arm.span) {
+                                Some(v) => {
+                                    if !seen_tags.insert(v as i64) {
+                                        self.errs.push(Diagnostic::err("E_MATCH_DUP_ARM", format!("duplicate integer match arm {}", if *neg { format!("-{}", value) } else { value.to_string() }), arm.span));
+                                    }
+                                    v
+                                }
+                                None => 0u64,
                             };
                             let c_reg = self.alloc_vreg(MirType::Prim(cmp_ty), None);
                             self.emit(MirInst::ConstInt { dst: c_reg, ty: cmp_ty, val: mask_v });
@@ -2565,7 +2590,7 @@ impl<'a> FnLower<'a> {
                         return;
                     }
                 }
-                let final_r = self.apply_assign_op(dst, vr, op, &dty);
+                let final_r = self.apply_assign_op(dst, vr, op, &dty, span);
                 self.emit(MirInst::Copy { dst, src: final_r, ty: dty });
             }
             ExprKind::Index { base, index } => {
@@ -2603,7 +2628,7 @@ impl<'a> FnLower<'a> {
                 } else {
                     let old = self.alloc_vreg(MirType::Prim(elem), None);
                     self.emit(MirInst::Load { dst: old, base: br, index: ir, elem, col: None, bounds: BoundsProof::Unproven, align: AlignProof::Unaligned, alias, span });
-                    self.apply_assign_op(old, vr, op, &MirType::Prim(elem))
+                    self.apply_assign_op(old, vr, op, &MirType::Prim(elem), span)
                 };
                 self.emit(MirInst::Store { base: br, index: ir, val: val_to_store, elem, col: None, bounds: BoundsProof::Unproven, align: AlignProof::Unaligned, alias, span });
             }
@@ -2636,7 +2661,7 @@ impl<'a> FnLower<'a> {
                             } else {
                                 let old = self.alloc_vreg(MirType::Prim(col.elem), None);
                                 self.emit(MirInst::Load { dst: old, base: br, index: ir, elem: col.elem, col: Some(col.col_index), bounds: BoundsProof::Unproven, align: AlignProof::Unaligned, alias, span });
-                                self.apply_assign_op(old, vr, op, &MirType::Prim(col.elem))
+                                self.apply_assign_op(old, vr, op, &MirType::Prim(col.elem), span)
                             };
                             self.emit(MirInst::Store { base: br, index: ir, val: val_to_store, elem: col.elem, col: Some(col.col_index), bounds: BoundsProof::Unproven, align: AlignProof::Unaligned, alias, span });
                             return;
@@ -2654,7 +2679,18 @@ impl<'a> FnLower<'a> {
                     if !Self::types_compatible(&vty, &dty) {
                         self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", format!("struct field assignment type mismatch: expected {:?}, got {:?}", dty, vty), span));
                     }
-                    let final_r = self.apply_assign_op(fvr, vr, op, &dty);
+                    // v0.10 (M1): Mirror Ident struct assignment so nested struct field updates propagate to SROA leaves!
+                    if let MirType::Struct(ref sn) = dty {
+                        if op == AssignOp::Assign {
+                            if self.struct_fields.contains_key(&vr) {
+                                self.copy_sroa_into_existing(vr, fvr);
+                            } else {
+                                self.copy_agg_into_existing_sroa(vr, fvr, sn);
+                            }
+                            return;
+                        }
+                    }
+                    let final_r = self.apply_assign_op(fvr, vr, op, &dty, span);
                     self.emit(MirInst::Copy { dst: fvr, src: final_r, ty: dty });
                     return;
                 }
@@ -2666,7 +2702,61 @@ impl<'a> FnLower<'a> {
         }
     }
 
-    fn apply_assign_op(&mut self, lhs: VReg, rhs: VReg, op: AssignOp, ty: &MirType) -> VReg {
+    fn validate_match_int_pat(
+        &mut self,
+        value: u64,
+        neg: bool,
+        suffix: Option<&str>,
+        overflow: bool,
+        cmp_ty: PrimType,
+        sp: Span,
+    ) -> Option<u64> {
+        if overflow {
+            self.errs.push(Diagnostic::err("E_LIT_OVERFLOW", "integer literal in match pattern overflows 64 bits", sp));
+            return None;
+        }
+        if let Some(suf) = suffix {
+            let suf_ty = match suf {
+                "u8" => Some(PrimType::U8),
+                "i32" => Some(PrimType::I32),
+                "u32" => Some(PrimType::U32),
+                "i64" => Some(PrimType::I64),
+                "u64" => Some(PrimType::U64),
+                _ => None,
+            };
+            if suf_ty != Some(cmp_ty) {
+                self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", format!("match pattern suffix '{}' does not match scrutinee type {:?}", suf, cmp_ty), sp));
+                return None;
+            }
+        }
+        let signed_val: i128 = if neg { -(value as i128) } else { value as i128 };
+        let (lo, hi) = match cmp_ty {
+            PrimType::U8 => (0i128, u8::MAX as i128),
+            PrimType::I32 => (i32::MIN as i128, i32::MAX as i128),
+            PrimType::U32 => (0i128, u32::MAX as i128),
+            PrimType::I64 => (i64::MIN as i128, i64::MAX as i128),
+            PrimType::U64 => (0i128, u64::MAX as i128),
+            _ => {
+                self.errs.push(Diagnostic::err("E_MATCH_PATTERN", format!("integer pattern cannot match {:?}", cmp_ty), sp));
+                return None;
+            }
+        };
+        if signed_val < lo || signed_val > hi {
+            self.errs.push(Diagnostic::err("E_LIT_OVERFLOW", format!("match pattern {} out of range for {:?}", signed_val, cmp_ty), sp));
+            return None;
+        }
+        let bits = match cmp_ty {
+            PrimType::U8 => (signed_val as u64) & 0xFF,
+            PrimType::I32 => (signed_val as i32 as u32) as u64,
+            PrimType::U32 => (signed_val as u64) & 0xFFFF_FFFF,
+            PrimType::I64 => (signed_val as i64) as u64,
+            PrimType::U64 => signed_val as u64,
+            _ => 0,
+        };
+        Some(bits)
+    }
+
+    fn apply_assign_op(&mut self, lhs: VReg, rhs: VReg, op: AssignOp, ty: &MirType, sp: Span) -> VReg {
         if op == AssignOp::Assign { return rhs; }
         let bop = match op {
             AssignOp::AddEq => BinOp::AddWrap,
@@ -2679,6 +2769,16 @@ impl<'a> FnLower<'a> {
         };
         match ty {
             MirType::Prim(p) => {
+                // v0.10 (M8): Enforce primitive operator legality identically to ExprKind::Binary!
+                let valid = match bop {
+                    BinOp::AddWrap | BinOp::SubWrap | BinOp::MulWrap => p.is_int() || p.is_float(),
+                    BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => p.is_int() || *p == PrimType::Bool,
+                    _ => false,
+                };
+                if !valid {
+                    self.errs.push(Diagnostic::err("E_BINOP_INVALID_TYPE", format!("compound assignment {:?} is not defined for {:?}", op, p), sp));
+                    return rhs;
+                }
                 let dst = self.alloc_vreg(MirType::Prim(*p), None);
                 self.emit(MirInst::Binary { dst, op: bop, lhs, rhs, ty: *p, no_overflow_proven: false });
                 dst
@@ -2696,7 +2796,10 @@ impl<'a> FnLower<'a> {
                 self.emit(MirInst::SimdBin { dst, op: sop, lhs, rhs, ty: *st });
                 dst
             }
-            _ => rhs,
+            other => {
+                self.errs.push(Diagnostic::err("E_BINOP_INVALID_TYPE", format!("compound assignment {:?} is not defined for non-primitive type {:?}", op, other), sp));
+                rhs
+            }
         }
     }
 
@@ -3173,7 +3276,16 @@ impl<'a> FnLower<'a> {
                         self.emit(MirInst::SimdBin { dst, op: sop, lhs: lr, rhs: rr, ty: st });
                         dst
                     }
-                    MirType::Enum(_) if matches!(op, BinOp::Eq | BinOp::Ne) => {
+                    MirType::Enum(ref ename) if matches!(op, BinOp::Eq | BinOp::Ne) => {
+                        // v0.10 (M2): Only unit enums (`max_payload_slots == 0`) support scalar tag `==`/`!=`.
+                        let has_payload = self.enum_layouts.get(ename).map_or(false, |el| el.max_payload_slots > 0);
+                        if has_payload {
+                            self.errs.push(Diagnostic::err(
+                                "E_BINOP_INVALID_TYPE",
+                                format!("equality {:?} is not supported on payload enum '{}'; use `match` instead", op, ename),
+                                sp,
+                            ));
+                        }
                         let dst = self.alloc_vreg(MirType::Prim(PrimType::Bool), None);
                         self.emit(MirInst::Binary { dst, op, lhs: lr, rhs: rr, ty: PrimType::U32, no_overflow_proven: true });
                         dst
@@ -3260,6 +3372,13 @@ impl<'a> FnLower<'a> {
                         PrimType::U64
                     }
                 };
+                if (from.is_float() && to == PrimType::Bool) || (from == PrimType::Bool && to.is_float()) {
+                    self.errs.push(Diagnostic::err(
+                        "E_CAST_INVALID",
+                        format!("cannot cast directly between {:?} and {:?}; compare explicitly instead", from, to),
+                        sp,
+                    ));
+                }
                 let dst = self.alloc_vreg(MirType::Prim(to), None);
                 self.emit(MirInst::Cast { dst, src: sr, from, to });
                 dst
@@ -3433,16 +3552,13 @@ impl<'a> FnLower<'a> {
                 self.lower_call(callee, args, hint, sp)
             }
             ExprKind::SubSlice { base, lo, hi } => {
+                // v0.10 (M3): Evaluate `base` strictly ONCE; open-ended `hi: None` emits `MirInst::SliceLen(br)`.
                 let br = self.lower_expr(*base, None);
                 let lor = self.lower_expr(*lo, Some(&MirType::Prim(PrimType::U64)));
-                let hir = self.lower_expr(*hi, Some(&MirType::Prim(PrimType::U64)));
+                let bty = self.vreg_types[br as usize].clone();
                 if self.vreg_types[lor as usize] != MirType::Prim(PrimType::U64) {
                     self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", format!("sub-slice start must have type u64, got {:?}", self.vreg_types[lor as usize]), sp));
                 }
-                if self.vreg_types[hir as usize] != MirType::Prim(PrimType::U64) {
-                    self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", format!("sub-slice end must have type u64, got {:?}", self.vreg_types[hir as usize]), sp));
-                }
-                let bty = self.vreg_types[br as usize].clone();
                 // F-01: SubSlice inherits EXACT root provenance, region, and mutability (NEVER mints fresh Owned ID!)
                 let (elem, is_mut, dst_ty, alias) = match bty {
                     MirType::Slice { elem, region, prov } => (elem, false, MirType::Slice { elem, region, prov }, prov_to_alias(prov)),
@@ -3452,6 +3568,20 @@ impl<'a> FnLower<'a> {
                         let z = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
                         self.emit(MirInst::ConstInt { dst: z, ty: PrimType::U64, val: 0 });
                         return z;
+                    }
+                };
+                let hir = match hi {
+                    Some(he) => {
+                        let r = self.lower_expr(*he, Some(&MirType::Prim(PrimType::U64)));
+                        if self.vreg_types[r as usize] != MirType::Prim(PrimType::U64) {
+                            self.errs.push(Diagnostic::err("E_TYPE_MISMATCH", format!("sub-slice end must have type u64, got {:?}", self.vreg_types[r as usize]), sp));
+                        }
+                        r
+                    }
+                    None => {
+                        let r = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                        self.emit(MirInst::SliceLen { dst: r, slice: br });
+                        r
                     }
                 };
                 let dst = self.alloc_vreg(dst_ty, None);
@@ -4199,6 +4329,56 @@ impl<'a> FnLower<'a> {
                 let dst = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
                 self.emit(MirInst::MulHiU64 { dst, lhs: a, rhs: b });
                 return dst;
+            }
+            "bit::ctz64" => {
+                if args.len() != 1 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("bit::ctz64 expects 1 argument, got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                }
+                let x = self.lower_expr(args[0], Some(&MirType::Prim(PrimType::U64)));
+                if self.vreg_types[x as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "bit::ctz64 arg 0 requires u64", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                self.emit(MirInst::BitCtz64 { dst, src: x });
+                return dst;
+            }
+            "simd::eq_mask_u8" => {
+                if args.len() != 3 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("simd::eq_mask_u8 expects 3 arguments (slice, byte_off, needle), got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                }
+                let br = self.lower_expr(args[0], None);
+                let off = self.lower_expr(args[1], Some(&MirType::Prim(PrimType::U64)));
+                let needle = self.lower_expr(args[2], Some(&MirType::Prim(PrimType::U8)));
+                if !matches!(self.vreg_types[br as usize], MirType::Slice { elem: PrimType::U8, .. } | MirType::MutSlice { elem: PrimType::U8, .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "simd::eq_mask_u8 arg 0 requires Slice<u8> or MutSlice<u8>", sp));
+                }
+                if self.vreg_types[off as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "simd::eq_mask_u8 arg 1 requires u64", sp));
+                }
+                if self.vreg_types[needle as usize] != MirType::Prim(PrimType::U8) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "simd::eq_mask_u8 arg 2 requires u8", sp));
+                }
+                let dst = self.alloc_vreg(MirType::Prim(PrimType::U64), None);
+                self.emit(MirInst::SimdEqMaskU8 { dst, base: br, byte_off: off, needle, bounds: BoundsProof::Unproven, span: sp });
+                return dst;
+            }
+            "mem::prefetch_r0" => {
+                if args.len() != 2 {
+                    self.errs.push(Diagnostic::err("E_CALL_ARITY", format!("mem::prefetch_r0 expects 2 arguments (slice, byte_off), got {}", args.len()), sp));
+                    return self.alloc_vreg(MirType::Prim(PrimType::Void), None);
+                }
+                let br = self.lower_expr(args[0], None);
+                let off = self.lower_expr(args[1], Some(&MirType::Prim(PrimType::U64)));
+                if !matches!(self.vreg_types[br as usize], MirType::Slice { .. } | MirType::MutSlice { .. }) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "mem::prefetch_r0 arg 0 requires Slice<T> or MutSlice<T>", sp));
+                }
+                if self.vreg_types[off as usize] != MirType::Prim(PrimType::U64) {
+                    self.errs.push(Diagnostic::err("E_CALL_ARG_TYPE", "mem::prefetch_r0 arg 1 requires u64", sp));
+                }
+                self.emit(MirInst::Prefetch { base: br, byte_off: off });
+                return self.alloc_vreg(MirType::Prim(PrimType::Void), None);
             }
             "mem::copy" => {
                 if args.len() != 5 {

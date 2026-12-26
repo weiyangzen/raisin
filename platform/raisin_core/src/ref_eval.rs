@@ -756,6 +756,29 @@ pub fn eval_fn_with_config(
                     let hi = (((a as u128) * (b as u128)) >> 64) as u64;
                     regs[*dst as usize] = Val::Int(hi);
                 }
+                MirInst::BitCtz64 { dst, src } => {
+                    let v = as_u64(&regs[*src as usize]);
+                    regs[*dst as usize] = Val::Int(v.trailing_zeros() as u64);
+                }
+                MirInst::SimdEqMaskU8 { dst, base, byte_off, needle, .. } => {
+                    let Val::Buf { id, len, .. } = regs[*base as usize] else { return Err("SimdEqMaskU8 non-buf".into()); };
+                    heap.check_buf_live(id)?;
+                    let off = as_u64(&regs[*byte_off as usize]);
+                    let target = (as_u64(&regs[*needle as usize]) & 0xFF) as u8;
+                    if off > len || (len - off) < 64 {
+                        return Err(format!("OOB SimdEqMaskU8 off={} len={}", off, len));
+                    }
+                    let slice = &heap.buf_col_slice(id, 0)?[off as usize..(off as usize + 64)];
+                    let mut mask = 0u64;
+                    for (i, &b) in slice.iter().enumerate() {
+                        if b == target { mask |= 1u64 << i; }
+                    }
+                    regs[*dst as usize] = Val::Int(mask);
+                }
+                MirInst::Prefetch { base, .. } => {
+                    let Val::Buf { id, .. } = regs[*base as usize] else { return Err("Prefetch non-buf".into()); };
+                    heap.check_buf_live(id)?;
+                }
                 MirInst::MemCopy { dst, dst_buf, dst_off, src_buf, src_off, len, .. } => {
                     let Val::Buf { id: did, len: dlen, .. } = regs[*dst_buf as usize] else { return Err("MemCopy dst non-buf".into()); };
                     let Val::Buf { id: sid, len: slen, .. } = regs[*src_buf as usize] else { return Err("MemCopy src non-buf".into()); };
@@ -1009,8 +1032,15 @@ pub fn eval_fn_with_config(
                             let mut diff = 0u8;
                             for i in 0..16 { diff |= expected_tag[i] ^ computed_tag[i]; }
                             if diff != 0 {
-                                // Match native disjoint zero-on-fail semantics (leave untouched if overlapping in-place)
-                                let disjoint = oid != iid || (ooff + n <= ioff) || (ioff + n <= ooff);
+                                // v0.10 (M6): Resolve root backing buffers so overlapping sub-slice views
+                                // match native physical-address non-zeroing semantics identically!
+                                let (r_out, b_out) = heap.resolve_root(oid)?;
+                                let (r_in, b_in) = heap.resolve_root(iid)?;
+                                let o_start = (b_out as u64).saturating_add(ooff);
+                                let i_start = (b_in as u64).saturating_add(ioff);
+                                let disjoint = r_out != r_in
+                                    || o_start.saturating_add(n) <= i_start
+                                    || i_start.saturating_add(n) <= o_start;
                                 if disjoint && n > 0 {
                                     heap.buf_col_slice_mut(oid, 0)?[ooff as usize..(ooff + n) as usize].fill(0);
                                 }

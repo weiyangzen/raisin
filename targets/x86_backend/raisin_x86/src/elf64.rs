@@ -33,6 +33,9 @@ pub fn emit_elf64_exec_opts(compiled: &CompiledModule, with_symbols: bool) -> Re
                 .into(),
         );
     };
+    if let Some(ref err) = compiled.main_sig_err {
+        return Err(err.clone());
+    }
     let mut stub = X86Asm::new();
     // Linux kernel enters `_start` with `rsp % 16 == 0`, `[rsp] == argc`, `rsp + 8 == argv`.
     stub.mov_load64(Reg::Rax, Reg::Rsp, 0);
@@ -42,7 +45,11 @@ pub fn emit_elf64_exec_opts(compiled: &CompiledModule, with_symbols: bool) -> Re
     let call_pos = stub.code.len();
     stub.code.push(0xE8);
     stub.code.extend_from_slice(&0i32.to_le_bytes());
-    stub.mov_rr(Reg::Rdi, Reg::Rax);
+    if compiled.main_returns_void {
+        stub.xor_rr32(Reg::Rdi, Reg::Rdi);
+    } else {
+        stub.mov_rr(Reg::Rdi, Reg::Rax);
+    }
     stub.mov_ri64(Reg::Rax, 231); // SYS_exit_group
     stub.syscall();
     stub.align16();
@@ -245,15 +252,39 @@ fn c_slice_struct_name(elem: PrimType, is_mut: bool) -> Result<String, String> {
     Ok(if is_mut { format!("raisin_mut_slice_{}", tag) } else { format!("raisin_slice_{}", tag) })
 }
 
-/// v0.9 (#9 Carbon P0-TRAP #7): Emit C99/C11 `.h` header for all `@export("sym")` functions matching
-/// Raisin's exact SysV `compute_fn_abi` (`Slice<T>` -> `(ptr, len)` 2-arg / 2-field return struct,
-/// `Table<S>` -> `(void* const* cols, uint64_t len)`, `inout Prim` -> `T*`).
+fn sanitize_c_param(name: &str, used: &mut std::collections::HashSet<String>) -> String {
+    const C_KEYWORDS: &[&str] = &[
+        "auto", "break", "case", "char", "const", "continue", "default", "do", "double",
+        "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long",
+        "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct",
+        "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "_Bool",
+        "bool", "true", "false", "class", "namespace", "template", "typename", "virtual",
+    ];
+    let mut cand = if C_KEYWORDS.contains(&name) { format!("{}_arg", name) } else { name.to_string() };
+    while !used.insert(cand.clone()) {
+        cand.push('_');
+    }
+    cand
+}
+
+/// v0.9 (#9 Carbon P0-TRAP #7) + v0.10 (A12): Emit C99/C11 `.h` header for all `@export("sym")` functions matching
+/// Raisin's exact SysV `compute_fn_abi` with C99 keyword/collision sanitization & duplicate export rejection.
 pub fn emit_c_header(mir: &MirModule) -> Result<String, String> {
     let mut typedefs: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     let mut decls: Vec<String> = Vec::new();
+    let mut seen_syms: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for f in &mir.funcs {
         let Some(ref sym) = f.export_sym else { continue; };
+        let valid_ident = !sym.is_empty()
+            && (sym.as_bytes()[0].is_ascii_alphabetic() || sym.as_bytes()[0] == b'_')
+            && sym.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !valid_ident {
+            return Err(format!("E_EXPORT_HEADER_ABI: @export(\"{}\") is not a valid C identifier", sym));
+        }
+        if !seen_syms.insert(sym.clone()) {
+            return Err(format!("E_DUP_EXPORT_SYM: duplicate @export(\"{}\") symbol", sym));
+        }
         let ret_str = match &f.ret_ty {
             MirType::Prim(p) => c_prim_type(*p)?.to_string(),
             MirType::Enum(en) if mir.enums.get(en).is_none_or(|e| e.max_payload_slots == 0) => "uint32_t".into(),
@@ -278,36 +309,45 @@ pub fn emit_c_header(mir: &MirModule) -> Result<String, String> {
         };
 
         let mut c_params: Vec<String> = Vec::new();
+        let mut used_pnames: std::collections::HashSet<String> = std::collections::HashSet::new();
         for p in &f.params {
             match &p.ty {
                 MirType::Prim(pt) if *pt != PrimType::Void => {
                     let ct = c_prim_type(*pt)?;
+                    let pn = sanitize_c_param(&p.name, &mut used_pnames);
                     if p.is_inout {
-                        c_params.push(format!("{}* {}", ct, p.name));
+                        c_params.push(format!("{}* {}", ct, pn));
                     } else {
-                        c_params.push(format!("{} {}", ct, p.name));
+                        c_params.push(format!("{} {}", ct, pn));
                     }
                 }
                 MirType::Enum(en) if mir.enums.get(en).is_none_or(|e| e.max_payload_slots == 0) => {
+                    let pn = sanitize_c_param(&p.name, &mut used_pnames);
                     if p.is_inout {
-                        c_params.push(format!("uint32_t* {}", p.name));
+                        c_params.push(format!("uint32_t* {}", pn));
                     } else {
-                        c_params.push(format!("uint32_t {}", p.name));
+                        c_params.push(format!("uint32_t {}", pn));
                     }
                 }
                 MirType::Slice { elem, .. } => {
                     let ct = c_prim_type(*elem)?;
-                    c_params.push(format!("const {}* {}_ptr", ct, p.name));
-                    c_params.push(format!("uint64_t {}_len", p.name));
+                    let p_ptr = sanitize_c_param(&format!("{}_ptr", p.name), &mut used_pnames);
+                    let p_len = sanitize_c_param(&format!("{}_len", p.name), &mut used_pnames);
+                    c_params.push(format!("const {}* {}", ct, p_ptr));
+                    c_params.push(format!("uint64_t {}", p_len));
                 }
                 MirType::MutSlice { elem, .. } => {
                     let ct = c_prim_type(*elem)?;
-                    c_params.push(format!("{}* {}_ptr", ct, p.name));
-                    c_params.push(format!("uint64_t {}_len", p.name));
+                    let p_ptr = sanitize_c_param(&format!("{}_ptr", p.name), &mut used_pnames);
+                    let p_len = sanitize_c_param(&format!("{}_len", p.name), &mut used_pnames);
+                    c_params.push(format!("{}* {}", ct, p_ptr));
+                    c_params.push(format!("uint64_t {}", p_len));
                 }
                 MirType::Table { .. } => {
-                    c_params.push(format!("void* const* {}_cols", p.name));
-                    c_params.push(format!("uint64_t {}_len", p.name));
+                    let p_cols = sanitize_c_param(&format!("{}_cols", p.name), &mut used_pnames);
+                    let p_len = sanitize_c_param(&format!("{}_len", p.name), &mut used_pnames);
+                    c_params.push(format!("void* const* {}", p_cols));
+                    c_params.push(format!("uint64_t {}", p_len));
                 }
                 other => {
                     return Err(format!(
@@ -398,9 +438,26 @@ pub fn emit_elf64_obj(compiled: &CompiledModule) -> Vec<u8> {
         idx
     });
 
+    // v0.10 (A12): Emit non-@export private/stdlib functions as STB_LOCAL strictly BEFORE `first_global_sym`
+    // (`sh_info`) so linking two Raisin `.o` libraries never collides on internal helpers or imported stdlib!
+    for fi in &compiled.funcs {
+        if fi.is_exported { continue; }
+        let name_off = push_cstr(&mut strtab, &fi.export_sym);
+        let mut sym = [0u8; 24];
+        put_u32(&mut sym, 0, name_off);
+        sym[4] = 2; // STB_LOCAL (0 << 4) | STT_FUNC (2)
+        sym[5] = 0; // STV_DEFAULT
+        put_u16(&mut sym, 6, sec_text);
+        put_u64(&mut sym, 8, fi.offset as u64);
+        put_u64(&mut sym, 16, fi.size as u64);
+        symtab.extend_from_slice(&sym);
+        next_sym_idx += 1;
+    }
+
     let first_global_sym = next_sym_idx;
     let mut sym_idx_map = std::collections::HashMap::<String, u32>::new();
     for fi in &compiled.funcs {
+        if !fi.is_exported { continue; }
         let name_off = push_cstr(&mut strtab, &fi.export_sym);
         let mut sym = [0u8; 24];
         put_u32(&mut sym, 0, name_off);

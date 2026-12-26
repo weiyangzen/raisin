@@ -111,3 +111,14 @@ budget_enforcement: empirical
   - est_loc: 1250
   - estimate_basis: incremental delta over VER-008: formal/Specs/V09Soundness.lean & lakefile.toml (~460 LOC) + raisin_verify v0.9 regression twins & live pass-mutant cases (~670 LOC) + gate VER-011.sh (~120 LOC)
   - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
+
+- [x] [VER-012] Lean 4.29 `v0.10` Soundness Proofs (`formal/Specs/V10Soundness.lean`), Extended Regression Twins & Live Pass-Mutation Suite (`formal/`, `targets/formal_verify/raisin_verify/`): Mechanize in `formal/Specs/V10Soundness.lean` (`0 sorry`, `0 axiom`, Standard Axioms `{propext, Classical.choice, Quot.sound}` Only, `>= 20` Public Theorems) with Negative Sensitivity Counterexamples: (1) `S1`/`S3` Overflow-Free `ProductBound` vs Unchecked `MulWrap`/`u8` `.min(phi)` Counterexamples; (2) `S2` Mutated-`inout` Call-Contract Exclusion vs Aliasing `sneak(x, x)` Counterexample; (3) `S4` Parenthesized Nat Precedence `(a + b) * c` vs Flat `a + b * c` Counterexample; (4) `A2`/`A3` Pure-Int Single-Arm CMOV Non-Interference vs Multi-Var/Slice Counterexample; (5) `P-03` Granlund–Montgomery `MulHiU64` Constant Division Exactness; (6) `P-04` BitAnd Mask (`x & m <= m`) & `Rem` (`x % m < m`) Bounds Soundness; (7) `P-06` `eq_mask_u8` Bitmask & `ctz64` Exactness; Preserve `formal/coverage_obligations.json` & `VER-007.sh`–`VER-011.sh` Untouched While Extending `raisin-verify` Twins (`>= 152`) & Live Pass Mutants (`>= 84`, `0` Survivors, `100.00/100`)
+  - layer: L25
+  - depends_on: [VER-011, plt#PLT-012]
+  - owned_paths: formal/Specs/V10Soundness.lean, formal/lakefile.toml, targets/formal_verify/raisin_verify/, verify/gates/VER-012.sh
+  - oracle: verify/gates/VER-012.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 950
+  - estimate_basis: incremental delta over VER-011: formal/Specs/V10Soundness.lean & lakefile.toml (~380 LOC) + raisin_verify v0.10 regression twins & live pass-mutant cases (~450 LOC) + gate VER-012.sh (~120 LOC)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]

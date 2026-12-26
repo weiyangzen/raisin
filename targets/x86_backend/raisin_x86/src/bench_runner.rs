@@ -111,9 +111,9 @@ pub fn parse_bench_args(args: &[String]) -> Result<BenchOpts, String> {
         i += 1;
     }
 
-    if cpu == "auto" {
-        cpu = detect_cpu_flag();
-    }
+    // v0.10 (A8): Keep `"auto"` passed through to `raisin build --cpu auto` so Skylake-X / Cascade Lake
+    // preserves exact host `CpuFeatures` (`-sha,-vpclmul`) instead of flattening to coarse `"avx512"`!
+    let _ = detect_cpu_flag;
     Ok(BenchOpts {
         repo_root,
         cpu,

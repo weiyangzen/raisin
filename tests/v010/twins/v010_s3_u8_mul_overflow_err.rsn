@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_ARITH_OVERFLOW")
+module tests::v010::twins::v010_s3_u8_mul_overflow_err;
+
+fn mul_u8_wrap(s: Slice<u8>, rows: u8, cols: u8) -> u8 effect(pure)
+    requires(rows == 20)
+    requires(cols == 20)
+    requires(s.len >= rows * cols)
+{
+    let y: u8 = 19u8;
+    let p: u8 = y * cols;
+    return p;
+}

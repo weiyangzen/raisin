@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+@expect_err("E_BINOP_INVALID_TYPE")
+module tests::v010::twins::v010_m2_payload_enum_eq_err;
+// Twin ERR (M2): payload enum `==` must be rejected with E_BINOP_INVALID_TYPE.
+
+enum Opt {
+    None,
+    Some(i64),
+}
+
+fn bad_eq(a: Opt, b: Opt) -> bool effect(pure) {
+    return a == b;
+}
+
+fn main() -> i32 effect(pure) {
+    if bad_eq(Opt::Some(1i64), Opt::Some(2i64)) {
+        return 1i32;
+    }
+    return 0i32;
+}

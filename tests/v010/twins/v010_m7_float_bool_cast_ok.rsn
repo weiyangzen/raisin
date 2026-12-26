@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+module tests::v010::twins::v010_m7_float_bool_cast_ok;
+// Twin OK (M7): explicit float comparison to 0.0 remains legal.
+
+fn is_nonzero_f64(x: f64) -> bool effect(pure) {
+    return x != 0.0;
+}
+
+fn main() -> i32 effect(pure) {
+    if is_nonzero_f64(1.5) && !is_nonzero_f64(0.0) {
+        return 0i32;
+    }
+    return 1i32;
+}

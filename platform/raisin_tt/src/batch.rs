@@ -236,17 +236,68 @@ fn check_one(arena: &mut Arena, ob: &ProofObligation) -> Result<(), String> {
 }
 
 fn parse_simple_nat(arena: &mut Arena, s: &str) -> Result<TermId, String> {
-    let s = s.trim();
-    if let Some((l, r)) = s.split_once('+') {
-        let lt = parse_simple_nat(arena, l)?;
-        let rt = parse_simple_nat(arena, r)?;
-        return Ok(arena.mk(Term::NatBin { op: NatOp::Add, lhs: lt, rhs: rt }));
+    let bytes = s.as_bytes();
+    let mut pos = 0usize;
+    let term = parse_nat_add(arena, bytes, &mut pos)?;
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() { pos += 1; }
+    if pos != bytes.len() {
+        return Err(format!("trailing tokens in nat expr '{}'", s));
     }
-    if let Some((l, r)) = s.split_once('*') {
-        let lt = parse_simple_nat(arena, l)?;
-        let rt = parse_simple_nat(arena, r)?;
-        return Ok(arena.mk(Term::NatBin { op: NatOp::Mul, lhs: lt, rhs: rt }));
+    Ok(term)
+}
+
+fn skip_nat_ws(b: &[u8], pos: &mut usize) {
+    while *pos < b.len() && b[*pos].is_ascii_whitespace() { *pos += 1; }
+}
+
+fn parse_nat_add(arena: &mut Arena, b: &[u8], pos: &mut usize) -> Result<TermId, String> {
+    let mut lhs = parse_nat_mul(arena, b, pos)?;
+    loop {
+        skip_nat_ws(b, pos);
+        if *pos < b.len() && b[*pos] == b'+' {
+            *pos += 1;
+            let rhs = parse_nat_mul(arena, b, pos)?;
+            lhs = arena.mk(Term::NatBin { op: NatOp::Add, lhs, rhs });
+        } else {
+            break;
+        }
     }
+    Ok(lhs)
+}
+
+fn parse_nat_mul(arena: &mut Arena, b: &[u8], pos: &mut usize) -> Result<TermId, String> {
+    let mut lhs = parse_nat_atom(arena, b, pos)?;
+    loop {
+        skip_nat_ws(b, pos);
+        if *pos < b.len() && b[*pos] == b'*' {
+            *pos += 1;
+            let rhs = parse_nat_atom(arena, b, pos)?;
+            lhs = arena.mk(Term::NatBin { op: NatOp::Mul, lhs, rhs });
+        } else {
+            break;
+        }
+    }
+    Ok(lhs)
+}
+
+fn parse_nat_atom(arena: &mut Arena, b: &[u8], pos: &mut usize) -> Result<TermId, String> {
+    skip_nat_ws(b, pos);
+    if *pos < b.len() && b[*pos] == b'(' {
+        *pos += 1;
+        let inner = parse_nat_add(arena, b, pos)?;
+        skip_nat_ws(b, pos);
+        if *pos >= b.len() || b[*pos] != b')' {
+            return Err("unclosed '(' in nat expr".into());
+        }
+        *pos += 1;
+        return Ok(inner);
+    }
+    let start = *pos;
+    while *pos < b.len() && b[*pos].is_ascii_digit() { *pos += 1; }
+    if *pos == start {
+        return Err(format!("expected nat literal at pos {}", start));
+    }
+    let s = std::str::from_utf8(&b[start..*pos]).map_err(|_| "utf8 error")?;
     let v = s.parse::<u64>().map_err(|_| format!("invalid nat expr '{}'", s))?;
     Ok(arena.mk(Term::NatLit(v)))
 }

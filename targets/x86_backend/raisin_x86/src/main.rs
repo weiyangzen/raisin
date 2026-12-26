@@ -213,7 +213,9 @@ pub fn parse_build_args(args: &[String]) -> Result<BuildOpts, String> {
     let mut input: Option<String> = None;
     let mut output: Option<String> = None;
     let mut opt = OptLevel::O3;
-    let mut features = CpuFeatures::from_target(CpuTarget::Avx512);
+    // v0.10 (A7): Default to host-detected CpuFeatures (matching `raisin run`) so AVX2-only / Skylake-X
+    // machines never SIGILL when invoking `raisin build` without an explicit `--cpu` flag!
+    let mut features = CpuFeatures::detect_host().1;
     let mut feature_specs: Vec<String> = Vec::new();
     let mut emit_mode = EmitMode::Elf;
     let mut emit_header: Option<String> = None;

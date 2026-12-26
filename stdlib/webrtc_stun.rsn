@@ -704,6 +704,26 @@ fn srtp_build_nonce(
     mem::store_u32_be(nonce_out, nonce_off +% 8u64, s1 ^ p1);
 }
 
+// v0.10 (B3, sibling of #6): Compute RFC 3550 §5.1–§5.3.1 + RFC 8285 RTP header length
+// (12B fixed + 4*CC CSRC bytes + optional 4 + 4*ext_words header extension). Returns 0 if malformed/truncated.
+@verify(checked)
+fn rtp_header_len(pkt: Slice<u8>, off: u64, pkt_len: u64) -> u64 effect(pure) {
+    if pkt_len < RTP_HDR_LEN || off > pkt.len || pkt.len -% off < pkt_len { return 0u64; }
+    let b0: u8 = pkt[off];
+    if (b0 & 0x1Fu8) == 0u8 { return RTP_HDR_LEN; }
+    let cc: u64 = (b0 & 0x0Fu8) as u64;
+    let mut hdr: u64 = RTP_HDR_LEN +% (cc << 2u64);
+    if hdr > pkt_len { return 0u64; }
+    if (b0 & 0x10u8) != 0u8 {
+        if hdr +% 4u64 > pkt_len { return 0u64; }
+        let ext_words: u64 = mem::load_u16_be(pkt, off +% hdr +% 2u64) as u64;
+        let ext_bytes: u64 = 4u64 +% (ext_words << 2u64);
+        if ext_bytes > pkt_len -% hdr { return 0u64; }
+        hdr = hdr +% ext_bytes;
+    }
+    return hdr;
+}
+
 @verify(checked)
 fn srtp_protect_pkt(
     key32: Slice<u8>,
@@ -717,8 +737,14 @@ fn srtp_protect_pkt(
     srtp_out: MutSlice<u8>,
     out_off: u64,
 ) -> u64 effect(pure) {
-    // Copy 12-byte RTP header as cleartext AAD
-    let _c: i64 = mem::copy(srtp_out, out_off, rtp_in, in_off, RTP_HDR_LEN);
+    let total_rtp: u64 = RTP_HDR_LEN +% payload_len;
+    let hdr_len: u64 = rtp_header_len(rtp_in, in_off, total_rtp);
+    if hdr_len == 0u64 || out_off > srtp_out.len || srtp_out.len -% out_off < total_rtp +% 16u64 {
+        return 0u64;
+    }
+    let real_payload: u64 = total_rtp -% hdr_len;
+    // Copy full RFC 3550/8285 RTP header (base + CSRC + extension) as cleartext AAD
+    let _c: i64 = mem::copy(srtp_out, out_off, rtp_in, in_off, hdr_len);
     let seq: u32 = mem::load_u16_be(rtp_in, in_off +% 2u64);
     let ssrc: u32 = mem::load_u32_be(rtp_in, in_off +% 8u64);
     arena na(64u64) {
@@ -727,13 +753,13 @@ fn srtp_protect_pkt(
         chacha20_poly1305_seal(
             key32, key_off,
             nonce, 0u64,
-            rtp_in, in_off, RTP_HDR_LEN,
-            rtp_in, in_off +% RTP_HDR_LEN, payload_len,
-            srtp_out, out_off +% RTP_HDR_LEN,
-            srtp_out, out_off +% RTP_HDR_LEN +% payload_len,
+            rtp_in, in_off, hdr_len,
+            rtp_in, in_off +% hdr_len, real_payload,
+            srtp_out, out_off +% hdr_len,
+            srtp_out, out_off +% total_rtp,
         );
     }
-    return RTP_HDR_LEN +% payload_len +% 16u64;
+    return total_rtp +% 16u64;
 }
 
 @must_use
@@ -750,9 +776,12 @@ fn srtp_unprotect_pkt(
     rtp_out: MutSlice<u8>,
     out_off: u64,
 ) -> bool effect(pure) {
-    if srtp_len < RTP_HDR_LEN +% 16u64 { return false; }
-    let payload_len: u64 = srtp_len -% RTP_HDR_LEN -% 16u64;
-    let _c: i64 = mem::copy(rtp_out, out_off, srtp_in, in_off, RTP_HDR_LEN);
+    if srtp_len < RTP_HDR_LEN +% 16u64 || in_off > srtp_in.len || srtp_in.len -% in_off < srtp_len { return false; }
+    let rtp_len: u64 = srtp_len -% 16u64;
+    let hdr_len: u64 = rtp_header_len(srtp_in, in_off, rtp_len);
+    if hdr_len == 0u64 || out_off > rtp_out.len || rtp_out.len -% out_off < rtp_len { return false; }
+    let payload_len: u64 = rtp_len -% hdr_len;
+    let _c: i64 = mem::copy(rtp_out, out_off, srtp_in, in_off, hdr_len);
     let seq: u32 = mem::load_u16_be(srtp_in, in_off +% 2u64);
     let ssrc: u32 = mem::load_u32_be(srtp_in, in_off +% 8u64);
     let mut ok: bool = false;
@@ -762,16 +791,16 @@ fn srtp_unprotect_pkt(
         ok = chacha20_poly1305_open(
             key32, key_off,
             nonce, 0u64,
-            srtp_in, in_off, RTP_HDR_LEN,
-            srtp_in, in_off +% RTP_HDR_LEN, payload_len,
-            srtp_in, in_off +% RTP_HDR_LEN +% payload_len,
-            rtp_out, out_off +% RTP_HDR_LEN,
+            srtp_in, in_off, hdr_len,
+            srtp_in, in_off +% hdr_len, payload_len,
+            srtp_in, in_off +% rtp_len,
+            rtp_out, out_off +% hdr_len,
         );
     }
     return ok;
 }
 
-// v0.8 A2 Fast Path: Zero-Arena Inline Fused Single-Pass AVX-512 ChaCha20+Poly1305 SRTP!
+// v0.8 A2 Fast Path + v0.10 (B3) RFC 3550/8285 RTP header extension support (zero overhead when X=0, CC=0!)
 @verify(checked)
 fn srtp_protect_pkt_fast(
     key32: Slice<u8>,
@@ -786,21 +815,30 @@ fn srtp_protect_pkt_fast(
     srtp_out: MutSlice<u8>,
     out_off: u64,
 ) -> u64 effect(pure) {
-    // Copy 12-byte RTP header as cleartext AAD (2 register ops!)
-    mem::store_u64_le(srtp_out, out_off, mem::load_u64_le(rtp_in, in_off));
-    mem::store_u32_le(srtp_out, out_off +% 8u64, mem::load_u32_le(rtp_in, in_off +% 8u64));
+    let total_rtp: u64 = RTP_HDR_LEN +% payload_len;
+    let hdr_len: u64 = rtp_header_len(rtp_in, in_off, total_rtp);
+    if hdr_len == 0u64 || out_off > srtp_out.len || srtp_out.len -% out_off < total_rtp +% 16u64 {
+        return 0u64;
+    }
+    if hdr_len == RTP_HDR_LEN {
+        mem::store_u64_le(srtp_out, out_off, mem::load_u64_le(rtp_in, in_off));
+        mem::store_u32_le(srtp_out, out_off +% 8u64, mem::load_u32_le(rtp_in, in_off +% 8u64));
+    } else {
+        let _c: i64 = mem::copy(srtp_out, out_off, rtp_in, in_off, hdr_len);
+    }
+    let real_payload: u64 = total_rtp -% hdr_len;
     let seq: u32 = mem::load_u16_be(rtp_in, in_off +% 2u64);
     let ssrc: u32 = mem::load_u32_be(rtp_in, in_off +% 8u64);
     srtp_build_nonce(salt12, salt_off, ssrc, roc, seq, nonce_tmp, 0u64);
     let _r: i64 = crypto::aead_chacha20_poly1305_seal(
         key32, key_off,
         nonce_tmp, 0u64,
-        rtp_in, in_off, RTP_HDR_LEN,
-        rtp_in, in_off +% RTP_HDR_LEN, payload_len,
-        srtp_out, out_off +% RTP_HDR_LEN,
-        srtp_out, out_off +% RTP_HDR_LEN +% payload_len,
+        rtp_in, in_off, hdr_len,
+        rtp_in, in_off +% hdr_len, real_payload,
+        srtp_out, out_off +% hdr_len,
+        srtp_out, out_off +% total_rtp,
     );
-    return RTP_HDR_LEN +% payload_len +% 16u64;
+    return total_rtp +% 16u64;
 }
 
 @must_use
@@ -818,20 +856,27 @@ fn srtp_unprotect_pkt_fast(
     rtp_out: MutSlice<u8>,
     out_off: u64,
 ) -> bool effect(pure) {
-    if srtp_len < RTP_HDR_LEN +% 16u64 { return false; }
-    let payload_len: u64 = srtp_len -% RTP_HDR_LEN -% 16u64;
-    mem::store_u64_le(rtp_out, out_off, mem::load_u64_le(srtp_in, in_off));
-    mem::store_u32_le(rtp_out, out_off +% 8u64, mem::load_u32_le(srtp_in, in_off +% 8u64));
+    if srtp_len < RTP_HDR_LEN +% 16u64 || in_off > srtp_in.len || srtp_in.len -% in_off < srtp_len { return false; }
+    let rtp_len: u64 = srtp_len -% 16u64;
+    let hdr_len: u64 = rtp_header_len(srtp_in, in_off, rtp_len);
+    if hdr_len == 0u64 || out_off > rtp_out.len || rtp_out.len -% out_off < rtp_len { return false; }
+    let payload_len: u64 = rtp_len -% hdr_len;
+    if hdr_len == RTP_HDR_LEN {
+        mem::store_u64_le(rtp_out, out_off, mem::load_u64_le(srtp_in, in_off));
+        mem::store_u32_le(rtp_out, out_off +% 8u64, mem::load_u32_le(srtp_in, in_off +% 8u64));
+    } else {
+        let _c: i64 = mem::copy(rtp_out, out_off, srtp_in, in_off, hdr_len);
+    }
     let seq: u32 = mem::load_u16_be(srtp_in, in_off +% 2u64);
     let ssrc: u32 = mem::load_u32_be(srtp_in, in_off +% 8u64);
     srtp_build_nonce(salt12, salt_off, ssrc, roc, seq, nonce_tmp, 0u64);
     let rc: i64 = crypto::aead_chacha20_poly1305_open(
         key32, key_off,
         nonce_tmp, 0u64,
-        srtp_in, in_off, RTP_HDR_LEN,
-        srtp_in, in_off +% RTP_HDR_LEN, payload_len,
-        srtp_in, in_off +% RTP_HDR_LEN +% payload_len,
-        rtp_out, out_off +% RTP_HDR_LEN,
+        srtp_in, in_off, hdr_len,
+        srtp_in, in_off +% hdr_len, payload_len,
+        srtp_in, in_off +% rtp_len,
+        rtp_out, out_off +% hdr_len,
     );
     return rc == 1i64;
 }

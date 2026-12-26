@@ -2296,6 +2296,299 @@ fn m144() -> MutationResult {
     MutationResult { id: 144, name: "v09_rfc8489_stun_20b_plain_and_tlv_parity", killed, detail }
 }
 
+// ============================================================================
+// Wave-11 v0.10 Minimalist Hardening & Pareto Performance Cases (M145..M152)
+// ============================================================================
+
+fn m145() -> MutationResult {
+    // S1 + S3: Unchecked u64 ProductBound overflow (2^32 * 2^32) & u8 ProductBound overflow (19 * 20) rejected!
+    let r_s1 = check_twin_rejects(
+        145,
+        "v010_s1_u64_mul_overflow",
+        "module m145a_ok; fn f(buf: Slice<u8>, w: u64, h: u64, x: u64, y: u64) -> u8 effect(pure) requires(buf.len >= w * h) requires(x < w) requires(y < h) { return buf[y * w + x]; }",
+        "module m145a_err; fn f(buf: Slice<u8>, w: u64, h: u64) -> u8 effect(pure) requires(buf.len >= 16) requires(w >= 4294967296) requires(h >= 4294967296) { let n: u64 = w *% h; if n <= buf.len { return buf[1u64 * w]; } return 0u8; }",
+        "E_BOUNDS_UNPROVEN",
+    );
+    let r_s3 = check_twin_rejects(
+        145,
+        "v010_s3_u8_mul_overflow",
+        "module m145b_ok; fn f(s: Slice<u8>, rows: u8, cols: u8) -> u8 effect(pure) requires(rows == 10) requires(cols == 10) requires(s.len >= rows * cols) { let y: u8 = 9u8; let p: u8 = y * cols; return p; }",
+        "module m145b_err; fn f(s: Slice<u8>, rows: u8, cols: u8) -> u8 effect(pure) requires(rows == 20) requires(cols == 20) requires(s.len >= rows * cols) { let y: u8 = 19u8; let p: u8 = y * cols; return p; }",
+        "E_ARITH_OVERFLOW",
+    );
+    MutationResult {
+        id: 145,
+        name: "v010_s1_s3_product_bound_overflow_and_u8_cap",
+        killed: r_s1.killed && r_s3.killed,
+        detail: format!("s1=({}) s3=({})", r_s1.detail, r_s3.detail),
+    }
+}
+
+fn m146() -> MutationResult {
+    // S2 + S2-ext1 + S2-ext2: aliasing inout call, extern value-inout rejection + ret_dst aliasing, and struct-field inout ensures!
+    let r_alias = check_twin_rejects(
+        146,
+        "v010_s2_alias_inout",
+        "module m146a_ok; fn sneak(a: inout u64, b: u64) -> u64 effect(pure) requires(b == 0) ensures(result == 0) ensures(result == b) { a = 1000000u64; return b; } fn ok(buf: Slice<u8>) -> u8 effect(pure) requires(buf.len >= 1) { let mut x: u64 = 0u64; let y: u64 = 0u64; let _r: u64 = sneak(x, y); return buf[y]; }",
+        "module m146a_err; fn sneak(a: inout u64, b: u64) -> u64 effect(pure) requires(b == 0) ensures(result == 0) ensures(result == b) { a = 1000000u64; return b; } fn bad(buf: Slice<u8>) -> u8 effect(pure) requires(buf.len >= 1) { let mut x: u64 = 0u64; let _r: u64 = sneak(x, x); return buf[x]; }",
+        "E_BOUNDS_UNPROVEN",
+    );
+    let r_ret_alias = check_twin_rejects(
+        146,
+        "v010_s2_ret_dst_alias",
+        "module m146b_ok; fn id_plus(x: u64) -> u64 effect(pure) requires(x < 1000) ensures(result >= x) { return x + 1u64; } fn ok(buf: Slice<u8>) -> u8 effect(pure) requires(buf.len >= 1) { let mut x: u64 = 0u64; let y: u64 = id_plus(x); if y < buf.len { return buf[y]; } return buf[x]; }",
+        "module m146b_err; fn id_plus(x: u64) -> u64 effect(pure) requires(x < 1000) ensures(result >= x) { return x + 1u64; } fn bad(buf: Slice<u8>) -> u8 effect(pure) requires(buf.len >= 1) { let mut x: u64 = 0u64; x = id_plus(x); return buf[x]; }",
+        "E_BOUNDS_UNPROVEN",
+    );
+    let r_sf = check_twin_rejects(
+        146,
+        "v010_s2_struct_field_inout_ensures",
+        "module m146c_ok; struct Box { v: u64 } fn ok(b: Box) -> u64 effect(pure) ensures(result == b.v) { return b.v; }",
+        "module m146c_err; struct Box { v: u64 } fn bad(b: inout Box) -> u64 effect(pure) ensures(result == b.v) { b.v = b.v +% 1u64; return b.v; }",
+        "E_CONTRACT_UNSUPPORTED",
+    );
+    MutationResult {
+        id: 146,
+        name: "v010_s2_alias_inout_extern_kill_and_struct_field_ensures",
+        killed: r_alias.killed && r_ret_alias.killed && r_sf.killed,
+        detail: format!("alias=({}) ret_alias=({}) sf=({})", r_alias.detail, r_ret_alias.detail, r_sf.detail),
+    }
+}
+
+fn m147() -> MutationResult {
+    // S4: RaisinTT parenthesized Nat precedence rejects `(2 + 3) * 4 == 14` and proves `(2 + 3) * 4 == 20`!
+    let ok_src = "module m147_ok; theorem t_ok : (2 + 3) * 4 == 20 := by refl;";
+    let bad_src = "module m147_err; theorem t_bad : (2 + 3) * 4 == 14 := by refl;";
+    let ok_pass = compile_to_mir(ok_src)
+        .map(|mir| {
+            let obs = obligations_from_mir(&mir);
+            let b = check_batch_parallel(&obs, 1);
+            b.passed == 1 && b.failed.is_empty()
+        })
+        .unwrap_or(false);
+    let bad_rej = compile_to_mir(bad_src)
+        .map(|mir| {
+            let obs = obligations_from_mir(&mir);
+            let b = check_batch_parallel(&obs, 1);
+            b.passed == 0 && b.failed.len() == 1
+        })
+        .unwrap_or(false);
+    MutationResult {
+        id: 147,
+        name: "v010_s4_raisintt_parenthesized_nat_precedence",
+        killed: ok_pass && bad_rej,
+        detail: format!("ok_20={} bad_14_rejected={}", ok_pass, bad_rej),
+    }
+}
+
+fn m148() -> MutationResult {
+    // M1 + M3 + M4: Nested struct field SROA assign, single-eval `base[lo..]`, and `for` loop start/end snapshot!
+    let src = r#"
+module m148_frontend;
+struct Inner { a: u64, b: u64 }
+struct Outer { x: Inner, y: u64 }
+fn run() -> u64 effect(pure) {
+    let mut o: Outer = Outer { x: Inner { a: 1u64, b: 2u64 }, y: 3u64 };
+    o.x.a = 10u64;
+    o.x.b = o.x.b +% 20u64;
+    let mut lo: u64 = 1u64;
+    let mut hi: u64 = 5u64;
+    let mut sum: u64 = 0u64;
+    for i in lo..hi {
+        lo = 99u64;
+        hi = 0u64;
+        sum = sum +% i;
+    }
+    arena ws(1024u64) {
+        let mut s: MutSlice<u8> = ws.alloc_slice::<u8>(8u64);
+        s[3u64] = 77u8;
+        let tail: Slice<u8> = s[2u64..];
+        let v: u64 = tail[1u64] as u64;
+        return o.x.a +% o.x.b +% o.y +% sum +% v; // 10 + 22 + 3 + (1+2+3+4=10) + 77 = 122
+    }
+}
+"#;
+    let mut m0 = compile_to_mir(src).unwrap();
+    prove_module(&mut m0).unwrap();
+    let mut m3 = m0.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mut h0 = EvalHeap::default();
+    let mut h3 = EvalHeap::default();
+    let r0 = eval_fn(&m0, "run", &[], &mut h0);
+    let r3 = eval_fn(&m3, "run", &[], &mut h3);
+    let killed = r0 == Ok(Val::Int(122)) && r3 == Ok(Val::Int(122));
+    MutationResult {
+        id: 148,
+        name: "v010_m1_m3_m4_sroa_subslice_for_loop_parity",
+        killed,
+        detail: format!("O0={:?} O3={:?}", r0, r3),
+    }
+}
+
+fn m149() -> MutationResult {
+    // M2 + M5 + M7 + M8 + B2: payload enum ==, match int overflow, float<->bool cast, struct +=, i32::MIN % -1!
+    let r_m2 = check_twin_rejects(
+        149, "v010_m2",
+        "module m149a_ok; enum E { A, B } fn f(x: E, y: E) -> bool effect(pure) { return x == y; }",
+        "module m149a_err; enum E { A, B(i64) } fn f(x: E, y: E) -> bool effect(pure) { return x == y; }",
+        "E_BINOP_INVALID_TYPE",
+    );
+    let r_m5 = check_twin_rejects(
+        149, "v010_m5",
+        "module m149b_ok; fn f(x: u8) -> u64 effect(pure) { match x { 255u8 => { return 1u64; } _ => { return 0u64; } } }",
+        "module m149b_err; fn f(x: u8) -> u64 effect(pure) { match x { 256 => { return 1u64; } _ => { return 0u64; } } }",
+        "E_LIT_OVERFLOW",
+    );
+    let r_m7 = check_twin_rejects(
+        149, "v010_m7",
+        "module m149c_ok; fn f(x: f64) -> bool effect(pure) { return x != 0.0; }",
+        "module m149c_err; fn f(x: f64) -> bool effect(pure) { return x as bool; }",
+        "E_CAST_INVALID",
+    );
+    let r_m8 = check_twin_rejects(
+        149, "v010_m8",
+        "module m149d_ok; fn f(mut x: u64) -> u64 effect(pure) { x += 1u64; return x; }",
+        "module m149d_err; struct S { a: u64 } fn f(mut x: S, y: S) -> S effect(pure) { x += y; return x; }",
+        "E_BINOP_INVALID_TYPE",
+    );
+    let r_b2 = check_twin_rejects(
+        149, "v010_b2",
+        "module m149e_ok; const X: i32 = -2147483648 % 2; fn f() -> i32 effect(pure) { return X; }",
+        "module m149e_err; const X: i32 = -2147483648 % -1; fn f() -> i32 effect(pure) { return X; }",
+        "E_LIT_OVERFLOW",
+    );
+    MutationResult {
+        id: 149,
+        name: "v010_m2_m5_m7_m8_b2_frontend_sealing",
+        killed: r_m2.killed && r_m5.killed && r_m7.killed && r_m8.killed && r_b2.killed,
+        detail: format!("m2={} m5={} m7={} m8={} b2={}", r_m2.killed, r_m5.killed, r_m7.killed, r_m8.killed, r_b2.killed),
+    }
+}
+
+fn m150() -> MutationResult {
+    // B3 + B4 + B5 + full v0.10 positive suite: pos_v010_minimalist_cuts.rsn O0 == O3!
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let cand1 = manifest_dir.join("../../../tests/v010/pos_v010_minimalist_cuts.rsn");
+    let test_path = if cand1.exists() { cand1 } else { PathBuf::from("tests/v010/pos_v010_minimalist_cuts.rsn") };
+    let std_dir = manifest_dir.join("../../../stdlib");
+    let std_opt = if std_dir.is_dir() { Some(std_dir.as_path()) } else { None };
+    let mut killed = false;
+    let detail: String;
+    match compile_file_to_mir_with_stdlib(&test_path, std_opt) {
+        Ok((mut m0, _)) => match prove_module(&mut m0) {
+            Ok(_) => {
+                let mut m3 = m0.clone();
+                optimize_module(&mut m3, OptLevel::O3);
+                let mut h0 = EvalHeap::default();
+                let mut h3 = EvalHeap::default();
+                let r0 = eval_fn(&m0, "test_v010_minimalist_cuts", &[], &mut h0);
+                let r3 = eval_fn(&m3, "test_v010_minimalist_cuts", &[], &mut h3);
+                killed = r0 == Ok(Val::Int(0)) && r3 == Ok(Val::Int(0));
+                detail = format!("O0={:?} O3={:?}", r0, r3);
+            }
+            Err(es) => detail = format!("prove failed: {:?}", es),
+        },
+        Err((es, _)) => detail = format!("compile failed: {:?}", es),
+    }
+    MutationResult { id: 150, name: "v010_b3_b4_b5_and_minimalist_cuts_suite_o0_o3", killed, detail }
+}
+
+fn m151() -> MutationResult {
+    // P-03: Granlund-Montgomery constant u64 Div/Rem rewrites to MulHiU64 and matches O0 on all edge inputs!
+    let src = r#"
+module m151_granlund;
+fn calc(n: u64) -> u64 effect(pure) {
+    let q10: u64 = n / 10u64;
+    let r10: u64 = n % 10u64;
+    let q7: u64 = n / 7u64;
+    let r7: u64 = n % 7u64;
+    let q3: u64 = n / 3u64;
+    let q1000: u64 = n / 1000u64;
+    return q10 ^ (r10 *% 31u64) ^ q7 ^ (r7 *% 17u64) ^ q3 ^ q1000;
+}
+"#;
+    let mut m0 = compile_to_mir(src).unwrap();
+    prove_module(&mut m0).unwrap();
+    let mut m3 = m0.clone();
+    optimize_module(&mut m3, OptLevel::O3);
+    let mulhi_cnt = m3.funcs[0].blocks.iter().flat_map(|b| &b.insts)
+        .filter(|i| matches!(i, MirInst::MulHiU64 { .. }))
+        .count();
+    let rem_div_cnt = m3.funcs[0].blocks.iter().flat_map(|b| &b.insts)
+        .filter(|i| matches!(i, MirInst::Binary { op: BinOp::Div | BinOp::Rem, .. }))
+        .count();
+    let mut parity = mulhi_cnt >= 4 && rem_div_cnt == 0;
+    for n in [0u64, 1, 6, 7, 9, 10, 999, 1000, 123456789012345, u64::MAX - 1, u64::MAX] {
+        let mut h0 = EvalHeap::default();
+        let mut h3 = EvalHeap::default();
+        let v0 = eval_fn(&m0, "calc", &[Val::Int(n)], &mut h0);
+        let v3 = eval_fn(&m3, "calc", &[Val::Int(n)], &mut h3);
+        if v0.is_err() || v0 != v3 {
+            parity = false;
+        }
+    }
+    MutationResult {
+        id: 151,
+        name: "v010_p03_granlund_const_div_rem_mulhiu64_parity",
+        killed: parity,
+        detail: format!("mulhi={} remaining_div_rem={}", mulhi_cnt, rem_div_cnt),
+    }
+}
+
+fn m152() -> MutationResult {
+    // P-04 (prover algebra: i - lo, x & mask, x % cap, s[lo..hi]) + P-06 (`eq_mask_u8`, `ctz64`, `prefetch_r0`)!
+    let src = r#"
+module m152_p04_p06;
+@verify(strict)
+fn strict_algebra(s: Slice<u8>, lo: u64, hi: u64, x: u64) -> u64 effect(pure)
+    requires(lo <= hi)
+    requires(hi <= s.len)
+    requires(s.len >= 64)
+{
+    let mut acc: u64 = 0u64;
+    for i in lo..hi {
+        let d: u64 = i - lo;
+        let m: u64 = d & 63u64;
+        let r: u64 = x % 64u64;
+        acc = acc +% (s[m] as u64) +% (s[r] as u64);
+    }
+    return acc;
+}
+fn scan64() -> u64 effect(pure) {
+    arena ws(4096u64) {
+        let mut buf: MutSlice<u8> = ws.alloc_slice::<u8>(64u64);
+        buf[5u64] = 34u8;
+        buf[63u64] = 34u8;
+        mem::prefetch_r0(buf, 0u64);
+        let m: u64 = simd::eq_mask_u8(buf, 0u64, 34u8);
+        let first: u64 = bit::ctz64(m);
+        let m2: u64 = m & (m -% 1u64);
+        let second: u64 = bit::ctz64(m2);
+        let zero: u64 = bit::ctz64(0u64);
+        return first *% 10000u64 +% second *% 100u64 +% zero; // 5*10000 + 63*100 + 64 = 56364
+    }
+}
+"#;
+    let mut m0 = compile_to_mir(src).unwrap();
+    let ps = prove_module(&mut m0);
+    let mut killed = false;
+    let detail: String;
+    match ps {
+        Ok(st) => {
+            let mut m3 = m0.clone();
+            optimize_module(&mut m3, OptLevel::O3);
+            let mut h0 = EvalHeap::default();
+            let mut h3 = EvalHeap::default();
+            let r0 = eval_fn(&m0, "scan64", &[], &mut h0);
+            let r3 = eval_fn(&m3, "scan64", &[], &mut h3);
+            killed = st.unproven_ops == 0 && r0 == Ok(Val::Int(56364)) && r3 == Ok(Val::Int(56364));
+            detail = format!("unproven={} O0={:?} O3={:?}", st.unproven_ops, r0, r3);
+        }
+        Err(es) => detail = format!("prove failed: {:?}", es),
+    }
+    MutationResult { id: 152, name: "v010_p04_p06_prover_algebra_and_eq_mask_ctz64_prefetch", killed, detail }
+}
+
 pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 1, name: "unproven_oob_load", run: m01 },
     RegressionCase { id: 2, name: "off_by_one_inclusive_loop", run: m02 },
@@ -2441,6 +2734,14 @@ pub const REGRESSION_CASES: &[RegressionCase] = &[
     RegressionCase { id: 142, name: "v09_iterative_ref_eval_deep_recursion_and_limit", run: m142 },
     RegressionCase { id: 143, name: "v09_parser_trailing_semi_recovery_and_diag_dedup", run: m143 },
     RegressionCase { id: 144, name: "v09_rfc8489_stun_20b_plain_and_tlv_parity", run: m144 },
+    RegressionCase { id: 145, name: "v010_s1_s3_product_bound_overflow_and_u8_cap", run: m145 },
+    RegressionCase { id: 146, name: "v010_s2_alias_inout_extern_kill_and_struct_field_ensures", run: m146 },
+    RegressionCase { id: 147, name: "v010_s4_raisintt_parenthesized_nat_precedence", run: m147 },
+    RegressionCase { id: 148, name: "v010_m1_m3_m4_sroa_subslice_for_loop_parity", run: m148 },
+    RegressionCase { id: 149, name: "v010_m2_m5_m7_m8_b2_frontend_sealing", run: m149 },
+    RegressionCase { id: 150, name: "v010_b3_b4_b5_and_minimalist_cuts_suite_o0_o3", run: m150 },
+    RegressionCase { id: 151, name: "v010_p03_granlund_const_div_rem_mulhiu64_parity", run: m151 },
+    RegressionCase { id: 152, name: "v010_p04_p06_prover_algebra_and_eq_mask_ctz64_prefetch", run: m152 },
 ];
 
 pub fn parse_expect_err_header(src: &str) -> Option<(String, Option<usize>, Option<usize>)> {
@@ -2608,7 +2909,7 @@ pub fn run_regression(id_filter: Option<&str>, tests_dir: Option<&Path>) -> Resu
             .filter(|c| num_opt == Some(c.id) || c.name == norm)
             .collect();
         if matches.is_empty() {
-            return Err(format!("unknown regression id `{}` (expected M01..M134 or case name)", raw));
+            return Err(format!("unknown regression id `{}` (expected M01..M152 or case name)", raw));
         }
         matches
     } else {

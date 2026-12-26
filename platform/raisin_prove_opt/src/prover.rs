@@ -1279,6 +1279,8 @@ struct InterprocTables {
     fn_resets: Vec<Vec<usize>>,
     extern_effects: FastMap<String, EffectKind>,
     extern_inout_flags: FastMap<String, Vec<bool>>,
+    /// v0.10 (S2-ext1): Track extern value-inout params so caller facts are killed on extern calls too!
+    extern_value_inout_flags: FastMap<String, Vec<bool>>,
     extern_rets: FastMap<String, Provenance>,
 }
 
@@ -1331,6 +1333,8 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
         HashMap::with_capacity_and_hasher(module.externs.len(), BuildHasherDefault::default());
     let mut extern_inout_flags: FastMap<String, Vec<bool>> =
         HashMap::with_capacity_and_hasher(module.externs.len(), BuildHasherDefault::default());
+    let mut extern_value_inout_flags: FastMap<String, Vec<bool>> =
+        HashMap::with_capacity_and_hasher(module.externs.len(), BuildHasherDefault::default());
     let mut extern_rets: FastMap<String, Provenance> =
         HashMap::with_capacity_and_hasher(module.externs.len(), BuildHasherDefault::default());
     for (k, v) in &module.externs {
@@ -1339,6 +1343,12 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
             k.clone(),
             v.param_tys.iter().zip(v.param_inouts.iter())
                 .map(|(t, &io)| io && (t.is_slice_like() || matches!(t, MirType::Table { .. } | MirType::Arena(_))))
+                .collect(),
+        );
+        extern_value_inout_flags.insert(
+            k.clone(),
+            v.param_tys.iter().zip(v.param_inouts.iter())
+                .map(|(t, &io)| io && is_value_inout_ty(t))
                 .collect(),
         );
         extern_rets.insert(k.clone(), Provenance::ExternMayAlias);
@@ -1465,6 +1475,7 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
         fn_resets,
         extern_effects,
         extern_inout_flags,
+        extern_value_inout_flags,
         extern_rets,
     };
 
@@ -1476,6 +1487,8 @@ pub fn prove_module(module: &mut MirModule) -> Result<ProofSummary, Vec<Diagnost
             MirInst::Load { .. } | MirInst::Store { .. } | MirInst::SimdLoad { .. } | MirInst::SimdStore { .. }
             | MirInst::ByteLoadLe { .. } | MirInst::ByteStoreLe { .. } | MirInst::BitRot { .. }
             | MirInst::ByteLoadBe { .. } | MirInst::ByteStoreBe { .. } | MirInst::MulHiU64 { .. }
+            | MirInst::BitCtz64 { .. } | MirInst::SimdEqMaskU8 { .. } | MirInst::Prefetch { .. }
+            | MirInst::Unary { op: UnaryOp::Neg, .. }
             | MirInst::MemCopy { .. }
             | MirInst::Sha256Compress { .. }
             | MirInst::ChaCha20Xor { .. }
@@ -1573,6 +1586,26 @@ fn refine_edge_guard(env: &mut ProofEnv, cmp: CmpDef, truth: bool, legacy_prover
             other => other,
         }
     };
+    let tighten_with_aliases = |env: &mut ProofEnv, v: VReg, new_lo: Option<i128>, new_hi: Option<i128>| {
+        let cur = env.intervals.get(&v).copied().unwrap_or(Interval::TOP);
+        let lo = new_lo.map_or(cur.lo, |l| cur.lo.max(l));
+        let hi = new_hi.map_or(cur.hi, |h| cur.hi.min(h));
+        env.insert_interval(v, Interval { lo, hi });
+        if lo > 0 || hi < 0 { env.insert_nonzero(v); }
+        if legacy_prover || (env.get_flag(v) & FLAG_DIFF) != 0 {
+            let aliases: Vec<VReg> = env.diffs.iter()
+                .filter(|&(&(a, b), &c)| a == v && c == 0 && env.diffs.get(&(b, v)) == Some(&0))
+                .map(|(&(_, b), _)| b)
+                .collect();
+            for al in aliases {
+                let acur = env.intervals.get(&al).copied().unwrap_or(Interval::TOP);
+                let alo = new_lo.map_or(acur.lo, |l| acur.lo.max(l));
+                let ahi = new_hi.map_or(acur.hi, |h| acur.hi.min(h));
+                env.insert_interval(al, Interval { lo: alo, hi: ahi });
+                if alo > 0 || ahi < 0 { env.insert_nonzero(al); }
+            }
+        }
+    };
     let li = env.intervals.get(&cmp.lhs).copied();
     let ri = env.intervals.get(&cmp.rhs).copied();
     match eff_op {
@@ -1580,19 +1613,16 @@ fn refine_edge_guard(env: &mut ProofEnv, cmp: CmpDef, truth: bool, legacy_prover
             env.set_diff(cmp.lhs, cmp.rhs, -1);
             if let Some(r) = ri {
                 if r.hi < Interval::TOP.hi {
-                    let cur = env.intervals.get(&cmp.lhs).copied().unwrap_or(Interval::TOP);
                     if let Some(hi) = r.hi.checked_sub(1) {
-                        env.insert_interval(cmp.lhs, Interval { lo: cur.lo, hi: cur.hi.min(hi) });
+                        tighten_with_aliases(env, cmp.lhs, None, Some(hi));
                     }
                 }
             }
-            // v0.9 (#12): `a < b` also implies `b >= a.lo + 1` (e.g., `0 <= x < cols => cols >= 1`).
+            // v0.9 (#12) + v0.10 (P1): `a < b` also implies `b >= a.lo + 1`, synced to equal-length aliases!
             if let Some(l) = li {
                 if l.lo > Interval::TOP.lo {
-                    let cur = env.intervals.get(&cmp.rhs).copied().unwrap_or(Interval::TOP);
                     if let Some(lo) = l.lo.checked_add(1) {
-                        env.insert_interval(cmp.rhs, Interval { lo: cur.lo.max(lo), hi: cur.hi });
-                        if lo > 0 { env.insert_nonzero(cmp.rhs); }
+                        tighten_with_aliases(env, cmp.rhs, Some(lo), None);
                     }
                 }
             }
@@ -1601,15 +1631,12 @@ fn refine_edge_guard(env: &mut ProofEnv, cmp: CmpDef, truth: bool, legacy_prover
             env.set_diff(cmp.lhs, cmp.rhs, 0);
             if let Some(r) = ri {
                 if r.hi < Interval::TOP.hi {
-                    let cur = env.intervals.get(&cmp.lhs).copied().unwrap_or(Interval::TOP);
-                    env.insert_interval(cmp.lhs, Interval { lo: cur.lo, hi: cur.hi.min(r.hi) });
+                    tighten_with_aliases(env, cmp.lhs, None, Some(r.hi));
                 }
             }
             if let Some(l) = li {
                 if l.lo > Interval::TOP.lo {
-                    let cur = env.intervals.get(&cmp.rhs).copied().unwrap_or(Interval::TOP);
-                    env.insert_interval(cmp.rhs, Interval { lo: cur.lo.max(l.lo), hi: cur.hi });
-                    if l.lo > 0 { env.insert_nonzero(cmp.rhs); }
+                    tighten_with_aliases(env, cmp.rhs, Some(l.lo), None);
                 }
             }
         }
@@ -1617,9 +1644,15 @@ fn refine_edge_guard(env: &mut ProofEnv, cmp: CmpDef, truth: bool, legacy_prover
             env.set_diff(cmp.rhs, cmp.lhs, -1);
             if let Some(r) = ri {
                 if r.lo > Interval::TOP.lo {
-                    let cur = env.intervals.get(&cmp.lhs).copied().unwrap_or(Interval::TOP);
                     if let Some(lo) = r.lo.checked_add(1) {
-                        env.insert_interval(cmp.lhs, Interval { lo: cur.lo.max(lo), hi: cur.hi });
+                        tighten_with_aliases(env, cmp.lhs, Some(lo), None);
+                    }
+                }
+            }
+            if let Some(l) = li {
+                if l.hi < Interval::TOP.hi {
+                    if let Some(hi) = l.hi.checked_sub(1) {
+                        tighten_with_aliases(env, cmp.rhs, None, Some(hi));
                     }
                 }
             }
@@ -1628,20 +1661,12 @@ fn refine_edge_guard(env: &mut ProofEnv, cmp: CmpDef, truth: bool, legacy_prover
             env.set_diff(cmp.rhs, cmp.lhs, 0);
             if let Some(r) = ri {
                 if r.lo > Interval::TOP.lo {
-                    let cur = env.intervals.get(&cmp.lhs).copied().unwrap_or(Interval::TOP);
-                    let tightened = Interval { lo: cur.lo.max(r.lo), hi: cur.hi };
-                    env.insert_interval(cmp.lhs, tightened);
-                    // Propagate tightened lower bound to any exact equal-length alias (e.g. `SliceLen` <-> `slice_lens[s]`)!
-                    if legacy_prover || (env.get_flag(cmp.lhs) & FLAG_DIFF) != 0 {
-                        let aliases: Vec<VReg> = env.diffs.iter()
-                            .filter(|&(&(a, b), &c)| a == cmp.lhs && c == 0 && env.diffs.get(&(b, cmp.lhs)) == Some(&0))
-                            .map(|(&(_, b), _)| b)
-                            .collect();
-                        for al in aliases {
-                            let acur = env.intervals.get(&al).copied().unwrap_or(Interval::TOP);
-                            env.insert_interval(al, Interval { lo: acur.lo.max(r.lo), hi: acur.hi });
-                        }
-                    }
+                    tighten_with_aliases(env, cmp.lhs, Some(r.lo), None);
+                }
+            }
+            if let Some(l) = li {
+                if l.hi < Interval::TOP.hi {
+                    tighten_with_aliases(env, cmp.rhs, None, Some(l.hi));
                 }
             }
         }
@@ -1650,14 +1675,14 @@ fn refine_edge_guard(env: &mut ProofEnv, cmp: CmpDef, truth: bool, legacy_prover
             env.set_diff(cmp.rhs, cmp.lhs, 0);
             if let Some(r) = ri {
                 if r.lo == r.hi {
-                    env.insert_interval(cmp.lhs, r);
-                    if r.lo != 0 { env.insert_nonzero(cmp.lhs); } else { env.nonzero.remove(&cmp.lhs); }
+                    tighten_with_aliases(env, cmp.lhs, Some(r.lo), Some(r.hi));
+                    if r.lo == 0 { env.nonzero.remove(&cmp.lhs); }
                 }
             }
             if let Some(l) = li {
                 if l.lo == l.hi {
-                    env.insert_interval(cmp.rhs, l);
-                    if l.lo != 0 { env.insert_nonzero(cmp.rhs); } else { env.nonzero.remove(&cmp.rhs); }
+                    tighten_with_aliases(env, cmp.rhs, Some(l.lo), Some(l.hi));
+                    if l.lo == 0 { env.nonzero.remove(&cmp.rhs); }
                 }
             }
         }
@@ -1736,13 +1761,15 @@ fn apply_binary_transfer(
         BinOp::Add | BinOp::AddWrap => {
             if let Some(bound_v) = row_major_bound {
                 if let Some((plo, phi)) = prim_bounds(ty) {
-                    let b_hi = env.intervals.get(&bound_v).map(|iv| iv.hi.min(phi)).unwrap_or(phi);
-                    if b_hi <= phi {
-                        let res_hi = b_hi.saturating_sub(1).max(0);
-                        let res_iv = Interval { lo: plo.max(0), hi: res_hi };
-                        env.insert_interval(dst, res_iv);
-                        env.set_diff(dst, bound_v, -1);
-                        return (Some(res_iv), true);
+                    // v0.10 (S3): Strictly require `bound_iv.hi <= phi` (NO tautological `.min(phi)`/`unwrap_or(phi)`!).
+                    if let Some(b_iv) = env.intervals.get(&bound_v).copied() {
+                        if b_iv.hi <= phi {
+                            let res_hi = b_iv.hi.saturating_sub(1).max(0);
+                            let res_iv = Interval { lo: plo.max(0), hi: res_hi };
+                            env.insert_interval(dst, res_iv);
+                            env.set_diff(dst, bound_v, -1);
+                            return (Some(res_iv), true);
+                        }
                     }
                 }
             }
@@ -1784,8 +1811,12 @@ fn apply_binary_transfer(
             (Some(Interval { lo, hi }), false)
         }
         BinOp::Sub | BinOp::SubWrap => {
-            let lo = li.lo.checked_sub(ri.hi).unwrap_or(Interval::TOP.lo);
+            let mut lo = li.lo.checked_sub(ri.hi).unwrap_or(Interval::TOP.lo);
             let hi = li.hi.checked_sub(ri.lo).unwrap_or(Interval::TOP.hi);
+            // v0.10 (P5): If DBM proves `rhs <= lhs` (`diff(rhs, lhs) <= 0`), then `lhs - rhs >= 0`!
+            if lo < 0 && env.proves_diff_mode(rhs, lhs, 0, legacy_prover) {
+                lo = 0;
+            }
             if let Some((plo, phi)) = prim_bounds(ty) {
                 let fits = lo >= plo && hi <= phi;
                 if fits {
@@ -1823,16 +1854,18 @@ fn apply_binary_transfer(
             }
             if let Some((bound_v, strictly_less)) = mul_le_bound {
                 if let Some((plo, phi)) = prim_bounds(ty) {
-                    let b_hi = env.intervals.get(&bound_v).map(|iv| iv.hi.min(phi)).unwrap_or(phi);
-                    if b_hi <= phi {
-                        let res_hi = if strictly_less { b_hi.saturating_sub(1).max(0) } else { b_hi };
-                        let res_iv = Interval { lo: plo.max(0), hi: res_hi };
-                        env.insert_interval(dst, res_iv);
-                        env.set_diff(dst, bound_v, if strictly_less { -1 } else { 0 });
-                        if op == BinOp::Mul && nonneg_operands && lhs != dst && rhs != dst {
-                            env.insert_product_bound(lhs, rhs, dst);
+                    // v0.10 (S3): Strictly require `bound_iv.hi <= phi` (NO `.min(phi)`/`unwrap_or(phi)`!).
+                    if let Some(b_iv) = env.intervals.get(&bound_v).copied() {
+                        if b_iv.hi <= phi {
+                            let res_hi = if strictly_less { b_iv.hi.saturating_sub(1).max(0) } else { b_iv.hi };
+                            let res_iv = Interval { lo: plo.max(0), hi: res_hi };
+                            env.insert_interval(dst, res_iv);
+                            env.set_diff(dst, bound_v, if strictly_less { -1 } else { 0 });
+                            if op == BinOp::Mul && nonneg_operands && lhs != dst && rhs != dst {
+                                env.insert_product_bound(lhs, rhs, dst);
+                            }
+                            return (Some(res_iv), true);
                         }
-                        return (Some(res_iv), true);
                     }
                 }
             }
@@ -1861,11 +1894,8 @@ fn apply_binary_transfer(
                     }
                     let full = Interval { lo: plo, hi: phi };
                     env.insert_interval(dst, full);
-                    // Non-wrapping `Mul` traps on overflow in @verify(checked) and is rejected in @verify(strict),
-                    // so post-op non-trapping paths mathematically satisfy `lhs * rhs == dst <= phi`!
-                    if op == BinOp::Mul && nonneg_operands && lhs != dst && rhs != dst {
-                        env.insert_product_bound(lhs, rhs, dst);
-                    }
+                    // v0.10 (S1): NEVER insert `ProductBound` when `!fits`, because neither x86 nor RefEval
+                    // traps on `@verify(checked)` Mul overflow (silently wraps mod 2^W -> OOB `StaticProven`)!
                     return (Some(mi), false);
                 }
             }
@@ -1873,14 +1903,37 @@ fn apply_binary_transfer(
             (Some(mi), false)
         }
         BinOp::BitAnd => {
-            if ri.lo == ri.hi && ri.lo >= 0 {
-                env.insert_interval(dst, Interval::non_neg(ri.lo));
+            // v0.10 (P-04): Constant & variable-mask BitAnd upper bound (`0 <= x & m <= m` for non-negative `m`).
+            // Keep upper bound independent of `li.hi` so loop-carried `li` growth never triggers widening to TOP!
+            if ri.lo >= 0 && ri.hi >= 0 {
+                env.insert_interval(dst, Interval::non_neg(ri.hi));
+                if rhs != dst { env.set_diff(dst, rhs, 0); }
+            } else if li.lo >= 0 && li.hi >= 0 {
+                env.insert_interval(dst, Interval::non_neg(li.hi));
+                if lhs != dst { env.set_diff(dst, lhs, 0); }
             } else if let Some((plo, phi)) = prim_bounds(ty) {
                 env.insert_interval(dst, Interval { lo: plo, hi: phi });
             } else {
                 env.insert_interval(dst, Interval::TOP);
             }
             (env.intervals.get(&dst).copied(), true)
+        }
+        BinOp::Div if li.lo >= 0 && ri.lo >= 1 => {
+            // v0.10 (P6): Non-negative Div bounds `0 <= a / b <= a` and `a / b <= a.hi / b.lo`.
+            let hi = li.hi / ri.lo;
+            let lo = if ri.hi > 0 { li.lo / ri.hi } else { 0 };
+            env.insert_interval(dst, Interval { lo, hi });
+            if lhs != dst { env.set_diff(dst, lhs, 0); }
+            if lo > 0 { env.insert_nonzero(dst); }
+            (Some(Interval { lo, hi }), true)
+        }
+        BinOp::Rem if li.lo >= 0 && ri.lo >= 1 => {
+            // v0.10 (P6): Non-negative Rem bounds `0 <= a % b <= b - 1` and `diff(dst, rhs, -1)`
+            // (kept independent of `li.hi` so loop-carried `li` growth never triggers widening to TOP).
+            let hi = ri.hi.saturating_sub(1).max(0);
+            env.insert_interval(dst, Interval { lo: 0, hi });
+            if rhs != dst { env.set_diff(dst, rhs, -1); }
+            (Some(Interval { lo: 0, hi }), true)
         }
         _ => {
             if let Some((plo, phi)) = prim_bounds(ty) {
@@ -2096,6 +2149,10 @@ fn prove_fn(
             env.insert_interval(iv, iv_bounds);
             env.set_diff(iv, end, if inclusive { 0 } else { -1 });
             if non_wrapping {
+                // v0.10 (P5): Establish `start <= iv` (`diff(start, iv, 0)`) so `i - lo` is proven non-underflowing!
+                if start != iv {
+                    env.set_diff(start, iv, 0);
+                }
                 if let Some(siv) = start_iv {
                     if siv.lo == siv.hi && siv.lo >= 0 && step > 0 {
                         env.insert_iv_stride(iv, (siv.lo, step as i128));
@@ -2197,6 +2254,10 @@ fn prove_fn(
             env.insert_interval(iv, iv_bounds);
             env.set_diff(iv, end, if inclusive { 0 } else { -1 });
             if non_wrapping {
+                // v0.10 (P5): Establish `start <= iv` (`diff(start, iv, 0)`) so `i - lo` is proven non-underflowing!
+                if start != iv {
+                    env.set_diff(start, iv, 0);
+                }
                 if let Some(siv) = start_iv {
                     if siv.lo == siv.hi && siv.lo >= 0 && step > 0 {
                         env.insert_iv_stride(iv, (siv.lo, step as i128));
@@ -2209,6 +2270,48 @@ fn prove_fn(
         for ii in 0..inst_count {
             let inst = &mut f.blocks[bi].insts[ii];
             match inst {
+                MirInst::Unary { dst, op: UnaryOp::Neg, src, ty } => {
+                    // v0.10 (S5): Unary `-x` has two's-complement semantics (no separate unary `-%` syntax),
+                    // so soundly widen to `[plo, phi]` whenever `INT_MIN` is possible (`siv.lo <= plo`) and
+                    // propagate exact negated `[-hi, -lo]` only when proven strictly above `INT_MIN`!
+                    let src_iv = env.intervals.get(src).copied();
+                    env.kill_vreg_mode(*dst, legacy_prover);
+                    if let Some((plo, phi)) = prim_bounds(*ty) {
+                        if let Some(siv) = src_iv {
+                            let nlo = siv.hi.checked_neg().unwrap_or(Interval::TOP.lo);
+                            let nhi = siv.lo.checked_neg().unwrap_or(Interval::TOP.hi);
+                            if (!ty.is_signed() || siv.lo > plo) && nlo >= plo && nhi <= phi {
+                                env.insert_interval(*dst, Interval { lo: nlo, hi: nhi });
+                                if nlo > 0 || nhi < 0 { env.insert_nonzero(*dst); }
+                            } else {
+                                env.insert_interval(*dst, Interval { lo: plo, hi: phi });
+                            }
+                        } else {
+                            env.insert_interval(*dst, Interval { lo: plo, hi: phi });
+                        }
+                    }
+                }
+                MirInst::SimdEqMaskU8 { dst, base, byte_off, bounds, span, .. } => {
+                    summary.total_mem_ops += 1;
+                    if let Some(rn) = env.is_handle_reset(*base, &regions) {
+                        errs.push(Diagnostic::err("E_ARENA_USE_AFTER_RESET", format!("simd::eq_mask_u8 on @{} handle after arena.reset()", rn), *span));
+                    }
+                    if env.proves_in_bounds_mode(*byte_off, *base, 64, legacy_prover) {
+                        *bounds = BoundsProof::StaticProven;
+                        summary.static_proven_ops += 1;
+                        summary.dbm_witnesses += 1;
+                    } else if f.verify_mode == VerifyMode::Checked {
+                        *bounds = BoundsProof::RuntimeChecked;
+                        summary.runtime_checked_ops += 1;
+                    } else {
+                        *bounds = BoundsProof::Unproven;
+                        summary.unproven_ops += 1;
+                        errs.push(Diagnostic::err("E_BOUNDS_UNPROVEN", "simd::eq_mask_u8 requires `off + 64 <= slice.len` in @verify(strict)", *span));
+                    }
+                    env.kill_vreg_mode(*dst, legacy_prover);
+                    env.insert_interval(*dst, Interval { lo: 0, hi: u64::MAX as i128 });
+                }
+                MirInst::Prefetch { .. } => {}
                 MirInst::Binary { dst, op, lhs, rhs, ty, no_overflow_proven } => {
                     let li = env.intervals.get(lhs).copied().unwrap_or(Interval::TOP);
                     let ri = env.intervals.get(rhs).copied().unwrap_or(Interval::TOP);
@@ -2912,6 +3015,19 @@ fn prove_fn(
                                 }
                             }
                         }
+                        // v0.10 (S2-ext1): Kill caller DBM/interval/nonzero facts for extern value-inout args too!
+                        if let Some(ext_val_io) = tables.extern_value_inout_flags.get(callee) {
+                            for (i, &arg_v) in args.iter().enumerate() {
+                                if ext_val_io.get(i).copied().unwrap_or(false) {
+                                    env.kill_vreg_mode(arg_v, legacy_prover);
+                                    if let Some(MirType::Prim(pt)) = f.vreg_types.get(arg_v as usize) {
+                                        if let Some((lo, hi)) = prim_bounds(*pt) {
+                                            env.insert_interval(arg_v, Interval { lo, hi });
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         for (ri, &arg_v) in args.iter().enumerate() {
                             if matches!(f.vreg_types.get(arg_v as usize), Some(MirType::Arena(_))) {
                                 let reset_rs = env.region_origins.get(&arg_v).cloned().unwrap_or_default();
@@ -3017,8 +3133,25 @@ fn prove_fn(
                 }
             }
             if !f.ensures.is_empty() {
+                // v0.10 (S2-ext2): Exclude inout parameters and their struct-field bindings from callee-side
+                // entry `name_to_vreg` so postconditions cannot verify against stale pre-mutation fields!
                 let mut e_vars = name_to_vreg.clone();
                 let mut e_lens = name_to_len.clone();
+                for p in &f.params {
+                    if p.is_inout {
+                        e_vars.remove(&p.name);
+                        e_lens.remove(&p.name);
+                        if let MirType::Struct(ref sn) = p.ty {
+                            if let Some(layout) = tables.struct_layouts.get(sn) {
+                                for (fname, _) in &layout.fields {
+                                    let key = format!("{}.{}", p.name, fname);
+                                    e_vars.remove(&key);
+                                    e_lens.remove(&key);
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(rv) = ret_opt {
                     e_vars.insert("result".into(), rv);
                     e_vars.insert("ret".into(), rv);
@@ -3121,12 +3254,24 @@ fn apply_subslice_transfer(
         env.insert_disjoint(dst, other);
     }
 
-    // Exact view length `len_dst = hi - lo`
+    // Exact view length `len_dst = hi - lo` (v0.10 P3: also consult direct/1-hop DBM edge `lo - hi <= -k`!)
     env.insert_slice_len(dst, len_dst);
-    let sub_lo = lo_iv.hi.checked_neg().and_then(|nl| hi_iv.lo.checked_add(nl)).unwrap_or(0).max(0);
-    let sub_hi = lo_iv.lo.checked_neg().and_then(|nl| hi_iv.hi.checked_add(nl))
+    let mut sub_lo = lo_iv.hi.checked_neg().and_then(|nl| hi_iv.lo.checked_add(nl)).unwrap_or(0).max(0);
+    if let Some(&d_lh) = env.diffs.get(&(lo, hi)) {
+        if d_lh <= 0 {
+            if let Some(min_len) = d_lh.checked_neg() {
+                sub_lo = sub_lo.max(min_len);
+            }
+        }
+    }
+    let mut sub_hi = lo_iv.lo.checked_neg().and_then(|nl| hi_iv.hi.checked_add(nl))
         .unwrap_or(MAX_CANONICAL_LEN as i128)
         .clamp(sub_lo, MAX_CANONICAL_LEN as i128);
+    if let Some(&d_hl) = env.diffs.get(&(hi, lo)) {
+        if d_hl >= 0 {
+            sub_hi = sub_hi.min(d_hl).max(sub_lo);
+        }
+    }
     env.insert_interval(len_dst, Interval { lo: sub_lo, hi: sub_hi });
     if sub_lo > 0 { env.insert_nonzero(len_dst); }
     env.set_diff(len_dst, hi, 0);
@@ -3268,6 +3413,18 @@ fn transfer_block_readonly(
                         }
                     }
                 } else {
+                    if let Some(ext_val_io) = tables.extern_value_inout_flags.get(callee) {
+                        for (i, &arg_v) in args.iter().enumerate() {
+                            if ext_val_io.get(i).copied().unwrap_or(false) {
+                                env.kill_vreg_mode(arg_v, legacy_prover);
+                                if let Some(MirType::Prim(pt)) = vreg_types.get(arg_v as usize) {
+                                    if let Some((lo, hi)) = prim_bounds(*pt) {
+                                        env.insert_interval(arg_v, Interval { lo, hi });
+                                    }
+                                }
+                            }
+                        }
+                    }
                     for &arg_v in args {
                         if matches!(vreg_types.get(arg_v as usize), Some(MirType::Arena(_))) {
                             if let Some(rs) = env.region_origins.get(&arg_v).cloned() {
@@ -3378,6 +3535,31 @@ fn transfer_single_inst_non_diag(
                 }
             }
         }
+        MirInst::Unary { dst, op: UnaryOp::Neg, src, ty } => {
+            let src_iv = env.intervals.get(src).copied();
+            env.kill_vreg_mode(*dst, legacy_prover);
+            if let Some((plo, phi)) = prim_bounds(*ty) {
+                if let Some(siv) = src_iv {
+                    let nlo = siv.hi.checked_neg().unwrap_or(Interval::TOP.lo);
+                    let nhi = siv.lo.checked_neg().unwrap_or(Interval::TOP.hi);
+                    if nlo >= plo && nhi <= phi {
+                        env.insert_interval(*dst, Interval { lo: nlo, hi: nhi });
+                        if nlo > 0 || nhi < 0 { env.insert_nonzero(*dst); }
+                        return;
+                    }
+                }
+                env.insert_interval(*dst, Interval { lo: plo, hi: phi });
+            }
+        }
+        MirInst::BitCtz64 { dst, .. } => {
+            env.kill_vreg_mode(*dst, legacy_prover);
+            env.insert_interval(*dst, Interval { lo: 0, hi: 64 });
+        }
+        MirInst::SimdEqMaskU8 { dst, .. } => {
+            env.kill_vreg_mode(*dst, legacy_prover);
+            env.insert_interval(*dst, Interval { lo: 0, hi: u64::MAX as i128 });
+        }
+        MirInst::Prefetch { .. } => {}
         MirInst::ConstFloat { dst, .. }
         | MirInst::Unary { dst, .. }
         | MirInst::SimdBroadcast { dst, .. } | MirInst::SimdBin { dst, .. }
@@ -3566,22 +3748,40 @@ fn build_call_contract_maps(
     let p_inouts = &tables.fn_param_is_inout[cid];
     let mut c_vars: FastMap<String, VReg> = fast_map_with_cap(pnames.len() * 2 + 2);
     let mut c_lens: FastMap<String, VReg> = fast_map_with_cap(pnames.len() * 2 + 2);
+    // v0.10 (S2): Collect ALL mutated VRegs at this call site (`inout` args + `ret_dst` + `ret_len`)
+    // so aliasing `sneak(x, x)` or `x = f(x)` NEVER binds a by-value param in `ensures(...)` to post-call `x`!
+    let mut mutated: Vec<VReg> = Vec::new();
+    if skip_inout {
+        for (idx, &arg_v) in args.iter().enumerate() {
+            if p_inouts.get(idx).copied().unwrap_or(false) {
+                mutated.push(arg_v);
+                if let Some(&lv) = env.slice_lens.get(&arg_v) { mutated.push(lv); }
+            }
+        }
+        if let Some(rd) = ret_dst { mutated.push(rd); }
+        if let Some(rlv) = ret_len { mutated.push(rlv); }
+    }
     for (idx, ((pname, pty), &arg_v)) in pnames.iter().zip(ptys.iter()).zip(args.iter()).enumerate() {
-        if skip_inout && p_inouts.get(idx).copied().unwrap_or(false) {
+        if skip_inout && (p_inouts.get(idx).copied().unwrap_or(false) || mutated.contains(&arg_v)) {
             continue;
         }
         c_vars.insert(pname.clone(), arg_v);
         if let Some(&lv) = env.slice_lens.get(&arg_v) {
-            c_lens.insert(pname.clone(), lv);
+            if !(skip_inout && mutated.contains(&lv)) {
+                c_lens.insert(pname.clone(), lv);
+            }
         }
         if let MirType::Struct(sn) = pty {
             if let Some(layout) = tables.struct_layouts.get(sn) {
                 for (fidx, (fname, _)) in layout.fields.iter().enumerate() {
                     if let Some(&fvr) = env.agg_fields.get(&(arg_v, fidx as u32)) {
+                        if skip_inout && mutated.contains(&fvr) { continue; }
                         let key = format!("{}.{}", pname, fname);
                         c_vars.insert(key.clone(), fvr);
                         if let Some(&flv) = env.slice_lens.get(&fvr) {
-                            c_lens.insert(key, flv);
+                            if !(skip_inout && mutated.contains(&flv)) {
+                                c_lens.insert(key, flv);
+                            }
                         }
                     }
                 }

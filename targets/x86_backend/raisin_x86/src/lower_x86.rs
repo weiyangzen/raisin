@@ -23,6 +23,8 @@ const ARG_GPRS: [Reg; 6] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg
 pub struct CompiledFnInfo {
     pub name: String,
     pub export_sym: String,
+    /// v0.10 (A12): True iff explicitly `@export(...)` or `main` (private/stdlib funcs emit `STB_LOCAL` in `ET_REL`).
+    pub is_exported: bool,
     pub offset: usize,
     pub size: usize,
     pub used_avx: bool,
@@ -36,6 +38,10 @@ pub struct CompiledModule {
     pub rodata_offsets: Vec<usize>,
     pub funcs: Vec<CompiledFnInfo>,
     pub main_offset: Option<usize>,
+    /// v0.10 (A11): Validation error if `fn main` has invalid signature for `ET_EXEC`.
+    pub main_sig_err: Option<String>,
+    /// v0.10 (A11): True when `fn main() -> void` so `_start` exits deterministically with `0`.
+    pub main_returns_void: bool,
     /// R3-4 (F21): External `call rel32` relocation entries `(text_offset, symbol_name)`
     pub reloc_calls: Vec<(usize, String)>,
     /// v0.3: `.rodata` RIP-relative disp32 relocation entries `(text_offset, rodata_id)`
@@ -244,37 +250,67 @@ pub fn compile_module_x86_with_features(
 
     let mut asm = X86Asm::new();
     let mut fn_labels: HashMap<String, usize> = HashMap::new();
+    // v0.10 (P-01): Prebuild O(1) fn_map once per module (replaces O(Calls * NumFuncs) linear scans!).
+    let mut fn_map: HashMap<&str, &MirFn> = HashMap::with_capacity(module.funcs.len());
+    let mut seen_export_syms: HashSet<&str> = HashSet::new();
     let mut fn_spans: Vec<(usize, usize)> = Vec::with_capacity(module.funcs.len());
     for f in &module.funcs {
         if fn_labels.contains_key(&f.name) {
             return Err(format!("F03: duplicate function symbol '{}' in MIR module", f.name));
         }
+        if let Some(ref esym) = f.export_sym {
+            if !seen_export_syms.insert(esym.as_str()) {
+                return Err(format!("E_DUP_EXPORT_SYM: duplicate @export(\"{}\") symbol in module", esym));
+            }
+        }
         fn_labels.insert(f.name.clone(), asm.new_label());
+        fn_map.insert(f.name.as_str(), f);
     }
 
-    let mut meta: Vec<(String, String, bool, usize)> = Vec::with_capacity(module.funcs.len());
+    let mut meta: Vec<(String, String, bool, bool, usize)> = Vec::with_capacity(module.funcs.len());
     let mut main_idx: Option<usize> = None;
+    let mut main_sig_err: Option<String> = None;
+    let mut main_returns_void = false;
 
     for (fi, f) in module.funcs.iter().enumerate() {
         asm.align16_anchor();
         let lbl = fn_labels[&f.name];
         asm.bind_label(lbl);
 
-        let (used_avx, vectorized_loops) = lower_fn(&mut asm, f, module, &fn_labels, crypto_ro, cpu, features, opt)?;
+        let (used_avx, vectorized_loops) = lower_fn(&mut asm, f, module, &fn_map, &fn_labels, crypto_ro, cpu, features, opt)?;
         let end_lbl = asm.new_label();
         asm.bind_label(end_lbl);
         fn_spans.push((lbl, end_lbl));
         if f.name == "main" {
             main_idx = Some(fi);
+            // v0.10 (A11): Validate `fn main` signature so ET_EXEC never dereferences rdi=0 or returns garbage rax!
+            if !f.params.is_empty() {
+                main_sig_err = Some(format!(
+                    "E_BAD_MAIN_SIG: `fn main` cannot take parameters (got {} param(s)); use `os::args_*` instead",
+                    f.params.len()
+                ));
+            } else {
+                match &f.ret_ty {
+                    MirType::Prim(PrimType::Void) => { main_returns_void = true; }
+                    MirType::Prim(p) if p.is_int() || *p == PrimType::Bool => {}
+                    other => {
+                        main_sig_err = Some(format!(
+                            "E_BAD_MAIN_SIG: `fn main` must return void, bool, or integer exit code (got {:?})",
+                            other
+                        ));
+                    }
+                }
+            }
         }
+        let is_exported = f.export_sym.is_some() || f.name == "main";
         let export_sym = f.export_sym.clone().unwrap_or_else(|| f.name.clone());
-        meta.push((f.name.clone(), export_sym, used_avx, vectorized_loops));
+        meta.push((f.name.clone(), export_sym, is_exported, used_avx, vectorized_loops));
     }
 
     let lbl_offs = asm.finalize_relaxed()?;
     let mut infos = Vec::with_capacity(meta.len());
     let mut main_offset = None;
-    for (fi, (name, export_sym, used_avx, vectorized_loops)) in meta.into_iter().enumerate() {
+    for (fi, (name, export_sym, is_exported, used_avx, vectorized_loops)) in meta.into_iter().enumerate() {
         let (sl, el) = fn_spans[fi];
         let offset = lbl_offs[sl];
         let size = lbl_offs[el].saturating_sub(offset);
@@ -284,6 +320,7 @@ pub fn compile_module_x86_with_features(
         infos.push(CompiledFnInfo {
             name,
             export_sym,
+            is_exported,
             offset,
             size,
             used_avx,
@@ -297,6 +334,8 @@ pub fn compile_module_x86_with_features(
         rodata_offsets,
         funcs: infos,
         main_offset,
+        main_sig_err,
+        main_returns_void,
         reloc_calls: asm.reloc_calls,
         reloc_rodata: asm.reloc_rodata,
         reloc_bss: asm.reloc_bss,
@@ -339,6 +378,8 @@ struct FnLayout {
     slice_const_len: Vec<Option<u64>>,
     /// True if a 64-bit ConstInt was LICM-hoisted into a unique loop preheader (63a Cycle 3 #4!)
     hoisted_consts: Vec<bool>,
+    /// v0.10 (A1): VRegs pinned across loops/CMOV spans that Peephole A MUST NOT clobber in-place!
+    no_coalesce: HashSet<VReg>,
     /// v0.9 (#19): Function-wide VReg use counts (instructions + terminators) gating fused `cmp+jcc` & CMOV!
     vreg_use_counts: Vec<u32>,
     frame_size: i32,
@@ -355,41 +396,20 @@ struct FnPlans {
 }
 
 impl FnLayout {
-    fn compute(f: &MirFn, module: &MirModule, opt: OptLevel, cpu: CpuTarget, has_specialized_loop: bool) -> FnPlans {
+    fn compute(
+        f: &MirFn,
+        module: &MirModule,
+        fn_map: &HashMap<&str, &MirFn>,
+        opt: OptLevel,
+        cpu: CpuTarget,
+        has_specialized_loop: bool,
+    ) -> FnPlans {
         let n = f.vreg_types.len();
         let mut cur = 40i32; // Reserve -8..-40 for callee-saved rbx, r12..r15
         let mut slot_off = vec![0i32; n];
         let mut len_slot = HashMap::new();
         let mut arena_hdr_off = HashMap::new();
         let mut inout_ptr_slot = HashMap::new();
-        for (i, ty) in f.vreg_types.iter().enumerate() {
-            let vr = i as VReg;
-            match ty {
-                MirType::Simd(_) => {
-                    cur = (cur + 63) & !63;
-                    cur += 64;
-                    slot_off[i] = -cur;
-                }
-                MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. } => {
-                    cur = (cur + 7) & !7;
-                    cur += 8;
-                    slot_off[i] = -cur;
-                    cur += 8;
-                    len_slot.insert(vr, -cur);
-                }
-                t if is_agg_ty(t, module) => {
-                    let bytes = ty_agg_bytes(t, module) as i32;
-                    cur = (cur + 7) & !7;
-                    cur += bytes;
-                    slot_off[i] = -cur;
-                }
-                _ => {
-                    cur = (cur + 7) & !7;
-                    cur += 8;
-                    slot_off[i] = -cur;
-                }
-            }
-        }
         // Reserve caller-pointer slot for EVERY `inout` value parameter (`Struct`, `Enum`, `Prim` scalars)
         for p in &f.params {
             if p.is_inout && is_value_inout_ty(&p.ty) {
@@ -437,9 +457,22 @@ impl FnLayout {
             }
         }
 
-        // Identify immutable ConstInt VRegs (defined once, never mutated)
+        // Identify immutable ConstInt VRegs (defined once, never mutated) & VRegs needing a stack home
         let mut def_count = vec![0u32; n];
         let mut const_cand: Vec<Option<u64>> = vec![None; n];
+        let mut needs_stack_home = vec![false; n];
+        // v0.10 (A3): Initialize `def_count` for ALL function parameters so CMOV cannot mutate a param!
+        for p in &f.params {
+            if (p.vreg as usize) < n {
+                def_count[p.vreg as usize] += 1;
+                if p.is_inout && is_value_inout_ty(&p.ty) {
+                    needs_stack_home[p.vreg as usize] = true;
+                }
+            }
+            if let Some(lv) = p.len_vreg {
+                if (lv as usize) < n { def_count[lv as usize] += 1; }
+            }
+        }
         let mut has_call = false;
         let mut loop_blocks = HashSet::new();
         for b in &f.blocks {
@@ -455,13 +488,33 @@ impl FnLayout {
                 if matches!(inst, MirInst::Call { .. } | MirInst::OsCall { .. } | MirInst::ArenaInit { .. } | MirInst::ArenaDestroy { .. }) {
                     has_call = true;
                 }
-                if let MirInst::Call { callee, args, is_extern: false, .. } = inst {
-                    if let Some(cf) = module.funcs.iter().find(|mf| mf.name == *callee) {
+                if let MirInst::Call { callee, args, is_extern, .. } = inst {
+                    // v0.10 (A4 + P-01): Track value-inout mutations for BOTH internal (O(1) fn_map) & extern calls!
+                    if !*is_extern {
+                        if let Some(&cf) = fn_map.get(callee.as_str()) {
+                            for (ai, &ar) in args.iter().enumerate() {
+                                if cf.params.get(ai).is_some_and(|p| p.is_inout && is_value_inout_ty(&p.ty)) {
+                                    def_count[ar as usize] += 1;
+                                    const_cand[ar as usize] = None;
+                                    needs_stack_home[ar as usize] = true;
+                                }
+                            }
+                        }
+                    } else if let Some(ext) = module.externs.get(callee) {
                         for (ai, &ar) in args.iter().enumerate() {
-                            if cf.params.get(ai).is_some_and(|p| p.is_inout && is_value_inout_ty(&p.ty)) {
+                            let is_vio = ext.param_inouts.get(ai).copied().unwrap_or(false)
+                                && ext.param_tys.get(ai).is_some_and(is_value_inout_ty);
+                            if is_vio {
                                 def_count[ar as usize] += 1;
                                 const_cand[ar as usize] = None;
+                                needs_stack_home[ar as usize] = true;
                             }
+                        }
+                    }
+                    // Float call args spill to `[rbp + slot_off]` during call marshaling
+                    for &ar in args {
+                        if matches!(f.vreg_types.get(ar as usize), Some(MirType::Prim(PrimType::F32 | PrimType::F64))) {
+                            needs_stack_home[ar as usize] = true;
                         }
                     }
                 }
@@ -476,28 +529,60 @@ impl FnLayout {
                 }
             }
         }
-        // Propagate loop membership to blocks nested inside a loop body
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for b in &f.blocks {
-                if loop_blocks.contains(&b.id) { continue; }
-                let jumps_into_loop = match b.term {
-                    MirTerm::Goto(t) => loop_blocks.contains(&t),
-                    MirTerm::Branch { then_bb, else_bb, .. } => loop_blocks.contains(&then_bb) || loop_blocks.contains(&else_bb),
-                    _ => false,
-                };
-                if jumps_into_loop && b.id > 0 {
-                    let reached = f.blocks.iter().any(|p| loop_blocks.contains(&p.id) && match p.term {
-                        MirTerm::Goto(t) => t == b.id,
-                        MirTerm::Branch { then_bb, else_bb, .. } => then_bb == b.id || else_bb == b.id,
-                        _ => false,
-                    });
-                    if reached {
-                        loop_blocks.insert(b.id);
-                        changed = true;
+
+        // v0.10 (P-01): Build CFG predecessor & successor lists ONCE in O(B + E) (eliminating O(B^3) loop prop & O(B^2) CMOV preds!).
+        let nb = f.blocks.len();
+        let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); nb];
+        let mut pred_counts: Vec<u32> = vec![0u32; nb];
+        for b in &f.blocks {
+            match b.term {
+                MirTerm::Goto(t) => {
+                    if (t as usize) < nb {
+                        preds[t as usize].push(b.id);
+                        pred_counts[t as usize] += 1;
                     }
                 }
+                MirTerm::Branch { then_bb, else_bb, .. } => {
+                    if (then_bb as usize) < nb {
+                        preds[then_bb as usize].push(b.id);
+                        pred_counts[then_bb as usize] += 1;
+                    }
+                    if (else_bb as usize) < nb {
+                        preds[else_bb as usize].push(b.id);
+                        pred_counts[else_bb as usize] += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // O(B + E) natural-loop body collection from all CFG backedges (`u -> h` with `h <= u`, dominated/reachable)
+        for b in &f.blocks {
+            let mut check_edge = |target: BlockId| {
+                if target <= b.id && (target as usize) < nb {
+                    // Backward BFS from `b.id` stopping at `target` to collect natural loop blocks
+                    let mut visited = HashSet::new();
+                    visited.insert(target);
+                    let mut stack = vec![b.id];
+                    let mut valid = true;
+                    while let Some(cur_b) = stack.pop() {
+                        if !visited.insert(cur_b) { continue; }
+                        if cur_b == 0 { valid = false; break; }
+                        for &p in &preds[cur_b as usize] {
+                            if !visited.contains(&p) { stack.push(p); }
+                        }
+                    }
+                    if valid {
+                        for lb in visited { loop_blocks.insert(lb); }
+                    }
+                }
+            };
+            match b.term {
+                MirTerm::Goto(t) => check_edge(t),
+                MirTerm::Branch { then_bb, else_bb, .. } => {
+                    check_edge(then_bb);
+                    check_edge(else_bb);
+                }
+                _ => {}
             }
         }
 
@@ -554,26 +639,11 @@ impl FnLayout {
                 }
             }
         }
-        let frame_size = ((cur + 63) & !63).max(64);
-
-        // Build CFG predecessor lists for strict single-preheader dominance checks
-        let nb = f.blocks.len();
-        let mut preds: Vec<Vec<BlockId>> = vec![Vec::new(); nb];
-        for b in &f.blocks {
-            match b.term {
-                MirTerm::Goto(t) if (t as usize) < nb => preds[t as usize].push(b.id),
-                MirTerm::Branch { then_bb, else_bb, .. } => {
-                    if (then_bb as usize) < nb { preds[then_bb as usize].push(b.id); }
-                    if (else_bb as usize) < nb && else_bb != then_bb { preds[else_bb as usize].push(b.id); }
-                }
-                _ => {}
-            }
-        }
-
         // Pre-detect strict single-preheader/single-latch inverted loops & 64-bit LICM candidates
         let mut inv_by_preheader: HashMap<BlockId, InvertedLoopInfo> = HashMap::new();
         let mut inv_by_latch: HashMap<BlockId, InvertedLoopInfo> = HashMap::new();
         let mut licm_cands: Vec<(BlockId, Vec<BlockId>, VReg, u64)> = Vec::new();
+        let mut seen_licm_dst: HashSet<VReg> = HashSet::new();
         let mut no_coalesce: HashSet<VReg> = HashSet::new();
         if opt != OptLevel::O0 && !has_specialized_loop {
             for b in &f.blocks {
@@ -620,7 +690,9 @@ impl FnLayout {
                             for &rbb in &region { loop_blocks.insert(rbb); }
                         }
                         if opt == OptLevel::O3 && !has_loop_call && !has_call && region.contains(&latch_bb) {
+                            // v0.10 (A6.1): Include `header` in `reg_vec` so hoisted constants remain pinned across header too!
                             let mut reg_vec: Vec<BlockId> = region.iter().copied().collect();
+                            reg_vec.push(header);
                             reg_vec.push(b.id);
                             for &rbb in &region {
                                 for ri in &f.blocks[rbb as usize].insts {
@@ -628,6 +700,7 @@ impl FnLayout {
                                         if def_count[dst as usize] == 1
                                             && matches!(ty, PrimType::U64 | PrimType::I64)
                                             && val > i32::MAX as u64
+                                            && seen_licm_dst.insert(dst)
                                         {
                                             no_coalesce.insert(dst);
                                             licm_cands.push((b.id, reg_vec.clone(), dst, val));
@@ -679,6 +752,59 @@ impl FnLayout {
                     }
                 }
             }
+            // v0.10 (P-04): Generalize 64-bit `movabs` LICM to natural `while`/`loop` loops (not just `LoopHint`)!
+            if opt == OptLevel::O3 && !has_call {
+                for h_idx in 1..nb {
+                    let header = h_idx as BlockId;
+                    let h_preds = &preds[h_idx];
+                    let back_preds: Vec<BlockId> = h_preds.iter().copied().filter(|&p| p >= header).collect();
+                    let ext_preds: Vec<BlockId> = h_preds.iter().copied().filter(|&p| p < header).collect();
+                    if back_preds.is_empty() || ext_preds.len() != 1 { continue; }
+                    let pre_bb = ext_preds[0];
+                    if !matches!(f.blocks[pre_bb as usize].term, MirTerm::Goto(t) if t == header) { continue; }
+                    let mut nat_region: HashSet<BlockId> = HashSet::new();
+                    nat_region.insert(header);
+                    let mut stk = back_preds;
+                    let mut single_entry = true;
+                    while let Some(cur_b) = stk.pop() {
+                        if !nat_region.insert(cur_b) { continue; }
+                        if cur_b == 0 { single_entry = false; break; }
+                        for &p in &preds[cur_b as usize] {
+                            if !nat_region.contains(&p) { stk.push(p); }
+                        }
+                    }
+                    if !single_entry || nat_region.contains(&pre_bb) { continue; }
+                    // Verify every block in nat_region \ {header} only has predecessors inside nat_region
+                    for &rb in &nat_region {
+                        if rb == header { continue; }
+                        if preds[rb as usize].iter().any(|p| !nat_region.contains(p)) {
+                            single_entry = false;
+                            break;
+                        }
+                    }
+                    if !single_entry { continue; }
+                    let mut reg_vec: Vec<BlockId> = nat_region.iter().copied().collect();
+                    reg_vec.push(pre_bb);
+                    // Cap natural-loop hoisted consts to <= 4 per loop so we don't starve loop GPRs!
+                    let mut hoisted_here = 0usize;
+                    for &rbb in &nat_region {
+                        for ri in &f.blocks[rbb as usize].insts {
+                            if hoisted_here >= 4 { break; }
+                            if let MirInst::ConstInt { dst, ty, val } = *ri {
+                                if def_count[dst as usize] == 1
+                                    && matches!(ty, PrimType::U64 | PrimType::I64)
+                                    && val > i32::MAX as u64
+                                    && seen_licm_dst.insert(dst)
+                                {
+                                    no_coalesce.insert(dst);
+                                    licm_cands.push((pre_bb, reg_vec.clone(), dst, val));
+                                    hoisted_here += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Pre-detect pure total `CMOV` multi-way diamond chains BEFORE linear scan
@@ -716,7 +842,7 @@ impl FnLayout {
         if opt == OptLevel::O3 && !has_specialized_loop {
             for b in &f.blocks {
                 if cmov_skip.contains(&b.id) { continue; }
-                if let Some(chain) = detect_cmov_chain(f, b.id, &const_imm, &vreg_use_counts) {
+                if let Some(chain) = detect_cmov_chain(f, b.id, &const_imm, &vreg_use_counts, &pred_counts, &def_count, module) {
                     for &sb in &chain.absorbed_blocks {
                         cmov_skip.insert(sb);
                     }
@@ -770,6 +896,48 @@ impl FnLayout {
             }
         }
 
+        // v0.10 (P-02): Sparse stack-slot allocation AFTER register allocation!
+        // Skip stack slots for register-allocated / const_imm / hoisted scalar Prim & unit-Enum VRegs
+        // (shrinking frames & unlocking compact 4B `disp8` encodings across every function!).
+        for (i, ty) in f.vreg_types.iter().enumerate() {
+            let vr = i as VReg;
+            match ty {
+                MirType::Simd(_) => {
+                    cur = (cur + 63) & !63;
+                    cur += 64;
+                    slot_off[i] = -cur;
+                }
+                MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. } => {
+                    cur = (cur + 7) & !7;
+                    cur += 8;
+                    slot_off[i] = -cur;
+                    cur += 8;
+                    len_slot.insert(vr, -cur);
+                }
+                t if is_agg_ty(t, module) => {
+                    let bytes = ty_agg_bytes(t, module) as i32;
+                    cur = (cur + 7) & !7;
+                    cur += bytes;
+                    slot_off[i] = -cur;
+                }
+                MirType::Arena(_) => {
+                    cur = (cur + 7) & !7;
+                    cur += 8;
+                    slot_off[i] = -cur;
+                }
+                _ => {
+                    let in_reg = reg_map[i].is_some() || xmm_map[i].is_some();
+                    let elided = const_imm[i].is_some() || hoisted_consts[i];
+                    if needs_stack_home[i] || (!in_reg && !elided) {
+                        cur = (cur + 7) & !7;
+                        cur += 8;
+                        slot_off[i] = -cur;
+                    }
+                }
+            }
+        }
+        let frame_size = ((cur + 63) & !63).max(64);
+
         FnPlans {
             layout: Self {
                 slot_off,
@@ -785,6 +953,7 @@ impl FnLayout {
                 const_imm,
                 slice_const_len,
                 hoisted_consts,
+                no_coalesce,
                 vreg_use_counts,
                 frame_size,
             },
@@ -878,10 +1047,65 @@ fn emit_memcpy_words(asm: &mut X86Asm, dst_base: Reg, dst_off: i32, src_base: Re
     }
 }
 
+fn emit_typed_mem_load(asm: &mut X86Asm, dst: Reg, base: Reg, disp: i32, ty: &MirType) {
+    match ty {
+        MirType::Prim(PrimType::U8 | PrimType::Bool) => asm.movzx_load8_disp(dst, base, disp),
+        MirType::Prim(PrimType::I32 | PrimType::U32) | MirType::Enum(_) => asm.mov_load32(dst, base, disp),
+        _ => asm.mov_load64(dst, base, disp),
+    }
+}
+
+fn emit_typed_mem_store(asm: &mut X86Asm, base: Reg, disp: i32, src: Reg, ty: &MirType) {
+    match ty {
+        MirType::Prim(PrimType::U8 | PrimType::Bool) => asm.mov_store8_disp(base, disp, src),
+        MirType::Prim(PrimType::I32 | PrimType::U32) | MirType::Enum(_) => asm.mov_store32(base, disp, src),
+        _ => asm.mov_store64(base, disp, src),
+    }
+}
+
+/// Cycle-breaking parallel XMM move (`xmm0..7` -> `xmm4..15`) using `xmm3`? No, incoming args may use `xmm0..7`;
+/// break any cycle via `Rax` (`movq_r_x`/`movq_x_r`, zero stack STLF!) since `Rax` is always free!
+fn emit_parallel_xmm_moves(asm: &mut X86Asm, moves: &[(u8, u8)]) {
+    let mut pending: Vec<(u8, u8)> = moves.iter().copied().filter(|&(d, s)| d != s).collect();
+    while !pending.is_empty() {
+        if let Some(pos) = pending.iter().position(|&(d, _)| !pending.iter().any(|&(_, s)| s == d)) {
+            let (d, s) = pending.remove(pos);
+            asm.movaps_rr_xmm(d, s);
+        } else {
+            // Cycle: park `s0` in `Rax` (via 64-bit movq — preserves full f32/f64 payload, zero stack!), break cycle!
+            let (d0, s0) = pending[0];
+            asm.movq_r_x(Reg::Rax, s0);
+            let mut cur_dst = d0;
+            let mut cur_src = s0;
+            let mut safety = 0usize;
+            while safety <= pending.len() {
+                safety += 1;
+                if let Some(idx) = pending.iter().position(|&(d, _)| d == cur_src) {
+                    let (_, prev_src) = pending.remove(idx);
+                    if prev_src == s0 {
+                        asm.movq_x_r(cur_dst, Reg::Rax);
+                        break;
+                    }
+                    asm.movaps_rr_xmm(cur_src, prev_src);
+                    cur_dst = cur_src;
+                    cur_src = prev_src;
+                } else {
+                    break;
+                }
+            }
+            if let Some(idx) = pending.iter().position(|&(d, s)| d == d0 && s == s0) {
+                pending.remove(idx);
+                asm.movq_x_r(d0, Reg::Rax);
+            }
+        }
+    }
+}
+
 fn lower_fn(
     asm: &mut X86Asm,
     f: &MirFn,
     module: &MirModule,
+    fn_map: &HashMap<&str, &MirFn>,
     fn_labels: &HashMap<String, usize>,
     crypto_ro: CryptoRodata,
     cpu: CpuTarget,
@@ -910,7 +1134,7 @@ fn lower_fn(
     }
 
     let has_specialized = !vec_loop_headers.is_empty() || !crc_loop_headers.is_empty();
-    let plans = FnLayout::compute(f, module, opt, cpu, has_specialized);
+    let plans = FnLayout::compute(f, module, fn_map, opt, cpu, has_specialized);
     let layout = plans.layout;
     let live_out = plans.live_out;
     let cmov_chains = plans.cmov_chains;
@@ -970,45 +1194,91 @@ fn lower_fn(
         }
     };
 
-    // Spill incoming non-aggregate args into slots, and record aggregate / scalar-inout arg pointers to load right after
+    // v0.10 (P-02 + A4): Direct register-to-register parameter prologue (eliminating spill-then-reload STLF stalls!)
+    // + width-exact scalar-inout dereference (eliminating 4-7B C-ABI over-reads!).
     let mut agg_param_ptrs: Vec<(VReg, i32, usize, Option<i32>)> = Vec::new();
-    let mut scalar_inout_ptrs: Vec<(VReg, i32)> = Vec::new();
+    let mut scalar_inout_ptrs: Vec<(VReg, i32, MirType)> = Vec::new();
+    let mut param_gpr_moves: Vec<(Reg, Reg)> = Vec::new();
+    let mut param_xmm_moves: Vec<(u8, u8)> = Vec::new();
+    let mut stack_gpr_reloads: Vec<(Reg, i32)> = Vec::new();
+    let mut stack_xmm_reloads: Vec<(u8, i32, bool)> = Vec::new();
+
     for p in &f.params {
         if p.is_inout && is_value_inout_ty(&p.ty) && !is_agg_ty(&p.ty, module) {
             let io_off = layout.inout_ptr_slot[&p.vreg];
             spill_gpr_arg(asm, io_off, &mut gpr_idx, &mut stack_arg_off);
-            scalar_inout_ptrs.push((p.vreg, io_off));
+            scalar_inout_ptrs.push((p.vreg, io_off, p.ty.clone()));
             continue;
         }
         match &p.ty {
             MirType::Prim(PrimType::F32) | MirType::Prim(PrimType::F64) => {
+                let is_f64 = p.ty == MirType::Prim(PrimType::F64);
                 if xmm_idx < 8 {
-                    asm.movq_r_x(Reg::Rax, xmm_idx);
-                    asm.mov_store64(Reg::Rbp, layout.slot_off[p.vreg as usize], Reg::Rax);
+                    if let Some(xreg) = layout.xmm_map[p.vreg as usize] {
+                        param_xmm_moves.push((xreg, xmm_idx));
+                    } else if layout.slot_off[p.vreg as usize] != 0 {
+                        if is_f64 { asm.movsd_store(Reg::Rbp, layout.slot_off[p.vreg as usize], xmm_idx); }
+                        else { asm.movss_store(Reg::Rbp, layout.slot_off[p.vreg as usize], xmm_idx); }
+                    }
                     xmm_idx += 1;
                 } else {
-                    asm.mov_load64(Reg::Rax, Reg::Rbp, stack_arg_off);
-                    asm.mov_store64(Reg::Rbp, layout.slot_off[p.vreg as usize], Reg::Rax);
+                    if let Some(xreg) = layout.xmm_map[p.vreg as usize] {
+                        stack_xmm_reloads.push((xreg, stack_arg_off, is_f64));
+                    } else if layout.slot_off[p.vreg as usize] != 0 {
+                        asm.mov_load64(Reg::Rax, Reg::Rbp, stack_arg_off);
+                        asm.mov_store64(Reg::Rbp, layout.slot_off[p.vreg as usize], Reg::Rax);
+                    }
                     stack_arg_off += 8;
                 }
             }
             MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. } => {
-                spill_gpr_arg(asm, layout.slot_off[p.vreg as usize], &mut gpr_idx, &mut stack_arg_off);
+                if gpr_idx < ARG_GPRS.len() {
+                    if let Some(preg) = layout.reg_map[p.vreg as usize] {
+                        param_gpr_moves.push((preg, ARG_GPRS[gpr_idx]));
+                    } else {
+                        asm.mov_store64(Reg::Rbp, layout.slot_off[p.vreg as usize], ARG_GPRS[gpr_idx]);
+                    }
+                    gpr_idx += 1;
+                } else {
+                    if let Some(preg) = layout.reg_map[p.vreg as usize] {
+                        stack_gpr_reloads.push((preg, stack_arg_off));
+                    } else {
+                        asm.mov_load64(Reg::Rax, Reg::Rbp, stack_arg_off);
+                        asm.mov_store64(Reg::Rbp, layout.slot_off[p.vreg as usize], Reg::Rax);
+                    }
+                    stack_arg_off += 8;
+                }
                 let loff = layout.len_slot[&p.vreg];
-                spill_gpr_arg(asm, loff, &mut gpr_idx, &mut stack_arg_off);
-                if let Some(lv) = p.len_vreg {
-                    asm.mov_load64(Reg::Rax, Reg::Rbp, loff);
-                    asm.mov_store64(Reg::Rbp, layout.slot_off[lv as usize], Reg::Rax);
+                if gpr_idx < ARG_GPRS.len() {
+                    let len_arg_reg = ARG_GPRS[gpr_idx];
+                    asm.mov_store64(Reg::Rbp, loff, len_arg_reg);
+                    if let Some(lv) = p.len_vreg {
+                        if let Some(lreg) = layout.reg_map[lv as usize] {
+                            param_gpr_moves.push((lreg, len_arg_reg));
+                        } else if layout.slot_off[lv as usize] != 0 {
+                            asm.mov_store64(Reg::Rbp, layout.slot_off[lv as usize], len_arg_reg);
+                        }
+                    }
+                    gpr_idx += 1;
+                } else {
+                    asm.mov_load64(Reg::Rax, Reg::Rbp, stack_arg_off);
+                    asm.mov_store64(Reg::Rbp, loff, Reg::Rax);
+                    if let Some(lv) = p.len_vreg {
+                        if let Some(lreg) = layout.reg_map[lv as usize] {
+                            stack_gpr_reloads.push((lreg, stack_arg_off));
+                        } else if layout.slot_off[lv as usize] != 0 {
+                            asm.mov_store64(Reg::Rbp, layout.slot_off[lv as usize], Reg::Rax);
+                        }
+                    }
+                    stack_arg_off += 8;
                 }
             }
             t if is_agg_ty(t, module) => {
-                // Aggregate param arrives as pointer in a single GPR (or stack slot)
                 let bytes = ty_agg_bytes(t, module);
                 let ptr_holder = if let Some(&io_off) = layout.inout_ptr_slot.get(&p.vreg) {
                     spill_gpr_arg(asm, io_off, &mut gpr_idx, &mut stack_arg_off);
                     io_off
                 } else {
-                    // Temporarily park incoming pointer in first 8 bytes of param's own slot, copy below!
                     let dst_off = layout.slot_off[p.vreg as usize];
                     spill_gpr_arg(asm, dst_off, &mut gpr_idx, &mut stack_arg_off);
                     dst_off
@@ -1016,34 +1286,67 @@ fn lower_fn(
                 agg_param_ptrs.push((p.vreg, ptr_holder, bytes, layout.inout_ptr_slot.get(&p.vreg).copied()));
             }
             _ => {
-                spill_gpr_arg(asm, layout.slot_off[p.vreg as usize], &mut gpr_idx, &mut stack_arg_off);
+                if gpr_idx < ARG_GPRS.len() {
+                    if let Some(preg) = layout.reg_map[p.vreg as usize] {
+                        param_gpr_moves.push((preg, ARG_GPRS[gpr_idx]));
+                    } else if layout.slot_off[p.vreg as usize] != 0 {
+                        asm.mov_store64(Reg::Rbp, layout.slot_off[p.vreg as usize], ARG_GPRS[gpr_idx]);
+                    }
+                    gpr_idx += 1;
+                } else {
+                    if let Some(preg) = layout.reg_map[p.vreg as usize] {
+                        stack_gpr_reloads.push((preg, stack_arg_off));
+                    } else if layout.slot_off[p.vreg as usize] != 0 {
+                        asm.mov_load64(Reg::Rax, Reg::Rbp, stack_arg_off);
+                        asm.mov_store64(Reg::Rbp, layout.slot_off[p.vreg as usize], Reg::Rax);
+                    }
+                    stack_arg_off += 8;
+                }
             }
         }
     }
-    // Materialize local copies of aggregate & scalar-inout parameters from incoming caller pointers
+    // Step 1: Execute direct register-to-register parameter moves BEFORE `agg`/`inout` scratch `Rcx`/`Rax`!
+    emit_parallel_moves(asm, &param_gpr_moves, Reg::Rax);
+    emit_parallel_xmm_moves(asm, &param_xmm_moves);
+    // Step 2: Load any stack-passed params (`gpr >= 6` / `xmm >= 8`) directly into their allocated regs!
+    for (preg, soff) in stack_gpr_reloads {
+        asm.mov_load64(preg, Reg::Rbp, soff);
+    }
+    for (xreg, soff, is_f64) in stack_xmm_reloads {
+        if is_f64 { asm.movsd_load(xreg, Reg::Rbp, soff); }
+        else { asm.movss_load(xreg, Reg::Rbp, soff); }
+    }
+    // Step 3: Materialize aggregate & scalar-inout parameters from caller pointers (width-exact!)
     for (pvr, ptr_slot, bytes, _) in agg_param_ptrs {
         asm.mov_load64(Reg::Rcx, Reg::Rbp, ptr_slot);
         emit_memcpy_words(asm, Reg::Rbp, layout.slot_off[pvr as usize], Reg::Rcx, 0, bytes);
     }
-    for (pvr, ptr_slot) in scalar_inout_ptrs {
+    for (pvr, ptr_slot, pty) in scalar_inout_ptrs {
         asm.mov_load64(Reg::Rcx, Reg::Rbp, ptr_slot);
-        asm.mov_load64(Reg::Rax, Reg::Rcx, 0);
-        asm.mov_store64(Reg::Rbp, layout.slot_off[pvr as usize], Reg::Rax);
-    }
-
-    // Populate pinned GPRs & XMMs for parameters cleanly from their stack slots!
-    for p in &f.params {
-        if let Some(preg) = layout.reg_map[p.vreg as usize] {
-            asm.mov_load64(preg, Reg::Rbp, layout.slot_off[p.vreg as usize]);
-        }
-        if let Some(xreg) = layout.xmm_map[p.vreg as usize] {
-            let is_f64 = p.ty == MirType::Prim(PrimType::F64);
-            if is_f64 { asm.movsd_load(xreg, Reg::Rbp, layout.slot_off[p.vreg as usize]); }
-            else { asm.movss_load(xreg, Reg::Rbp, layout.slot_off[p.vreg as usize]); }
-        }
-        if let Some(lv) = p.len_vreg {
-            if let Some(lreg) = layout.reg_map[lv as usize] {
-                asm.mov_load64(lreg, Reg::Rbp, layout.slot_off[lv as usize]);
+        match pty {
+            MirType::Prim(PrimType::F32) => {
+                if let Some(xreg) = layout.xmm_map[pvr as usize] {
+                    asm.movss_load(xreg, Reg::Rcx, 0);
+                } else {
+                    asm.mov_load32(Reg::Rax, Reg::Rcx, 0);
+                    asm.mov_store32(Reg::Rbp, layout.slot_off[pvr as usize], Reg::Rax);
+                }
+            }
+            MirType::Prim(PrimType::F64) => {
+                if let Some(xreg) = layout.xmm_map[pvr as usize] {
+                    asm.movsd_load(xreg, Reg::Rcx, 0);
+                } else {
+                    asm.mov_load64(Reg::Rax, Reg::Rcx, 0);
+                    asm.mov_store64(Reg::Rbp, layout.slot_off[pvr as usize], Reg::Rax);
+                }
+            }
+            _ => {
+                if let Some(preg) = layout.reg_map[pvr as usize] {
+                    emit_typed_mem_load(asm, preg, Reg::Rcx, 0, &pty);
+                } else {
+                    emit_typed_mem_load(asm, Reg::Rax, Reg::Rcx, 0, &pty);
+                    asm.mov_store64(Reg::Rbp, layout.slot_off[pvr as usize], Reg::Rax);
+                }
             }
         }
     }
@@ -1250,7 +1553,7 @@ fn lower_fn(
         // Check if this block ends with a fused pure total CMOV diamond chain!
         if let Some(chain) = cmov_chains.get(&bid) {
             for inst in &blk.insts[..chain.prefix_len] {
-                lower_inst(asm, inst, f, module, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                lower_inst(asm, inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
             }
             emit_branchless_cmov_chain(asm, &layout, chain);
             let m = thread_target(chain.merge_bb);
@@ -1263,7 +1566,7 @@ fn lower_fn(
         // Inverted bottom-tested loop preheader (63a Cycle 3 #4 & #5!)
         if let Some(inv) = inv_by_preheader.get(&bid) {
             for inst in &blk.insts {
-                lower_inst(asm, inst, f, module, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                lower_inst(asm, inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
             }
             if let Some(consts) = hoisted_at_bb.get(&bid) {
                 for &(r, val) in consts {
@@ -1284,7 +1587,7 @@ fn lower_fn(
         if let Some(inv) = inv_by_latch.get(&bid) {
             let lim = blk.insts.len().saturating_sub(inv.strip_tail_insts);
             for inst in &blk.insts[..lim] {
-                lower_inst(asm, inst, f, module, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                lower_inst(asm, inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
             }
             if next_bid == Some(inv.body_bb) {
                 // Rotated latch immediately preceding `body_bb`: `add iv, 1; cmp iv, end; jae exit` (falls into body!)
@@ -1428,6 +1731,8 @@ fn lower_fn(
                         && *a1 != *b1
                         && vreg_uses_all[*t1 as usize] == 1
                         && vreg_uses_all[*t2 as usize] == 1
+                        && !layout.no_coalesce.contains(a1)
+                        && !layout.hoisted_consts[*a1 as usize]
                         && !live_out.get(bi).and_then(|v| v.get((*a1 as usize) >> 6)).map(|&w| (w & (1u64 << ((*a1 as usize) & 63))) != 0).unwrap_or(true)
                     {
                         let mut a1_used_later = false;
@@ -1482,7 +1787,7 @@ fn lower_fn(
                                 dst: *x, op: *op, lhs: fl, rhs: fr, ty: *ty,
                                 no_overflow_proven: *no_overflow_proven,
                             };
-                            lower_inst(asm, &fused_inst, f, module, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                            lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
                             ii = next_ops_idx[1] + 1;
                             continue;
                         }
@@ -1501,13 +1806,13 @@ fn lower_fn(
                         let fused_inst = MirInst::BitRot {
                             dst: *x, val: *val, count: *count, is_left: *is_left, is_u64: *is_u64,
                         };
-                        lower_inst(asm, &fused_inst, f, module, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                        lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
                         ii = next_ops_idx[1] + 1;
                         continue;
                     }
                 }
             }
-            lower_inst(asm, &blk.insts[ii], f, module, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+            lower_inst(asm, &blk.insts[ii], f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
             ii += 1;
         }
         // Emit LICM constants hoisted into a non-inverted preheader
@@ -1703,6 +2008,7 @@ fn lower_inst(
     inst: &MirInst,
     f: &MirFn,
     module: &MirModule,
+    fn_map: &HashMap<&str, &MirFn>,
     layout: &FnLayout,
     fn_labels: &HashMap<String, usize>,
     crypto_ro: CryptoRodata,
@@ -2143,8 +2449,8 @@ fn lower_inst(
                 let &loff = layout.len_slot.get(base)
                     .ok_or_else(|| "F15: missing len_slot for RuntimeChecked scalar Load".to_string())?;
                 let ok = asm.new_label();
-                asm.mov_load64(Reg::Rdx, Reg::Rbp, loff);
-                asm.cmp_rr(ireg, Reg::Rdx);
+                // v0.10 (P-05): Single-instruction memory-operand bounds check `cmp ireg, [rbp + loff]`!
+                asm.cmp_rm64(ireg, Reg::Rbp, loff);
                 asm.jcc(Cond::B, ok);
                 asm.ud2();
                 asm.bind_label(ok);
@@ -2202,8 +2508,8 @@ fn lower_inst(
                 let &loff = layout.len_slot.get(base)
                     .ok_or_else(|| "F15: missing len_slot for RuntimeChecked scalar Store".to_string())?;
                 let ok = asm.new_label();
-                asm.mov_load64(Reg::Rdx, Reg::Rbp, loff);
-                asm.cmp_rr(ireg, Reg::Rdx);
+                // v0.10 (P-05): Single-instruction memory-operand bounds check `cmp ireg, [rbp + loff]`!
+                asm.cmp_rm64(ireg, Reg::Rbp, loff);
                 asm.jcc(Cond::B, ok);
                 asm.ud2();
                 asm.bind_label(ok);
@@ -2644,7 +2950,12 @@ fn lower_inst(
             let mut xmm = 0u8;
 
             let callee_fn = if !*is_extern {
-                module.funcs.iter().find(|cf| cf.name == *callee)
+                fn_map.get(callee.as_str()).copied()
+            } else {
+                None
+            };
+            let extern_decl = if *is_extern {
+                module.externs.get(callee)
             } else {
                 None
             };
@@ -2658,11 +2969,18 @@ fn lower_inst(
                 gpr = 1;
             }
 
+            let mut stack_xmm_flushes: Vec<(VReg, bool)> = Vec::new();
             for (ai, &ar) in args.iter().enumerate() {
                 let arg_ty = &f.vreg_types[ar as usize];
-                let is_scalar_inout = callee_fn
-                    .and_then(|cf| cf.params.get(ai))
-                    .is_some_and(|p| p.is_inout && is_value_inout_ty(&p.ty) && !is_agg_ty(&p.ty, module));
+                let is_scalar_inout = if let Some(cf) = callee_fn {
+                    cf.params.get(ai)
+                        .is_some_and(|p| p.is_inout && is_value_inout_ty(&p.ty) && !is_agg_ty(&p.ty, module))
+                } else if let Some(ext) = extern_decl {
+                    ext.param_inouts.get(ai).copied().unwrap_or(false)
+                        && ext.param_tys.get(ai).is_some_and(|t| is_value_inout_ty(t) && !is_agg_ty(t, module))
+                } else {
+                    false
+                };
                 if is_scalar_inout {
                     scalar_inout_args.push((ar, arg_ty.clone()));
                     let off = layout.slot_off[ar as usize];
@@ -2684,6 +3002,8 @@ fn lower_inst(
                             xmm_regs_plan.push((xmm, ar, is_f64));
                             xmm += 1;
                         } else {
+                            // v0.10 (A5): Record XMM-allocated 9th+ float args so they are flushed before pushing `stack_plan`!
+                            stack_xmm_flushes.push((ar, is_f64));
                             stack_plan.push(ArgSrc::StackSlot(layout.slot_off[ar as usize]));
                         }
                     }
@@ -2750,6 +3070,13 @@ fn lower_inst(
                     }
                 }
             }
+            // v0.10 (A5): Flush any XMM-allocated 9th+ float args into `[rbp + slot_off]` BEFORE reading `stack_plan`!
+            for &(ar, is_f64) in &stack_xmm_flushes {
+                if let Some(sr) = layout.xmm_map[ar as usize] {
+                    if is_f64 { asm.movsd_store(Reg::Rbp, layout.slot_off[ar as usize], sr); }
+                    else { asm.movss_store(Reg::Rbp, layout.slot_off[ar as usize], sr); }
+                }
+            }
             let stack_alloc = if stack_plan.is_empty() {
                 0i32
             } else {
@@ -2814,6 +3141,10 @@ fn lower_inst(
                     }
                 }
             }
+            // v0.10 (P-05): Zero upper YMM/ZMM before Call when AVX was used to avoid Intel AVX->SSE penalty!
+            if *used_avx {
+                asm.vzeroupper();
+            }
             // F21: NEVER silently omit an unresolved call target!
             if let Some(&lbl) = fn_labels.get(callee) {
                 asm.call_label(lbl);
@@ -2825,7 +3156,7 @@ fn lower_inst(
             if stack_alloc > 0 {
                 asm.add_ri32(Reg::Rsp, stack_alloc);
             }
-            // v0.4 (Issue #2): Reload mutated scalar/unit-enum inout arguments from their stack homes!
+            // v0.4 (Issue #2) + v0.10 (A4): Width-exact reload of mutated scalar/unit-enum inout arguments!
             for &(ar, ref aty) in &scalar_inout_args {
                 let off = layout.slot_off[ar as usize];
                 match aty {
@@ -2841,7 +3172,7 @@ fn lower_inst(
                     }
                     _ => {
                         if let Some(gr) = layout.reg_map[ar as usize] {
-                            asm.mov_load64(gr, Reg::Rbp, off);
+                            emit_typed_mem_load(asm, gr, Reg::Rbp, off, aty);
                         }
                     }
                 }
@@ -3164,11 +3495,15 @@ fn lower_inst(
                     emit_memcpy_words(asm, Reg::Rcx, 0, Reg::Rbp, layout.slot_off[*val as usize], bytes);
                 }
             } else {
-                // v0.4 (Issue #2): Scalar (`Prim`) or unit `Enum` inout write-back!
+                // v0.4 (Issue #2) + v0.10 (A4): Width-exact scalar/unit-enum inout write-back
+                // (never smashes 4-7 adjacent caller bytes through narrow C pointers!).
                 match ty {
                     MirType::Prim(PrimType::F32) => {
                         let x = layout.read_xmm(asm, *val, false, 0);
                         asm.movss_store(Reg::Rbp, layout.slot_off[*param as usize], x);
+                        if let Some(px) = layout.xmm_map[*param as usize] {
+                            asm.movaps_rr_xmm(px, x);
+                        }
                         if let Some(&ptr_off) = layout.inout_ptr_slot.get(param) {
                             asm.mov_load64(Reg::Rcx, Reg::Rbp, ptr_off);
                             asm.movss_store(Reg::Rcx, 0, x);
@@ -3177,6 +3512,9 @@ fn lower_inst(
                     MirType::Prim(PrimType::F64) => {
                         let x = layout.read_xmm(asm, *val, true, 0);
                         asm.movsd_store(Reg::Rbp, layout.slot_off[*param as usize], x);
+                        if let Some(px) = layout.xmm_map[*param as usize] {
+                            asm.movaps_rr_xmm(px, x);
+                        }
                         if let Some(&ptr_off) = layout.inout_ptr_slot.get(param) {
                             asm.mov_load64(Reg::Rcx, Reg::Rbp, ptr_off);
                             asm.movsd_store(Reg::Rcx, 0, x);
@@ -3184,10 +3522,13 @@ fn lower_inst(
                     }
                     _ => {
                         let r = layout.read_gpr(asm, *val, Reg::Rax);
-                        asm.mov_store64(Reg::Rbp, layout.slot_off[*param as usize], r);
+                        emit_typed_mem_store(asm, Reg::Rbp, layout.slot_off[*param as usize], r, ty);
+                        if let Some(pr) = layout.reg_map[*param as usize] {
+                            asm.mov_rr(pr, r);
+                        }
                         if let Some(&ptr_off) = layout.inout_ptr_slot.get(param) {
                             asm.mov_load64(Reg::Rcx, Reg::Rbp, ptr_off);
-                            asm.mov_store64(Reg::Rcx, 0, r);
+                            emit_typed_mem_store(asm, Reg::Rcx, 0, r, ty);
                         }
                     }
                 }
@@ -3504,6 +3845,102 @@ fn lower_inst(
             asm.mul_r(rreg); // RDX:RAX = RAX * rreg
             layout.write_gpr(asm, *dst, Reg::Rdx);
         }
+        MirInst::BitCtz64 { dst, src } => {
+            // v0.10 (P-06): Single-insn `tzcnt` on AVX2/AVX-512 (BMI1), baseline `bsf + cmove 64` on pure Scalar!
+            let sreg = layout.read_gpr(asm, *src, Reg::Rcx);
+            if features.avx2 {
+                let target = layout.reg_map[*dst as usize].unwrap_or(Reg::Rax);
+                asm.tzcnt64(target, sreg);
+                if layout.reg_map[*dst as usize].is_none() {
+                    layout.write_gpr(asm, *dst, target);
+                }
+            } else {
+                asm.bsf64(Reg::Rax, sreg);
+                asm.mov_ri64(Reg::Rdx, 64);
+                asm.test_rr(sreg, sreg);
+                asm.cmovcc(Cond::E, Reg::Rax, Reg::Rdx);
+                layout.write_gpr(asm, *dst, Reg::Rax);
+            }
+        }
+        MirInst::SimdEqMaskU8 { dst, base, byte_off, needle, bounds, .. } => {
+            // v0.10 (P-06): Zero-MirType 64-byte equality bitmask (`u64` result in GPR)!
+            // Bit-exact across RefEval == Scalar == AVX2 (2x32B vpmovmskb) == AVX-512BW (64B kmovq).
+            if *bounds == BoundsProof::Unproven {
+                return Err("F15: refusing to lower Unproven SimdEqMaskU8".into());
+            }
+            let breg = layout.read_gpr(asm, *base, Reg::Rax);
+            let oreg = layout.read_gpr(asm, *byte_off, Reg::Rcx);
+            if *bounds == BoundsProof::RuntimeChecked {
+                let &loff = layout.len_slot.get(base)
+                    .ok_or_else(|| "F15: missing len_slot for RuntimeChecked SimdEqMaskU8".to_string())?;
+                let trap = asm.new_label();
+                let ok = asm.new_label();
+                asm.mov_load64(Reg::Rdx, Reg::Rbp, loff);
+                asm.cmp_rr(oreg, Reg::Rdx);
+                asm.jcc(Cond::A, trap);
+                asm.sub_rr(Reg::Rdx, oreg);
+                asm.cmp_ri32(Reg::Rdx, 64);
+                asm.jcc(Cond::Ae, ok);
+                asm.bind_label(trap);
+                asm.ud2();
+                asm.bind_label(ok);
+            }
+            // Compute ptr = base + byte_off into Rcx (avoid clobbering breg/oreg when one is Rcx!)
+            if oreg == Reg::Rcx {
+                asm.add_rr(Reg::Rcx, breg);
+            } else {
+                asm.mov_rr(Reg::Rcx, breg);
+                asm.add_rr(Reg::Rcx, oreg);
+            }
+            let nreg = layout.read_gpr(asm, *needle, Reg::Rdx);
+            if features.avx512 {
+                *used_avx = true;
+                asm.vpbroadcastb_zmm_r32(0, nreg);
+                asm.vmovdqu64_load_disp_zmm(1, Reg::Rcx, 0);
+                asm.vpcmpeqb_k_zmm_rr(1, 0, 1);
+                asm.kmovq_rk(Reg::Rax, 1);
+            } else if features.avx2 {
+                *used_avx = true;
+                asm.vmovd_x_r(0, nreg);
+                asm.vpbroadcastb_ymm_xmm(0, 0);
+                asm.vmovdqu_load_disp_ymm(1, Reg::Rcx, 0);
+                asm.vpcmpeqb_ymm_rr(1, 0, 1);
+                asm.vpmovmskb_r32_ymm(Reg::Rax, 1);
+                asm.vmovdqu_load_disp_ymm(2, Reg::Rcx, 32);
+                asm.vpcmpeqb_ymm_rr(2, 0, 2);
+                asm.vpmovmskb_r32_ymm(Reg::Rdx, 2);
+                asm.shift_imm(4, Reg::Rdx, 32, true);
+                asm.or_rr(Reg::Rax, Reg::Rdx);
+            } else {
+                // Pure baseline x86-64 scalar fallback (zero SSE/AVX, preserves all allocatable GPRs!)
+                asm.mov_rr(Reg::Rdx, nreg);
+                asm.and_ri32(Reg::Rdx, 0xFF);
+                asm.push(Reg::Rsi);
+                asm.push(Reg::Rdi);
+                asm.xor_rr32(Reg::Rax, Reg::Rax);
+                asm.mov_ri64(Reg::Rsi, 63);
+                let lp = asm.new_label();
+                asm.bind_label(lp);
+                asm.shift_imm(4, Reg::Rax, 1, true); // rax <<= 1
+                asm.mov_load_sib(Reg::Rdi, Reg::Rcx, Reg::Rsi, 1, 1);
+                asm.cmp_rr32(Reg::Rdi, Reg::Rdx);
+                let neq = asm.new_label();
+                asm.jcc(Cond::Ne, neq);
+                asm.or_ri32(Reg::Rax, 1);
+                asm.bind_label(neq);
+                asm.sub_ri32(Reg::Rsi, 1);
+                asm.jcc(Cond::Ge, lp);
+                asm.pop(Reg::Rdi);
+                asm.pop(Reg::Rsi);
+            }
+            layout.write_gpr(asm, *dst, Reg::Rax);
+        }
+        MirInst::Prefetch { base, byte_off } => {
+            // v0.10 (P-06): Single non-faulting `prefetcht0 [base + byte_off*1]` hint!
+            let breg = layout.read_gpr(asm, *base, Reg::Rax);
+            let oreg = layout.read_gpr(asm, *byte_off, Reg::Rcx);
+            asm.prefetcht0_sib(breg, oreg);
+        }
         MirInst::MemCopy { dst, dst_buf, dst_off, src_buf, src_off, len, .. } => {
             let &dloff = layout.len_slot.get(dst_buf)
                 .ok_or_else(|| "MemCopy missing dst_buf len_slot".to_string())?;
@@ -3518,6 +3955,10 @@ fn lower_inst(
                 .ok_or_else(|| "Sha256Compress missing data len_slot".to_string())?;
             let ro_id = crypto_ro.sha256_ro_id
                 .ok_or_else(|| "Sha256Compress missing static rodata table".to_string())?;
+            // v0.10 (P-05): Zero upper YMM/ZMM before legacy-SSE SHA-NI to prevent Intel AVX->SSE stall!
+            if *used_avx && features.sha_ni {
+                asm.vzeroupper();
+            }
             emit_sha256_compress(asm, layout, *dst, *st, st_loff, *data, data_loff, *off, *blocks, ro_id, features);
         }
         MirInst::ChaCha20Xor { dst, key, nonce, counter, inp, in_off, out, out_off, len, .. } => {
@@ -9256,9 +9697,19 @@ struct CmovChain {
     absorbed_blocks: Vec<BlockId>,
 }
 
-fn is_pure_total_inst(inst: &MirInst) -> bool {
+fn is_cmov_gpr_ty(ty: &MirType, module: &MirModule) -> bool {
+    match ty {
+        MirType::Prim(p) => p.is_int() || *p == PrimType::Bool,
+        MirType::Enum(en) => module.enums.get(en).is_none_or(|e| e.max_payload_slots == 0),
+        _ => false,
+    }
+}
+
+fn is_pure_total_inst(inst: &MirInst, module: &MirModule) -> bool {
     match inst {
-        MirInst::ConstInt { .. } | MirInst::Copy { .. } => true,
+        MirInst::ConstInt { .. } => true,
+        // v0.10 (A2): Strictly forbid non-integer/bool/unit-enum Copy (`f32`/`f64`/`Slice`/`Struct`/payload `Enum`)!
+        MirInst::Copy { ty, .. } => is_cmov_gpr_ty(ty, module),
         MirInst::Unary { ty, .. } => ty.is_int(), // Only integer unary ops lowered by emit_pure_scalar_inst (63a #2!)
         MirInst::Binary { op, ty, .. } => {
             ty.is_int() && matches!(
@@ -9300,22 +9751,16 @@ fn safe_imm32_from_slice(const_imm: &[Option<u64>], vr: VReg, ty: PrimType) -> O
     }
 }
 
-fn detect_cmov_chain(f: &MirFn, start_bb: BlockId, const_imm: &[Option<u64>], vreg_use_counts: &[u32]) -> Option<CmovChain> {
-    // v0.9: Count CFG predecessors so `cmov_skip` NEVER absorbs a shared block (e.g. short-circuit `&&`/`||`
-    // false-merge block with multiple incoming edges)!
-    let mut pred_counts = vec![0u32; f.blocks.len()];
-    for blk in &f.blocks {
-        match blk.term {
-            MirTerm::Goto(t) => {
-                if let Some(c) = pred_counts.get_mut(t as usize) { *c += 1; }
-            }
-            MirTerm::Branch { then_bb, else_bb, .. } => {
-                if let Some(c) = pred_counts.get_mut(then_bb as usize) { *c += 1; }
-                if let Some(c) = pred_counts.get_mut(else_bb as usize) { *c += 1; }
-            }
-            _ => {}
-        }
-    }
+fn detect_cmov_chain(
+    f: &MirFn,
+    start_bb: BlockId,
+    const_imm: &[Option<u64>],
+    vreg_use_counts: &[u32],
+    pred_counts: &[u32],
+    def_count: &[u32],
+    module: &MirModule,
+) -> Option<CmovChain> {
+    // v0.9 + v0.10 (P-01): Reuse precomputed O(1) `pred_counts` so `detect_cmov_chain` is O(1) per block!
     let single_pred = |bb: BlockId| -> bool {
         bb != 0 && bb != start_bb && pred_counts.get(bb as usize).copied().unwrap_or(0) == 1
     };
@@ -9365,8 +9810,11 @@ fn detect_cmov_chain(f: &MirFn, start_bb: BlockId, const_imm: &[Option<u64>], vr
         let mut tramps = Vec::new();
         let m_bb = resolve_empty_goto(f, raw_m_bb, &mut tramps);
         if !tramps.iter().all(|&t| single_pred(t)) { return None; }
-        if !tblk.insts.iter().all(is_pure_total_inst) || tblk.insts.is_empty() { return None; }
-        let MirInst::Copy { dst: arm_dst, src: arm_res, .. } = tblk.insts.last()? else { return None; };
+        if !tblk.insts.iter().all(|i| is_pure_total_inst(i, module)) || tblk.insts.is_empty() { return None; }
+        let MirInst::Copy { dst: arm_dst, src: arm_res, ty: arm_ty } = tblk.insts.last()? else { return None; };
+        if !is_cmov_gpr_ty(arm_ty, module) || !is_cmov_gpr_ty(&f.vreg_types[*arm_dst as usize], module) {
+            return None;
+        }
         if let Some(t) = target_vreg {
             if t != *arm_dst { return None; }
         } else {
@@ -9392,9 +9840,9 @@ fn detect_cmov_chain(f: &MirFn, start_bb: BlockId, const_imm: &[Option<u64>], vr
                 let mut e_tramps = Vec::new();
                 let em = resolve_empty_goto(f, raw_em, &mut e_tramps);
                 if Some(em) != merge_bb || !e_tramps.iter().all(|&t| single_pred(t)) { return None; }
-                if !eblk.insts.iter().all(is_pure_total_inst) || eblk.insts.is_empty() { return None; }
-                let MirInst::Copy { dst: edst, src: eres, .. } = eblk.insts.last()? else { return None; };
-                if Some(*edst) != target_vreg { return None; }
+                if !eblk.insts.iter().all(|i| is_pure_total_inst(i, module)) || eblk.insts.is_empty() { return None; }
+                let MirInst::Copy { dst: edst, src: eres, ty: ety } = eblk.insts.last()? else { return None; };
+                if !is_cmov_gpr_ty(ety, module) || Some(*edst) != target_vreg { return None; }
                 absorbed.push(else_bb);
                 absorbed.extend(e_tramps);
                 arms.push(CmovArm {
@@ -9418,11 +9866,26 @@ fn detect_cmov_chain(f: &MirFn, start_bb: BlockId, const_imm: &[Option<u64>], vr
     if let Some(m) = merge_bb {
         if absorbed.contains(&m) { return None; }
     }
-    // 63a Cycle 3 #3: strictly forbid discriminator/destination aliasing (`target == op`) or mutating `op`!
-    if target == op { return None; }
+    // 63a Cycle 3 #3 + v0.10 (A3): Strictly forbid mutating `target`, `op`, OR ANY outer variable / parameter!
+    // Every `d` defined in `arm.insts` must be strictly arm-local (`def_count[d] == 1`, zero uses outside that arm,
+    // and never written by another arm)!
+    if target == op || !is_cmov_gpr_ty(&f.vreg_types[target as usize], module) { return None; }
+    let mut all_arm_defs: HashSet<VReg> = HashSet::new();
     for arm in &arms {
-        if arm.insts.iter().any(|i| inst_dst(i) == Some(target) || inst_dst(i) == Some(op)) {
-            return None;
+        let mut arm_local_uses: HashMap<VReg, u32> = HashMap::new();
+        for inst in &arm.insts {
+            for_each_mir_use(inst, |u| { *arm_local_uses.entry(u).or_insert(0) += 1; });
+        }
+        *arm_local_uses.entry(arm.res_vreg).or_insert(0) += 1;
+        for inst in &arm.insts {
+            if let Some(d) = inst_dst(inst) {
+                if d == target || d == op { return None; }
+                if def_count.get(d as usize).copied().unwrap_or(2) != 1 { return None; }
+                let total_u = vreg_use_counts.get(d as usize).copied().unwrap_or(u32::MAX);
+                let local_u = arm_local_uses.get(&d).copied().unwrap_or(0);
+                if local_u != total_u { return None; }
+                if !all_arm_defs.insert(d) { return None; }
+            }
         }
     }
 
@@ -9487,6 +9950,7 @@ fn emit_branchless_cmov_chain(asm: &mut X86Asm, layout: &FnLayout, chain: &CmovC
 fn emit_pure_scalar_inst(asm: &mut X86Asm, layout: &FnLayout, inst: &MirInst) {
     match inst {
         MirInst::ConstInt { dst, val, .. } => {
+            if layout.hoisted_consts[*dst as usize] { return; }
             if layout.const_imm[*dst as usize].is_some() && layout.reg_map[*dst as usize].is_none() { return; }
             let target = layout.reg_map[*dst as usize].unwrap_or(Reg::Rax);
             asm.mov_ri64(target, *val);
@@ -10534,6 +10998,10 @@ fn emit_vectorized_f32_loop(
     // Convert byte offset back to element index before tail
     asm.bind_label(tail_convert_lbl);
     asm.shift_imm(5, Reg::Rbx, 2, true); // rbx >>= 2
+    // v0.10 (P-05): Zero upper YMM before entering AVX2 legacy-SSE scalar remainder tail (prevents ~70c Intel stall)!
+    if cpu == CpuTarget::Avx2 {
+        asm.vzeroupper();
+    }
 
     // Tail handling (AVX-512 fault-suppressing `{k1}{z}` vs AVX2 exact scalar remainder)
     asm.bind_label(tail_lbl);

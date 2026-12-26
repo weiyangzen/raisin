@@ -759,7 +759,7 @@ fn mark_expr_tree_locals(
         ExprKind::SubSlice { base, lo, hi } => {
             mark_expr_tree_locals(ast, *base, locals, slots);
             mark_expr_tree_locals(ast, *lo, locals, slots);
-            mark_expr_tree_locals(ast, *hi, locals, slots);
+            if let Some(h) = hi { mark_expr_tree_locals(ast, *h, locals, slots); }
         }
         ExprKind::StructLit { fields, .. } => {
             for &(_, fv) in fields { mark_expr_tree_locals(ast, fv, locals, slots); }
@@ -986,7 +986,7 @@ fn rebase_expr(
         },
         ExprKind::Field { base, field } => ExprKind::Field { base: base + e_off, field: field.clone() },
         ExprKind::Index { base, index } => ExprKind::Index { base: base + e_off, index: index + e_off },
-        ExprKind::SubSlice { base, lo, hi } => ExprKind::SubSlice { base: base + e_off, lo: lo + e_off, hi: hi + e_off },
+        ExprKind::SubSlice { base, lo, hi } => ExprKind::SubSlice { base: base + e_off, lo: lo + e_off, hi: hi.map(|h| h + e_off) },
         ExprKind::StructLit { name, type_args, fields } => ExprKind::StructLit {
             name: env.resolve_type_name(name),
             type_args: type_args.iter().map(|t| env.rewrite_type_expr(t)).collect(),

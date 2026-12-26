@@ -1216,7 +1216,10 @@ fn parse_der_ecdsa_sig(
     if rlen == 0u64 || rlen > 33u64 || pos +% rlen > end { return false; }
     let mut rpos: u64 = pos;
     pos = pos +% rlen;
-    if der[rpos] == 0u8 && rlen > 1u64 {
+    // v0.10 (B5): Enforce strict X.690 DER minimal positive INTEGER encoding (reject negative or redundant 0x00).
+    if (der[rpos] & 0x80u8) != 0u8 { return false; }
+    if der[rpos] == 0u8 {
+        if rlen == 1u64 || (der[rpos +% 1u64] & 0x80u8) == 0u8 { return false; }
         rpos = rpos +% 1u64;
         rlen = rlen -% 1u64;
     }
@@ -1227,7 +1230,9 @@ fn parse_der_ecdsa_sig(
     pos = pos +% 2u64;
     if slen == 0u64 || slen > 33u64 || pos +% slen != end { return false; }
     let mut spos: u64 = pos;
-    if der[spos] == 0u8 && slen > 1u64 {
+    if (der[spos] & 0x80u8) != 0u8 { return false; }
+    if der[spos] == 0u8 {
+        if slen == 1u64 || (der[spos +% 1u64] & 0x80u8) == 0u8 { return false; }
         spos = spos +% 1u64;
         slen = slen -% 1u64;
     }

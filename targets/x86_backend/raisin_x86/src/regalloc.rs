@@ -140,6 +140,8 @@ pub fn mir_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::ByteLoadBe { dst, .. }
         | MirInst::BitRot { dst, .. }
         | MirInst::MulHiU64 { dst, .. }
+        | MirInst::BitCtz64 { dst, .. }
+        | MirInst::SimdEqMaskU8 { dst, .. }
         | MirInst::MemCopy { dst, .. }
         | MirInst::Sha256Compress { dst, .. }
         | MirInst::ChaCha20Xor { dst, .. }
@@ -157,7 +159,8 @@ pub fn mir_inst_dst(inst: &MirInst) -> Option<VReg> {
         | MirInst::LeaseExit { .. }
         | MirInst::DisjointCheck { .. }
         | MirInst::LoopHint { .. }
-        | MirInst::InoutWriteBack { .. } => None,
+        | MirInst::InoutWriteBack { .. }
+        | MirInst::Prefetch { .. } => None,
     }
 }
 
@@ -212,6 +215,16 @@ pub fn for_each_mir_use(inst: &MirInst, mut f: impl FnMut(VReg)) {
         MirInst::MulHiU64 { lhs, rhs, .. } => {
             f(*lhs);
             f(*rhs);
+        }
+        MirInst::BitCtz64 { src, .. } => f(*src),
+        MirInst::SimdEqMaskU8 { base, byte_off, needle, .. } => {
+            f(*base);
+            f(*byte_off);
+            f(*needle);
+        }
+        MirInst::Prefetch { base, byte_off } => {
+            f(*base);
+            f(*byte_off);
         }
         MirInst::MemCopy { dst_buf, dst_off, src_buf, src_off, len, .. } => {
             f(*dst_buf);

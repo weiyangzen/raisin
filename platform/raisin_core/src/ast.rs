@@ -76,7 +76,7 @@ pub struct ConstDef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MatchPat {
     Variant { enum_name: Option<String>, variant: String, bindings: Vec<String> },
-    Int(i64),
+    Int { value: u64, neg: bool, suffix: Option<String>, overflow: bool },
     Or(Vec<MatchPat>),
     Wildcard,
 }
@@ -211,7 +211,7 @@ pub enum ExprKind {
     MethodCall { receiver: ExprId, method: String, type_args: Vec<TypeExpr>, args: Vec<ExprId> },
     Field { base: ExprId, field: String },
     Index { base: ExprId, index: ExprId },
-    SubSlice { base: ExprId, lo: ExprId, hi: ExprId },
+    SubSlice { base: ExprId, lo: ExprId, hi: Option<ExprId> },
     StructLit { name: String, type_args: Vec<TypeExpr>, fields: Vec<(String, ExprId)> },
 }
 

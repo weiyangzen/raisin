@@ -818,16 +818,19 @@ impl<'a> Parser<'a> {
         } else if self.kind() == TokenKind::IntLit || self.kind() == TokenKind::Minus {
             let neg = if self.kind() == TokenKind::Minus { self.bump(); true } else { false };
             let it = self.expect(TokenKind::IntLit)?;
-            let v = parse_int_and_suffix(self.text(it)).map(|(n, _)| n).unwrap_or(0) as i64;
-            Some(MatchPat::Int(if neg { v.wrapping_neg() } else { v }))
+            let raw = self.text(it);
+            match parse_int_and_suffix(raw) {
+                Some((n, suf)) => Some(MatchPat::Int { value: n, neg, suffix: suf, overflow: false }),
+                None => Some(MatchPat::Int { value: 0, neg, suffix: None, overflow: true }),
+            }
         } else if self.kind() == TokenKind::ByteCharLit {
             let bt = self.bump();
             let bsp = self.sp(bt);
             let bv = match decode_byte_char(self.text(bt), bsp) {
-                Ok(b) => b as i64,
+                Ok(b) => b as u64,
                 Err(d) => { self.errs.push(d); 0 }
             };
-            Some(MatchPat::Int(bv))
+            Some(MatchPat::Int { value: bv, neg: false, suffix: None, overflow: false })
         } else {
             let (first, _) = self.expect_ident()?;
             let mut segs = vec![first];
@@ -904,9 +907,9 @@ impl<'a> Parser<'a> {
                         self.bump();
                         let lo = self.arena.push_expr(ExprKind::IntLit { value: 0, suffix: Some("u64".into()) }, sp);
                         let hi = if self.kind() == TokenKind::RBracket {
-                            self.arena.push_expr(ExprKind::Field { base: lhs, field: "len".into() }, sp)
+                            None
                         } else {
-                            self.parse_expr(0)?
+                            Some(self.parse_expr(0)?)
                         };
                         self.expect(TokenKind::RBracket)?;
                         lhs = self.arena.push_expr(ExprKind::SubSlice { base: lhs, lo, hi }, sp);
@@ -915,9 +918,9 @@ impl<'a> Parser<'a> {
                         if self.kind() == TokenKind::DotDot {
                             self.bump();
                             let hi = if self.kind() == TokenKind::RBracket {
-                                self.arena.push_expr(ExprKind::Field { base: lhs, field: "len".into() }, sp)
+                                None
                             } else {
-                                self.parse_expr(0)?
+                                Some(self.parse_expr(0)?)
                             };
                             self.expect(TokenKind::RBracket)?;
                             lhs = self.arena.push_expr(ExprKind::SubSlice { base: lhs, lo: first, hi }, sp);

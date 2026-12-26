@@ -104,12 +104,15 @@ mod oracle_tests {
             funcs: vec![CompiledFnInfo {
                 name: fn_name.to_string(),
                 export_sym: fn_name.to_string(),
+                is_exported: true,
                 offset: 0,
                 size: len,
                 vectorized_loops: 0,
                 used_avx: true,
             }],
             main_offset: Some(0),
+            main_sig_err: None,
+            main_returns_void: false,
             reloc_calls: asm.reloc_calls,
             reloc_rodata: asm.reloc_rodata,
             reloc_bss: asm.reloc_bss,
@@ -1114,5 +1117,101 @@ fn multiuse_cmov(a: u64, b: u64) -> u64 effect(pure) {
                 opt, joined19
             );
         }
+    }
+
+    #[test]
+    fn oracle_verifies_v010_minimalist_encodings_prologue_and_width_exact_inout() {
+        use crate::asm_x86::CpuFeatures;
+        use crate::lower_x86::compile_module_x86_with_features;
+
+        // 1. Direct objdump decode of every new v0.10 instruction encoder (`cmp_rm64`, `bsf64`, `tzcnt64`,
+        //    `prefetcht0_sib`, AVX2/AVX-512 `eq_mask_u8` encoders across low/high regs & r12/r13/rbp/rsp edges).
+        let mut a = X86Asm::new();
+        let mut expected: Vec<(&'static str, &'static str)> = Vec::new();
+        a.cmp_rm64(Reg::Rax, Reg::Rbp, -8); expected.push(("cmp", "rax"));
+        a.cmp_rm64(Reg::R11, Reg::Rbp, -88); expected.push(("cmp", "r11"));
+        a.cmp_rm64(Reg::R14, Reg::R12, 16); expected.push(("cmp", "r14"));
+        a.cmp_rm64(Reg::R8, Reg::R13, 0); expected.push(("cmp", "r8"));
+        a.bsf64(Reg::Rax, Reg::Rdi); expected.push(("bsf", "rax"));
+        a.bsf64(Reg::R12, Reg::R15); expected.push(("bsf", "r12"));
+        a.tzcnt64(Reg::Rax, Reg::Rdi); expected.push(("tzcnt", "rax"));
+        a.tzcnt64(Reg::R13, Reg::R14); expected.push(("tzcnt", "r13"));
+        a.prefetcht0_sib(Reg::Rdi, Reg::Rsi); expected.push(("prefetcht0", "rdi"));
+        a.prefetcht0_sib(Reg::R12, Reg::R13); expected.push(("prefetcht0", "r12"));
+        a.prefetcht0_sib(Reg::Rbp, Reg::Rax); expected.push(("prefetcht0", "rbp"));
+        a.vpbroadcastb_zmm_r32(1, Reg::Rax); expected.push(("vpbroadcastb", "zmm1"));
+        a.vpbroadcastb_zmm_r32(25, Reg::R11); expected.push(("vpbroadcastb", "zmm25"));
+        a.vpcmpeqb_k_zmm_rr(1, 0, 1); expected.push(("vpcmpeqb", "k1"));
+        a.vpcmpeqb_k_zmm_rr(3, 24, 25); expected.push(("vpcmpeqb", "k3"));
+        a.kmovq_rk(Reg::Rax, 1); expected.push(("kmovq", "k1"));
+        a.kmovq_rk(Reg::R14, 3); expected.push(("kmovq", "r14"));
+        a.vpbroadcastb_ymm_xmm(2, 0); expected.push(("vpbroadcastb", "ymm2"));
+        a.vpbroadcastb_ymm_xmm(10, 9); expected.push(("vpbroadcastb", "ymm10"));
+        a.vpcmpeqb_ymm_rr(0, 0, 2); expected.push(("vpcmpeqb", "ymm0"));
+        a.vpcmpeqb_ymm_rr(11, 8, 10); expected.push(("vpcmpeqb", "ymm11"));
+        a.vpmovmskb_r32_ymm(Reg::Rax, 0); expected.push(("vpmovmskb", "eax"));
+        a.vpmovmskb_r32_ymm(Reg::R10, 11); expected.push(("vpmovmskb", "r10d"));
+        a.vzeroupper(); expected.push(("vzeroupper", ""));
+        a.ret(); expected.push(("ret", ""));
+        a.finalize().unwrap();
+        let obj = wrap_asm_as_obj(a, "oracle_v010_ops");
+        let insns = disassemble_and_check_clean(&obj, "v010_ops");
+        assert_eq!(insns.len(), expected.len(), "v0.10 op count mismatch:\n{}", insns.join("\n"));
+        for (i, ((exp_mnem, exp_sub), got)) in expected.iter().zip(insns.iter()).enumerate() {
+            let g = norm_ws(got);
+            assert!(g.starts_with(exp_mnem), "v0.10 insn #{}: expected `{}`, got `{}`", i, exp_mnem, g);
+            if !exp_sub.is_empty() {
+                assert!(g.contains(exp_sub), "v0.10 insn #{}: expected `{}` in `{}`", i, exp_sub, g);
+            }
+        }
+
+        // 2. P-06 ISA lowering (`simd::eq_mask_u8`, `bit::ctz64`, `mem::prefetch_r0`) + P-05 (`cmp_rm64`) +
+        //    A4 (width-exact `inout i32` `dword ptr` store) + A12 (`STB_LOCAL` vs `STB_GLOBAL` in ET_REL)!
+        let src_v010 = r#"
+module m_v010_oracle;
+fn private_scan(buf: Slice<u8>, off: u64, needle: u8) -> u64 effect(pure)
+    requires(off + 64 <= buf.len)
+{
+    mem::prefetch_r0(buf, off);
+    let m: u64 = simd::eq_mask_u8(buf, off, needle);
+    return bit::ctz64(m);
+}
+@verify(checked)
+fn checked_load(buf: Slice<u64>, idx: u64) -> u64 effect(pure) {
+    return buf[idx];
+}
+@export("inc_i32_exact")
+fn inc_i32_exact(x: inout i32) -> i32 effect(pure) {
+    x = x +% 1i32;
+    return x;
+}
+fn main() -> i32 effect(pure) { return 0i32; }
+"#;
+        let mut mir = compile_to_mir(src_v010).unwrap();
+        prove_module(&mut mir).unwrap();
+        optimize_module(&mut mir, OptLevel::O3);
+
+        // AVX-512 profile: ZMM vpbroadcastb + vpcmpeqb k1 + kmovq + tzcnt + prefetcht0 + cmp_rm64 + dword ptr!
+        let c512 = compile_module_x86_with_features(&mir, CpuFeatures::from_target(CpuTarget::Avx512), OptLevel::O3).unwrap();
+        let obj512 = emit_elf64_obj(&c512);
+        let d512 = disassemble_and_check_clean(&obj512, "v010_avx512").join("\n");
+        assert!(d512.contains("vpbroadcastb") && d512.contains("zmm"), "AVX-512 must emit zmm vpbroadcastb:\n{}", d512);
+        assert!(d512.contains("vpcmpeqb") && d512.contains("kmovq"), "AVX-512 must emit vpcmpeqb+kmovq:\n{}", d512);
+        assert!(d512.contains("tzcnt"), "AVX-512 (bmi1) must emit tzcnt:\n{}", d512);
+        assert!(d512.contains("prefetcht0"), "must emit prefetcht0:\n{}", d512);
+        assert!(d512.contains("cmp") && d512.contains("qword ptr [rbp -"), "P-05 must emit compact cmp_rm64:\n{}", d512);
+        assert!(d512.contains("dword ptr ["), "A4 width-exact inout i32 must emit 32-bit dword ptr access:\n{}", d512);
+
+        // AVX2 profile: YMM vpbroadcastb + vpcmpeqb + vpmovmskb + tzcnt, ZERO zmm!
+        let c2 = compile_module_x86_with_features(&mir, CpuFeatures::from_target(CpuTarget::Avx2), OptLevel::O3).unwrap();
+        let d2 = disassemble_and_check_clean(&emit_elf64_obj(&c2), "v010_avx2").join("\n");
+        assert!(d2.contains("vpbroadcastb") && d2.contains("vpmovmskb") && d2.contains("ymm"), "AVX2 must emit ymm vpmovmskb:\n{}", d2);
+        assert!(!d2.contains("zmm"), "AVX2 must not emit zmm:\n{}", d2);
+
+        // Pure Scalar profile: bsf (ZERO tzcnt, ZERO ymm/zmm) + prefetcht0!
+        let csc = compile_module_x86_with_features(&mir, CpuFeatures::from_target(CpuTarget::Scalar), OptLevel::O3).unwrap();
+        let dsc = disassemble_and_check_clean(&emit_elf64_obj(&csc), "v010_scalar").join("\n");
+        assert!(dsc.contains("bsf"), "Pure scalar must emit bsf for ctz64:\n{}", dsc);
+        assert!(!dsc.contains("tzcnt") && !dsc.contains("ymm") && !dsc.contains("zmm"), "Pure scalar must not emit tzcnt/ymm/zmm:\n{}", dsc);
     }
 }

@@ -251,15 +251,21 @@ fn tls13_seal_record(
 
         let full64: u64 = pt_len & 0xFFFFFFFFFFFFFFC0u64;
         let rem: u64 = pt_len -% full64;
+        // v0.10 (B4): Validate plaintext bounds & intrinsic return codes before sealing & advancing seq!
+        if pt_off > pt.len || pt.len -% pt_off < pt_len { return -22i64; }
+        if out_off > out.len || out.len -% out_off < total { return -22i64; }
         if full64 > 0u64 {
-            let _r1: i64 = crypto::chacha20_xor(k32, nonce, 1u32, pt, pt_off, out, out_off +% 5u64, full64);
+            let r1: i64 = crypto::chacha20_xor(k32, nonce, 1u32, pt, pt_off, out, out_off +% 5u64, full64);
+            if r1 < 0i64 { return r1; }
         }
         if rem > 0u64 {
-            let _ct: i64 = mem::copy(tail, 0u64, pt, pt_off +% full64, rem);
+            let ct_rc: i64 = mem::copy(tail, 0u64, pt, pt_off +% full64, rem);
+            if ct_rc < 0i64 { return ct_rc; }
         }
         tail[rem] = inner_type;
         let tail_ctr: u32 = (1u64 +% (full64 >> 6u64)) as u32;
-        let _r2: i64 = crypto::chacha20_xor(k32, nonce, tail_ctr, tail, 0u64, out, out_off +% 5u64 +% full64, rem +% 1u64);
+        let r2: i64 = crypto::chacha20_xor(k32, nonce, tail_ctr, tail, 0u64, out, out_off +% 5u64 +% full64, rem +% 1u64);
+        if r2 < 0i64 { return r2; }
 
         crypto_chacha::poly1305_aead_tag_opt(
             otk,
@@ -350,7 +356,7 @@ fn tls13_compute_finished(base_secret: Slice<u8>, sec_off: u64, thash32: Slice<u
 fn x509_extract_p256_pubkey(cert_der: Slice<u8>, coff: u64, clen: u64, out_pub65: MutSlice<u8>) -> bool effect(pure) {
     if clen < 80u64 || coff > cert_der.len || cert_der.len -% coff < clen { return false; }
     // Locate OID_P256 followed by BIT STRING tag=0x03, len=0x42 (66), unused=0x00, 0x04, X(32), Y(32)
-    let limit: u64 = clen -% 78u64;
+    let limit: u64 = clen -% 77u64;
     for i in 0..limit {
         let p: u64 = coff +% i;
         if crypto_sha256::ct_eq(cert_der, p, OID_P256, 0u64, 10u64) {
@@ -903,12 +909,17 @@ fn tls13_server_handle_client_hello_ex(
         } else if etype == 0x0033u32 && elen >= 2u64 {
             let kslen: u64 = mem::load_u16_be(ch_hs, p) as u64;
             let mut kp: u64 = p +% 2u64;
-            let kend: u64 = p +% 2u64 +% kslen;
-            while kp +% 4u64 <= kend && kp +% 4u64 <= p +% elen {
+            // v0.10 (B4): Clamp `kend` to the outer extension boundary `p + elen` so malformed inner kslen cannot OOB-read!
+            let ext_end: u64 = p +% elen;
+            let raw_kend: u64 = p +% 2u64 +% kslen;
+            let mut kend: u64 = raw_kend;
+            if ext_end < kend { kend = ext_end; }
+            while kp +% 4u64 <= kend {
                 let grp: u32 = mem::load_u16_be(ch_hs, kp);
                 let klen: u64 = mem::load_u16_be(ch_hs, kp +% 2u64) as u64;
                 kp = kp +% 4u64;
-                if grp == 0x001du32 && klen == 32u64 && kp +% 32u64 <= kend {
+                if klen > kend -% kp { break; }
+                if grp == 0x001du32 && klen == 32u64 {
                     has_x25519 = true;
                     cli_xpub_off = kp;
                 }
@@ -1161,7 +1172,10 @@ fn tls13_server_build_hrr_x25519(
 // Verify decrypted Client Finished handshake message (36B) and switch server RX to app keys!
 @verify(checked)
 fn tls13_server_verify_client_finished(st: MutSlice<u8>, hs: Slice<u8>, off: u64, len: u64) -> i64 effect(pure) {
-    if len != 36u64 || hs[off] != TLS_HS_FINISHED || hs[off +% 3u64] != 32u8 { return -60i64; }
+    if len != 36u64 || off > hs.len || hs.len -% off < 36u64
+        || hs[off] != TLS_HS_FINISHED
+        || hs[off +% 1u64] != 0u8 || hs[off +% 2u64] != 0u8 || hs[off +% 3u64] != 32u8
+    { return -60i64; }
     arena fa(128u64) {
         let mut thash: MutSlice<u8> = fa.alloc_slice::<u8>(32u64);
         let mut expect: MutSlice<u8> = fa.alloc_slice::<u8>(32u64);

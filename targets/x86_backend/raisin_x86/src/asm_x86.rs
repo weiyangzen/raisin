@@ -123,7 +123,13 @@ impl CpuFeatures {
                         self.vpclmul = false;
                     }
                 }
-                "pclmul" | "pclmulqdq" => self.pclmul = enable,
+                "pclmul" | "pclmulqdq" => {
+                    self.pclmul = enable;
+                    // v0.10 (A10): Disabling `pclmul` must also disable `vpclmul` (which shares PCLMULQDQ tails).
+                    if !enable {
+                        self.vpclmul = false;
+                    }
+                }
                 "vpclmul" | "vpclmulqdq" => {
                     self.vpclmul = enable;
                     if enable {
@@ -327,48 +333,68 @@ impl X86Asm {
         let mut is_short = vec![false; n_fx];
         let mut anc_pad = vec![0usize; n_anc];
 
-        // Compute exact mapped position of any original byte offset `orig` given current `is_short` & `anc_pad`.
-        // Labels/anchors bound AT an anchor position land AFTER the anchor's padding (so aligned labels are 16B aligned!).
-        // Instructions/fixups AT `orig` also follow any anchor at `anc <= orig`.
-        let map_pos = |orig: usize, is_short: &[bool], anc_pad: &[usize], fixups: &[Fixup], anchors: &[usize]| -> usize {
-            let mut shrink = 0usize;
-            for (i, fx) in fixups.iter().enumerate() {
-                if is_short[i] && fx.insn_pos < orig {
-                    shrink += if fx.kind == FixupKind::Jmp { 3 } else { 4 };
-                }
-            }
-            let mut pad = 0usize;
-            for (ai, &ap) in anchors.iter().enumerate() {
-                if ap <= orig {
-                    pad += anc_pad[ai];
-                }
-            }
-            orig + pad - shrink
-        };
+        // v0.10 (P-01): O(K * (F + A)) prefix-sum branch relaxation (replacing O(K * F * (F + A)) linear scan!).
+        // Both `fixups` (by `insn_pos`) and `align16_anchors` are emitted strictly monotonically.
+        debug_assert!(self.fixups.windows(2).all(|w| w[0].insn_pos <= w[1].insn_pos));
+        debug_assert!(self.align16_anchors.windows(2).all(|w| w[0] <= w[1]));
 
-        // Recompute exact alignment paddings sequentially from left to right
-        let recompute_pads = |is_short: &[bool], anc_pad: &mut [usize], fixups: &[Fixup], anchors: &[usize]| {
+        let fx_positions: Vec<usize> = self.fixups.iter().map(|f| f.insn_pos).collect();
+        let anc_positions: &[usize] = &self.align16_anchors;
+
+        // Precompute exact rank indices once via O(log N) binary search so every lookup is O(1)!
+        let fx_self_ranks: Vec<(usize, usize)> = self.fixups.iter().enumerate().map(|(i, fx)| {
+            // `fx.insn_pos` is monotonically non-decreasing; find first fixup with insn_pos == fx.insn_pos (< orig)
+            let fr = if i > 0 && fx_positions[i - 1] == fx.insn_pos {
+                fx_positions.partition_point(|&p| p < fx.insn_pos)
+            } else {
+                i
+            };
+            let ar = anc_positions.partition_point(|&ap| ap <= fx.insn_pos);
+            (fr, ar)
+        }).collect();
+        let lbl_ranks: Vec<(usize, usize, usize)> = self.labels.iter().map(|opt| {
+            if let Some(orig) = *opt {
+                (
+                    orig,
+                    fx_positions.partition_point(|&p| p < orig),
+                    anc_positions.partition_point(|&ap| ap <= orig),
+                )
+            } else {
+                (0, 0, 0)
+            }
+        }).collect();
+
+        let mut prefix_shrink = vec![0usize; n_fx + 1];
+        let mut prefix_pad = vec![0usize; n_anc + 1];
+
+        let rebuild_prefix = |is_short: &[bool], anc_pad: &mut [usize], prefix_shrink: &mut [usize], prefix_pad: &mut [usize], fixups: &[Fixup], anchors: &[usize]| {
+            prefix_shrink[0] = 0;
+            for i in 0..fixups.len() {
+                let s = if is_short[i] {
+                    if fixups[i].kind == FixupKind::Jmp { 3 } else { 4 }
+                } else {
+                    0
+                };
+                prefix_shrink[i + 1] = prefix_shrink[i] + s;
+            }
+            prefix_pad[0] = 0;
+            let mut fx_ptr = 0usize;
             for ai in 0..anchors.len() {
                 let ap = anchors[ai];
-                let mut shrink = 0usize;
-                for (i, fx) in fixups.iter().enumerate() {
-                    if is_short[i] && fx.insn_pos < ap {
-                        shrink += if fx.kind == FixupKind::Jmp { 3 } else { 4 };
-                    }
+                while fx_ptr < fixups.len() && fixups[fx_ptr].insn_pos < ap {
+                    fx_ptr += 1;
                 }
-                let mut prev_pad = 0usize;
-                for aj in 0..ai {
-                    prev_pad += anc_pad[aj];
-                }
-                let pos_before = ap + prev_pad - shrink;
+                let pos_before = ap + prefix_pad[ai] - prefix_shrink[fx_ptr];
                 let rem = pos_before & 15;
-                anc_pad[ai] = if rem == 0 { 0 } else { 16 - rem };
+                let pad = if rem == 0 { 0 } else { 16 - rem };
+                anc_pad[ai] = pad;
+                prefix_pad[ai + 1] = prefix_pad[ai] + pad;
             }
         };
 
-        recompute_pads(&is_short, &mut anc_pad, &self.fixups, &self.align16_anchors);
+        rebuild_prefix(&is_short, &mut anc_pad, &mut prefix_shrink, &mut prefix_pad, &self.fixups, &self.align16_anchors);
 
-        // Relax short branches conservatively (requiring margin <= 110 when anchors exist so anchor shifts never overflow rel8!)
+        // Relax short branches conservatively (requiring margin <= 108 when anchors exist so anchor shifts never overflow rel8!)
         let max_short: isize = if n_anc == 0 { 127 } else { 108 };
         let min_short: isize = if n_anc == 0 { -128 } else { -108 };
         for _ in 0..8 {
@@ -377,8 +403,10 @@ impl X86Asm {
                 if is_short[i] || self.fixups[i].kind == FixupKind::Call {
                     continue;
                 }
-                let insn_cur = map_pos(self.fixups[i].insn_pos, &is_short, &anc_pad, &self.fixups, &self.align16_anchors);
-                let tgt_cur = map_pos(self.labels[self.fixups[i].label].unwrap(), &is_short, &anc_pad, &self.fixups, &self.align16_anchors);
+                let (ifr, iar) = fx_self_ranks[i];
+                let insn_cur = self.fixups[i].insn_pos + prefix_pad[iar] - prefix_shrink[ifr];
+                let (torig, tfr, tar) = lbl_ranks[self.fixups[i].label];
+                let tgt_cur = torig + prefix_pad[tar] - prefix_shrink[tfr];
                 let old_len = if self.fixups[i].kind == FixupKind::Jmp { 5isize } else { 6isize };
                 let rel_after = if tgt_cur >= insn_cur + old_len as usize {
                     (tgt_cur as isize) - (insn_cur as isize + old_len)
@@ -390,7 +418,7 @@ impl X86Asm {
                     changed = true;
                 }
             }
-            recompute_pads(&is_short, &mut anc_pad, &self.fixups, &self.align16_anchors);
+            rebuild_prefix(&is_short, &mut anc_pad, &mut prefix_shrink, &mut prefix_pad, &self.fixups, &self.align16_anchors);
             if !changed {
                 break;
             }
@@ -400,8 +428,10 @@ impl X86Asm {
             let mut unrelaxed = false;
             for i in 0..n_fx {
                 if !is_short[i] { continue; }
-                let insn_cur = map_pos(self.fixups[i].insn_pos, &is_short, &anc_pad, &self.fixups, &self.align16_anchors);
-                let tgt_cur = map_pos(self.labels[self.fixups[i].label].unwrap(), &is_short, &anc_pad, &self.fixups, &self.align16_anchors);
+                let (ifr, iar) = fx_self_ranks[i];
+                let insn_cur = self.fixups[i].insn_pos + prefix_pad[iar] - prefix_shrink[ifr];
+                let (torig, tfr, tar) = lbl_ranks[self.fixups[i].label];
+                let tgt_cur = torig + prefix_pad[tar] - prefix_shrink[tfr];
                 let rel = (tgt_cur as isize) - (insn_cur as isize + 2);
                 if !(-128..=127).contains(&rel) {
                     is_short[i] = false;
@@ -409,13 +439,27 @@ impl X86Asm {
                 }
             }
             if !unrelaxed { break; }
-            recompute_pads(&is_short, &mut anc_pad, &self.fixups, &self.align16_anchors);
+            rebuild_prefix(&is_short, &mut anc_pad, &mut prefix_shrink, &mut prefix_pad, &self.fixups, &self.align16_anchors);
         }
+
+        let map_pos_fast = |orig: usize| -> usize {
+            let fr = fx_positions.partition_point(|&p| p < orig);
+            let ar = anc_positions.partition_point(|&ap| ap <= orig);
+            orig + prefix_pad[ar] - prefix_shrink[fr]
+        };
 
         let cur_labels: Vec<usize> = self
             .labels
             .iter()
-            .map(|opt| opt.map(|p| map_pos(p, &is_short, &anc_pad, &self.fixups, &self.align16_anchors)).unwrap_or(0))
+            .enumerate()
+            .map(|(li, opt)| {
+                if opt.is_some() {
+                    let (orig, fr, ar) = lbl_ranks[li];
+                    orig + prefix_pad[ar] - prefix_shrink[fr]
+                } else {
+                    0
+                }
+            })
             .collect();
 
         // Merge fixups and align16 anchors in sorted original byte order and rebuild `code` linearly
@@ -466,13 +510,13 @@ impl X86Asm {
         new_code.extend_from_slice(&self.code[cursor..]);
 
         for (p, _) in &mut self.reloc_calls {
-            *p = map_pos(*p, &is_short, &anc_pad, &self.fixups, &self.align16_anchors);
+            *p = map_pos_fast(*p);
         }
         for (p, _) in &mut self.reloc_rodata {
-            *p = map_pos(*p, &is_short, &anc_pad, &self.fixups, &self.align16_anchors);
+            *p = map_pos_fast(*p);
         }
         for (p, _) in &mut self.reloc_bss {
-            *p = map_pos(*p, &is_short, &anc_pad, &self.fixups, &self.align16_anchors);
+            *p = map_pos_fast(*p);
         }
         for (li, opt) in self.labels.iter_mut().enumerate() {
             if opt.is_some() {
@@ -791,6 +835,44 @@ impl X86Asm {
     pub fn or_rr(&mut self, dst: Reg, src: Reg)  { self.alu_rr(0x09, dst, src, true); }
     pub fn xor_rr(&mut self, dst: Reg, src: Reg) { self.alu_rr(0x31, dst, src, true); }
     pub fn cmp_rr(&mut self, a: Reg, b: Reg)     { self.alu_rr(0x39, a, b, true); }
+    /// v0.10 (P-05): Single-instruction `cmp r64, qword ptr [base + disp]` (`REX.W 3B /r`)!
+    pub fn cmp_rm64(&mut self, reg: Reg, base: Reg, disp: i32) {
+        self.rex(true, reg.hi(), 0, base.hi());
+        self.emit(0x3B);
+        self.emit_mem_disp(reg.lo(), base, disp);
+    }
+    /// v0.10 (P-06): Baseline x86-64 `bsf r64, r64` (`REX.W 0F BC /r`)
+    pub fn bsf64(&mut self, dst: Reg, src: Reg) {
+        self.rex(true, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0xBC);
+        self.emit(0xC0 | (dst.lo() << 3) | src.lo());
+    }
+    /// v0.10 (P-06): BMI1 `tzcnt r64, r64` (`F3 REX.W 0F BC /r`, returns 64 on 0!)
+    pub fn tzcnt64(&mut self, dst: Reg, src: Reg) {
+        self.emit(0xF3);
+        self.rex(true, dst.hi(), 0, src.hi());
+        self.emit(0x0F);
+        self.emit(0xBC);
+        self.emit(0xC0 | (dst.lo() << 3) | src.lo());
+    }
+    /// v0.10 (P-06): Non-faulting hardware read prefetch `prefetcht0 [base + idx*1]` (`0F 18 /1`)
+    pub fn prefetcht0_sib(&mut self, base: Reg, idx: Reg) {
+        if base.hi() != 0 || idx.hi() != 0 {
+            self.rex(false, 0, idx.hi(), base.hi());
+        }
+        self.emit(0x0F);
+        self.emit(0x18);
+        self.emit_mem_sib(1, base, idx, 1, 0);
+    }
+    /// v0.10 (P-02): Zero-cycle XMM register-to-register move `movaps xmm_dst, xmm_src` (`[REX] 0F 28 /r`)
+    pub fn movaps_rr_xmm(&mut self, dst: u8, src: u8) {
+        if dst == src { return; }
+        if dst >= 8 || src >= 8 { self.rex(false, (dst >> 3) & 1, 0, (src >> 3) & 1); }
+        self.emit(0x0F);
+        self.emit(0x28);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src & 7));
+    }
 
     /// `add dst64, qword ptr [base + disp]` (`REX.W 03 /r`)
     pub fn add_rm64(&mut self, dst: Reg, base: Reg, disp: i32) {
@@ -1370,6 +1452,48 @@ impl X86Asm {
         self.vex3(1, 0, false, false, dst as u8, 0, 0, k);
         self.emit(0x93);
         self.emit(0xC0 | (dst.lo() << 3) | (k & 7));
+    }
+
+    /// v0.10 (P-06): `kmovq r64, k_src` (VEX.L0.F2.0F.W1 93 /r) — reads 64-bit AVX-512BW byte mask into GPR!
+    pub fn kmovq_rk(&mut self, dst: Reg, k: u8) {
+        self.vex3(1, 3, false, true, dst as u8, 0, 0, k);
+        self.emit(0x93);
+        self.emit(0xC0 | (dst.lo() << 3) | (k & 7));
+    }
+
+    /// v0.10 (P-06): AVX-512BW `vpbroadcastb zmm_dst, r32` (`EVEX.512.66.0F38.W0 7A /r`)
+    pub fn vpbroadcastb_zmm_r32(&mut self, dst: u8, src: Reg) {
+        self.evex_reg(2, 1, 2, false, dst, 0, src as u8, 0, false);
+        self.emit(0x7A);
+        self.emit(0xC0 | ((dst & 7) << 3) | src.lo());
+    }
+
+    /// v0.10 (P-06): AVX-512BW `vpcmpeqb k_dst, zmm1, zmm2` (`EVEX.512.66.0F.WIG 74 /r`)
+    pub fn vpcmpeqb_k_zmm_rr(&mut self, k_dst: u8, src1: u8, src2: u8) {
+        self.evex_reg(1, 1, 2, false, k_dst & 7, src1, src2, 0, false);
+        self.emit(0x74);
+        self.emit(0xC0 | ((k_dst & 7) << 3) | (src2 & 7));
+    }
+
+    /// v0.10 (P-06): AVX2 `vpbroadcastb ymm_dst, xmm_src` (`VEX.256.66.0F38.W0 78 /r`)
+    pub fn vpbroadcastb_ymm_xmm(&mut self, dst: u8, src_xmm: u8) {
+        self.vex3(2, 1, true, false, dst, 0, 0, src_xmm);
+        self.emit(0x78);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src_xmm & 7));
+    }
+
+    /// v0.10 (P-06): AVX2 `vpcmpeqb ymm_dst, ymm1, ymm2` (`VEX.256.66.0F.WIG 74 /r`)
+    pub fn vpcmpeqb_ymm_rr(&mut self, dst: u8, src1: u8, src2: u8) {
+        self.vex3(1, 1, true, false, dst, src1, 0, src2);
+        self.emit(0x74);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+
+    /// v0.10 (P-06): AVX2 `vpmovmskb r32, ymm_src` (`VEX.256.66.0F.WIG D7 /r`, zero-extends to r64!)
+    pub fn vpmovmskb_r32_ymm(&mut self, dst: Reg, src: u8) {
+        self.vex3(1, 1, true, false, dst as u8, 0, 0, src);
+        self.emit(0xD7);
+        self.emit(0xC0 | (dst.lo() << 3) | (src & 7));
     }
 
     /// F16: Parameterized SIB scale (`1|2|4|8`) ZMM vector load/store!
