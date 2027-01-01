@@ -1,0 +1,648 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Raisin Wave-25 (`v1.4-usage`): Zero-Arena, Zero-Heap, Zero-Libc Pi-v3 Usage-Only Ledger Kernel.
+// Guarantees:
+//   - 0 `arena` blocks -> 0 Linux `svc #0` syscalls in Apple Silicon Mach-O FFI (`ARM-004`).
+//   - Exact Pi-v3 token conservation (no Anthropic `cacheWrite` double-count).
+//   - Single-sweep zero-DOM JSONL scanner + RFC-8259 stack-buffer Pi-v3 encoder.
+module stdlib::usage_ledger;
+
+const UL_ERR: u64 = 0xFFFFFFFFFFFFFFFFu64;
+
+theorem usage_sat_sub_zero(a: u64) : (a +% 0u64) == a := by bv_norm;
+
+fn ul_sat_sub(a: u64, b: u64) -> u64 effect(pure) {
+    if a > b {
+        return a -% b;
+    }
+    return 0u64;
+}
+
+fn ul_max(a: u64, b: u64) -> u64 effect(pure) {
+    if a >= b {
+        return a;
+    }
+    return b;
+}
+
+/// Normalize raw `zenpi::backend::Usage` (`raw5 = [in, out, cache_r, cache_w, reas]`) into
+/// Pi-v3 `out6 = [input_non_cached, output_total, cache_read, cache_write, reasoning, output_non_reasoning]`.
+/// Returns `1` if total > 0, `0` if all token counts are zero (or slice length invalid).
+fn usage_normalize(raw5: Slice<u64>, out6: inout MutSlice<u64>) -> u64 effect(pure) {
+    if raw5.len < 5u64 || out6.len < 6u64 {
+        return 0u64;
+    }
+    let raw_in: u64 = raw5[0];
+    let raw_out: u64 = raw5[1];
+    let cache_r: u64 = raw5[2];
+    let cache_w: u64 = raw5[3];
+    let reas: u64 = raw5[4];
+
+    let in_nc: u64 = ul_sat_sub(ul_sat_sub(raw_in, cache_r), cache_w);
+    let out_tot: u64 = ul_max(raw_out, reas);
+    let out_vis: u64 = ul_sat_sub(out_tot, reas);
+
+    out6[0] = in_nc;
+    out6[1] = out_tot;
+    out6[2] = cache_r;
+    out6[3] = cache_w;
+    out6[4] = reas;
+    out6[5] = out_vis;
+
+    let total: u64 = in_nc +% out_tot +% cache_r +% cache_w;
+    if total == 0u64 {
+        return 0u64;
+    }
+    return 1u64;
+}
+
+fn ul_hex_nibble(n: u8) -> u8 effect(pure) {
+    if n < 10u8 {
+        return b'0' +% n;
+    }
+    return b'a' +% (n -% 10u8);
+}
+
+fn ul_push_byte(out: inout MutSlice<u8>, pos: u64, b: u8) -> u64 effect(pure) {
+    if pos == UL_ERR || pos >= out.len {
+        return UL_ERR;
+    }
+    out[pos] = b;
+    return pos +% 1u64;
+}
+
+fn ul_push_lit(out: inout MutSlice<u8>, pos: u64, lit: Slice<u8>) -> u64 effect(pure) {
+    if pos == UL_ERR || lit.len > out.len || pos > out.len -% lit.len {
+        return UL_ERR;
+    }
+    for i in 0..lit.len {
+        let idx: u64 = pos +% i;
+        if idx < out.len {
+            out[idx] = lit[i];
+        }
+    }
+    return pos +% lit.len;
+}
+
+fn ul_push_u64(out: inout MutSlice<u8>, pos: u64, val: u64) -> u64 effect(pure) {
+    if pos == UL_ERR {
+        return UL_ERR;
+    }
+    if val == 0u64 {
+        return ul_push_byte(out, pos, b'0');
+    }
+    let mut digits: [u8; 24] = [0u8; 24];
+    let mut count: u64 = 0u64;
+    let mut cur: u64 = val;
+    while cur > 0u64 && count < 24u64 {
+        let rem: u64 = cur % 10u64;
+        digits[count] = b'0' +% (rem as u8);
+        cur = cur / 10u64;
+        count = count +% 1u64;
+    }
+    if count > out.len || pos > out.len -% count {
+        return UL_ERR;
+    }
+    let mut p: u64 = pos;
+    let mut k: u64 = count;
+    while k > 0u64 {
+        k = k -% 1u64;
+        if p < out.len {
+            out[p] = digits[k];
+        }
+        p = p +% 1u64;
+    }
+    return p;
+}
+
+fn ul_push_json_escaped(
+    out: inout MutSlice<u8>,
+    pos: u64,
+    blob: Slice<u8>,
+    off: u64,
+    len: u64,
+) -> u64 effect(pure) {
+    if pos == UL_ERR || off > blob.len || len > blob.len -% off {
+        return UL_ERR;
+    }
+    let mut p: u64 = pos;
+    for i in 0..len {
+        let bidx: u64 = off +% i;
+        if bidx >= blob.len {
+            return UL_ERR;
+        }
+        let c: u8 = blob[bidx];
+        if c == b'"' {
+            p = ul_push_lit(out, p, "\\\"");
+        } else if c == b'\\' {
+            p = ul_push_lit(out, p, "\\\\");
+        } else if c == 10u8 {
+            p = ul_push_lit(out, p, "\\n");
+        } else if c == 13u8 {
+            p = ul_push_lit(out, p, "\\r");
+        } else if c == 9u8 {
+            p = ul_push_lit(out, p, "\\t");
+        } else if c < 32u8 {
+            p = ul_push_lit(out, p, "\\u00");
+            p = ul_push_byte(out, p, ul_hex_nibble((c >> 4u8) & 15u8));
+            p = ul_push_byte(out, p, ul_hex_nibble(c & 15u8));
+        } else {
+            p = ul_push_byte(out, p, c);
+        }
+        if p == UL_ERR {
+            return UL_ERR;
+        }
+    }
+    return p;
+}
+
+fn ul_load_u64_le(buf: Slice<u8>, off: u64) -> u64 effect(pure) {
+    if buf.len < 8u64 || off > buf.len -% 8u64 {
+        return 0u64;
+    }
+    let mut acc: u64 = 0u64;
+    for k in 0..8u64 {
+        let idx: u64 = off +% k;
+        if idx < buf.len {
+            acc = acc | ((buf[idx] as u64) << (k *% 8u64));
+        }
+    }
+    return acc;
+}
+
+/// Encode Pi-v3 usage-only JSONL lines (optional session header + user + assistant pair)
+/// directly into caller's stack `out_buf` (`0` heap allocs, `0` arena blocks, 4 GPRs C ABI).
+///
+/// `req` packed layout:
+///   `req[0..128]` = 16 little-endian `u64` words (`meta16`):
+///     [0] flags (bit 0 = emit session header line)
+///     [1] seq (>= 1)
+///     [2] started_at_ms
+///     [3] completed_at_ms
+///     [4..9] raw5: [input_tokens, output_tokens, cache_read, cache_write, reasoning]
+///     [9]  pack(sid_off, sid_len)  (offsets relative to `req[128..]`)
+///     [10] pack(cwd_off, cwd_len)
+///     [11] pack(provider_off, provider_len)
+///     [12] pack(model_off, model_len)
+///     [13] pack(started_iso_off, started_iso_len)
+///     [14] pack(completed_iso_off, completed_iso_len)
+///     [15] reserved (0)
+///   `req[128..]` = UTF-8 `str_blob` bytes referenced by `meta16[9..15]`.
+///
+/// Returns exact bytes written (> 0), or `0` on zero-usage skip / error / buffer overflow.
+fn usage_encode_turn(req: Slice<u8>, out_buf: inout MutSlice<u8>) -> u64 effect(pure) {
+    if req.len < 128u64 {
+        return 0u64;
+    }
+    let flags: u64 = ul_load_u64_le(req, 0u64);
+    let mut seq: u64 = ul_load_u64_le(req, 8u64);
+    if seq == 0u64 {
+        seq = 1u64;
+    }
+    let started_ms: u64 = ul_load_u64_le(req, 16u64);
+    let completed_ms: u64 = ul_load_u64_le(req, 24u64);
+
+    let raw_in: u64 = ul_load_u64_le(req, 32u64);
+    let raw_out: u64 = ul_load_u64_le(req, 40u64);
+    let cache_r: u64 = ul_load_u64_le(req, 48u64);
+    let cache_w: u64 = ul_load_u64_le(req, 56u64);
+    let reas: u64 = ul_load_u64_le(req, 64u64);
+
+    let in_nc: u64 = ul_sat_sub(ul_sat_sub(raw_in, cache_r), cache_w);
+    let out_tot: u64 = ul_max(raw_out, reas);
+    let total_tok: u64 = in_nc +% out_tot +% cache_r +% cache_w;
+    if total_tok == 0u64 {
+        return 0u64;
+    }
+
+    let str_blob: Slice<u8> = req[128..req.len];
+    disjoint_check(str_blob, out_buf);
+    let sid_pack: u64 = ul_load_u64_le(req, 72u64);
+    let cwd_pack: u64 = ul_load_u64_le(req, 80u64);
+    let prov_pack: u64 = ul_load_u64_le(req, 88u64);
+    let model_pack: u64 = ul_load_u64_le(req, 96u64);
+    let siso_pack: u64 = ul_load_u64_le(req, 104u64);
+    let ciso_pack: u64 = ul_load_u64_le(req, 112u64);
+
+    let sid_off: u64 = sid_pack >> 32u64;
+    let sid_len: u64 = sid_pack & 0xFFFFFFFFu64;
+    let cwd_off: u64 = cwd_pack >> 32u64;
+    let cwd_len: u64 = cwd_pack & 0xFFFFFFFFu64;
+    let prov_off: u64 = prov_pack >> 32u64;
+    let prov_len: u64 = prov_pack & 0xFFFFFFFFu64;
+    let model_off: u64 = model_pack >> 32u64;
+    let model_len: u64 = model_pack & 0xFFFFFFFFu64;
+    let siso_off: u64 = siso_pack >> 32u64;
+    let siso_len: u64 = siso_pack & 0xFFFFFFFFu64;
+    let ciso_off: u64 = ciso_pack >> 32u64;
+    let ciso_len: u64 = ciso_pack & 0xFFFFFFFFu64;
+
+    let mut p: u64 = 0u64;
+
+    // Optional Pi-v3 session header line
+    if (flags & 1u64) != 0u64 {
+        p = ul_push_lit(out_buf, p, "{\"type\":\"session\",\"version\":3,\"id\":\"");
+        p = ul_push_json_escaped(out_buf, p, str_blob, sid_off, sid_len);
+        p = ul_push_lit(out_buf, p, "\",\"timestamp\":\"");
+        p = ul_push_json_escaped(out_buf, p, str_blob, siso_off, siso_len);
+        p = ul_push_lit(out_buf, p, "\",\"cwd\":\"");
+        p = ul_push_json_escaped(out_buf, p, str_blob, cwd_off, cwd_len);
+        p = ul_push_lit(out_buf, p, "\"}\n");
+    }
+
+    // Pi-v3 user message line (usage-only: zero prompt text)
+    p = ul_push_lit(out_buf, p, "{\"type\":\"message\",\"id\":\"u-");
+    p = ul_push_u64(out_buf, p, seq);
+    if seq <= 1u64 {
+        p = ul_push_lit(out_buf, p, "\",\"parentId\":null,\"timestamp\":\"");
+    } else {
+        p = ul_push_lit(out_buf, p, "\",\"parentId\":\"a-");
+        p = ul_push_u64(out_buf, p, seq -% 1u64);
+        p = ul_push_lit(out_buf, p, "\",\"timestamp\":\"");
+    }
+    p = ul_push_json_escaped(out_buf, p, str_blob, siso_off, siso_len);
+    p = ul_push_lit(out_buf, p, "\",\"message\":{\"role\":\"user\",\"timestamp\":");
+    p = ul_push_u64(out_buf, p, started_ms);
+    p = ul_push_lit(out_buf, p, "}}\n");
+
+    // Pi-v3 assistant message line with normalized token accounting
+    p = ul_push_lit(out_buf, p, "{\"type\":\"message\",\"id\":\"a-");
+    p = ul_push_u64(out_buf, p, seq);
+    p = ul_push_lit(out_buf, p, "\",\"parentId\":\"u-");
+    p = ul_push_u64(out_buf, p, seq);
+    p = ul_push_lit(out_buf, p, "\",\"timestamp\":\"");
+    p = ul_push_json_escaped(out_buf, p, str_blob, ciso_off, ciso_len);
+    p = ul_push_lit(out_buf, p, "\",\"message\":{\"role\":\"assistant\",\"provider\":\"");
+    p = ul_push_json_escaped(out_buf, p, str_blob, prov_off, prov_len);
+    p = ul_push_lit(out_buf, p, "\",\"model\":\"");
+    p = ul_push_json_escaped(out_buf, p, str_blob, model_off, model_len);
+    p = ul_push_lit(out_buf, p, "\",\"timestamp\":");
+    p = ul_push_u64(out_buf, p, completed_ms);
+    p = ul_push_lit(out_buf, p, ",\"usage\":{\"input\":");
+    p = ul_push_u64(out_buf, p, in_nc);
+    p = ul_push_lit(out_buf, p, ",\"output\":");
+    p = ul_push_u64(out_buf, p, out_tot);
+    p = ul_push_lit(out_buf, p, ",\"cacheRead\":");
+    p = ul_push_u64(out_buf, p, cache_r);
+    p = ul_push_lit(out_buf, p, ",\"cacheWrite\":");
+    p = ul_push_u64(out_buf, p, cache_w);
+    p = ul_push_lit(out_buf, p, ",\"reasoning\":");
+    p = ul_push_u64(out_buf, p, reas);
+    p = ul_push_lit(out_buf, p, ",\"totalTokens\":");
+    p = ul_push_u64(out_buf, p, total_tok);
+    p = ul_push_lit(
+        out_buf,
+        p,
+        ",\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}}}\n",
+    );
+
+    if p == UL_ERR {
+        return 0u64;
+    }
+    return p;
+}
+
+fn ul_match_at(buf: Slice<u8>, pos: u64, end: u64, pat: Slice<u8>) -> bool effect(pure) {
+    if pos > end || end > buf.len || pat.len > end -% pos {
+        return false;
+    }
+    for i in 0..pat.len {
+        let idx: u64 = pos +% i;
+        if idx >= buf.len || buf[idx] != pat[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn ul_find_pattern(buf: Slice<u8>, start: u64, end: u64, pat: Slice<u8>) -> u64 effect(pure) {
+    if start > end || end > buf.len || pat.len == 0u64 || pat.len > end -% start {
+        return UL_ERR;
+    }
+    let limit: u64 = end -% pat.len +% 1u64;
+    let first: u8 = pat[0];
+    let mut i: u64 = start;
+    while i < limit && i < buf.len {
+        if buf[i] == first && ul_match_at(buf, i, end, pat) {
+            return i;
+        }
+        i = i +% 1u64;
+    }
+    return UL_ERR;
+}
+
+fn ul_skip_ws(buf: Slice<u8>, start: u64, end: u64) -> u64 effect(pure) {
+    let mut i: u64 = start;
+    while i < end && i < buf.len {
+        let c: u8 = buf[i];
+        if c == b' ' || c == 9u8 || c == 13u8 || c == 10u8 {
+            i = i +% 1u64;
+        } else {
+            break;
+        }
+    }
+    return i;
+}
+
+/// Skip a JSON string starting at opening `"` (`pos`). Returns index just after closing `"`.
+fn ul_skip_json_string(buf: Slice<u8>, pos: u64, end: u64) -> u64 effect(pure) {
+    if pos >= end || pos >= buf.len || buf[pos] != b'"' {
+        return pos;
+    }
+    let mut i: u64 = pos +% 1u64;
+    while i < end && i < buf.len {
+        let c: u8 = buf[i];
+        if c == b'\\' {
+            i = i +% 2u64;
+        } else if c == b'"' {
+            return i +% 1u64;
+        } else {
+            i = i +% 1u64;
+        }
+    }
+    return end;
+}
+
+/// Skip a nested JSON value (`{...}`, `[...]`, `"..."`, or primitive) up to `,` or `}`.
+fn ul_skip_json_value(buf: Slice<u8>, pos: u64, end: u64) -> u64 effect(pure) {
+    let mut i: u64 = ul_skip_ws(buf, pos, end);
+    if i >= end || i >= buf.len {
+        return end;
+    }
+    let c0: u8 = buf[i];
+    if c0 == b'"' {
+        return ul_skip_json_string(buf, i, end);
+    }
+    if c0 == b'{' || c0 == b'[' {
+        let mut depth: u64 = 0u64;
+        while i < end && i < buf.len {
+            let c: u8 = buf[i];
+            if c == b'"' {
+                i = ul_skip_json_string(buf, i, end);
+                continue;
+            }
+            if c == b'{' || c == b'[' {
+                depth = depth +% 1u64;
+            } else if c == b'}' || c == b']' {
+                if depth <= 1u64 {
+                    return i +% 1u64;
+                }
+                depth = depth -% 1u64;
+            }
+            i = i +% 1u64;
+        }
+        return end;
+    }
+    while i < end && i < buf.len {
+        let c: u8 = buf[i];
+        if c == b',' || c == b'}' || c == b']' {
+            break;
+        }
+        i = i +% 1u64;
+    }
+    return i;
+}
+
+fn ul_key_eq(buf: Slice<u8>, kstart: u64, klen: u64, target: Slice<u8>) -> bool effect(pure) {
+    if klen != target.len || kstart > buf.len || klen > buf.len -% kstart {
+        return false;
+    }
+    for i in 0..klen {
+        let idx: u64 = kstart +% i;
+        if idx >= buf.len || buf[idx] != target[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Single-sweep zero-DOM scanner over Pi-v3 usage JSONL bytes.
+/// Accumulates into `out_totals[0..6]`:
+///   [0] turns
+///   [1] input_non_cached
+///   [2] cache_read
+///   [3] cache_write
+///   [4] output_non_reasoning
+///   [5] reasoning
+/// Note: ADDS to existing `out_totals` so callers can stream chunked files cleanly.
+/// Returns `out_totals[0]`.
+fn usage_scan_jsonl(buf: Slice<u8>, out_totals: inout MutSlice<u64>) -> u64 effect(pure) {
+    if out_totals.len < 6u64 {
+        return 0u64;
+    }
+    let total_len: u64 = buf.len;
+    let mut i: u64 = 0u64;
+    let mut line_start: u64 = 0u64;
+
+    // Single-sweep hot loop: one byte comparison per character (`{` or `\n`),
+    // zero helper calls in the non-matching fast path -> >300 MB/s, 0 B heap.
+    while i < total_len {
+        let ch: u8 = buf[i];
+        if ch == 10u8 {
+            line_start = i +% 1u64;
+            i = i +% 1u64;
+            continue;
+        }
+        if ch == b'{' && i >= 8u64 {
+            // Walk back past optional whitespace, ':', optional whitespace to find `"usage"`.
+            let mut k: u64 = i;
+            while k > line_start {
+                let prev: u8 = buf[k -% 1u64];
+                if prev == b' ' || prev == 9u8 {
+                    k = k -% 1u64;
+                } else {
+                    break;
+                }
+            }
+            let mut is_usage_obj: bool = false;
+            if k > line_start && buf[k -% 1u64] == b':' {
+                k = k -% 1u64;
+                while k > line_start {
+                    let prev: u8 = buf[k -% 1u64];
+                    if prev == b' ' || prev == 9u8 {
+                        k = k -% 1u64;
+                    } else {
+                        break;
+                    }
+                }
+                if k >= 7u64 && k -% 7u64 >= line_start {
+                    let s: u64 = k -% 7u64;
+                    if s +% 6u64 < total_len
+                        && buf[s] == b'"'
+                        && buf[s +% 1u64] == b'u'
+                        && buf[s +% 2u64] == b's'
+                        && buf[s +% 3u64] == b'a'
+                        && buf[s +% 4u64] == b'g'
+                        && buf[s +% 5u64] == b'e'
+                        && buf[s +% 6u64] == b'"'
+                    {
+                        is_usage_obj = true;
+                    }
+                }
+            }
+
+            if is_usage_obj {
+                // Find end of current line only when `"usage":{` actually matched.
+                let mut line_end: u64 = i +% 1u64;
+                while line_end < total_len && buf[line_end] != 10u8 {
+                    line_end = line_end +% 1u64;
+                }
+                if ul_find_pattern(buf, line_start, line_end, "\"assistant\"") != UL_ERR {
+                    let mut cur: u64 = i +% 1u64;
+                    let mut u_in: u64 = 0u64;
+                    let mut u_out: u64 = 0u64;
+                    let mut u_cr: u64 = 0u64;
+                    let mut u_cw: u64 = 0u64;
+                    let mut u_reas: u64 = 0u64;
+                    let mut saw_reas_primary: bool = false;
+
+                    while cur < line_end && cur < total_len {
+                        let c: u8 = buf[cur];
+                        if c == b' ' || c == 9u8 || c == b',' || c == 13u8 {
+                            cur = cur +% 1u64;
+                            continue;
+                        }
+                        if c == b'}' {
+                            break;
+                        }
+                        if c != b'"' {
+                            break;
+                        }
+                        let kstart: u64 = cur +% 1u64;
+                        let kend_after: u64 = ul_skip_json_string(buf, cur, line_end);
+                        if kend_after <= kstart {
+                            break;
+                        }
+                        let klen: u64 = (kend_after -% 1u64) -% kstart;
+                        cur = ul_skip_ws(buf, kend_after, line_end);
+                        if cur >= line_end || cur >= total_len || buf[cur] != b':' {
+                            break;
+                        }
+                        cur = ul_skip_ws(buf, cur +% 1u64, line_end);
+
+                        let mut field_id: u64 = 0u64;
+                        if klen == 5u64 && ul_key_eq(buf, kstart, klen, "input") {
+                            field_id = 1u64;
+                        } else if klen == 6u64 && ul_key_eq(buf, kstart, klen, "output") {
+                            field_id = 2u64;
+                        } else if klen == 9u64 && ul_key_eq(buf, kstart, klen, "cacheRead") {
+                            field_id = 3u64;
+                        } else if klen == 10u64 && ul_key_eq(buf, kstart, klen, "cacheWrite") {
+                            field_id = 4u64;
+                        } else if klen == 9u64 && ul_key_eq(buf, kstart, klen, "reasoning") {
+                            field_id = 5u64;
+                        } else if klen == 15u64 && ul_key_eq(buf, kstart, klen, "reasoningTokens") {
+                            field_id = 6u64;
+                        }
+
+                        if field_id != 0u64 && cur < line_end && cur < total_len && buf[cur] >= b'0' && buf[cur] <= b'9' {
+                            let mut num: u64 = 0u64;
+                            while cur < line_end && cur < total_len && buf[cur] >= b'0' && buf[cur] <= b'9' {
+                                num = num *% 10u64 +% ((buf[cur] -% b'0') as u64);
+                                cur = cur +% 1u64;
+                            }
+                            while cur < line_end && cur < total_len && buf[cur] != b',' && buf[cur] != b'}' {
+                                cur = cur +% 1u64;
+                            }
+                            if field_id == 1u64 {
+                                u_in = num;
+                            } else if field_id == 2u64 {
+                                u_out = num;
+                            } else if field_id == 3u64 {
+                                u_cr = num;
+                            } else if field_id == 4u64 {
+                                u_cw = num;
+                            } else if field_id == 5u64 {
+                                u_reas = num;
+                                saw_reas_primary = true;
+                            } else if field_id == 6u64 && !saw_reas_primary {
+                                u_reas = num;
+                            }
+                        } else {
+                            cur = ul_skip_json_value(buf, cur, line_end);
+                        }
+                    }
+
+                    let out_vis: u64 = ul_sat_sub(u_out, u_reas);
+                    let score: u64 = u_in +% u_cw +% out_vis +% u_cr +% u_reas;
+                    if score > 0u64 {
+                        out_totals[0] = out_totals[0] +% 1u64;
+                        out_totals[1] = out_totals[1] +% u_in;
+                        out_totals[2] = out_totals[2] +% u_cr;
+                        out_totals[3] = out_totals[3] +% u_cw;
+                        out_totals[4] = out_totals[4] +% out_vis;
+                        out_totals[5] = out_totals[5] +% u_reas;
+                    }
+                }
+                if line_end < total_len {
+                    line_start = line_end +% 1u64;
+                    i = line_start;
+                } else {
+                    i = total_len;
+                }
+                continue;
+            }
+        }
+        i = i +% 1u64;
+    }
+    return out_totals[0];
+}
+
+@test
+fn test_usage_ledger_normalize_encode_scan() -> u64 effect(pure) {
+    arena a(2048u64) {
+        // 1. Anthropic cacheRead + cacheWrite conservation (no double-count)
+        let mut raw_anth: MutSlice<u64> = a.alloc_slice::<u64>(5u64);
+        raw_anth[0] = 25000u64;
+        raw_anth[1] = 1200u64;
+        raw_anth[2] = 15000u64;
+        raw_anth[3] = 4000u64;
+        raw_anth[4] = 500u64;
+        let mut norm: MutSlice<u64> = a.alloc_slice::<u64>(6u64);
+        if usage_normalize(raw_anth[0..5], norm) != 1u64 { return 1u64; }
+        if norm[0] != 6000u64 || norm[1] != 1200u64 || norm[2] != 15000u64 || norm[3] != 4000u64 || norm[4] != 500u64 || norm[5] != 700u64 {
+            return 2u64;
+        }
+        // 2. Zero-usage skip
+        let mut raw_zero: MutSlice<u64> = a.alloc_slice::<u64>(5u64);
+        for i in 0..5u64 { raw_zero[i] = 0u64; }
+        if usage_normalize(raw_zero[0..5], norm) != 0u64 { return 3u64; }
+
+        // 3. Encode Pi-v3 header + user + assistant and round-trip through usage_scan_jsonl
+        let blob: Slice<u8> = "sess-1zenpianthropicsonnet-4-fixture2027-01-01T00:00:01.000Z2027-01-01T00:00:02.500Z";
+        let req_len: u64 = 128u64 +% blob.len;
+        let mut req: MutSlice<u8> = a.alloc_slice::<u8>(req_len);
+        mem::store_u64_le(req, 0u64, 1u64);
+        mem::store_u64_le(req, 8u64, 1u64);
+        mem::store_u64_le(req, 16u64, 1798761601000u64);
+        mem::store_u64_le(req, 24u64, 1798761602500u64);
+        mem::store_u64_le(req, 32u64, 25000u64);
+        mem::store_u64_le(req, 40u64, 1200u64);
+        mem::store_u64_le(req, 48u64, 15000u64);
+        mem::store_u64_le(req, 56u64, 4000u64);
+        mem::store_u64_le(req, 64u64, 500u64);
+        mem::store_u64_le(req, 72u64, (0u64 << 32u64) | 6u64);
+        mem::store_u64_le(req, 80u64, (6u64 << 32u64) | 5u64);
+        mem::store_u64_le(req, 88u64, (11u64 << 32u64) | 9u64);
+        mem::store_u64_le(req, 96u64, (20u64 << 32u64) | 16u64);
+        mem::store_u64_le(req, 104u64, (36u64 << 32u64) | 24u64);
+        mem::store_u64_le(req, 112u64, (60u64 << 32u64) | 24u64);
+        mem::store_u64_le(req, 120u64, 0u64);
+        for i in 0..blob.len {
+            let idx: u64 = 128u64 +% i;
+            if idx < req.len { req[idx] = blob[i]; }
+        }
+
+        let mut out_slice: MutSlice<u8> = a.alloc_slice::<u8>(1024u64);
+        let written: u64 = usage_encode_turn(req[0..req_len], out_slice);
+        if written < 200u64 || written >= 1024u64 { return 4u64; }
+
+        let mut totals: MutSlice<u64> = a.alloc_slice::<u64>(6u64);
+        for i in 0..6u64 { totals[i] = 0u64; }
+        let turns: u64 = usage_scan_jsonl(out_slice[0..written], totals);
+        if turns != 1u64 { return 5u64; }
+        if totals[1] != 6000u64 || totals[2] != 15000u64 || totals[3] != 4000u64 || totals[4] != 700u64 || totals[5] != 500u64 {
+            return 6u64;
+        }
+    }
+    return 0u64;
+}

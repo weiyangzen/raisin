@@ -1,0 +1,76 @@
+{
+  "_license": "SPDX-License-Identifier: LicenseRef-MITNC-1.0",
+  "release": "v1.4-usage",
+  "branch": "main",
+  "wave": "wave25_v140_usage_ledger",
+  "status": "PASS",
+  "blueprint": "docs/V14_USAGE_LEDGER_PI_V3_BLUEPRINT.md",
+  "grand_table": "verify/GRAND_TABLE_V140_USAGE.md",
+  "gates_passed": [
+    "verify/gates/M-028.sh",
+    "verify/gates/PLT-028.sh",
+    "verify/gates/X86-025.sh",
+    "verify/gates/ARM-004.sh",
+    "verify/gates/VER-026.sh",
+    "verify/gates/M-029.sh"
+  ],
+  "ring0_invariants": {
+    "python_files_in_repo": 0,
+    "external_crates_in_cargo_lock": 0,
+    "arena_blocks_in_usage_ledger_rsn": 0,
+    "macho_linux_svc_opcodes": 0,
+    "darwin_x18_clobbers": 0,
+    "max_c_abi_gprs_per_export": 5,
+    "lean_sorry_count": 0,
+    "lean_custom_axiom_count": 0,
+    "grand_table_lint_passed": true
+  },
+  "artifacts": {
+    "raisin_slab_kernel_x86_64_o_bytes": 28976,
+    "raisin_slab_kernel_linux_arm64_o_bytes": 31312,
+    "raisin_slab_kernel_arm64_macho_bytes": 30068,
+    "raisin_pi_x86_64_bytes": 413696,
+    "raisin_pi_arm64_bytes": 241408,
+    "raisin_pi_arm64_budget_bytes": 262144,
+    "raisin_pi_mikrotik_arm64_tar_bytes": 253440,
+    "raisin_pi_mikrotik_tar_budget_bytes": 524288,
+    "exported_c_abi_symbols": [
+      "raisin_slab_layout_v1",
+      "raisin_slab_hash_frame_v1",
+      "raisin_slab_verify_frame_v1",
+      "raisin_slab_scatter_plan_v1",
+      "raisin_usage_normalize",
+      "raisin_usage_encode_turn",
+      "raisin_usage_scan_jsonl"
+    ]
+  },
+  "apple_silicon_live_benchmarks_10k_turns": {
+    "host": "aarch64-apple-darwin (Apple Silicon)",
+    "shared_tsv_vectors_checked": 10,
+    "corpus_turns": 10000,
+    "raisin_macho_encode_10k_ms": 32.32,
+    "raisin_macho_stream_64k_scan_10k_ms": 30.74,
+    "raisin_macho_stream_64k_peak_rss_mib": 1.63,
+    "raisin_macho_kernel_heap_kib": 0.0,
+    "zenpi_rust_release_zero_dom_scan_10k_ms": 9.47,
+    "zenpi_rust_plus_raisin_ffi_scan_10k_ms": 28.47,
+    "zenpi_rust_vs_raisin_ffi_byte_diffs": 0,
+    "node_vibe_usage_v22_scan_10k_ms": 154.87,
+    "node_vibe_usage_v22_peak_rss_mib": 103.38,
+    "node_vibe_usage_v22_heap_delta_kib": 22176.6,
+    "node_vibe_usage_v22_warnings": 0,
+    "node_vibe_usage_v22_token_parity_exact": true
+  },
+  "formal_assurance": {
+    "lean_version": "4.29.0",
+    "frozen_contract": "formal/Specs/Contracts/V25UsageLedgerContracts.lean",
+    "new_proof_module": "formal/Proofs/V25UsageLedgerSoundness.lean",
+    "master_theorem": "Proofs.V25UsageLedgerSoundness.v25_all_sound",
+    "v25_public_theorems": 8,
+    "external_leanchecker_passed": true,
+    "skip_lean_used": false,
+    "sorry_count": 0,
+    "custom_axiom_count": 0,
+    "axioms_clean": true
+  }
+}

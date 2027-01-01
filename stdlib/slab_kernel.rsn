@@ -2,14 +2,18 @@
 module stdlib::slab_kernel;
 
 import stdlib::extent;
+import stdlib::usage_ledger;
 
 // Lean-4-Certified <= 6-GPR Flat C-ABI FFI Kernel (`raisin_slab_kernel.o` + `raisin_slab_kernel.h`)
-// Consumed directly by `../zenpi#ZPM-012` (`--features raisin-slab`) and native C drivers.
+// Consumed directly by `../zenpi#ZPM-012` & `../zenpi#ZPP-024` (`--features raisin-slab`) and native C drivers.
 // Exact SysV AMD64 / AAPCS64 GPR budgets:
 //   - raisin_slab_verify_frame:  (ptr, len, off, len)            = 4 GPRs (<= 6)
 //   - raisin_slab_scan_spine:    (ptr, len, ptr, len)            = 4 GPRs (<= 6)
 //   - raisin_slab_crc32c:        (seed, ptr, len)                = 3 GPRs (<= 6)
 //   - raisin_slab_scatter_plan:  (ptr, len, mask, ptr, len)      = 5 GPRs (<= 6)
+//   - raisin_usage_normalize:    (raw5_ptr, len, out6_ptr, len)= 4 GPRs (<= 6)
+//   - raisin_usage_encode_turn:  (req_ptr, len, out_ptr, len)  = 4 GPRs (<= 6)
+//   - raisin_usage_scan_jsonl:   (buf_ptr, len, tot_ptr, len)  = 4 GPRs (<= 6)
 
 @export("raisin_slab_verify_frame")
 fn raisin_slab_verify_frame(slab: Slice<u8>, off: u32, len: u32) -> u64 effect(pure) {
@@ -33,6 +37,21 @@ fn raisin_slab_scatter_plan(
     out_spans: inout MutSlice<u64>,
 ) -> u64 effect(pure) {
     return extent::slab_build_scatter_plan(frame, cache_ctrl_mask, out_spans);
+}
+
+@export("raisin_usage_normalize")
+fn raisin_usage_normalize(raw5: Slice<u64>, out6: inout MutSlice<u64>) -> u64 effect(pure) {
+    return usage_ledger::usage_normalize(raw5, out6);
+}
+
+@export("raisin_usage_encode_turn")
+fn raisin_usage_encode_turn(req: Slice<u8>, out_buf: inout MutSlice<u8>) -> u64 effect(pure) {
+    return usage_ledger::usage_encode_turn(req, out_buf);
+}
+
+@export("raisin_usage_scan_jsonl")
+fn raisin_usage_scan_jsonl(buf: Slice<u8>, out_totals: inout MutSlice<u64>) -> u64 effect(pure) {
+    return usage_ledger::usage_scan_jsonl(buf, out_totals);
 }
 
 @test

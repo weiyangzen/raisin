@@ -49,3 +49,14 @@ budget_enforcement: empirical
   - estimate_basis: macho_arm64.rs MH_OBJECT + relocs + LC_BUILD_VERSION (~440) + tests/v130/macho/ native Apple Silicon C/Rust FFI harness (~190) + ARM-003.sh (~150)
   - capability: raisin_v130_arm64_macos_macho_ffi
   - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [ARM-004] Wave-25 ARM64 Apple Silicon Mach-O `raisin_slab_kernel_arm64.o` + Linux `aarch64` `raisin_slab_kernel_linux_arm64.o` + `raisin-pi-arm64` Rebuild & Live Native macOS FFI Parity (`verify/artifacts/`, `tests/v140/macho/`): rebuild Apple Silicon Mach-O `MH_OBJECT` (`0 svc #0`, `0 x18`), Linux `aarch64` `ET_REL`, C99 header `raisin_slab_kernel_arm64.h`, and freestanding `raisin-pi-arm64` (`<= 256 KiB`) + `raisin-pi-mikrotik-arm64.tar` (`<= 512 KiB`); link & execute native Apple Silicon C FFI harness `tests/v140/macho/test_usage_ffi_arm64.c` proving `0`-byte parity on `verify/conformance/usage_ledger_pi_v3.tsv` + encode/scan round-trip + 10,000-line throughput via `verify/gates/ARM-004.sh`
+  - layer: L72
+  - depends_on: [plt#PLT-028]
+  - owned_paths: verify/artifacts/raisin_slab_kernel_arm64.o, verify/artifacts/raisin_slab_kernel_linux_arm64.o, verify/artifacts/raisin_slab_kernel_arm64.h, verify/artifacts/raisin-pi-arm64, verify/artifacts/raisin-pi-mikrotik-arm64.tar, tests/v140/macho/, verify/gates/ARM-004.sh
+  - oracle: verify/gates/ARM-004.sh
+  - tier: T2
+  - budget: loc<700
+  - est_loc: 280
+  - estimate_basis: tests/v140/macho/test_usage_ffi_arm64.c (~160) + verify/gates/ARM-004.sh (~120)
+  - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

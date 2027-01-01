@@ -76,7 +76,10 @@
     "L67",
     "L68",
     "L69",
-    "L70"
+    "L70",
+    "L71",
+    "L72",
+    "L73"
   ],
   "blueprints": [
     {
@@ -151,7 +154,8 @@
     "raisin_v130_codegen_common_rule_of_two",
     "raisin_v130_arm64_mikrotik_linux_elf64",
     "raisin_v130_arm64_neon_crypto_dispatch",
-    "raisin_v130_arm64_macos_macho_ffi"
+    "raisin_v130_arm64_macos_macho_ffi",
+    "raisin_v140_usage_ledger_pi_v3"
   ],
   "boundaries": {
     "platform_root": "platform",

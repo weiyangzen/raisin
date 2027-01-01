@@ -246,7 +246,7 @@ DECIDE arm64_mikrotik_128mb_flash_and_apple_macho=promote_issue_24_wave24_leaf_a
 
 - [x] [M-023] Wave-21 `v1.0.1` Prover Hardening, TLS ALPN & Full Zero-Alloc JSON Closure (`8/13` Open Issues Honestly Closed: `#52`, `#49`–`#51`, `#53`–`#56`; `docs/V11_ZENPI_SHARED_MEM_BLUEPRINT.md`): Execute Full Wave-21 Stack (`plt#PLT-022` + `x86#X86-022` + `ver#VER-022`), Verify All 8 Group-A Repros (`>= 32` 4-field structs via 1-pivot FM DBM splice, finite `slice_len_intervals` CFG meet, shift unsigned/width guard, ALPN + `EncryptedExtensions` check, 6 JSON readers + RFC-8259-escaping writers), Run External `leanchecker` + Live `ConformanceRunner` (`0` `--skip-lean`) + `verify_lean.py self-check` + `verify_lean.py stack`, Record `verify/waves/wave21_v101_issue_closure.json`, Update `docs/OPEN_ISSUES_SUMMARY.md`, Preserve `M-001.sh`–`M-022.sh` (`0` `.py`, `0` Crates, `0` `IoUring`, `0` `sorry`)
   - layer: L57
-  - depends_on: [M-022, x86#X86-022, ver#VER-022]
+  - depends_on: [x86#X86-022, ver#VER-022]
   - owned_paths: verify/waves/wave21_v101_issue_closure.json, docs/OPEN_ISSUES_SUMMARY.md, verify/gates/M-023.sh
   - oracle: verify/gates/M-023.sh
   - tier: T3
@@ -257,7 +257,7 @@ DECIDE arm64_mikrotik_128mb_flash_and_apple_macho=promote_issue_24_wave24_leaf_a
 
 - [x] [M-024] Wave-22 `v1.1-mem` Complete `#8` `[T; N]`, Complete `#25` (incl. UDP GSO/GRO + `rt_sigprocmask` + `recvmsg_scm_rights`), `ExtentPool`/`ArenaFreeze` & `raisin_slab_kernel.o` FFI Closure (`10/13` Open Issues Honestly Closed): Execute Full Wave-22 Stack (`plt#PLT-023` + `plt#PLT-024` + `x86#X86-023` + `ver#VER-023`), Deliver Lean-4-Certified PIE `ET_REL` `raisin_slab_kernel.o` + `raisin_slab_kernel.h` (`<= 6` SysV GPRs/export) for `../zenpi#ZPM-012` FFI Linking, Verify Live Linux Multi-Process `smaps_rollup` PSS (`100%` Shared Prefix Page-Cache Hit at `<= 450 KiB` Marginal PSS/Proc), Shared `slab_abi_v1.tsv` Lean Conformance + `verify_lean.py self-check` + `verify_lean.py stack`, Record `verify/waves/wave22_v110_extent_ffi.json`, Update `docs/OPEN_ISSUES_SUMMARY.md`, and Preserve `M-001.sh`–`M-023.sh`
   - layer: L61
-  - depends_on: [M-023, x86#X86-023, ver#VER-023]
+  - depends_on: [x86#X86-023, ver#VER-023]
   - owned_paths: verify/waves/wave22_v110_extent_ffi.json, docs/OPEN_ISSUES_SUMMARY.md, verify/gates/M-024.sh
   - oracle: verify/gates/M-024.sh
   - tier: T3
@@ -268,7 +268,7 @@ DECIDE arm64_mikrotik_128mb_flash_and_apple_macho=promote_issue_24_wave24_leaf_a
 
 - [x] [M-025] Wave-23 `v1.2-pi` Complete `#7` (`AES-NI` + 4-Block `VAES` + `16B`-Key `TLS_AES_128_GCM_SHA256`), Freestanding x86-64 Zygote `raisin-pi`, Unified Medal Grand Table & Pre-ARM64 Checkpoint (`11/13` Open Issues Honestly Closed): Execute Full Wave-23 Stack (`plt#PLT-025` + `plt#PLT-026` + `x86#X86-024` + `ver#VER-024`), Render & Mechanically Lint Unified Per-Column Medal `verify/GRAND_TABLE_V120_PI.md` (`🏅 🥈 🥉`) Comparing `raisin-pi` vs `zenpi v6` vs `agy` (`1` Main `100 MiB` + `20` `/btw` + `50` Idle + `200`-Proc Zygote Fleet), Certify `verify_lean.py self-check` + `verify_lean.py stack`, Record `verify/waves/wave23_v120_raisin_pi.json`, Update `docs/OPEN_ISSUES_SUMMARY.md`, and Preserve `M-001.sh`–`M-024.sh` (`0` `.py`, `0` Crates, `0` `IoUring`, `0` `sorry`)
   - layer: L65
-  - depends_on: [M-024, x86#X86-024, ver#VER-024]
+  - depends_on: [x86#X86-024, ver#VER-024]
   - owned_paths: verify/waves/wave23_v120_raisin_pi.json, verify/GRAND_TABLE_V120_PI.md, docs/OPEN_ISSUES_SUMMARY.md, verify/gates/M-025.sh
   - oracle: verify/gates/M-025.sh
   - tier: T3
@@ -290,11 +290,34 @@ DECIDE arm64_mikrotik_128mb_flash_and_apple_macho=promote_issue_24_wave24_leaf_a
 
 - [x] [M-027] Wave-24 `v1.3-arm64` MikroTik ARM64 (128 MB Flash `<= 256 KiB` Static ELF64 vs `4.5 MB` Rust) + Apple Silicon Mach-O Closure (`#24` Honestly Closed -> `12/13` Open Issues Closed!), Multi-Arch Medal Grand Table, Frozen `well-v1` Rubric Score & Final Safe-Merge Audit (`zenpi -> main`): Execute Full Wave-24 Stack (`plt#PLT-027` + `arm#ARM-001..003` + `ver#VER-025`), Verify MikroTik RouterOS `FROM scratch` Container Bundle (`<= 512 KiB`, `< 0.4%` of 128 MB flash) & Native Apple Silicon `raisin_slab_kernel_arm64.o` FFI Parity for `../zenpi#ZPM-012`, Render & Mechanically Lint Unified Multi-Arch Per-Column Medal `verify/GRAND_TABLE_V130_ARM64.md` (`🏅 🥈 🥉` comparing `raisin-pi arm64` vs `raisin-pi x86-64` vs `zenpi Rust 4.5 MB` vs `agy`), Score Against Frozen `../zenpi/verify/rubrics/v6_rubric.json` (`--expected-sha bac169ce01037d4ba83c5b1c995e3bb9aa62de59df421dc3605aed6e1795b452`, `21` criteria / `17` vetoes, `target >= 94.0`, `0` vetoes), Certify `verify_lean.py self-check` + `verify_lean.py stack`, Record `verify/waves/wave24_v130_arm64_mikrotik.json`, Update `README.md` & `docs/OPEN_ISSUES_SUMMARY.md` (ONLY `#9 ET_DYN` Deferred), and Pass Full Safe-Merge Audit (`M-001..027.sh`, `ARM-001..003.sh`, `VER-007..025.sh`, `0` `x86 <-> arm` Imports, `0` `.py`, `0` Crates, `0` `IoUring`, `0` `sorry`, `SPDX` Clean, `main` Untouched Until Explicit Merge)
   - layer: L70
-  - depends_on: [M-026, arm#ARM-002, arm#ARM-003, ver#VER-025]
+  - depends_on: [arm#ARM-002, arm#ARM-003, ver#VER-025]
   - owned_paths: verify/waves/wave24_v130_arm64_mikrotik.json, verify/GRAND_TABLE_V130_ARM64.md, README.md, docs/OPEN_ISSUES_SUMMARY.md, verify/gates/M-027.sh
   - oracle: verify/gates/M-027.sh
   - tier: T3
   - budget: loc<1800
   - est_loc: 860
   - estimate_basis: wave24_v130_arm64_mikrotik.json flash/PSS/Mach-O receipt (~240) + GRAND_TABLE_V130_ARM64.md (~190) + README.md & OPEN_ISSUES_SUMMARY.md (~250) + M-027.sh final safe-merge & well-v1 rubric gate (~180)
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [M-028] Freeze Wave-25 `v1.4-usage` Zero-Arena Pi-v3 Usage Ledger Canon, Read-Only Lean 4 Contract & Conformance Vectors (`docs/V14_USAGE_LEDGER_PI_V3_BLUEPRINT.md`, `formal/Specs/Contracts/V25UsageLedgerContracts.lean`, `verify/conformance/usage_ledger_pi_v3.tsv`): freeze exact `<= 5`-GPR C-ABI signatures (`raisin_usage_normalize` 2 GPRs, `raisin_usage_encode_turn` 5 GPRs, `raisin_usage_scan_jsonl` 3 GPRs using fixed `[u64; N]` arrays, zero `MirType::Struct`, zero `arena` blocks for `0 svc #0` Mach-O safety), exact Pi-v3 `cacheRead`+`cacheWrite` conservation law (eliminating Anthropic `cacheWrite` double-count), and shared TSV conformance vectors consumed by both `raisin` and `../zenpi#ZPP-024`; enforce `0` `.py`, `SPDX`, fresh Gantts, and `verify_lean.py stack` via `verify/gates/M-028.sh`
+  - layer: L71
+  - depends_on: [M-027]
+  - owned_paths: blueprint_stack.json, docs/V14_USAGE_LEDGER_PI_V3_BLUEPRINT.md, formal/Specs/Contracts/V25UsageLedgerContracts.lean, verify/conformance/usage_ledger_pi_v3.tsv, verify/gates/M-028.sh
+  - oracle: verify/gates/M-028.sh
+  - tier: T1
+  - budget: loc<700
+  - est_loc: 340
+  - estimate_basis: V14_USAGE_LEDGER_PI_V3_BLUEPRINT.md (~80) + V25UsageLedgerContracts.lean (~115) + usage_ledger_pi_v3.tsv (~20) + blueprint_stack.json (~10) + M-028.sh (~115)
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [M-029] Wave-25 `v1.4-usage` Multi-Arch Pi-v3 Usage Ledger Kernel Closure, Unified Medal Grand Table & Cross-Repo Parity (`verify/waves/wave25_v140_usage_ledger.json`, `verify/GRAND_TABLE_V140_USAGE.md`, `README.md`): verify `plt#PLT-028`, `x86#X86-025`, `arm#ARM-004`, and `ver#VER-026` all pass; confirm multi-arch `raisin_slab_kernel_{x86_64,linux_arm64,arm64}.o` + `raisin-pi-{x86_64,arm64}` (still `<= 256 KiB` / `<= 512 KiB` MikroTik tar) export and execute all 3 usage C-ABI functions with `0` `svc #0`, `0` `x18`, `0`-byte TSV/encode/scan parity, and Lean 4 `V25UsageLedgerSoundness` certified (`0` `sorry`); emit unified per-column medal `verify/GRAND_TABLE_V140_USAGE.md` comparing Raisin Native FFI vs Pure Rust vs Node/JS parser throughput & heap allocations; pass `verify/gates/M-029.sh`
+  - layer: L73
+  - depends_on: [x86#X86-025, arm#ARM-004, ver#VER-026]
+  - owned_paths: verify/waves/wave25_v140_usage_ledger.json, verify/GRAND_TABLE_V140_USAGE.md, README.md, verify/gates/M-029.sh
+  - oracle: verify/gates/M-029.sh
+  - tier: T3
+  - budget: loc<900
+  - est_loc: 420
+  - estimate_basis: wave25_v140_usage_ledger.json (~120) + GRAND_TABLE_V140_USAGE.md (~90) + README.md (~60) + M-029.sh (~150)
+  - capability: raisin_v140_usage_ledger_pi_v3
   - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]

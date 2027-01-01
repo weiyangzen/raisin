@@ -14,6 +14,9 @@ uint64_t raisin_slab_verify_frame(const uint8_t* slab_ptr, uint64_t slab_len, ui
 uint64_t raisin_slab_scan_spine(const uint8_t* spine_ptr, uint64_t spine_len, const uint64_t* ext_sizes_ptr, uint64_t ext_sizes_len);
 uint32_t raisin_slab_crc32c(uint32_t seed, const uint8_t* buf_ptr, uint64_t buf_len);
 uint64_t raisin_slab_scatter_plan(const uint8_t* frame_ptr, uint64_t frame_len, uint32_t cache_ctrl_mask, uint64_t* out_spans_ptr, uint64_t out_spans_len);
+uint64_t raisin_usage_normalize(const uint64_t* raw5_ptr, uint64_t raw5_len, uint64_t* out6_ptr, uint64_t out6_len);
+uint64_t raisin_usage_encode_turn(const uint8_t* req_ptr, uint64_t req_len, uint8_t* out_buf_ptr, uint64_t out_buf_len);
+uint64_t raisin_usage_scan_jsonl(const uint8_t* buf_ptr, uint64_t buf_len, uint64_t* out_totals_ptr, uint64_t out_totals_len);
 
 #ifdef __cplusplus
 }

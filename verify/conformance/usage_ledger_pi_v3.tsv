@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# Shared Wave-25 / ZenPi v6.7 Pi-v3 Usage Normalization Conformance Vectors
+# Columns: label	in_tok	out_tok	cache_r	cache_w	reas_tok	exp_rc	exp_in_nc	exp_out_tot	exp_cr	exp_cw	exp_reas	exp_out_vis
+zero_all	0	0	0	0	0	0	0	0	0	0	0	0
+openai_plain	1000	250	0	0	0	1	1000	250	0	0	0	250
+openai_cached	10000	400	8000	0	0	1	2000	400	8000	0	0	400
+deepseek_reasoning	32768	8192	24576	0	7786	1	8192	8192	24576	0	7786	406
+anthropic_cache_rw	25000	1200	15000	4000	500	1	6000	1200	15000	4000	500	700
+anthropic_all_cached	12000	300	10000	2000	0	1	0	300	10000	2000	0	300
+reasoning_exceeds_raw_out	500	100	0	0	600	1	500	600	0	0	600	0
+cache_exceeds_input_sat	100	50	150	40	10	1	0	50	150	40	10	40
+pure_cache_write_proxy	0	0	0	512	0	1	0	0	0	512	0	0
+large_1m_context	1048576	65536	900000	50000	48000	1	98576	65536	900000	50000	48000	17536

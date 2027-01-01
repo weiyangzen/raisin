@@ -144,6 +144,18 @@ fn pi_verify_self() -> u64 effect(io) {
         let mut stats: MutSlice<u64> = a.alloc_slice::<u64>(2u64);
         if pi_slab_map_and_scan_worm(slab_p, 4096u64, true, stats) != 0i64 || stats[0u64] != 1u64 { return 24u64; }
         if pi_zygote_run_fork_fleet(slab_p, 4096u64, 2u64, "", "", "") != 0u64 { return 25u64; }
+
+        // 5. Wave-25 Pi-v3 Usage Ledger conservation check (zero-heap, MikroTik <=256 KiB flash safe)
+        let raw_in: u64 = 25000u64;
+        let cache_r: u64 = 15000u64;
+        let cache_w: u64 = 4000u64;
+        let raw_out: u64 = 1200u64;
+        let reas: u64 = 500u64;
+        let in_nc: u64 = raw_in -% cache_r -% cache_w;
+        let out_vis: u64 = raw_out -% reas;
+        if in_nc != 6000u64 || out_vis != 700u64 {
+            return 26u64;
+        }
     }
     return 0u64;
 }

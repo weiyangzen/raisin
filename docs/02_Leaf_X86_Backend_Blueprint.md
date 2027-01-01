@@ -48,7 +48,7 @@ budget_enforcement: empirical
 
 - [x] [X86-004] Zero-Python Native ABBA/BAAB Silicon Benchmark Driver (`raisin bench`) & Verified Unified Per-Column Medal (`🏅 🥈 🥉`) Grand Table Renderer (`raisin table --verify`): Delete `run_bench.py` & `render_grand_table.py`; Close `P1-03` in `driver.c` & Native Runner with Explicit `!isnan`/`!isinf` Checks, Full-Column & Untouched-Region Checks, `4 KiB` + `4 MiB` + Non-Power-of-Two Tail Parity (`513`, `65537`, `131075`) on `.rsn` Workloads `B1`–`B7`, Fail-Closed `B7` Lean Verification, Live Anthropic `AnTT` Peer Timing, and Roofline GB/s + `perf stat` X-Ray Collection
   - layer: L6
-  - depends_on: [top#M-002, X86-003]
+  - depends_on: [top#M-002]
   - owned_paths: targets/x86_backend/raisin_x86/src/bench_runner.rs, targets/x86_backend/raisin_x86/src/grand_table.rs, targets/x86_backend/bench_suite/, benchmarks/workloads/, verify/gates/X86-004.sh
   - oracle: verify/gates/X86-004.sh
   - tier: T3
@@ -224,7 +224,7 @@ budget_enforcement: empirical
 
 - [x] [X86-022] Wave-21 `v1.0.1` x86-64 Differential Parity & Live Linux Verification for Issues `#49`–`#56` (`targets/x86_backend/raisin_x86/`): Verify 5-way `RefEval(O0/O2/O3)` == `Native(Scalar/AVX2/AVX-512/Dispatch)` across all 8 closed issue repros (`#52` `>= 32` 4-field struct bindings, `#49`/`#50`/`#51` incl. negative signed/`k=64`/`#53`/`#56`, `#55` HTTP/1.1 ALPN wire bytes + `EncryptedExtensions`, `#54` all 6 readers & RFC-8259 JSON escapes) with strict ISA hygiene + `X86-022.sh`
   - layer: L56
-  - depends_on: [X86-021, plt#PLT-022]
+  - depends_on: [plt#PLT-022]
   - owned_paths: targets/x86_backend/raisin_x86/src/, verify/gates/X86-022.sh
   - oracle: verify/gates/X86-022.sh
   - tier: T2
@@ -235,7 +235,7 @@ budget_enforcement: empirical
 
 - [x] [X86-023] Wave-22 `v1.1-mem` x86-64 Backend — Packed `[T; N]` (`#8`), Non-Stack-Promoted `ArenaFreeze` (`0` `SYS_mseal`), `ExtentMapRo`, Complete `#25` GSO/GRO/Signal/UDS Syscalls & PIE `ET_REL` `raisin_slab_kernel.o` (`targets/x86_backend/raisin_x86/`): Lower packed `MirType::Array` runtime `ArrayLoad`/`ArrayStore` & strided `Table<T>` (`#8`); **exclude any `ArenaInit` reaching `ArenaFreeze` (locally or via `fn_freezes` / extern `inout Arena`) from Tier-1 `arena_stack_buf` promotion (`lower_x86.rs:751`)**, assert `(base & 4095) == 0` (`ud2`), emit `SYS_mprotect(base, align_up_4096(max(cap, 4096)), PROT_READ)` with `ud2` on nonzero return and **ZERO `SYS_mseal`** (expose `os::mseal_permanent` separately for Zygote singletons); lower `ExtentMapRo` (Mode-1 sealed `memfd` + `close(fd)`; Mode-2 non-shrinking WORM `close(fd)` OR retained-FD `flock` until `ExtentUnmap`), complete `#25` (`rt_sigprocmask`, `signalfd`, `eventfd`, `timerfd_*`, `setsockopt`/`getsockopt`, `UDP_SEGMENT`/`UDP_GRO`, `AF_UNIX`, `sendmsg_scm_rights`/`recvmsg_scm_rights`), and emit PIE `ET_REL` `raisin_slab_kernel.o` + `--emit header` `raisin_slab_kernel.h` (`<= 6` SysV GPRs/export) verified against `verify/conformance/slab_abi_v1.tsv` + live Linux `smaps_rollup` multi-process PSS (`<= 450 KiB` marginal PSS/proc) + `X86-023.sh`
   - layer: L60
-  - depends_on: [X86-022, plt#PLT-024]
+  - depends_on: [plt#PLT-024]
   - owned_paths: targets/x86_backend/raisin_x86/src/, verify/gates/X86-023.sh
   - oracle: verify/gates/X86-023.sh
   - tier: T3
@@ -246,11 +246,22 @@ budget_enforcement: empirical
 
 - [x] [X86-024] Wave-23 `v1.2-pi` x86-64 Backend — Hardware `AES-NI` + 4-Block `VAES` + `PCLMULQDQ`/`VPCLMULQDQ` Lowering (`#7`), Freestanding `raisin-pi` Build & 200-Process Zygote Silicon PSS Benchmark (`targets/x86_backend/raisin_x86/`): Emit `AESENC`/`AESENCLAST`/`AESKEYGENASSIST` + 4-block `VAESENC`/`VAESENCLAST` + `PCLMULQDQ`/`VPCLMULQDQ` GHASH (gated cleanly behind `CpuFeatures` + `--cpu dispatch` scalar fallback so baseline `--cpu scalar` stays `0-SIGILL`, honestly closing `#7`!); compile freestanding `tools/raisin_pi/` (`raisin-pi` & `raisin-pi-attach` `<= 96 KiB` static ELF64); benchmark live Linux `1` Main `100 MiB` + `20` `/btw` + `50` Idle + `200`-Proc Zygote `os::fork()` fleet measuring `/proc/<pid>/smaps_rollup` `Pss`/`Shared_Clean`/`Private_Dirty` (`<= 450 KiB` marginal PSS/proc, `0` CoW dirtying on frozen pages) + `X86-024.sh`
   - layer: L64
-  - depends_on: [X86-023, plt#PLT-026]
+  - depends_on: [plt#PLT-026]
   - owned_paths: targets/x86_backend/raisin_x86/src/, verify/gates/X86-024.sh
   - oracle: verify/gates/X86-024.sh
   - tier: T3
   - budget: loc<1600
   - est_loc: 680
   - estimate_basis: asm_x86.rs & lower_x86.rs AES-NI/VAES/VPCLMULQDQ encoders (~440) + X86-024.sh 200-proc Zygote smaps_rollup benchmark (~240)
+  - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [X86-025] Wave-25 x86-64 `raisin_slab_kernel_x86_64.o` + `raisin_slab_kernel.h` + `raisin-pi-x86_64` Rebuild & SysV `<= 6`-GPR Audit (`verify/artifacts/raisin_slab_kernel_x86_64.o`, `verify/artifacts/raisin_slab_kernel.h`, `verify/artifacts/raisin-pi-x86_64`): rebuild x86-64 PIE `ET_REL` object, C99 header, and freestanding `raisin-pi-x86_64` including `raisin_usage_normalize`, `raisin_usage_encode_turn`, and `raisin_usage_scan_jsonl`; verify all 7 exported C-ABI symbols obey `<= 6` SysV GPRs and zero external relocations via `verify/gates/X86-025.sh`
+  - layer: L72
+  - depends_on: [plt#PLT-028]
+  - owned_paths: verify/artifacts/raisin_slab_kernel_x86_64.o, verify/artifacts/raisin_slab_kernel.h, verify/artifacts/raisin-pi-x86_64, verify/gates/X86-025.sh
+  - oracle: verify/gates/X86-025.sh
+  - tier: T2
+  - budget: loc<600
+  - est_loc: 110
+  - estimate_basis: verify/gates/X86-025.sh (~110) + rebuilt binary/header artifacts
   - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

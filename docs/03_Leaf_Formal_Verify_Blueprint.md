@@ -48,7 +48,7 @@ budget_enforcement: empirical
 
 - [x] [VER-004] Individually Selectable 1-Mutation-Twin Regression Suite & Genuine Compiler-Pass Fault-Injection Mutation-Kill Harness (`raisin-verify regression` & `raisin-verify mutate`): Delete `verify/ngp_boost/score_oracle.py`; Close `P1-07` & `P2` by Splitting Monolithic `mutation_kill_80_of_80` into Individually Addressable Exact-`(ErrorCode, Span)` + Compiling-Positive-Twin Checks (Fixing `M67` & All `.is_err()` False Positives), Injecting ≥32 Live Compiler-Pass Mutants Across Typeck/Prover/SSA-Opt/`RaisinTT`, and Enforcing `0` Surviving Mutants Against the `.rsn` Corpus
   - layer: L6
-  - depends_on: [top#M-002, VER-003]
+  - depends_on: [top#M-002]
   - owned_paths: targets/formal_verify/raisin_verify/src/regression.rs, targets/formal_verify/raisin_verify/src/mutate.rs, verify/ngp_boost/, verify/gates/VER-004.sh
   - oracle: verify/gates/VER-004.sh
   - tier: T3
@@ -224,7 +224,7 @@ budget_enforcement: empirical
 
 - [x] [VER-022] Lean 4.29 `v1.0.1` Executable Prover Hardening Soundness Proofs Fulfilling Read-Only `V20_22Contracts.lean` (`formal/Proofs/V20ProverHardening.lean`, `targets/formal_verify/raisin_verify/`): prove ALL frozen Wave-21 contracts in `formal/Specs/Contracts/V20_22Contracts.lean` (read-only, strictly outside worker `owned_paths`!) with ZERO tautological `Nat` `omega` theater (`0 sorry`, `0 axiom`, `{propext, Classical.choice, Quot.sound}` only): (1) executable `DbmGraph` 1-pivot Fourier-Motzkin elimination (`dbm_pivot_elim_preserves_entailment`) + negative `naive_edge_drop_loses_transitivity` (`decide` witness, `#52`); (2) finite-lattice `meetSliceLenIntervals` convergence & soundness (`#49`); (3) 1-hop diff-interval tightening (`#50`); (4) `BitVec 64` unsigned `ushr`/`ushl` soundness + negative signed (`-1#64`) & shift-mask (`k=64`) counterexamples (`#51`); (5) `Ne` + `Le` -> `Lt` refinement (`#53`) & `List.Perm` `ingestFixpoint` order invariance (`#56`); verify via `verify_lean.py oracle lean:Proofs.V20ProverHardening.v20_all_sound --project formal --spec-dir formal/Specs/Contracts` (`lake build` + external `leanchecker` + `#print axioms`) AND live `raisin-verify score` (NO `--skip-lean`!, `>= 228` reg, `>= 150` live pass mutants, `0` survivors, `100.00/100`) + `VER-022.sh`
   - layer: L56
-  - depends_on: [VER-021, plt#PLT-022]
+  - depends_on: [plt#PLT-022]
   - owned_paths: formal/Proofs/V20ProverHardening.lean, formal/lakefile.toml, targets/formal_verify/raisin_verify/, verify/gates/VER-022.sh
   - oracle: verify/gates/VER-022.sh
   - tier: T3
@@ -235,7 +235,7 @@ budget_enforcement: empirical
 
 - [x] [VER-023] Lean 4.29 `v1.1-mem` Shared Cross-Repo `ExtentFreezeMachine`, `SlabAbiV1`, `ProfileCascadeV1`, `LineageGcV1` & `[T; N]` Proofs + Live TSV Conformance (`formal/Proofs/V21ExtentAndSlabAbi.lean`, `targets/formal_verify/raisin_verify/`): prove ALL frozen Wave-22 contracts in read-only `formal/Specs/Contracts/V20_22Contracts.lean` certifying BOTH `raisin` AND `../zenpi`: (1) `ExtentFreezeMachine`: `extent_lease_blocks_direct_and_aliased_unmap` (+ negative `F02` aliased unmap witness), `arena_freeze_rejects_stack_tier1_and_aliased_mutslice_call` (+ negative `F02` `sneak_write` counterexample proving static `E_ARENA_WRITE_FROZEN` before `SIGSEGV`), `non_shrinking_worm_inode_zero_sigbus`, and `[T; N]` packed/strided bounds (`#8`); (2) shared `SlabAbiV1` executable byte codecs (`decode (encode x) = some x`, overflow-free `RelSpan32` frame containment, torn-tail prefix recovery); (3) `ProfileCascadeV1` (`effective_profile_non_escalation`) & `LineageGcV1` (`lineage_hardlink_gc_preserves_live_prefixes`, `depth8_coalesce_vma_bound`); wire live `ConformanceRunner.lean` to shared `verify/conformance/slab_abi_v1.tsv`; verify via `verify_lean.py oracle lean:Proofs.V21ExtentAndSlabAbi.v21_all_sound --project formal --spec-dir formal/Specs/Contracts` (`leanchecker` + `#print axioms`) AND live `raisin-verify score` (NO `--skip-lean`!, `>= 236` reg, `>= 158` mutants, `0` survivors, `100.00/100`) + `VER-023.sh`
   - layer: L60
-  - depends_on: [VER-022, plt#PLT-024]
+  - depends_on: [plt#PLT-024]
   - owned_paths: formal/Proofs/V21ExtentAndSlabAbi.lean, formal/lakefile.toml, targets/formal_verify/raisin_verify/, verify/gates/VER-023.sh
   - oracle: verify/gates/VER-023.sh
   - tier: T3
@@ -246,7 +246,7 @@ budget_enforcement: empirical
 
 - [x] [VER-024] Lean 4.29 `v1.2-pi` AES-GCM, `tls13_seal_gather` KV-Cache Prefix Equivalence & Zygote Post-Fork Zero-CoW/FD/Nonce Isolation Proofs (`formal/Proofs/V22AesAndZygote.lean`, `targets/formal_verify/raisin_verify/`): prove ALL frozen Wave-23 contracts in read-only `formal/Specs/Contracts/V20_22Contracts.lean`: (1) `aes128_gcm_ctr32_non_overlap` (`len <= 2^36 - 32` avoids 32-bit counter wrap, `#7`); (2) `tls13_seal_gather_plaintext_equivalence` (`concatPlaintext (sealGather chunks) = concat chunks`, guaranteeing 100% upstream LLM KV-cache byte identity across dynamic `cache_control` splicing); (3) `zygote_post_fork_zero_cow_dirty_on_frozen_pages` + `post_fork_fd_and_entropy_isolation` (proving `0` writes to frozen prefix pages and disjoint child `epfd`/`sigfd`/`getrandom` nonce state); verify via `verify_lean.py oracle lean:Proofs.V22AesAndZygote.v22_all_sound --project formal --spec-dir formal/Specs/Contracts` (`leanchecker` + `#print axioms`) AND live `raisin-verify score` (NO `--skip-lean`!, `>= 244` reg, `>= 164` mutants, `0` survivors, `100.00/100`) + `VER-024.sh`
   - layer: L64
-  - depends_on: [VER-023, plt#PLT-026]
+  - depends_on: [plt#PLT-026]
   - owned_paths: formal/Proofs/V22AesAndZygote.lean, formal/lakefile.toml, targets/formal_verify/raisin_verify/, verify/gates/VER-024.sh
   - oracle: verify/gates/VER-024.sh
   - tier: T3
@@ -257,11 +257,22 @@ budget_enforcement: empirical
 
 - [x] [VER-025] Lean 4.29 `v1.3-arm64` AAPCS64, ARMv8.0-A MikroTik No-LSE Safety, Multi-Page `AT_PAGESZ` `ArenaFreeze` & `SlabABI v1` Cross-Arch Parity Proofs (`formal/Proofs/V24Arm64Refinement.lean`, `targets/formal_verify/raisin_verify/`): prove ALL frozen Wave-24 contracts in read-only `formal/Specs/Contracts/V24Arm64Contracts.lean` (strictly outside worker `owned_paths`!, `0 sorry`, `0 axiom`, standard axioms only): (1) `aapcs64_sp_16byte_alignment_preserved` + `x18_darwin_platform_reg_never_clobbered` + callee-saved `x19..x28, d8..d15` preservation; (2) `arm64_ll_sc_v80_baseline_no_lse_sigill` (proving baseline ARMv8.0-A emits 0 LSE opcodes for MikroTik Cortex-A53/A72 + negative LSE-on-v8.0 counterexample) & `arm64_hwcap_crypto_dispatch_fallback_sound`; (3) `arm64_page_align_64k_elf_loads_on_4k_16k_64k` (`∀ p ∈ {4096, 16384, 65536}, p ∣ 65536`) + runtime `AT_PAGESZ` `ArenaFreeze` alignment soundness; (4) `arm64_linux_syscall_asm_generic_sound` (verified `x8` syscall table, `0` legacy x86-only numbers) & `arm64_slab_abi_v1_le_parity` against shared `verify/conformance/slab_abi_v1.tsv`; verify via `verify_lean.py oracle lean:Proofs.V24Arm64Refinement.v24_all_sound --project formal --spec-dir formal/Specs/Contracts` (`lake build` + external `leanchecker` + `#print axioms`) AND live `raisin-verify score` (NO `--skip-lean`!, `>= 252` reg, `>= 170` live pass mutants, `0` survivors, `100.00/100`) + `VER-025.sh`
   - layer: L69
-  - depends_on: [VER-024, plt#PLT-027]
+  - depends_on: [plt#PLT-027]
   - owned_paths: formal/Proofs/V24Arm64Refinement.lean, formal/lakefile.toml, targets/formal_verify/raisin_verify/, verify/gates/VER-025.sh
   - oracle: verify/gates/VER-025.sh
   - tier: T3
   - budget: loc<1800
   - est_loc: 860
   - estimate_basis: formal/Proofs/V24Arm64Refinement.lean & lakefile.toml (~410) + raisin_verify M245..M252 & MUT-165..MUT-170 (~310) + VER-025.sh incl. leanchecker (~140)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
+
+- [x] [VER-026] Lean 4.29 `v1.4-usage` Pi-v3 Usage Ledger Conservation, Zero-Skip & `<= 6`-GPR ABI Proofs (`formal/Proofs/V25UsageLedgerSoundness.lean`, `formal/lakefile.toml`): prove ALL frozen Wave-25 contracts in read-only `formal/Specs/Contracts/V25UsageLedgerContracts.lean` (strictly outside worker `owned_paths`!, `0 sorry`, `0 axiom`, `{propext, Classical.choice, Quot.sound}` only): `OutputConservationProp`, `InputConservationProp` (zero Anthropic `cacheWrite` double-billing), `RoundTripScanProp`, `ZeroSkipProp`, `Wave25GprBudgetProp`, plus negative double-count counterexample (`decide` witness); certify via `verify_lean.py oracle lean:Proofs.V25UsageLedgerSoundness.v25_all_sound --project formal --spec-dir formal/Specs/Contracts` (`lake build` + external `leanchecker` + `#print axioms`) via `verify/gates/VER-026.sh`
+  - layer: L72
+  - depends_on: [plt#PLT-028]
+  - owned_paths: formal/Proofs/V25UsageLedgerSoundness.lean, formal/lakefile.toml, verify/gates/VER-026.sh
+  - oracle: verify/gates/VER-026.sh
+  - tier: T2
+  - budget: loc<700
+  - est_loc: 260
+  - estimate_basis: formal/Proofs/V25UsageLedgerSoundness.lean & lakefile.toml (~180) + verify/gates/VER-026.sh (~80)
   - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
