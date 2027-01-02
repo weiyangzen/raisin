@@ -345,3 +345,26 @@ DECIDE v15_occam_blood_learn_refactor=keep_mir_zero_llvm_and_extract_pareto_1pct
   - estimate_basis: wave26_v150_occam.json multi-host + Apple Silicon receipts (~160) + verified 1-table 16-col OFAT GRAND_TABLE_V150_OCCAM.md (~120) + docs/OPEN_ISSUES_SUMMARY.md & README.md (~80) + M-031.sh zero-.py/zero-crate/zero-sorry/Harbor/stack gate (~160)
   - capability: raisin_v150_occam_formal_fuzz_closure
   - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [M-032] Freeze Wave-27 `v1.6-blas-roofline` Full BLAS Level 1/2/3 & x86-64 Codegen Roofline Blueprint, Carbon Primary-Source Grill Record (`docs/grills/carbon_grill_v16_blas_roofline.md`), Read-Only Lean 4.29 Contracts (`formal/Specs/Contracts/V27BlasRooflineContracts.lean`) & Local Harbor 1.0 Pin: record Round-0 live `50.220` 16-routine BLAS baseline (`Raisin` vs `Rust 1.97.1` vs `Clang 18.1.3`), freeze all 5 Lean 4.29 soundness contracts (`LaneAxpyChunkProp`, `PreheaderRangeGuardProp`, `SibDispRingIdentityProp`, `Bmi1AndnEquivProp`, `CommutativeInPlaceAluProp`) strictly outside `VER-028` `owned_paths`, verify `lake build V27BlasRooflineContracts && lake env leanchecker Specs.Contracts.V27BlasRooflineContracts`, refresh all 5 read-only Gantts, validate `b3ehive` stack/boundaries/b3elean, and initialize Local Harbor (`B3_HARBOR=on`, `--storage local`) via `verify/gates/M-032.sh`
+  - layer: L78
+  - depends_on: [M-031]
+  - owned_paths: blueprint_stack.json, docs/V16_BLAS_ROOFLINE_BLUEPRINT.md, docs/grills/carbon_grill_v16_blas_roofline.md, formal/Specs/Contracts/V27BlasRooflineContracts.lean, formal/lakefile.toml, verify/gates/M-032.sh
+  - oracle: verify/gates/M-032.sh
+  - tier: T1
+  - budget: loc<1000
+  - est_loc: 480
+  - estimate_basis: V16_BLAS_ROOFLINE_BLUEPRINT.md (~90) + carbon_grill_v16_blas_roofline.md (~50) + V27BlasRooflineContracts.lean (~65) + blueprint_stack/lakefile/M-032.sh (~275)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP]
+
+- [x] [M-033] Wave-27 `v1.6-blas-roofline` Iterative `50.220` 8-Core BLAS Level 1/2/3 & 7-Kernel Roofline Closure (`verify/GRAND_TABLE_V160_BLAS.md`), Local Harbor 1.0 Seal & `b3ehive v3.5.1` Certification: verify `plt#PLT-031`, `x86#X86-027`, and `ver#VER-028` pass with zero regression on Wave-26 (`M-031.sh`); verify on `192.168.50.220` (AMD Ryzen 9 7945HX Zen 4, pinned CCD1 `8-15`) that 16/16 BLAS routines beat `rustc 1.97.1` & align with/beat `clang 18.1.3 -O3 -march=native` AND 7/7 Blood-suite kernels beat `rustc 1.97.1` & `blood 0.0.30`; render and lint `verify/GRAND_TABLE_V160_BLAS.md` (`raisin table --lint-file`, 1 unified table with per-column `🏅 🥈 🥉` medals); materialize, validate, export masked SFT, and archive Local Harbor 1.0 (`SHA256SUMS` + `harbor validate` `valid: true, error_count: 0`) and enforce `0` `.py` / `0` crates / `0` `sorry` / `115` `b3elean` nodes via `verify/gates/M-033.sh`
+  - layer: L81
+  - depends_on: [M-032, x86#X86-027, ver#VER-028]
+  - owned_paths: verify/waves/wave27_v160_blas_roofline.json, verify/GRAND_TABLE_V160_BLAS.md, README.md, verify/gates/M-033.sh
+  - oracle: verify/gates/M-033.sh
+  - tier: T3
+  - budget: loc<1000
+  - est_loc: 460
+  - estimate_basis: wave27_v160_blas_roofline.json (~150) + GRAND_TABLE_V160_BLAS.md (~110) + README.md (~60) + M-033.sh (~140)
+  - capability: raisin_v160_blas_roofline_formal_closure
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]

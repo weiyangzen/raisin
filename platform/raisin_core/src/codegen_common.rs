@@ -1153,12 +1153,14 @@ pub fn check_alloc(
     let mut blk_def = vec![vec![0u64; words]; n_blocks];
     for (bi, blk) in f.blocks.iter().enumerate() {
         for inst in &blk.insts {
-            crate::mir::for_each_mir_use(inst, |u| {
-                let ui = u as usize;
-                if ui < n_vregs && (blk_def[bi][ui >> 6] & (1u64 << (ui & 63))) == 0 {
-                    blk_use[bi][ui >> 6] |= 1u64 << (ui & 63);
-                }
-            });
+            if !matches!(inst, crate::mir::MirInst::LoopHint { .. }) {
+                crate::mir::for_each_mir_use(inst, |u| {
+                    let ui = u as usize;
+                    if ui < n_vregs && (blk_def[bi][ui >> 6] & (1u64 << (ui & 63))) == 0 {
+                        blk_use[bi][ui >> 6] |= 1u64 << (ui & 63);
+                    }
+                });
+            }
             crate::mir::for_each_mir_def(inst, |d| {
                 let di = d as usize;
                 if di < n_vregs {
@@ -1327,10 +1329,12 @@ pub fn check_alloc(
                 }
             }
             live = live_across;
-            crate::mir::for_each_mir_use(inst, |u| {
-                let ui = u as usize;
-                if ui < n_vregs { live[ui >> 6] |= 1u64 << (ui & 63); }
-            });
+            if !matches!(inst, crate::mir::MirInst::LoopHint { .. }) {
+                crate::mir::for_each_mir_use(inst, |u| {
+                    let ui = u as usize;
+                    if ui < n_vregs { live[ui >> 6] |= 1u64 << (ui & 63); }
+                });
+            }
             check_live_unique(&live, blk.id, &format!("inst#{}", ii))?;
         }
     }

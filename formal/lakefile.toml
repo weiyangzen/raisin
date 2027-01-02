@@ -104,3 +104,11 @@ roots = ["Specs.Contracts.V26OccamContracts"]
 [[lean_lib]]
 name = "V26OccamSoundness"
 roots = ["Proofs.V26OccamSoundness"]
+
+[[lean_lib]]
+name = "V27BlasRooflineContracts"
+roots = ["Specs.Contracts.V27BlasRooflineContracts"]
+
+[[lean_lib]]
+name = "V27BlasRooflineSoundness"
+roots = ["Proofs.V27BlasRooflineSoundness"]

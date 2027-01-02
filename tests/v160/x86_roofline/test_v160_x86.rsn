@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Wave-27 (`X86-027`): f64/f32 affine auto-vectorization (IEEE-754 non-FMA exact & @fast_math FMA),
+// hoisted preheader guard, aliasing fallback, BMI1 `andn`, commutative in-place ALU,
+// `while`/`..=` bottom-tested loop inversion, and 32 KiB ZMM-zeroed Tier-1 stack arena.
+module test_v160_x86;
+
+// 1. IEEE-754 non-FMA bit-exact affine f64 auto-vec (ordinary user matmul inner loop!)
+@export("v160_affine_f64_ieee_row")
+fn affine_f64_ieee_row(n: u64, aik: f64, b: Slice<f64>, b_off: u64, c: inout MutSlice<f64>, c_off: u64) -> void
+    requires(b_off + n <= b.len)
+    requires(c_off + n <= c.len)
+    effect(pure)
+{
+    for j in 0..n {
+        c[c_off +% j] = c[c_off +% j] + aik * b[b_off +% j];
+    }
+}
+
+// 2. @fast_math + @verify(checked) affine f64 FMA auto-vec (tests hoisted O(1) preheader guard + 4x ZMM + {k1}{z} tail)
+@fast_math
+@verify(checked)
+@export("v160_affine_f64_fma_row")
+fn affine_f64_fma_row(n: u64, alpha: f64, x: Slice<f64>, x_off: u64, y: inout MutSlice<f64>, y_off: u64) -> void effect(pure) {
+    for j in 0..n {
+        y[y_off +% j] = y[y_off +% j] + alpha * x[x_off +% j];
+    }
+}
+
+// 3. Self-aliasing affine f64 update (c_off overlaps src_off: overlap guard MUST fall back safely!)
+@fast_math
+@verify(checked)
+fn self_alias_row(n: u64, alpha: f64, buf: inout MutSlice<f64>, src_off: u64, dst_off: u64) -> void effect(pure) {
+    for j in 0..n {
+        buf[dst_off +% j] = buf[dst_off +% j] + alpha * buf[src_off +% j];
+    }
+}
+
+// 4. BMI1 `andn` fusion (`(~a) & b` and `(a ^ 0xFFFFFFFFu32) & b`) + commutative `dst == rhs` ALU
+@export("v160_bmi1_andn_and_comm_alu")
+fn bmi1_andn_and_comm_alu(a: u32, b: u32, c: u32) -> u32 effect(pure) {
+    let x: u32 = (~a) & b;
+    let y: u32 = (a ^ 0xFFFF_FFFFu32) & c;
+    let mut acc: u32 = y;
+    acc = x +% acc; // dst == rhs commutative in-place add
+    acc = b ^ acc;  // dst == rhs commutative in-place xor
+    return acc;
+}
+
+// 5. `while` & `..=` bottom-tested loop inversion
+fn while_and_inclusive_sum(n: u64) -> u64 effect(pure) {
+    let mut s1: u64 = 0u64;
+    let mut i: u64 = 1u64;
+    while i <= n {
+        s1 = s1 +% i;
+        i = i +% 1u64;
+    }
+    let mut s2: u64 = 0u64;
+    for j in 1..=n {
+        s2 = s2 +% j;
+    }
+    return s1 +% s2;
+}
+
+@test
+fn test_x86_f64_affine_ieee_and_fma_and_alias() -> u64 effect(pure) {
+    // 32 KiB Tier-1 stack-arena promotion (`<= 32768B` with ZMM zero-fill!)
+    arena a(32768u64) {
+        let n: u64 = 37u64; // Non-multiple of 8: tests 4x ZMM + masked {k1}{z} tail
+        let mut b: MutSlice<f64> = a.alloc_slice::<f64>(128u64);
+        let mut c: MutSlice<f64> = a.alloc_slice::<f64>(128u64);
+        // Verify ZMM zero-fill initialized the 32 KiB stack arena cleanly
+        if b[0u64] != 0.0 || b[127u64] != 0.0 { return 1u64; }
+        for idx in 0..128u64 {
+            b[idx] = ((idx +% 1u64) as f64) * 0.125;
+            c[idx] = 1.0;
+        }
+        affine_f64_ieee_row(n, 2.5, b, 10u64, c, 20u64);
+        // c[20 + j] = 1.0 + 2.5 * ((10 + j + 1) * 0.125)
+        // j=0: 1.0 + 2.5 * 1.375 = 4.4375 exact binary float!
+        // j=36: 1.0 + 2.5 * (47 * 0.125) = 1.0 + 14.6875 = 15.6875 exact!
+        if c[20u64] != 4.4375 || c[56u64] != 15.6875 { return 2u64; }
+
+        affine_f64_fma_row(n, 4.0, b, 10u64, c, 20u64);
+        // j=0: 4.4375 + 4.0 * 1.375 = 9.9375 exact!
+        if c[20u64] != 9.9375 { return 3u64; }
+
+        // Overlapping dst_off = src_off + 1 (true carried dependence!)
+        let mut ov: MutSlice<f64> = a.alloc_slice::<f64>(40u64);
+        for k in 0..40u64 { ov[k] = 1.0; }
+        self_alias_row(10u64, 1.0, ov, 0u64, 1u64);
+        // Sequential carried recurrence: ov[k] = k + 1 for k=0..=10
+        if ov[1u64] != 2.0 || ov[5u64] != 6.0 || ov[10u64] != 11.0 { return 4u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_x86_bmi1_andn_comm_alu_and_loop_inversion() -> u64 effect(pure) {
+    let r: u32 = bmi1_andn_and_comm_alu(0xF0F0_0F0Fu32, 0xAAAA_5555u32, 0x1234_5678u32);
+    // !a = 0x0F0F_F0F0
+    // x = 0x0F0F_F0F0 & 0xAAAA_5555 = 0x0A0A_5050
+    // y = 0x0F0F_F0F0 & 0x1234_5678 = 0x0204_5070
+    // x +% y = 0x0C0E_A0C0
+    // b ^ (x +% y) = 0xAAAA_5555 ^ 0x0C0E_A0C0 = 0xA6A4_F595
+    if r != 0xA6A4_F595u32 { return 1u64; }
+    let s: u64 = while_and_inclusive_sum(100u64);
+    if s != 10100u64 { return 2u64; }
+    return 0u64;
+}

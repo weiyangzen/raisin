@@ -21,6 +21,11 @@ pub const ALLOC_GPR_POOL: [Reg; 11] = [
 /// Allocatable scalar FP / YMM pool (`xmm4..xmm15` / `ymm4..ymm15`; `0..3` reserved as lowering scratch & ABI return).
 pub const ALLOC_XMM_POOL: [u8; 12] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
+/// Wave-27 (`X86-027`): Expanded 14-reg scalar FP pool (`xmm2..xmm15`) unlocked when a function
+/// has NO SIMD vector ops (`SimdFma`/`SimdReduce`/`SimdSelect`/`SimdEqMaskU8`/`MemCopy`),
+/// giving scalar FP kernels like `nbody` 14 live `f64` registers instead of 12!
+pub const ALLOC_XMM_POOL_14: [u8; 14] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
 /// v0.11 (X86-013): Allocatable 512-bit ZMM pool (`zmm16..zmm31` preferred FIRST so `4..15` stay uncontended
 /// for legacy SSE scalar FP & VEX YMM values, followed by `zmm4..zmm15` = 28 total ZMM registers!).
 pub const ALLOC_ZMM_POOL: [u8; 28] = [
@@ -446,6 +451,10 @@ pub struct ExtraIntervalPins<'a> {
     pub no_coalesce: &'a HashSet<VReg>,
     /// True if function has specialized vector/CRC loops that clobber scratch regs globally.
     pub has_specialized_loop: bool,
+    /// Wave-27 (`X86-027`): Exact header/body blocks belonging to specialized vector/CRC loops
+    /// so regalloc scopes their full-register clobbers ONLY to those loops instead of forcing
+    /// the entire function back to O0 stack spills!
+    pub specialized_loop_blocks: &'a HashSet<BlockId>,
 }
 
 /// Run unified Poletto–Sarkar weight-aware linear-scan register allocation for GPRs and XMMs.
@@ -465,7 +474,7 @@ pub fn allocate_registers(
     let mut blk_pos = vec![(0u32, 0u32); nb];
 
     let words = (n + 63) / 64;
-    if opt == OptLevel::O0 || pins.has_specialized_loop || n == 0 {
+    if opt == OptLevel::O0 || (pins.has_specialized_loop && pins.specialized_loop_blocks.is_empty()) || n == 0 {
         let inst_contracts = f.blocks.iter().map(|b| vec![InstRegContract::default(); b.insts.len()]).collect();
         return RegAllocResult {
             gpr_map,
@@ -721,6 +730,15 @@ pub fn allocate_registers(
                 m &= m - 1;
             }
         }
+        if pins.specialized_loop_blocks.contains(&b.id) {
+            clobbers.push(ClobberPoint {
+                pos: b_start,
+                gpr_mask: 0xFFFF,
+                xmm_mask: 0xFFFF_FFFF,
+                inclusive_start: true,
+                inclusive_end: true,
+            });
+        }
         for inst in &b.insts {
             let clob_before_len = clobbers.len();
             for_each_mir_use(inst, |u| extend(&mut iv_start, &mut iv_end, u as usize, pos));
@@ -868,10 +886,18 @@ pub fn allocate_registers(
             }
             if clobbers.len() > clob_before_len {
                 let cp = clobbers[clobbers.len() - 1];
-                blk_contracts.push(InstRegContract {
-                    clobber_gpr_after: cp.gpr_mask as u32,
-                    clobber_fp_after: cp.xmm_mask,
-                    ..InstRegContract::default()
+                blk_contracts.push(if cp.inclusive_start {
+                    InstRegContract {
+                        clobber_gpr_after: cp.gpr_mask as u32,
+                        clobber_fp_after: cp.xmm_mask,
+                        ..InstRegContract::default()
+                    }
+                } else {
+                    InstRegContract {
+                        clobber_gpr_before: cp.gpr_mask as u32,
+                        clobber_fp_before: cp.xmm_mask,
+                        ..InstRegContract::default()
+                    }
                 });
             } else {
                 blk_contracts.push(InstRegContract::default());
@@ -948,8 +974,8 @@ pub fn allocate_registers(
                 if start_ok && end_ok {
                     fg |= cp.gpr_mask;
                     fx |= cp.xmm_mask;
-                    if (fg & CALL_CLOBBER_GPRS) == CALL_CLOBBER_GPRS && fx == CALL_CLOBBER_XMMS {
-                        break; // Saturated!
+                    if fg == 0xFFFF && fx == CALL_CLOBBER_XMMS {
+                        break; // Saturated (all GPRs including callee-saved + all XMMs)!
                     }
                 }
             }
@@ -1062,6 +1088,25 @@ pub fn allocate_registers(
         .collect();
     xmm_intervals.sort_by(|a, b| a.0.cmp(&b.0).then(b.2.cmp(&a.2)).then(a.3.cmp(&b.3)));
 
+    let has_simd_scratch_users = f.vreg_types.iter().any(|t| matches!(t, MirType::Simd(_)))
+        || f.blocks.iter().any(|b| {
+            b.insts.iter().any(|i| matches!(
+                i,
+                MirInst::SimdEqMaskU8 { .. }
+                    | MirInst::MemCopy { .. }
+                    | MirInst::AesEnc { .. }
+                    | MirInst::AesEncLast { .. }
+                    | MirInst::AesKeyGen { .. }
+                    | MirInst::VaesEnc4 { .. }
+                    | MirInst::GhashMul { .. }
+            ))
+        });
+    let scalar_xmm_pool: &[u8] = if has_simd_scratch_users {
+        &ALLOC_XMM_POOL
+    } else {
+        &ALLOC_XMM_POOL_14
+    };
+
     let mut active_x: Vec<(u32, u64, usize, u8)> = Vec::with_capacity(ALLOC_ZMM_POOL.len());
     let mut used_x = 0u32;
     for &(s, e, w, vr) in &xmm_intervals {
@@ -1090,7 +1135,7 @@ pub fn allocate_registers(
             }
         }
 
-        let pool: &[u8] = if allow_zmm_hi { &ALLOC_ZMM_POOL } else { &ALLOC_XMM_POOL };
+        let pool: &[u8] = if allow_zmm_hi { &ALLOC_ZMM_POOL } else { scalar_xmm_pool };
         if let Some(&xr) = pool.iter().find(|&&x| (used_x & (1u32 << x)) == 0) {
             xmm_map[vr] = Some(xr);
             used_x |= 1u32 << xr;
@@ -1194,6 +1239,7 @@ fn f(x: u64, y: u64) -> u64 effect(io) {
             cmov_spans: &[],
             no_coalesce: &empty,
             has_specialized_loop: false,
+            specialized_loop_blocks: &empty,
         };
         let res = allocate_registers(f, OptLevel::O3, &empty, &const_imm, &const_imm, true, &pins);
         // `a` and `y` live across `OsCall` -> MUST NOT get any caller-saved reg (`rcx, r11, rdi, rsi, r8..r10`)!
@@ -1267,6 +1313,7 @@ fn rot_and_mem(buf: inout MutSlice<u8>, k: u32) -> u64
             cmov_spans: &[],
             no_coalesce: &empty,
             has_specialized_loop: false,
+            specialized_loop_blocks: &empty,
         };
         let res = allocate_registers(f, OptLevel::O3, &empty, &const_imm, &const_imm, true, &pins);
         // Runtime BitRot must never assign RCX to any live VReg

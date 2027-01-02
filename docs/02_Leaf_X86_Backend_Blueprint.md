@@ -277,3 +277,15 @@ budget_enforcement: empirical
   - estimate_basis: regalloc.rs + lower_x86.rs InstRegContract wiring + check_alloc gate + 32-bit U32/U8 bitwise ops + allocated-reg intra-block ZBF (~260) + elf64.rs always-on verify_emitted_elf64 (~40) + test_runner.rs 8-field TestConeSpec warm replay (exact TestReport counters, always prove/theorems/IO-live, --no-cache) + single-binary 8*(N+1)-byte sentinel batched @test probe (~340) + tests/v150/x86_occam/ & X86-026.sh (~180)
   - capability: [raisin_v150_occam_codegen_verify_rule_of_two, raisin_v150_occam_x86_cone_batch_zbf]
   - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [X86-027] Wave-27 x86-64 Generalized Auto-Vectorizer (`f64`/`f32`/`u8`/`u32`/`u64` + Affine Row Offsets + Preheader Guard + Scoped Regalloc), Per-Loop `movabs` LICM, `while`/`..=` Inversion, Scaled SIB+`disp32` + Fused EVEX Memory Broadcast, Commutative In-Place ALU + BMI1 `andn`, Direct `[rbp+slot]` Reg-Mem ALU & 32 KiB ZMM-Zeroed Stack Arena: generalize `detect_f32_vector_loop` to `f64` (IEEE-754 exact `vmulpd`+`vaddpd`), `f32`, and `u8`/`u32`/`u64` fill/copy with affine `base[inv_off + iv]` and hoisted preheader range+disjoint guard, removing the function-wide `has_specialized_loop` O0 regalloc fallback (`regalloc.rs:413`); fix per-loop `!has_loop_call` LICM and generalize bottom-tested loop inversion to `while`/`..=` loops; add scaled SIB+`disp32` folding on `StaticProven` loads/stores (incl. `F32`/`F64`/`SimdLoad`/`SimdStore`/`ArrayLoad`/`ArrayStore`) and 1-uop EVEX `vbroadcastss/sd zmm, [mem]`; eliminate commutative `dst == rhs` `Rax`/`xmm0` bounce, fuse `(~a) & b` into BMI1 `andn`, add `[rbp+slot]` reg-mem ALU & `rol/ror`, unlock `xmm2..3` for scalar-FP functions, and raise stack-arena promotion to `<= 32 KiB` with AVX-512 zero-fill, verified via `verify/gates/X86-027.sh`
+  - layer: L80
+  - depends_on: [X86-026, plt#PLT-031]
+  - owned_paths: targets/x86_backend/raisin_x86/src/, tests/v160/x86_roofline/, verify/gates/X86-027.sh
+  - oracle: verify/gates/X86-027.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 840
+  - estimate_basis: lower_x86.rs generalized f64/f32/u8 auto-vec + per-loop LICM + while/..= inversion + SIB+disp32 + fused broadcast + commutative ALU + BMI1 andn + [rbp+slot] reg-mem + 32KiB ZMM stack arena (~560) + regalloc.rs scoped specialized-loop clobbers + xmm2..3 + dead-rhs coalescing (~120) + asm_x86.rs EVEX/BMI1/SIB encoders (~80) + X86-027.sh (~80)
+  - capability: raisin_v160_x86_autovec_licm_sib_andn_stack32k
+  - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

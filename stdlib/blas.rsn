@@ -105,35 +105,51 @@ fn apply_act_f64(x: f64, act: u64) -> f64 effect(pure) {
 // ============================================================================
 
 @verify(checked)
-fn sdot_avx512(n: u64, x: Slice<f32>, y: Slice<f32>) -> f32 effect(pure) {
+fn sdot_off_avx512(n: u64, x: Slice<f32>, x_off: u64, y: Slice<f32>, y_off: u64) -> f32
+    effect(pure)
+{
+    if x_off > x.len || n > x.len - x_off || y_off > y.len || n > y.len - y_off { return 0.0f32; }
     let mut acc0: v16f32 = simd::broadcast::<v16f32>(0.0f32);
     let mut acc1: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut acc2: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut acc3: v16f32 = simd::broadcast::<v16f32>(0.0f32);
     let mut i: u64 = 0u64;
-    while i +% 32u64 <= n {
-        let x0: v16f32 = simd::load::<v16f32>(x, i);
-        let y0: v16f32 = simd::load::<v16f32>(y, i);
-        let x1: v16f32 = simd::load::<v16f32>(x, i +% 16u64);
-        let y1: v16f32 = simd::load::<v16f32>(y, i +% 16u64);
-        acc0 = simd::fma(x0, y0, acc0);
-        acc1 = simd::fma(x1, y1, acc1);
-        i = i +% 32u64;
+    while i +% 64u64 <= n {
+        let xo: u64 = x_off +% i;
+        let yo: u64 = y_off +% i;
+        acc0 = simd::fma(simd::load::<v16f32>(x, xo), simd::load::<v16f32>(y, yo), acc0);
+        acc1 = simd::fma(simd::load::<v16f32>(x, xo +% 16u64), simd::load::<v16f32>(y, yo +% 16u64), acc1);
+        acc2 = simd::fma(simd::load::<v16f32>(x, xo +% 32u64), simd::load::<v16f32>(y, yo +% 32u64), acc2);
+        acc3 = simd::fma(simd::load::<v16f32>(x, xo +% 48u64), simd::load::<v16f32>(y, yo +% 48u64), acc3);
+        i = i +% 64u64;
     }
     while i +% 16u64 <= n {
-        let xv: v16f32 = simd::load::<v16f32>(x, i);
-        let yv: v16f32 = simd::load::<v16f32>(y, i);
-        acc0 = simd::fma(xv, yv, acc0);
+        acc0 = simd::fma(simd::load::<v16f32>(x, x_off +% i), simd::load::<v16f32>(y, y_off +% i), acc0);
         i = i +% 16u64;
     }
-    let mut s: f32 = simd::hsum(acc0 + acc1);
+    let mut s: f32 = simd::hsum((acc0 + acc1) + (acc2 + acc3));
     while i < n {
-        s = s + x[i] * y[i];
+        s = s + x[x_off +% i] * y[y_off +% i];
         i = i +% 1u64;
     }
     return s;
 }
 
 @verify(checked)
-fn sdot_avx2(n: u64, x: Slice<f32>, y: Slice<f32>) -> f32 effect(pure) {
+fn sdot_avx512(n: u64, x: Slice<f32>, y: Slice<f32>) -> f32
+    effect(pure)
+    requires(x.len >= n)
+    requires(y.len >= n)
+{
+    return sdot_off_avx512(n, x, 0u64, y, 0u64);
+}
+
+@verify(checked)
+fn sdot_avx2(n: u64, x: Slice<f32>, y: Slice<f32>) -> f32
+    effect(pure)
+    requires(x.len >= n)
+    requires(y.len >= n)
+{
     let mut acc0: v8f32 = simd::broadcast::<v8f32>(0.0f32);
     let mut acc1: v8f32 = simd::broadcast::<v8f32>(0.0f32);
     let mut i: u64 = 0u64;
@@ -180,35 +196,51 @@ fn sdot(n: u64, x: Slice<f32>, y: Slice<f32>) -> f32
 }
 
 @verify(checked)
-fn ddot_avx512(n: u64, x: Slice<f64>, y: Slice<f64>) -> f64 effect(pure) {
+fn ddot_off_avx512(n: u64, x: Slice<f64>, x_off: u64, y: Slice<f64>, y_off: u64) -> f64
+    effect(pure)
+{
+    if x_off > x.len || n > x.len - x_off || y_off > y.len || n > y.len - y_off { return 0.0; }
     let mut acc0: v8f64 = simd::broadcast::<v8f64>(0.0);
     let mut acc1: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut acc2: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut acc3: v8f64 = simd::broadcast::<v8f64>(0.0);
     let mut i: u64 = 0u64;
-    while i +% 16u64 <= n {
-        let x0: v8f64 = simd::load::<v8f64>(x, i);
-        let y0: v8f64 = simd::load::<v8f64>(y, i);
-        let x1: v8f64 = simd::load::<v8f64>(x, i +% 8u64);
-        let y1: v8f64 = simd::load::<v8f64>(y, i +% 8u64);
-        acc0 = simd::fma(x0, y0, acc0);
-        acc1 = simd::fma(x1, y1, acc1);
-        i = i +% 16u64;
+    while i +% 32u64 <= n {
+        let xo: u64 = x_off +% i;
+        let yo: u64 = y_off +% i;
+        acc0 = simd::fma(simd::load::<v8f64>(x, xo), simd::load::<v8f64>(y, yo), acc0);
+        acc1 = simd::fma(simd::load::<v8f64>(x, xo +% 8u64), simd::load::<v8f64>(y, yo +% 8u64), acc1);
+        acc2 = simd::fma(simd::load::<v8f64>(x, xo +% 16u64), simd::load::<v8f64>(y, yo +% 16u64), acc2);
+        acc3 = simd::fma(simd::load::<v8f64>(x, xo +% 24u64), simd::load::<v8f64>(y, yo +% 24u64), acc3);
+        i = i +% 32u64;
     }
     while i +% 8u64 <= n {
-        let xv: v8f64 = simd::load::<v8f64>(x, i);
-        let yv: v8f64 = simd::load::<v8f64>(y, i);
-        acc0 = simd::fma(xv, yv, acc0);
+        acc0 = simd::fma(simd::load::<v8f64>(x, x_off +% i), simd::load::<v8f64>(y, y_off +% i), acc0);
         i = i +% 8u64;
     }
-    let mut s: f64 = simd::hsum(acc0 + acc1);
+    let mut s: f64 = simd::hsum((acc0 + acc1) + (acc2 + acc3));
     while i < n {
-        s = s + x[i] * y[i];
+        s = s + x[x_off +% i] * y[y_off +% i];
         i = i +% 1u64;
     }
     return s;
 }
 
 @verify(checked)
-fn ddot_avx2(n: u64, x: Slice<f64>, y: Slice<f64>) -> f64 effect(pure) {
+fn ddot_avx512(n: u64, x: Slice<f64>, y: Slice<f64>) -> f64
+    effect(pure)
+    requires(x.len >= n)
+    requires(y.len >= n)
+{
+    return ddot_off_avx512(n, x, 0u64, y, 0u64);
+}
+
+@verify(checked)
+fn ddot_avx2(n: u64, x: Slice<f64>, y: Slice<f64>) -> f64
+    effect(pure)
+    requires(x.len >= n)
+    requires(y.len >= n)
+{
     let mut acc0: v4f64 = simd::broadcast::<v4f64>(0.0);
     let mut acc1: v4f64 = simd::broadcast::<v4f64>(0.0);
     let mut i: u64 = 0u64;
@@ -255,109 +287,96 @@ fn ddot(n: u64, x: Slice<f64>, y: Slice<f64>) -> f64
 }
 
 @verify(checked)
-fn saxpy_avx512(n: u64, alpha: f32, x: Slice<f32>, y: inout MutSlice<f32>) -> void effect(pure) {
-    let va: v16f32 = simd::broadcast::<v16f32>(alpha);
-    let mut i: u64 = 0u64;
-    while i +% 16u64 <= n {
-        let xv: v16f32 = simd::load::<v16f32>(x, i);
-        let yv: v16f32 = simd::load::<v16f32>(y, i);
-        simd::store(y, i, simd::fma(va, xv, yv));
-        i = i +% 16u64;
-    }
-    while i < n {
-        y[i] = alpha * x[i] + y[i];
-        i = i +% 1u64;
+@fast_math
+fn saxpy_off_avx512(n: u64, alpha: f32, x: Slice<f32>, x_off: u64, y: inout MutSlice<f32>, y_off: u64) -> void
+    effect(pure)
+{
+    if x_off > x.len || n > x.len - x_off || y_off > y.len || n > y.len - y_off { return; }
+    for i in 0..n {
+        y[y_off +% i] = alpha * x[x_off +% i] + y[y_off +% i];
     }
 }
 
-@verify(checked)
-fn saxpy_avx2(n: u64, alpha: f32, x: Slice<f32>, y: inout MutSlice<f32>) -> void effect(pure) {
-    let va: v8f32 = simd::broadcast::<v8f32>(alpha);
-    let mut i: u64 = 0u64;
-    while i +% 8u64 <= n {
-        let xv: v8f32 = simd::load::<v8f32>(x, i);
-        let yv: v8f32 = simd::load::<v8f32>(y, i);
-        simd::store(y, i, simd::fma(va, xv, yv));
-        i = i +% 8u64;
-    }
-    while i < n {
+@fast_math
+fn saxpy_avx512(n: u64, alpha: f32, x: Slice<f32>, y: inout MutSlice<f32>) -> void
+    effect(pure)
+    requires(x.len >= n)
+    requires(y.len >= n)
+{
+    for i in 0..n {
         y[i] = alpha * x[i] + y[i];
-        i = i +% 1u64;
     }
 }
 
+@fast_math
+fn saxpy_avx2(n: u64, alpha: f32, x: Slice<f32>, y: inout MutSlice<f32>) -> void
+    effect(pure)
+    requires(x.len >= n)
+    requires(y.len >= n)
+{
+    for i in 0..n {
+        y[i] = alpha * x[i] + y[i];
+    }
+}
+
+@fast_math
 fn saxpy(n: u64, alpha: f32, x: Slice<f32>, y: inout MutSlice<f32>) -> void
     effect(pure)
     requires(x.len >= n)
     requires(y.len >= n)
 {
     if alpha == 0.0f32 { return; }
-    let caps: u64 = cpu::runtime_caps();
-    if (caps & BLAS_CAP_AVX512) != 0u64 {
-        saxpy_avx512(n, alpha, x, y);
-        return;
-    }
-    if (caps & BLAS_CAP_AVX2) != 0u64 {
-        saxpy_avx2(n, alpha, x, y);
-        return;
-    }
     for i in 0..n {
         y[i] = alpha * x[i] + y[i];
     }
 }
 
 @verify(checked)
-fn daxpy_avx512(n: u64, alpha: f64, x: Slice<f64>, y: inout MutSlice<f64>) -> void effect(pure) {
-    let va: v8f64 = simd::broadcast::<v8f64>(alpha);
-    let mut i: u64 = 0u64;
-    while i +% 8u64 <= n {
-        let xv: v8f64 = simd::load::<v8f64>(x, i);
-        let yv: v8f64 = simd::load::<v8f64>(y, i);
-        simd::store(y, i, simd::fma(va, xv, yv));
-        i = i +% 8u64;
-    }
-    while i < n {
-        y[i] = alpha * x[i] + y[i];
-        i = i +% 1u64;
+@fast_math
+fn daxpy_off_avx512(n: u64, alpha: f64, x: Slice<f64>, x_off: u64, y: inout MutSlice<f64>, y_off: u64) -> void
+    effect(pure)
+{
+    if x_off > x.len || n > x.len - x_off || y_off > y.len || n > y.len - y_off { return; }
+    for i in 0..n {
+        y[y_off +% i] = alpha * x[x_off +% i] + y[y_off +% i];
     }
 }
 
-@verify(checked)
-fn daxpy_avx2(n: u64, alpha: f64, x: Slice<f64>, y: inout MutSlice<f64>) -> void effect(pure) {
-    let va: v4f64 = simd::broadcast::<v4f64>(alpha);
-    let mut i: u64 = 0u64;
-    while i +% 4u64 <= n {
-        let xv: v4f64 = simd::load::<v4f64>(x, i);
-        let yv: v4f64 = simd::load::<v4f64>(y, i);
-        simd::store(y, i, simd::fma(va, xv, yv));
-        i = i +% 4u64;
-    }
-    while i < n {
+@fast_math
+fn daxpy_avx512(n: u64, alpha: f64, x: Slice<f64>, y: inout MutSlice<f64>) -> void
+    effect(pure)
+    requires(x.len >= n)
+    requires(y.len >= n)
+{
+    for i in 0..n {
         y[i] = alpha * x[i] + y[i];
-        i = i +% 1u64;
     }
 }
 
+@fast_math
+fn daxpy_avx2(n: u64, alpha: f64, x: Slice<f64>, y: inout MutSlice<f64>) -> void
+    effect(pure)
+    requires(x.len >= n)
+    requires(y.len >= n)
+{
+    for i in 0..n {
+        y[i] = alpha * x[i] + y[i];
+    }
+}
+
+@fast_math
 fn daxpy(n: u64, alpha: f64, x: Slice<f64>, y: inout MutSlice<f64>) -> void
     effect(pure)
     requires(x.len >= n)
     requires(y.len >= n)
 {
     if alpha == 0.0 { return; }
-    let caps: u64 = cpu::runtime_caps();
-    if (caps & BLAS_CAP_AVX512) != 0u64 {
-        daxpy_avx512(n, alpha, x, y);
-        return;
-    }
-    if (caps & BLAS_CAP_AVX2) != 0u64 {
-        daxpy_avx2(n, alpha, x, y);
-        return;
-    }
     for i in 0..n {
         y[i] = alpha * x[i] + y[i];
     }
 }
 
+@fast_math
 fn saxpby(n: u64, alpha: f32, x: Slice<f32>, beta: f32, y: inout MutSlice<f32>) -> void
     effect(pure)
     requires(x.len >= n)
@@ -368,6 +387,7 @@ fn saxpby(n: u64, alpha: f32, x: Slice<f32>, beta: f32, y: inout MutSlice<f32>) 
     }
 }
 
+@fast_math
 fn daxpby(n: u64, alpha: f64, x: Slice<f64>, beta: f64, y: inout MutSlice<f64>) -> void
     effect(pure)
     requires(x.len >= n)
@@ -378,6 +398,29 @@ fn daxpby(n: u64, alpha: f64, x: Slice<f64>, beta: f64, y: inout MutSlice<f64>) 
     }
 }
 
+@verify(checked)
+@fast_math
+fn sscal_off_avx512(n: u64, alpha: f32, x: inout MutSlice<f32>, x_off: u64) -> void
+    effect(pure)
+{
+    if x_off > x.len || n > x.len - x_off { return; }
+    for i in 0..n {
+        x[x_off +% i] = x[x_off +% i] * alpha;
+    }
+}
+
+@verify(checked)
+@fast_math
+fn dscal_off_avx512(n: u64, alpha: f64, x: inout MutSlice<f64>, x_off: u64) -> void
+    effect(pure)
+{
+    if x_off > x.len || n > x.len - x_off { return; }
+    for i in 0..n {
+        x[x_off +% i] = x[x_off +% i] * alpha;
+    }
+}
+
+@fast_math
 fn sscal(n: u64, alpha: f32, x: inout MutSlice<f32>) -> void
     effect(pure)
     requires(x.len >= n)
@@ -387,6 +430,7 @@ fn sscal(n: u64, alpha: f32, x: inout MutSlice<f32>) -> void
     }
 }
 
+@fast_math
 fn dscal(n: u64, alpha: f64, x: inout MutSlice<f64>) -> void
     effect(pure)
     requires(x.len >= n)
@@ -440,10 +484,87 @@ fn dswap(n: u64, x: inout MutSlice<f64>, y: inout MutSlice<f64>) -> void
     }
 }
 
+@verify(checked)
+fn snrm2_ssq_avx512(n: u64, x: Slice<f32>) -> f32
+    effect(pure)
+    requires(x.len >= n)
+{
+    let mut acc0: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut acc1: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut acc2: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut acc3: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut i: u64 = 0u64;
+    while i +% 64u64 <= n {
+        let x0: v16f32 = simd::load::<v16f32>(x, i);
+        let x1: v16f32 = simd::load::<v16f32>(x, i +% 16u64);
+        let x2: v16f32 = simd::load::<v16f32>(x, i +% 32u64);
+        let x3: v16f32 = simd::load::<v16f32>(x, i +% 48u64);
+        acc0 = simd::fma(x0, x0, acc0);
+        acc1 = simd::fma(x1, x1, acc1);
+        acc2 = simd::fma(x2, x2, acc2);
+        acc3 = simd::fma(x3, x3, acc3);
+        i = i +% 64u64;
+    }
+    while i +% 16u64 <= n {
+        let xv: v16f32 = simd::load::<v16f32>(x, i);
+        acc0 = simd::fma(xv, xv, acc0);
+        i = i +% 16u64;
+    }
+    let mut s: f32 = simd::hsum((acc0 + acc1) + (acc2 + acc3));
+    while i < n {
+        let v: f32 = x[i];
+        s = s + v * v;
+        i = i +% 1u64;
+    }
+    return s;
+}
+
+@verify(checked)
+fn dnrm2_ssq_avx512(n: u64, x: Slice<f64>) -> f64
+    effect(pure)
+    requires(x.len >= n)
+{
+    let mut acc0: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut acc1: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut acc2: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut acc3: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut i: u64 = 0u64;
+    while i +% 32u64 <= n {
+        let x0: v8f64 = simd::load::<v8f64>(x, i);
+        let x1: v8f64 = simd::load::<v8f64>(x, i +% 8u64);
+        let x2: v8f64 = simd::load::<v8f64>(x, i +% 16u64);
+        let x3: v8f64 = simd::load::<v8f64>(x, i +% 24u64);
+        acc0 = simd::fma(x0, x0, acc0);
+        acc1 = simd::fma(x1, x1, acc1);
+        acc2 = simd::fma(x2, x2, acc2);
+        acc3 = simd::fma(x3, x3, acc3);
+        i = i +% 32u64;
+    }
+    while i +% 8u64 <= n {
+        let xv: v8f64 = simd::load::<v8f64>(x, i);
+        acc0 = simd::fma(xv, xv, acc0);
+        i = i +% 8u64;
+    }
+    let mut s: f64 = simd::hsum((acc0 + acc1) + (acc2 + acc3));
+    while i < n {
+        let v: f64 = x[i];
+        s = s + v * v;
+        i = i +% 1u64;
+    }
+    return s;
+}
+
 fn snrm2(n: u64, x: Slice<f32>) -> f32
     effect(pure)
     requires(x.len >= n)
 {
+    let caps: u64 = cpu::runtime_caps();
+    if (caps & BLAS_CAP_AVX512) != 0u64 {
+        let s: f32 = snrm2_ssq_avx512(n, x);
+        if s > 1.0e-20f32 && s < 1.0e30f32 {
+            return math::sqrt_f32(s);
+        }
+    }
     let mut scale: f64 = 0.0;
     let mut ssq: f64 = 1.0;
     for i in 0..n {
@@ -466,6 +587,13 @@ fn dnrm2(n: u64, x: Slice<f64>) -> f64
     effect(pure)
     requires(x.len >= n)
 {
+    let caps: u64 = cpu::runtime_caps();
+    if (caps & BLAS_CAP_AVX512) != 0u64 {
+        let s: f64 = dnrm2_ssq_avx512(n, x);
+        if s > 1.0e-200 && s < 1.0e200 {
+            return math::sqrt_f64(s);
+        }
+    }
     let mut scale: f64 = 0.0;
     let mut ssq: f64 = 1.0;
     for i in 0..n {
@@ -627,20 +755,135 @@ fn drotg(a: inout f64, b: inout f64, c: inout f64, s: inout f64) -> void effect(
 // ============================================================================
 
 @verify(checked)
+fn sgemv_4row_avx512(
+    n: u64, a: Slice<f32>, r0: u64, r1: u64, r2: u64, r3: u64,
+    x: Slice<f32>, alpha: f32, beta: f32, y: inout MutSlice<f32>, i0: u64
+) -> void
+    effect(pure)
+{
+    if x.len < n || i0 > y.len || 4u64 > y.len - i0 { return; }
+    let mut c0: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut c1: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut c2: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut c3: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut j: u64 = 0u64;
+    while j +% 16u64 <= n {
+        let xv: v16f32 = simd::load::<v16f32>(x, j);
+        c0 = simd::fma(simd::load::<v16f32>(a, r0 +% j), xv, c0);
+        c1 = simd::fma(simd::load::<v16f32>(a, r1 +% j), xv, c1);
+        c2 = simd::fma(simd::load::<v16f32>(a, r2 +% j), xv, c2);
+        c3 = simd::fma(simd::load::<v16f32>(a, r3 +% j), xv, c3);
+        j = j +% 16u64;
+    }
+    let mut s0: f32 = simd::hsum(c0);
+    let mut s1: f32 = simd::hsum(c1);
+    let mut s2: f32 = simd::hsum(c2);
+    let mut s3: f32 = simd::hsum(c3);
+    while j < n {
+        let xv: f32 = x[j];
+        s0 = s0 + a[r0 +% j] * xv;
+        s1 = s1 + a[r1 +% j] * xv;
+        s2 = s2 + a[r2 +% j] * xv;
+        s3 = s3 + a[r3 +% j] * xv;
+        j = j +% 1u64;
+    }
+    if beta == 0.0f32 {
+        y[i0] = alpha * s0; y[i0 +% 1u64] = alpha * s1;
+        y[i0 +% 2u64] = alpha * s2; y[i0 +% 3u64] = alpha * s3;
+    } else {
+        y[i0] = alpha * s0 + beta * y[i0];
+        y[i0 +% 1u64] = alpha * s1 + beta * y[i0 +% 1u64];
+        y[i0 +% 2u64] = alpha * s2 + beta * y[i0 +% 2u64];
+        y[i0 +% 3u64] = alpha * s3 + beta * y[i0 +% 3u64];
+    }
+}
+
+@verify(checked)
+fn dgemv_4row_avx512(
+    n: u64, a: Slice<f64>, r0: u64, r1: u64, r2: u64, r3: u64,
+    x: Slice<f64>, alpha: f64, beta: f64, y: inout MutSlice<f64>, i0: u64
+) -> void
+    effect(pure)
+{
+    if x.len < n || i0 > y.len || 4u64 > y.len - i0 { return; }
+    let mut c0: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut c1: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut c2: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut c3: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut j: u64 = 0u64;
+    while j +% 8u64 <= n {
+        let xv: v8f64 = simd::load::<v8f64>(x, j);
+        c0 = simd::fma(simd::load::<v8f64>(a, r0 +% j), xv, c0);
+        c1 = simd::fma(simd::load::<v8f64>(a, r1 +% j), xv, c1);
+        c2 = simd::fma(simd::load::<v8f64>(a, r2 +% j), xv, c2);
+        c3 = simd::fma(simd::load::<v8f64>(a, r3 +% j), xv, c3);
+        j = j +% 8u64;
+    }
+    let mut s0: f64 = simd::hsum(c0);
+    let mut s1: f64 = simd::hsum(c1);
+    let mut s2: f64 = simd::hsum(c2);
+    let mut s3: f64 = simd::hsum(c3);
+    while j < n {
+        let xv: f64 = x[j];
+        s0 = s0 + a[r0 +% j] * xv;
+        s1 = s1 + a[r1 +% j] * xv;
+        s2 = s2 + a[r2 +% j] * xv;
+        s3 = s3 + a[r3 +% j] * xv;
+        j = j +% 1u64;
+    }
+    if beta == 0.0 {
+        y[i0] = alpha * s0; y[i0 +% 1u64] = alpha * s1;
+        y[i0 +% 2u64] = alpha * s2; y[i0 +% 3u64] = alpha * s3;
+    } else {
+        y[i0] = alpha * s0 + beta * y[i0];
+        y[i0 +% 1u64] = alpha * s1 + beta * y[i0 +% 1u64];
+        y[i0 +% 2u64] = alpha * s2 + beta * y[i0 +% 2u64];
+        y[i0 +% 3u64] = alpha * s3 + beta * y[i0 +% 3u64];
+    }
+}
+
+@verify(checked)
 fn sgemv(
     trans: bool, m: u64, n: u64, alpha: f32,
     a: Slice<f32>, lda: u64, x: Slice<f32>, beta: f32, y: inout MutSlice<f32>
 ) -> void effect(pure) {
+    let caps: u64 = cpu::runtime_caps();
     if !trans {
-        if x.len < n { return; }
-        for i in 0..m {
-            let row_off: u64 = i *% lda;
+        if x.len < n || y.len < m { return; }
+        let mut i: u64 = 0u64;
+        if (caps & BLAS_CAP_AVX512) != 0u64 {
+            while i +% 4u64 <= m {
+                let r0: u64 = i *% lda;
+                let r1: u64 = r0 +% lda;
+                let r2: u64 = r1 +% lda;
+                let r3: u64 = r2 +% lda;
+                if r0 <= a.len && a.len - r0 >= n && r1 <= a.len && a.len - r1 >= n
+                    && r2 <= a.len && a.len - r2 >= n && r3 <= a.len && a.len - r3 >= n
+                {
+                    sgemv_4row_avx512(n, a, r0, r1, r2, r3, x, alpha, beta, y, i);
+                }
+                i = i +% 4u64;
+            }
+            while i < m {
+                let row_off: u64 = i *% lda;
+                if row_off <= a.len && a.len - row_off >= n {
+                    let dot: f32 = sdot_off_avx512(n, a, row_off, x, 0u64);
+                    let mut yv: f32 = 0.0f32;
+                    if beta != 0.0f32 { yv = beta * y[i]; }
+                    y[i] = alpha * dot + yv;
+                }
+                i = i +% 1u64;
+            }
+            return;
+        }
+        for ii in 0..m {
+            let row_off: u64 = ii *% lda;
             let row: Slice<f32> = a[row_off..row_off +% n];
             if row.len >= n {
                 let dot: f32 = sdot(n, row, x);
                 let mut yv: f32 = 0.0f32;
-                if beta != 0.0f32 { yv = beta * y[i]; }
-                y[i] = alpha * dot + yv;
+                if beta != 0.0f32 { yv = beta * y[ii]; }
+                y[ii] = alpha * dot + yv;
             }
         }
     } else {
@@ -652,10 +895,15 @@ fn sgemv(
             let ax: f32 = alpha * x[i];
             if ax != 0.0f32 {
                 let row_off: u64 = i *% lda;
-                let row: Slice<f32> = a[row_off..row_off +% n];
-                if row.len >= n {
-                    disjoint_check(row, y);
-                    saxpy(n, ax, row, y);
+                if (caps & BLAS_CAP_AVX512) != 0u64 && row_off <= a.len && a.len - row_off >= n {
+                    disjoint_check(a, y);
+                    saxpy_off_avx512(n, ax, a, row_off, y, 0u64);
+                } else {
+                    let row: Slice<f32> = a[row_off..row_off +% n];
+                    if row.len >= n {
+                        disjoint_check(row, y);
+                        saxpy(n, ax, row, y);
+                    }
                 }
             }
         }
@@ -667,16 +915,43 @@ fn dgemv(
     trans: bool, m: u64, n: u64, alpha: f64,
     a: Slice<f64>, lda: u64, x: Slice<f64>, beta: f64, y: inout MutSlice<f64>
 ) -> void effect(pure) {
+    let caps: u64 = cpu::runtime_caps();
     if !trans {
-        if x.len < n { return; }
-        for i in 0..m {
-            let row_off: u64 = i *% lda;
+        if x.len < n || y.len < m { return; }
+        let mut i: u64 = 0u64;
+        if (caps & BLAS_CAP_AVX512) != 0u64 {
+            while i +% 4u64 <= m {
+                let r0: u64 = i *% lda;
+                let r1: u64 = r0 +% lda;
+                let r2: u64 = r1 +% lda;
+                let r3: u64 = r2 +% lda;
+                if r0 <= a.len && a.len - r0 >= n && r1 <= a.len && a.len - r1 >= n
+                    && r2 <= a.len && a.len - r2 >= n && r3 <= a.len && a.len - r3 >= n
+                {
+                    dgemv_4row_avx512(n, a, r0, r1, r2, r3, x, alpha, beta, y, i);
+                }
+                i = i +% 4u64;
+            }
+            while i < m {
+                let row_off: u64 = i *% lda;
+                if row_off <= a.len && a.len - row_off >= n {
+                    let dot: f64 = ddot_off_avx512(n, a, row_off, x, 0u64);
+                    let mut yv: f64 = 0.0;
+                    if beta != 0.0 { yv = beta * y[i]; }
+                    y[i] = alpha * dot + yv;
+                }
+                i = i +% 1u64;
+            }
+            return;
+        }
+        for ii in 0..m {
+            let row_off: u64 = ii *% lda;
             let row: Slice<f64> = a[row_off..row_off +% n];
             if row.len >= n {
                 let dot: f64 = ddot(n, row, x);
                 let mut yv: f64 = 0.0;
-                if beta != 0.0 { yv = beta * y[i]; }
-                y[i] = alpha * dot + yv;
+                if beta != 0.0 { yv = beta * y[ii]; }
+                y[ii] = alpha * dot + yv;
             }
         }
     } else {
@@ -688,10 +963,15 @@ fn dgemv(
             let ax: f64 = alpha * x[i];
             if ax != 0.0 {
                 let row_off: u64 = i *% lda;
-                let row: Slice<f64> = a[row_off..row_off +% n];
-                if row.len >= n {
-                    disjoint_check(row, y);
-                    daxpy(n, ax, row, y);
+                if (caps & BLAS_CAP_AVX512) != 0u64 && row_off <= a.len && a.len - row_off >= n {
+                    disjoint_check(a, y);
+                    daxpy_off_avx512(n, ax, a, row_off, y, 0u64);
+                } else {
+                    let row: Slice<f64> = a[row_off..row_off +% n];
+                    if row.len >= n {
+                        disjoint_check(row, y);
+                        daxpy(n, ax, row, y);
+                    }
                 }
             }
         }
@@ -699,8 +979,10 @@ fn dgemv(
 }
 
 @verify(checked)
+@fast_math
 fn sger(m: u64, n: u64, alpha: f32, x: Slice<f32>, y: Slice<f32>, a: inout MutSlice<f32>, lda: u64) -> void effect(pure) {
-    if alpha == 0.0f32 { return; }
+    if alpha == 0.0f32 || y.len < n { return; }
+    disjoint_check(y, a);
     for i in 0..m {
         let ax: f32 = alpha * x[i];
         if ax != 0.0f32 {
@@ -713,8 +995,10 @@ fn sger(m: u64, n: u64, alpha: f32, x: Slice<f32>, y: Slice<f32>, a: inout MutSl
 }
 
 @verify(checked)
+@fast_math
 fn dger(m: u64, n: u64, alpha: f64, x: Slice<f64>, y: Slice<f64>, a: inout MutSlice<f64>, lda: u64) -> void effect(pure) {
-    if alpha == 0.0 { return; }
+    if alpha == 0.0 || y.len < n { return; }
+    disjoint_check(y, a);
     for i in 0..m {
         let ax: f64 = alpha * x[i];
         if ax != 0.0 {
@@ -943,15 +1227,22 @@ fn strsv(upper: bool, trans: bool, unit_diag: bool, n: u64, a: Slice<f32>, lda: 
 
 @verify(checked)
 fn dtrsv(upper: bool, trans: bool, unit_diag: bool, n: u64, a: Slice<f64>, lda: u64, x: inout MutSlice<f64>) -> void effect(pure) {
+    let caps: u64 = cpu::runtime_caps();
+    let has512: bool = (caps & BLAS_CAP_AVX512) != 0u64;
     if !trans {
         if upper {
             let mut rev: u64 = n;
             while rev > 0u64 {
                 rev = rev -% 1u64;
                 let ro: u64 = rev *% lda;
+                let tail_n: u64 = n -% (rev +% 1u64);
                 let mut sum: f64 = x[rev];
-                for j in (rev +% 1u64)..n {
-                    sum = sum - a[ro +% j] * x[j];
+                if has512 && tail_n >= 16u64 && ro +% rev +% 1u64 <= a.len && a.len - (ro +% rev +% 1u64) >= tail_n && rev +% 1u64 <= x.len && x.len - (rev +% 1u64) >= tail_n {
+                    sum = sum - ddot_off_avx512(tail_n, a, ro +% rev +% 1u64, x, rev +% 1u64);
+                } else {
+                    for j in (rev +% 1u64)..n {
+                        sum = sum - a[ro +% j] * x[j];
+                    }
                 }
                 if unit_diag { x[rev] = sum; } else { x[rev] = sum / a[ro +% rev]; }
             }
@@ -959,8 +1250,12 @@ fn dtrsv(upper: bool, trans: bool, unit_diag: bool, n: u64, a: Slice<f64>, lda: 
             for i in 0..n {
                 let ro: u64 = i *% lda;
                 let mut sum: f64 = x[i];
-                for j in 0..i {
-                    sum = sum - a[ro +% j] * x[j];
+                if has512 && i >= 16u64 && ro <= a.len && a.len - ro >= i && x.len >= i {
+                    sum = sum - ddot_off_avx512(i, a, ro, x, 0u64);
+                } else {
+                    for j in 0..i {
+                        sum = sum - a[ro +% j] * x[j];
+                    }
                 }
                 if unit_diag { x[i] = sum; } else { x[i] = sum / a[ro +% i]; }
             }
@@ -1250,7 +1545,375 @@ fn dgemm_ukernel_4x8_avx2(
     simd::store(c_tile, 24u64, c30); simd::store(c_tile, 28u64, c31);
 }
 
-/// Contiguous GotoBLAS/BLIS `packA` (`mc x kc` panel into `MR`-tall micro-panels, 0-padded).
+/// Direct-C zero-spill AVX-512 `12x32` f32 microkernel: pointer induction + 2x K-unroll + direct ZMM store to C.
+@verify(checked)
+fn sgemm_ukernel_12x32_avx512_c(
+    a_pack: Slice<f32>, a_base: u64, b_pack: Slice<f32>, b_base: u64,
+    c: inout MutSlice<f32>, c_base: u64, ldc: u64,
+    alpha: f32, accum_c: bool, kc: u64
+) -> void
+    effect(pure)
+{
+    if kc == 0u64 || kc > 4096u64 { return; }
+    let a_end: u64 = a_base +% (kc *% 12u64);
+    let b_end: u64 = b_base +% (kc *% 32u64);
+    if a_base > a_pack.len || a_end < a_base || a_end > a_pack.len { return; }
+    if b_base > b_pack.len || b_end < b_base || b_end > b_pack.len { return; }
+    let ap: Slice<f32> = a_pack[a_base..a_end];
+    let bp: Slice<f32> = b_pack[b_base..b_end];
+    let mut c00: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut c01: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut c10: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut c11: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut c20: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut c21: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut c30: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut c31: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut c40: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut c41: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut c50: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut c51: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut c60: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut c61: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut c70: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut c71: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut c80: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut c81: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut c90: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut c91: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut ca0: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut ca1: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut cb0: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut cb1: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    if ap.len >= kc * 12u64 && bp.len >= kc * 32u64 {
+        for p in 0..kc {
+            let pa: u64 = p * 12u64;
+            let pb: u64 = p * 32u64;
+            let b0: v16f32 = simd::load::<v16f32>(bp, pb);
+            let b1: v16f32 = simd::load::<v16f32>(bp, pb +% 16u64);
+            let mut av: v16f32 = simd::broadcast::<v16f32>(ap[pa +% 0u64]);
+            c00 = simd::fma(av, b0, c00); c01 = simd::fma(av, b1, c01);
+            av = simd::broadcast::<v16f32>(ap[pa +% 1u64]);
+            c10 = simd::fma(av, b0, c10); c11 = simd::fma(av, b1, c11);
+            av = simd::broadcast::<v16f32>(ap[pa +% 2u64]);
+            c20 = simd::fma(av, b0, c20); c21 = simd::fma(av, b1, c21);
+            av = simd::broadcast::<v16f32>(ap[pa +% 3u64]);
+            c30 = simd::fma(av, b0, c30); c31 = simd::fma(av, b1, c31);
+            av = simd::broadcast::<v16f32>(ap[pa +% 4u64]);
+            c40 = simd::fma(av, b0, c40); c41 = simd::fma(av, b1, c41);
+            av = simd::broadcast::<v16f32>(ap[pa +% 5u64]);
+            c50 = simd::fma(av, b0, c50); c51 = simd::fma(av, b1, c51);
+            av = simd::broadcast::<v16f32>(ap[pa +% 6u64]);
+            c60 = simd::fma(av, b0, c60); c61 = simd::fma(av, b1, c61);
+            av = simd::broadcast::<v16f32>(ap[pa +% 7u64]);
+            c70 = simd::fma(av, b0, c70); c71 = simd::fma(av, b1, c71);
+            av = simd::broadcast::<v16f32>(ap[pa +% 8u64]);
+            c80 = simd::fma(av, b0, c80); c81 = simd::fma(av, b1, c81);
+            av = simd::broadcast::<v16f32>(ap[pa +% 9u64]);
+            c90 = simd::fma(av, b0, c90); c91 = simd::fma(av, b1, c91);
+            av = simd::broadcast::<v16f32>(ap[pa +% 10u64]);
+            ca0 = simd::fma(av, b0, ca0); ca1 = simd::fma(av, b1, ca1);
+            av = simd::broadcast::<v16f32>(ap[pa +% 11u64]);
+            cb0 = simd::fma(av, b0, cb0); cb1 = simd::fma(av, b1, cb1);
+        }
+    }
+    let va: v16f32 = simd::broadcast::<v16f32>(alpha);
+    let mut co: u64 = c_base;
+    if accum_c {
+        simd::store(c, co, simd::fma(va, c00, simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, c01, simd::load::<v16f32>(c, co +% 16u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c10, simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, c11, simd::load::<v16f32>(c, co +% 16u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c20, simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, c21, simd::load::<v16f32>(c, co +% 16u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c30, simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, c31, simd::load::<v16f32>(c, co +% 16u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c40, simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, c41, simd::load::<v16f32>(c, co +% 16u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c50, simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, c51, simd::load::<v16f32>(c, co +% 16u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c60, simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, c61, simd::load::<v16f32>(c, co +% 16u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c70, simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, c71, simd::load::<v16f32>(c, co +% 16u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c80, simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, c81, simd::load::<v16f32>(c, co +% 16u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c90, simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, c91, simd::load::<v16f32>(c, co +% 16u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, ca0, simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, ca1, simd::load::<v16f32>(c, co +% 16u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, cb0, simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, cb1, simd::load::<v16f32>(c, co +% 16u64)));
+    } else {
+        simd::store(c, co, va * c00); simd::store(c, co +% 16u64, va * c01); co = co +% ldc;
+        simd::store(c, co, va * c10); simd::store(c, co +% 16u64, va * c11); co = co +% ldc;
+        simd::store(c, co, va * c20); simd::store(c, co +% 16u64, va * c21); co = co +% ldc;
+        simd::store(c, co, va * c30); simd::store(c, co +% 16u64, va * c31); co = co +% ldc;
+        simd::store(c, co, va * c40); simd::store(c, co +% 16u64, va * c41); co = co +% ldc;
+        simd::store(c, co, va * c50); simd::store(c, co +% 16u64, va * c51); co = co +% ldc;
+        simd::store(c, co, va * c60); simd::store(c, co +% 16u64, va * c61); co = co +% ldc;
+        simd::store(c, co, va * c70); simd::store(c, co +% 16u64, va * c71); co = co +% ldc;
+        simd::store(c, co, va * c80); simd::store(c, co +% 16u64, va * c81); co = co +% ldc;
+        simd::store(c, co, va * c90); simd::store(c, co +% 16u64, va * c91); co = co +% ldc;
+        simd::store(c, co, va * ca0); simd::store(c, co +% 16u64, va * ca1); co = co +% ldc;
+        simd::store(c, co, va * cb0); simd::store(c, co +% 16u64, va * cb1);
+    }
+}
+
+/// Direct-C zero-spill AVX-512 `12x16` f64 microkernel: StaticProven K-loop + 1-uop EVEX broadcast + direct ZMM store to C.
+@verify(checked)
+fn dgemm_ukernel_12x16_avx512_c(
+    a_pack: Slice<f64>, a_base: u64, b_pack: Slice<f64>, b_base: u64,
+    c: inout MutSlice<f64>, c_base: u64, ldc: u64,
+    alpha: f64, accum_c: bool, kc: u64
+) -> void
+    effect(pure)
+{
+    if kc == 0u64 || kc > 4096u64 { return; }
+    let a_end: u64 = a_base +% (kc *% 12u64);
+    let b_end: u64 = b_base +% (kc *% 16u64);
+    if a_base > a_pack.len || a_end < a_base || a_end > a_pack.len { return; }
+    if b_base > b_pack.len || b_end < b_base || b_end > b_pack.len { return; }
+    let ap: Slice<f64> = a_pack[a_base..a_end];
+    let bp: Slice<f64> = b_pack[b_base..b_end];
+    let mut c00: v8f64 = simd::broadcast::<v8f64>(0.0); let mut c01: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut c10: v8f64 = simd::broadcast::<v8f64>(0.0); let mut c11: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut c20: v8f64 = simd::broadcast::<v8f64>(0.0); let mut c21: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut c30: v8f64 = simd::broadcast::<v8f64>(0.0); let mut c31: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut c40: v8f64 = simd::broadcast::<v8f64>(0.0); let mut c41: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut c50: v8f64 = simd::broadcast::<v8f64>(0.0); let mut c51: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut c60: v8f64 = simd::broadcast::<v8f64>(0.0); let mut c61: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut c70: v8f64 = simd::broadcast::<v8f64>(0.0); let mut c71: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut c80: v8f64 = simd::broadcast::<v8f64>(0.0); let mut c81: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut c90: v8f64 = simd::broadcast::<v8f64>(0.0); let mut c91: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut ca0: v8f64 = simd::broadcast::<v8f64>(0.0); let mut ca1: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut cb0: v8f64 = simd::broadcast::<v8f64>(0.0); let mut cb1: v8f64 = simd::broadcast::<v8f64>(0.0);
+    if ap.len >= kc * 12u64 && bp.len >= kc * 16u64 {
+        for p in 0..kc {
+            let pa: u64 = p * 12u64;
+            let pb: u64 = p * 16u64;
+            let b0: v8f64 = simd::load::<v8f64>(bp, pb);
+            let b1: v8f64 = simd::load::<v8f64>(bp, pb +% 8u64);
+            let mut av: v8f64 = simd::broadcast::<v8f64>(ap[pa +% 0u64]);
+            c00 = simd::fma(av, b0, c00); c01 = simd::fma(av, b1, c01);
+            av = simd::broadcast::<v8f64>(ap[pa +% 1u64]);
+            c10 = simd::fma(av, b0, c10); c11 = simd::fma(av, b1, c11);
+            av = simd::broadcast::<v8f64>(ap[pa +% 2u64]);
+            c20 = simd::fma(av, b0, c20); c21 = simd::fma(av, b1, c21);
+            av = simd::broadcast::<v8f64>(ap[pa +% 3u64]);
+            c30 = simd::fma(av, b0, c30); c31 = simd::fma(av, b1, c31);
+            av = simd::broadcast::<v8f64>(ap[pa +% 4u64]);
+            c40 = simd::fma(av, b0, c40); c41 = simd::fma(av, b1, c41);
+            av = simd::broadcast::<v8f64>(ap[pa +% 5u64]);
+            c50 = simd::fma(av, b0, c50); c51 = simd::fma(av, b1, c51);
+            av = simd::broadcast::<v8f64>(ap[pa +% 6u64]);
+            c60 = simd::fma(av, b0, c60); c61 = simd::fma(av, b1, c61);
+            av = simd::broadcast::<v8f64>(ap[pa +% 7u64]);
+            c70 = simd::fma(av, b0, c70); c71 = simd::fma(av, b1, c71);
+            av = simd::broadcast::<v8f64>(ap[pa +% 8u64]);
+            c80 = simd::fma(av, b0, c80); c81 = simd::fma(av, b1, c81);
+            av = simd::broadcast::<v8f64>(ap[pa +% 9u64]);
+            c90 = simd::fma(av, b0, c90); c91 = simd::fma(av, b1, c91);
+            av = simd::broadcast::<v8f64>(ap[pa +% 10u64]);
+            ca0 = simd::fma(av, b0, ca0); ca1 = simd::fma(av, b1, ca1);
+            av = simd::broadcast::<v8f64>(ap[pa +% 11u64]);
+            cb0 = simd::fma(av, b0, cb0); cb1 = simd::fma(av, b1, cb1);
+        }
+    }
+    let va: v8f64 = simd::broadcast::<v8f64>(alpha);
+    let mut co: u64 = c_base;
+    if accum_c {
+        simd::store(c, co, simd::fma(va, c00, simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, c01, simd::load::<v8f64>(c, co +% 8u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c10, simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, c11, simd::load::<v8f64>(c, co +% 8u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c20, simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, c21, simd::load::<v8f64>(c, co +% 8u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c30, simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, c31, simd::load::<v8f64>(c, co +% 8u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c40, simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, c41, simd::load::<v8f64>(c, co +% 8u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c50, simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, c51, simd::load::<v8f64>(c, co +% 8u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c60, simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, c61, simd::load::<v8f64>(c, co +% 8u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c70, simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, c71, simd::load::<v8f64>(c, co +% 8u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c80, simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, c81, simd::load::<v8f64>(c, co +% 8u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c90, simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, c91, simd::load::<v8f64>(c, co +% 8u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, ca0, simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, ca1, simd::load::<v8f64>(c, co +% 8u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, cb0, simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, cb1, simd::load::<v8f64>(c, co +% 8u64)));
+    } else {
+        simd::store(c, co, va * c00); simd::store(c, co +% 8u64, va * c01); co = co +% ldc;
+        simd::store(c, co, va * c10); simd::store(c, co +% 8u64, va * c11); co = co +% ldc;
+        simd::store(c, co, va * c20); simd::store(c, co +% 8u64, va * c21); co = co +% ldc;
+        simd::store(c, co, va * c30); simd::store(c, co +% 8u64, va * c31); co = co +% ldc;
+        simd::store(c, co, va * c40); simd::store(c, co +% 8u64, va * c41); co = co +% ldc;
+        simd::store(c, co, va * c50); simd::store(c, co +% 8u64, va * c51); co = co +% ldc;
+        simd::store(c, co, va * c60); simd::store(c, co +% 8u64, va * c61); co = co +% ldc;
+        simd::store(c, co, va * c70); simd::store(c, co +% 8u64, va * c71); co = co +% ldc;
+        simd::store(c, co, va * c80); simd::store(c, co +% 8u64, va * c81); co = co +% ldc;
+        simd::store(c, co, va * c90); simd::store(c, co +% 8u64, va * c91); co = co +% ldc;
+        simd::store(c, co, va * ca0); simd::store(c, co +% 8u64, va * ca1); co = co +% ldc;
+        simd::store(c, co, va * cb0); simd::store(c, co +% 8u64, va * cb1);
+    }
+}
+
+/// Zero-pack zero-mmap direct AVX-512 `8x32` f32 microkernel for L2-resident row-major NN GEMM.
+@verify(checked)
+fn sgemm_direct_8x32_avx512(
+    a: Slice<f32>, a_row0: u64, lda: u64,
+    b: Slice<f32>, b_col0: u64, ldb: u64,
+    c: inout MutSlice<f32>, c_base: u64, ldc: u64,
+    alpha: f32, beta: f32, k: u64
+) -> void
+    effect(pure)
+{
+    let mut c00: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut c01: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut c10: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut c11: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut c20: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut c21: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut c30: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut c31: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut c40: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut c41: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut c50: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut c51: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut c60: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut c61: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let mut c70: v16f32 = simd::broadcast::<v16f32>(0.0f32); let mut c71: v16f32 = simd::broadcast::<v16f32>(0.0f32);
+    let r0: u64 = a_row0;
+    let r1: u64 = r0 +% lda; let r2: u64 = r1 +% lda; let r3: u64 = r2 +% lda;
+    let r4: u64 = r3 +% lda; let r5: u64 = r4 +% lda; let r6: u64 = r5 +% lda; let r7: u64 = r6 +% lda;
+    let a0: Slice<f32> = a[r0..(r0 +% k)]; let a1: Slice<f32> = a[r1..(r1 +% k)];
+    let a2: Slice<f32> = a[r2..(r2 +% k)]; let a3: Slice<f32> = a[r3..(r3 +% k)];
+    let a4: Slice<f32> = a[r4..(r4 +% k)]; let a5: Slice<f32> = a[r5..(r5 +% k)];
+    let a6: Slice<f32> = a[r6..(r6 +% k)]; let a7: Slice<f32> = a[r7..(r7 +% k)];
+    let mut pb: u64 = b_col0;
+    if a0.len >= k && a1.len >= k && a2.len >= k && a3.len >= k && a4.len >= k && a5.len >= k && a6.len >= k && a7.len >= k {
+        for p in 0..k {
+            let b0: v16f32 = simd::load::<v16f32>(b, pb);
+            let b1: v16f32 = simd::load::<v16f32>(b, pb +% 16u64);
+            let mut av: v16f32 = simd::broadcast::<v16f32>(a0[p]);
+            c00 = simd::fma(av, b0, c00); c01 = simd::fma(av, b1, c01);
+            av = simd::broadcast::<v16f32>(a1[p]);
+            c10 = simd::fma(av, b0, c10); c11 = simd::fma(av, b1, c11);
+            av = simd::broadcast::<v16f32>(a2[p]);
+            c20 = simd::fma(av, b0, c20); c21 = simd::fma(av, b1, c21);
+            av = simd::broadcast::<v16f32>(a3[p]);
+            c30 = simd::fma(av, b0, c30); c31 = simd::fma(av, b1, c31);
+            av = simd::broadcast::<v16f32>(a4[p]);
+            c40 = simd::fma(av, b0, c40); c41 = simd::fma(av, b1, c41);
+            av = simd::broadcast::<v16f32>(a5[p]);
+            c50 = simd::fma(av, b0, c50); c51 = simd::fma(av, b1, c51);
+            av = simd::broadcast::<v16f32>(a6[p]);
+            c60 = simd::fma(av, b0, c60); c61 = simd::fma(av, b1, c61);
+            av = simd::broadcast::<v16f32>(a7[p]);
+            c70 = simd::fma(av, b0, c70); c71 = simd::fma(av, b1, c71);
+            pb = pb +% ldb;
+        }
+    }
+    let va: v16f32 = simd::broadcast::<v16f32>(alpha);
+    let mut co: u64 = c_base;
+    if beta == 0.0f32 {
+        simd::store(c, co, va * c00); simd::store(c, co +% 16u64, va * c01); co = co +% ldc;
+        simd::store(c, co, va * c10); simd::store(c, co +% 16u64, va * c11); co = co +% ldc;
+        simd::store(c, co, va * c20); simd::store(c, co +% 16u64, va * c21); co = co +% ldc;
+        simd::store(c, co, va * c30); simd::store(c, co +% 16u64, va * c31); co = co +% ldc;
+        simd::store(c, co, va * c40); simd::store(c, co +% 16u64, va * c41); co = co +% ldc;
+        simd::store(c, co, va * c50); simd::store(c, co +% 16u64, va * c51); co = co +% ldc;
+        simd::store(c, co, va * c60); simd::store(c, co +% 16u64, va * c61); co = co +% ldc;
+        simd::store(c, co, va * c70); simd::store(c, co +% 16u64, va * c71);
+    } else {
+        let vb: v16f32 = simd::broadcast::<v16f32>(beta);
+        simd::store(c, co, simd::fma(va, c00, vb * simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, c01, vb * simd::load::<v16f32>(c, co +% 16u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c10, vb * simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, c11, vb * simd::load::<v16f32>(c, co +% 16u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c20, vb * simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, c21, vb * simd::load::<v16f32>(c, co +% 16u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c30, vb * simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, c31, vb * simd::load::<v16f32>(c, co +% 16u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c40, vb * simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, c41, vb * simd::load::<v16f32>(c, co +% 16u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c50, vb * simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, c51, vb * simd::load::<v16f32>(c, co +% 16u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c60, vb * simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, c61, vb * simd::load::<v16f32>(c, co +% 16u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c70, vb * simd::load::<v16f32>(c, co)));
+        simd::store(c, co +% 16u64, simd::fma(va, c71, vb * simd::load::<v16f32>(c, co +% 16u64)));
+    }
+}
+
+/// Zero-pack zero-mmap direct AVX-512 `8x16` f64 microkernel for L2-resident row-major NN GEMM.
+@verify(checked)
+fn dgemm_direct_8x16_avx512(
+    a: Slice<f64>, a_row0: u64, lda: u64,
+    b: Slice<f64>, b_col0: u64, ldb: u64,
+    c: inout MutSlice<f64>, c_base: u64, ldc: u64,
+    alpha: f64, beta: f64, k: u64
+) -> void
+    effect(pure)
+{
+    let mut c00: v8f64 = simd::broadcast::<v8f64>(0.0); let mut c01: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut c10: v8f64 = simd::broadcast::<v8f64>(0.0); let mut c11: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut c20: v8f64 = simd::broadcast::<v8f64>(0.0); let mut c21: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut c30: v8f64 = simd::broadcast::<v8f64>(0.0); let mut c31: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut c40: v8f64 = simd::broadcast::<v8f64>(0.0); let mut c41: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut c50: v8f64 = simd::broadcast::<v8f64>(0.0); let mut c51: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut c60: v8f64 = simd::broadcast::<v8f64>(0.0); let mut c61: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut c70: v8f64 = simd::broadcast::<v8f64>(0.0); let mut c71: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let r0: u64 = a_row0;
+    let r1: u64 = r0 +% lda; let r2: u64 = r1 +% lda; let r3: u64 = r2 +% lda;
+    let r4: u64 = r3 +% lda; let r5: u64 = r4 +% lda; let r6: u64 = r5 +% lda; let r7: u64 = r6 +% lda;
+    let a0: Slice<f64> = a[r0..(r0 +% k)]; let a1: Slice<f64> = a[r1..(r1 +% k)];
+    let a2: Slice<f64> = a[r2..(r2 +% k)]; let a3: Slice<f64> = a[r3..(r3 +% k)];
+    let a4: Slice<f64> = a[r4..(r4 +% k)]; let a5: Slice<f64> = a[r5..(r5 +% k)];
+    let a6: Slice<f64> = a[r6..(r6 +% k)]; let a7: Slice<f64> = a[r7..(r7 +% k)];
+    let mut pb: u64 = b_col0;
+    if a0.len >= k && a1.len >= k && a2.len >= k && a3.len >= k && a4.len >= k && a5.len >= k && a6.len >= k && a7.len >= k {
+        for p in 0..k {
+            let b0: v8f64 = simd::load::<v8f64>(b, pb);
+            let b1: v8f64 = simd::load::<v8f64>(b, pb +% 8u64);
+            let mut av: v8f64 = simd::broadcast::<v8f64>(a0[p]);
+            c00 = simd::fma(av, b0, c00); c01 = simd::fma(av, b1, c01);
+            av = simd::broadcast::<v8f64>(a1[p]);
+            c10 = simd::fma(av, b0, c10); c11 = simd::fma(av, b1, c11);
+            av = simd::broadcast::<v8f64>(a2[p]);
+            c20 = simd::fma(av, b0, c20); c21 = simd::fma(av, b1, c21);
+            av = simd::broadcast::<v8f64>(a3[p]);
+            c30 = simd::fma(av, b0, c30); c31 = simd::fma(av, b1, c31);
+            av = simd::broadcast::<v8f64>(a4[p]);
+            c40 = simd::fma(av, b0, c40); c41 = simd::fma(av, b1, c41);
+            av = simd::broadcast::<v8f64>(a5[p]);
+            c50 = simd::fma(av, b0, c50); c51 = simd::fma(av, b1, c51);
+            av = simd::broadcast::<v8f64>(a6[p]);
+            c60 = simd::fma(av, b0, c60); c61 = simd::fma(av, b1, c61);
+            av = simd::broadcast::<v8f64>(a7[p]);
+            c70 = simd::fma(av, b0, c70); c71 = simd::fma(av, b1, c71);
+            pb = pb +% ldb;
+        }
+    }
+    let va: v8f64 = simd::broadcast::<v8f64>(alpha);
+    let mut co: u64 = c_base;
+    if beta == 0.0 {
+        simd::store(c, co, va * c00); simd::store(c, co +% 8u64, va * c01); co = co +% ldc;
+        simd::store(c, co, va * c10); simd::store(c, co +% 8u64, va * c11); co = co +% ldc;
+        simd::store(c, co, va * c20); simd::store(c, co +% 8u64, va * c21); co = co +% ldc;
+        simd::store(c, co, va * c30); simd::store(c, co +% 8u64, va * c31); co = co +% ldc;
+        simd::store(c, co, va * c40); simd::store(c, co +% 8u64, va * c41); co = co +% ldc;
+        simd::store(c, co, va * c50); simd::store(c, co +% 8u64, va * c51); co = co +% ldc;
+        simd::store(c, co, va * c60); simd::store(c, co +% 8u64, va * c61); co = co +% ldc;
+        simd::store(c, co, va * c70); simd::store(c, co +% 8u64, va * c71);
+    } else {
+        let vb: v8f64 = simd::broadcast::<v8f64>(beta);
+        simd::store(c, co, simd::fma(va, c00, vb * simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, c01, vb * simd::load::<v8f64>(c, co +% 8u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c10, vb * simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, c11, vb * simd::load::<v8f64>(c, co +% 8u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c20, vb * simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, c21, vb * simd::load::<v8f64>(c, co +% 8u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c30, vb * simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, c31, vb * simd::load::<v8f64>(c, co +% 8u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c40, vb * simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, c41, vb * simd::load::<v8f64>(c, co +% 8u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c50, vb * simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, c51, vb * simd::load::<v8f64>(c, co +% 8u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c60, vb * simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, c61, vb * simd::load::<v8f64>(c, co +% 8u64))); co = co +% ldc;
+        simd::store(c, co, simd::fma(va, c70, vb * simd::load::<v8f64>(c, co)));
+        simd::store(c, co +% 8u64, simd::fma(va, c71, vb * simd::load::<v8f64>(c, co +% 8u64)));
+    }
+}
+
+/// Contiguous GotoBLAS/BLIS `packA` (`mc x kc` panel into `MR`-tall micro-panels, 0-padded, branch-hoisted).
 @verify(checked)
 fn pack_a_f32(
     trans_a: bool, a: Slice<f32>, lda: u64,
@@ -1259,22 +1922,32 @@ fn pack_a_f32(
 ) -> void effect(pure) {
     let mut ir: u64 = 0u64;
     let mut dst: u64 = 0u64;
-    while ir < mc {
-        let rows_here: u64 = min_u64_blas(mr, mc -% ir);
-        for p in 0..kc {
-            let pk: u64 = pc +% p;
-            for r in 0..rows_here {
-                let row: u64 = ic +% ir +% r;
-                let mut idx: u64 = 0u64;
-                if !trans_a { idx = row *% lda +% pk; } else { idx = pk *% lda +% row; }
-                out[dst +% r] = a[idx];
+    if !trans_a {
+        while ir < mc {
+            let rows_here: u64 = min_u64_blas(mr, mc -% ir);
+            let row_base: u64 = (ic +% ir) *% lda +% pc;
+            for p in 0..kc {
+                let mut ao: u64 = row_base +% p;
+                for r in 0..rows_here {
+                    out[dst +% r] = a[ao];
+                    ao = ao +% lda;
+                }
+                for r in rows_here..mr { out[dst +% r] = 0.0f32; }
+                dst = dst +% mr;
             }
-            for r in rows_here..mr {
-                out[dst +% r] = 0.0f32;
-            }
-            dst = dst +% mr;
+            ir = ir +% mr;
         }
-        ir = ir +% mr;
+    } else {
+        while ir < mc {
+            let rows_here: u64 = min_u64_blas(mr, mc -% ir);
+            for p in 0..kc {
+                let ao: u64 = (pc +% p) *% lda +% ic +% ir;
+                for r in 0..rows_here { out[dst +% r] = a[ao +% r]; }
+                for r in rows_here..mr { out[dst +% r] = 0.0f32; }
+                dst = dst +% mr;
+            }
+            ir = ir +% mr;
+        }
     }
 }
 
@@ -1286,26 +1959,88 @@ fn pack_a_f64(
 ) -> void effect(pure) {
     let mut ir: u64 = 0u64;
     let mut dst: u64 = 0u64;
-    while ir < mc {
-        let rows_here: u64 = min_u64_blas(mr, mc -% ir);
-        for p in 0..kc {
-            let pk: u64 = pc +% p;
-            for r in 0..rows_here {
-                let row: u64 = ic +% ir +% r;
-                let mut idx: u64 = 0u64;
-                if !trans_a { idx = row *% lda +% pk; } else { idx = pk *% lda +% row; }
-                out[dst +% r] = a[idx];
+    if !trans_a {
+        while ir < mc {
+            let rows_here: u64 = min_u64_blas(mr, mc -% ir);
+            let row_base: u64 = (ic +% ir) *% lda +% pc;
+            for p in 0..kc {
+                let mut ao: u64 = row_base +% p;
+                for r in 0..rows_here {
+                    out[dst +% r] = a[ao];
+                    ao = ao +% lda;
+                }
+                for r in rows_here..mr { out[dst +% r] = 0.0; }
+                dst = dst +% mr;
             }
-            for r in rows_here..mr {
-                out[dst +% r] = 0.0;
-            }
-            dst = dst +% mr;
+            ir = ir +% mr;
         }
-        ir = ir +% mr;
+    } else {
+        while ir < mc {
+            let rows_here: u64 = min_u64_blas(mr, mc -% ir);
+            for p in 0..kc {
+                let ao: u64 = (pc +% p) *% lda +% ic +% ir;
+                for r in 0..rows_here { out[dst +% r] = a[ao +% r]; }
+                for r in rows_here..mr { out[dst +% r] = 0.0; }
+                dst = dst +% mr;
+            }
+            ir = ir +% mr;
+        }
     }
 }
 
-/// Contiguous GotoBLAS/BLIS `packB` (`kc x nc` panel into `NR`-wide micro-panels, 0-padded).
+/// Contiguous GotoBLAS/BLIS `packB` (`kc x nc` panel into `NR`-wide micro-panels, SIMD fast path).
+@verify(checked)
+fn pack_b_f32_avx512(b: Slice<f32>, ldb: u64, pc: u64, jc: u64, kc: u64, nc: u64, out: inout MutSlice<f32>) -> void effect(pure) {
+    let mut jr: u64 = 0u64;
+    let mut dst: u64 = 0u64;
+    while jr < nc {
+        let cols_here: u64 = min_u64_blas(32u64, nc -% jr);
+        let mut bo: u64 = pc *% ldb +% jc +% jr;
+        if cols_here == 32u64 {
+            for _p in 0..kc {
+                simd::store(out, dst, simd::load::<v16f32>(b, bo));
+                simd::store(out, dst +% 16u64, simd::load::<v16f32>(b, bo +% 16u64));
+                bo = bo +% ldb;
+                dst = dst +% 32u64;
+            }
+        } else {
+            for _p in 0..kc {
+                for c in 0..cols_here { out[dst +% c] = b[bo +% c]; }
+                for c in cols_here..32u64 { out[dst +% c] = 0.0f32; }
+                bo = bo +% ldb;
+                dst = dst +% 32u64;
+            }
+        }
+        jr = jr +% 32u64;
+    }
+}
+
+@verify(checked)
+fn pack_b_f64_avx512(b: Slice<f64>, ldb: u64, pc: u64, jc: u64, kc: u64, nc: u64, out: inout MutSlice<f64>) -> void effect(pure) {
+    let mut jr: u64 = 0u64;
+    let mut dst: u64 = 0u64;
+    while jr < nc {
+        let cols_here: u64 = min_u64_blas(16u64, nc -% jr);
+        let mut bo: u64 = pc *% ldb +% jc +% jr;
+        if cols_here == 16u64 {
+            for _p in 0..kc {
+                simd::store(out, dst, simd::load::<v8f64>(b, bo));
+                simd::store(out, dst +% 8u64, simd::load::<v8f64>(b, bo +% 8u64));
+                bo = bo +% ldb;
+                dst = dst +% 16u64;
+            }
+        } else {
+            for _p in 0..kc {
+                for c in 0..cols_here { out[dst +% c] = b[bo +% c]; }
+                for c in cols_here..16u64 { out[dst +% c] = 0.0; }
+                bo = bo +% ldb;
+                dst = dst +% 16u64;
+            }
+        }
+        jr = jr +% 16u64;
+    }
+}
+
 @verify(checked)
 fn pack_b_f32(
     trans_b: bool, b: Slice<f32>, ldb: u64,
@@ -1314,22 +2049,29 @@ fn pack_b_f32(
 ) -> void effect(pure) {
     let mut jr: u64 = 0u64;
     let mut dst: u64 = 0u64;
-    while jr < nc {
-        let cols_here: u64 = min_u64_blas(nr, nc -% jr);
-        for p in 0..kc {
-            let pk: u64 = pc +% p;
-            for c in 0..cols_here {
-                let col: u64 = jc +% jr +% c;
-                let mut idx: u64 = 0u64;
-                if !trans_b { idx = pk *% ldb +% col; } else { idx = col *% ldb +% pk; }
-                out[dst +% c] = b[idx];
+    if !trans_b {
+        while jr < nc {
+            let cols_here: u64 = min_u64_blas(nr, nc -% jr);
+            let mut bo: u64 = pc *% ldb +% jc +% jr;
+            for _p in 0..kc {
+                for c in 0..cols_here { out[dst +% c] = b[bo +% c]; }
+                for c in cols_here..nr { out[dst +% c] = 0.0f32; }
+                bo = bo +% ldb;
+                dst = dst +% nr;
             }
-            for c in cols_here..nr {
-                out[dst +% c] = 0.0f32;
-            }
-            dst = dst +% nr;
+            jr = jr +% nr;
         }
-        jr = jr +% nr;
+    } else {
+        while jr < nc {
+            let cols_here: u64 = min_u64_blas(nr, nc -% jr);
+            for p in 0..kc {
+                let pk: u64 = pc +% p;
+                for c in 0..cols_here { out[dst +% c] = b[(jc +% jr +% c) *% ldb +% pk]; }
+                for c in cols_here..nr { out[dst +% c] = 0.0f32; }
+                dst = dst +% nr;
+            }
+            jr = jr +% nr;
+        }
     }
 }
 
@@ -1341,22 +2083,29 @@ fn pack_b_f64(
 ) -> void effect(pure) {
     let mut jr: u64 = 0u64;
     let mut dst: u64 = 0u64;
-    while jr < nc {
-        let cols_here: u64 = min_u64_blas(nr, nc -% jr);
-        for p in 0..kc {
-            let pk: u64 = pc +% p;
-            for c in 0..cols_here {
-                let col: u64 = jc +% jr +% c;
-                let mut idx: u64 = 0u64;
-                if !trans_b { idx = pk *% ldb +% col; } else { idx = col *% ldb +% pk; }
-                out[dst +% c] = b[idx];
+    if !trans_b {
+        while jr < nc {
+            let cols_here: u64 = min_u64_blas(nr, nc -% jr);
+            let mut bo: u64 = pc *% ldb +% jc +% jr;
+            for _p in 0..kc {
+                for c in 0..cols_here { out[dst +% c] = b[bo +% c]; }
+                for c in cols_here..nr { out[dst +% c] = 0.0; }
+                bo = bo +% ldb;
+                dst = dst +% nr;
             }
-            for c in cols_here..nr {
-                out[dst +% c] = 0.0;
-            }
-            dst = dst +% nr;
+            jr = jr +% nr;
         }
-        jr = jr +% nr;
+    } else {
+        while jr < nc {
+            let cols_here: u64 = min_u64_blas(nr, nc -% jr);
+            for p in 0..kc {
+                let pk: u64 = pc +% p;
+                for c in 0..cols_here { out[dst +% c] = b[(jc +% jr +% c) *% ldb +% pk]; }
+                for c in cols_here..nr { out[dst +% c] = 0.0; }
+                dst = dst +% nr;
+            }
+            jr = jr +% nr;
+        }
     }
 }
 
@@ -1384,12 +2133,37 @@ fn sgemm(
 
     let caps: u64 = cpu::runtime_caps();
     if (caps & BLAS_CAP_AVX512) != 0u64 {
+        // Zero-pack zero-mmap direct AVX-512 fast path for L2-resident NN matrices
+        if !trans_a && !trans_b && (m & 7u64) == 0u64 && (n & 31u64) == 0u64 && k <= 256u64 && m <= 256u64 && n <= 256u64 {
+            let mut ii: u64 = 0u64;
+            while ii < m {
+                let a_r0: u64 = ii *% lda;
+                let c_r0: u64 = ii *% ldc;
+                let mut jj: u64 = 0u64;
+                while jj < n {
+                    sgemm_direct_8x32_avx512(a, a_r0, lda, b, jj, ldb, c, c_r0 +% jj, ldc, alpha, beta, k);
+                    jj = jj +% 32u64;
+                }
+                ii = ii +% 8u64;
+            }
+            return;
+        }
         let mr: u64 = 12u64;
         let nr: u64 = 32u64;
         let mc_blk: u64 = 96u64;
         let kc_blk: u64 = 256u64;
         let nc_blk: u64 = 256u64;
-        // 64B-aligned arena scratch for contiguous packA (96*256*4=96KB) + packB (256*256*4=256KB) + c_tile (384*4=1.5KB)
+        // Scale C by beta only when needed (beta==0 full interior tiles overwrite directly!)
+        if beta != 1.0f32 {
+            for i in 0..m {
+                let ro: u64 = i *% ldc;
+                if beta == 0.0f32 {
+                    for j in 0..n { c[ro +% j] = 0.0f32; }
+                } else {
+                    for j in 0..n { c[ro +% j] = c[ro +% j] * beta; }
+                }
+            }
+        }
         arena scratch(524288u64) {
             let mut a_pack: MutSlice<f32> = scratch.alloc_slice::<f32>(mc_blk *% kc_blk);
             let mut b_pack: MutSlice<f32> = scratch.alloc_slice::<f32>(kc_blk *% nc_blk);
@@ -1402,7 +2176,11 @@ fn sgemm(
                 let mut pc: u64 = 0u64;
                 while pc < k {
                     let kc: u64 = min_u64_blas(kc_blk, k -% pc);
-                    pack_b_f32(trans_b, b, ldb, pc, jc, kc, nc, nr, b_pack);
+                    if !trans_b {
+                        pack_b_f32_avx512(b, ldb, pc, jc, kc, nc, b_pack);
+                    } else {
+                        pack_b_f32(trans_b, b, ldb, pc, jc, kc, nc, nr, b_pack);
+                    }
                     let mut ic: u64 = 0u64;
                     while ic < m {
                         let mc: u64 = min_u64_blas(mc_blk, m -% ic);
@@ -1411,20 +2189,25 @@ fn sgemm(
                         let mut b_off: u64 = 0u64;
                         while jr < nc {
                             let cols_here: u64 = min_u64_blas(nr, nc -% jr);
-                            let b_sub: Slice<f32> = b_pack[b_off..b_off +% kc *% nr];
                             let mut ir: u64 = 0u64;
                             let mut a_off: u64 = 0u64;
                             while ir < mc {
                                 let rows_here: u64 = min_u64_blas(mr, mc -% ir);
-                                let a_sub: Slice<f32> = a_pack[a_off..a_off +% kc *% mr];
-                                if kc <= 4096u64 && a_sub.len >= kc * 12u64 && b_sub.len >= kc * 32u64 {
-                                    sgemm_ukernel_12x32_avx512(a_sub, b_sub, c_tile, kc);
-                                }
-                                for r in 0..rows_here {
-                                    let crow: u64 = (ic +% ir +% r) *% ldc +% jc +% jr;
-                                    let trow: u64 = r *% nr;
-                                    for col in 0..cols_here {
-                                        c[crow +% col] = c[crow +% col] + alpha * c_tile[trow +% col];
+                                if rows_here == 12u64 && cols_here == 32u64 {
+                                    let c_base: u64 = (ic +% ir) *% ldc +% jc +% jr;
+                                    sgemm_ukernel_12x32_avx512_c(a_pack, a_off, b_pack, b_off, c, c_base, ldc, alpha, pc > 0u64 || beta != 0.0f32, kc);
+                                } else {
+                                    let b_sub: Slice<f32> = b_pack[b_off..b_off +% kc *% nr];
+                                    let a_sub: Slice<f32> = a_pack[a_off..a_off +% kc *% mr];
+                                    if kc <= 4096u64 && a_sub.len >= kc * 12u64 && b_sub.len >= kc * 32u64 {
+                                        sgemm_ukernel_12x32_avx512(a_sub, b_sub, c_tile, kc);
+                                    }
+                                    for r in 0..rows_here {
+                                        let crow: u64 = (ic +% ir +% r) *% ldc +% jc +% jr;
+                                        let trow: u64 = r *% nr;
+                                        for col in 0..cols_here {
+                                            c[crow +% col] = c[crow +% col] + alpha * c_tile[trow +% col];
+                                        }
                                     }
                                 }
                                 a_off = a_off +% kc *% mr;
@@ -1563,10 +2346,25 @@ fn dgemm(
 
     let caps: u64 = cpu::runtime_caps();
     if (caps & BLAS_CAP_AVX512) != 0u64 {
+        // Zero-pack zero-mmap direct AVX-512 fast path for L2-resident NN matrices
+        if !trans_a && !trans_b && (m & 7u64) == 0u64 && (n & 15u64) == 0u64 && k <= 256u64 && m <= 256u64 && n <= 256u64 {
+            let mut ii: u64 = 0u64;
+            while ii < m {
+                let a_r0: u64 = ii *% lda;
+                let c_r0: u64 = ii *% ldc;
+                let mut jj: u64 = 0u64;
+                while jj < n {
+                    dgemm_direct_8x16_avx512(a, a_r0, lda, b, jj, ldb, c, c_r0 +% jj, ldc, alpha, beta, k);
+                    jj = jj +% 16u64;
+                }
+                ii = ii +% 8u64;
+            }
+            return;
+        }
         let mr: u64 = 12u64;
         let nr: u64 = 16u64;
         let mc_blk: u64 = 48u64;
-        let kc_blk: u64 = 192u64;
+        let kc_blk: u64 = 256u64;
         let nc_blk: u64 = 128u64;
         arena scratch(524288u64) {
             let mut a_pack: MutSlice<f64> = scratch.alloc_slice::<f64>(mc_blk *% kc_blk);
@@ -1580,7 +2378,11 @@ fn dgemm(
                 let mut pc: u64 = 0u64;
                 while pc < k {
                     let kc: u64 = min_u64_blas(kc_blk, k -% pc);
-                    pack_b_f64(trans_b, b, ldb, pc, jc, kc, nc, nr, b_pack);
+                    if !trans_b {
+                        pack_b_f64_avx512(b, ldb, pc, jc, kc, nc, b_pack);
+                    } else {
+                        pack_b_f64(trans_b, b, ldb, pc, jc, kc, nc, nr, b_pack);
+                    }
                     let mut ic: u64 = 0u64;
                     while ic < m {
                         let mc: u64 = min_u64_blas(mc_blk, m -% ic);
@@ -1589,20 +2391,25 @@ fn dgemm(
                         let mut b_off: u64 = 0u64;
                         while jr < nc {
                             let cols_here: u64 = min_u64_blas(nr, nc -% jr);
-                            let b_sub: Slice<f64> = b_pack[b_off..b_off +% kc *% nr];
                             let mut ir: u64 = 0u64;
                             let mut a_off: u64 = 0u64;
                             while ir < mc {
                                 let rows_here: u64 = min_u64_blas(mr, mc -% ir);
-                                let a_sub: Slice<f64> = a_pack[a_off..a_off +% kc *% mr];
-                                if kc <= 4096u64 && a_sub.len >= kc * 12u64 && b_sub.len >= kc * 16u64 {
-                                    dgemm_ukernel_12x16_avx512(a_sub, b_sub, c_tile, kc);
-                                }
-                                for r in 0..rows_here {
-                                    let crow: u64 = (ic +% ir +% r) *% ldc +% jc +% jr;
-                                    let trow: u64 = r *% nr;
-                                    for col in 0..cols_here {
-                                        c[crow +% col] = c[crow +% col] + alpha * c_tile[trow +% col];
+                                if rows_here == 12u64 && cols_here == 16u64 {
+                                    let c_base: u64 = (ic +% ir) *% ldc +% jc +% jr;
+                                    dgemm_ukernel_12x16_avx512_c(a_pack, a_off, b_pack, b_off, c, c_base, ldc, alpha, pc > 0u64 || beta != 0.0, kc);
+                                } else {
+                                    let b_sub: Slice<f64> = b_pack[b_off..b_off +% kc *% nr];
+                                    let a_sub: Slice<f64> = a_pack[a_off..a_off +% kc *% mr];
+                                    if kc <= 4096u64 && a_sub.len >= kc * 12u64 && b_sub.len >= kc * 16u64 {
+                                        dgemm_ukernel_12x16_avx512(a_sub, b_sub, c_tile, kc);
+                                    }
+                                    for r in 0..rows_here {
+                                        let crow: u64 = (ic +% ir +% r) *% ldc +% jc +% jr;
+                                        let trow: u64 = r *% nr;
+                                        for col in 0..cols_here {
+                                            c[crow +% col] = c[crow +% col] + alpha * c_tile[trow +% col];
+                                        }
                                     }
                                 }
                                 a_off = a_off +% kc *% mr;
@@ -1747,11 +2554,96 @@ fn ssyrk(
 }
 
 @verify(checked)
+fn dsyrk_4col_avx512(
+    k: u64, a: Slice<f64>, ri: u64, r0: u64, r1: u64, r2: u64, r3: u64,
+    alpha: f64, beta: f64, c: inout MutSlice<f64>, cj0: u64
+) -> void
+    effect(pure)
+{
+    if cj0 > c.len || 4u64 > c.len - cj0 { return; }
+    let mut s0: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut s1: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut s2: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut s3: v8f64 = simd::broadcast::<v8f64>(0.0);
+    let mut p: u64 = 0u64;
+    while p +% 8u64 <= k {
+        let ai: v8f64 = simd::load::<v8f64>(a, ri +% p);
+        s0 = simd::fma(ai, simd::load::<v8f64>(a, r0 +% p), s0);
+        s1 = simd::fma(ai, simd::load::<v8f64>(a, r1 +% p), s1);
+        s2 = simd::fma(ai, simd::load::<v8f64>(a, r2 +% p), s2);
+        s3 = simd::fma(ai, simd::load::<v8f64>(a, r3 +% p), s3);
+        p = p +% 8u64;
+    }
+    let mut d0: f64 = simd::hsum(s0);
+    let mut d1: f64 = simd::hsum(s1);
+    let mut d2: f64 = simd::hsum(s2);
+    let mut d3: f64 = simd::hsum(s3);
+    while p < k {
+        let av: f64 = a[ri +% p];
+        d0 = d0 + av * a[r0 +% p];
+        d1 = d1 + av * a[r1 +% p];
+        d2 = d2 + av * a[r2 +% p];
+        d3 = d3 + av * a[r3 +% p];
+        p = p +% 1u64;
+    }
+    if beta == 0.0 {
+        c[cj0] = alpha * d0; c[cj0 +% 1u64] = alpha * d1;
+        c[cj0 +% 2u64] = alpha * d2; c[cj0 +% 3u64] = alpha * d3;
+    } else {
+        c[cj0] = alpha * d0 + beta * c[cj0];
+        c[cj0 +% 1u64] = alpha * d1 + beta * c[cj0 +% 1u64];
+        c[cj0 +% 2u64] = alpha * d2 + beta * c[cj0 +% 2u64];
+        c[cj0 +% 3u64] = alpha * d3 + beta * c[cj0 +% 3u64];
+    }
+}
+
+@verify(checked)
 fn dsyrk(
     upper: bool, trans: bool, n: u64, k: u64,
     alpha: f64, a: Slice<f64>, lda: u64,
     beta: f64, c: inout MutSlice<f64>, ldc: u64
 ) -> void effect(pure) {
+    let caps: u64 = cpu::runtime_caps();
+    if !trans && (caps & BLAS_CAP_AVX512) != 0u64 {
+        for i in 0..n {
+            let mut j0: u64 = 0u64;
+            if upper { j0 = i; } else { j0 = 0u64; }
+            let mut j1: u64 = 0u64;
+            if upper { j1 = n; } else { j1 = i +% 1u64; }
+            let crow: u64 = i *% ldc;
+            let ri: u64 = i *% lda;
+            let mut j: u64 = j0;
+            while j +% 4u64 <= j1 {
+                let r0: u64 = j *% lda;
+                let r1: u64 = r0 +% lda;
+                let r2: u64 = r1 +% lda;
+                let r3: u64 = r2 +% lda;
+                let cj0: u64 = crow +% j;
+                if ri <= a.len && a.len - ri >= k
+                    && r0 <= a.len && a.len - r0 >= k
+                    && r1 <= a.len && a.len - r1 >= k
+                    && r2 <= a.len && a.len - r2 >= k
+                    && r3 <= a.len && a.len - r3 >= k
+                    && cj0 <= c.len && c.len - cj0 >= 4u64
+                {
+                    dsyrk_4col_avx512(k, a, ri, r0, r1, r2, r3, alpha, beta, c, cj0);
+                }
+                j = j +% 4u64;
+            }
+            while j < j1 {
+                let rj: u64 = j *% lda;
+                let mut sum: f64 = 0.0;
+                if ri <= a.len && a.len - ri >= k && rj <= a.len && a.len - rj >= k {
+                    sum = ddot_off_avx512(k, a, ri, a, rj);
+                }
+                let mut cv: f64 = 0.0;
+                if beta != 0.0 { cv = beta * c[crow +% j]; }
+                c[crow +% j] = alpha * sum + cv;
+                j = j +% 1u64;
+            }
+        }
+        return;
+    }
     for i in 0..n {
         let mut j0: u64 = 0u64;
         if upper { j0 = i; } else { j0 = 0u64; }
@@ -2084,14 +2976,28 @@ fn strsm(
 }
 
 @verify(checked)
+@fast_math
+fn dtrsm_row_sub_avx512(n: u64, neg_a: f64, b: inout MutSlice<f64>, src_off: u64, dst_off: u64) -> void
+    effect(pure)
+{
+    if src_off > b.len || n > b.len - src_off || dst_off > b.len || n > b.len - dst_off { return; }
+    for j in 0..n {
+        b[dst_off +% j] = b[dst_off +% j] + neg_a * b[src_off +% j];
+    }
+}
+
+@verify(checked)
+@fast_math
 fn dtrsm(
     side_left: bool, upper: bool, trans: bool, unit_diag: bool,
     m: u64, n: u64, alpha: f64, a: Slice<f64>, lda: u64,
     b: inout MutSlice<f64>, ldb: u64
 ) -> void effect(pure) {
-    for i in 0..m {
-        let ro: u64 = i *% ldb;
-        for j in 0..n { b[ro +% j] = alpha * b[ro +% j]; }
+    if alpha != 1.0 {
+        for i in 0..m {
+            let ro: u64 = i *% ldb;
+            for j in 0..n { b[ro +% j] = alpha * b[ro +% j]; }
+        }
     }
     if side_left {
         let mut eff_upper: bool = false;
@@ -2100,30 +3006,157 @@ fn dtrsm(
             let mut rev: u64 = m;
             while rev > 0u64 {
                 rev = rev -% 1u64;
-                let mut diag: f64 = 0.0;
-                if unit_diag { diag = 1.0; } else { diag = a[rev *% lda +% rev]; }
-                for j in 0..n {
-                    let mut s: f64 = b[rev *% ldb +% j];
-                    for p in (rev +% 1u64)..m {
-                        let mut a_rp: f64 = 0.0;
-                        if !trans { a_rp = a[rev *% lda +% p]; } else { a_rp = a[p *% lda +% rev]; }
-                        s = s - a_rp * b[p *% ldb +% j];
+                let dst_row: u64 = rev *% ldb;
+                let mut p: u64 = rev +% 1u64;
+                if !trans && ldb >= n {
+                    let arow: u64 = rev *% lda;
+                    while p +% 4u64 <= m {
+                        let a0: f64 = a[arow +% p];
+                        let a1: f64 = a[arow +% p +% 1u64];
+                        let a2: f64 = a[arow +% p +% 2u64];
+                        let a3: f64 = a[arow +% p +% 3u64];
+                        let sr0: u64 = p *% ldb;
+                        let sr1: u64 = sr0 +% ldb;
+                        let sr2: u64 = sr1 +% ldb;
+                        let sr3: u64 = sr2 +% ldb;
+                        for j in 0..n {
+                            b[dst_row +% j] = (((b[dst_row +% j] - a0 * b[sr0 +% j]) - a1 * b[sr1 +% j]) - a2 * b[sr2 +% j]) - a3 * b[sr3 +% j];
+                        }
+                        p = p +% 4u64;
                     }
-                    b[rev *% ldb +% j] = s / diag;
+                }
+                while p < m {
+                    let mut a_rp: f64 = 0.0;
+                    if !trans { a_rp = a[rev *% lda +% p]; } else { a_rp = a[p *% lda +% rev]; }
+                    if a_rp != 0.0 {
+                        let src_row: u64 = p *% ldb;
+                        for j in 0..n { b[dst_row +% j] = b[dst_row +% j] - a_rp * b[src_row +% j]; }
+                    }
+                    p = p +% 1u64;
+                }
+                if !unit_diag {
+                    let inv: f64 = 1.0 / a[rev *% lda +% rev];
+                    for j in 0..n { b[dst_row +% j] = b[dst_row +% j] * inv; }
                 }
             }
         } else {
-            for i in 0..m {
-                let mut diag: f64 = 0.0;
-                if unit_diag { diag = 1.0; } else { diag = a[i *% lda +% i]; }
-                for j in 0..n {
-                    let mut s: f64 = b[i *% ldb +% j];
-                    for p in 0..i {
+            let caps: u64 = cpu::runtime_caps();
+            if !trans && (caps & BLAS_CAP_AVX512) != 0u64 && m >= 64u64 && n >= 16u64 && n <= 256u64 && ldb >= n {
+                // Blocked Level-3 TRSM (`nb = 16`, L1D-resident 32 KiB Tier-1 stack arena panel -> 0 mmap, Law-3 disjoint!):
+                // solve 16x16 diagonal panel, pack B[jb..jb+kb, 0..n] into stack arena `b_pan`, then run trailing
+                // Level-3 GEMM `B[jb+kb..m, 0..n] -= A[jb+kb..m, jb..jb+kb] * b_pan` via AVX-512 8x16 microkernel!
+                arena bp_ar(32768u64) {
+                    let mut b_pan: MutSlice<f64> = bp_ar.alloc_slice::<f64>(4096u64);
+                    let nb: u64 = 16u64;
+                    let mut jb: u64 = 0u64;
+                    while jb < m {
+                        let kb: u64 = min_u64_blas(nb, m -% jb);
+                        // 1) Solve diagonal panel rows `jb .. jb+kb`
+                        for i in jb..(jb +% kb) {
+                            let dst_row: u64 = i *% ldb;
+                            let arow: u64 = i *% lda;
+                            let mut p: u64 = jb;
+                            while p +% 4u64 <= i {
+                                let a0: f64 = a[arow +% p];
+                                let a1: f64 = a[arow +% p +% 1u64];
+                                let a2: f64 = a[arow +% p +% 2u64];
+                                let a3: f64 = a[arow +% p +% 3u64];
+                                let sr0: u64 = p *% ldb;
+                                let sr1: u64 = sr0 +% ldb;
+                                let sr2: u64 = sr1 +% ldb;
+                                let sr3: u64 = sr2 +% ldb;
+                                for j in 0..n {
+                                    b[dst_row +% j] = (((b[dst_row +% j] - a0 * b[sr0 +% j]) - a1 * b[sr1 +% j]) - a2 * b[sr2 +% j]) - a3 * b[sr3 +% j];
+                                }
+                                p = p +% 4u64;
+                            }
+                            while p < i {
+                                let a_ip: f64 = a[arow +% p];
+                                if a_ip != 0.0 {
+                                    let src_row: u64 = p *% ldb;
+                                    for j in 0..n { b[dst_row +% j] = b[dst_row +% j] - a_ip * b[src_row +% j]; }
+                                }
+                                p = p +% 1u64;
+                            }
+                            if !unit_diag {
+                                let inv: f64 = 1.0 / a[arow +% i];
+                                for j in 0..n { b[dst_row +% j] = b[dst_row +% j] * inv; }
+                            }
+                            // Pack solved row into L1D-resident Law-3 disjoint `b_pan`
+                            let pan_ro: u64 = (i -% jb) *% n;
+                            for j in 0..n { b_pan[pan_ro +% j] = b[dst_row +% j]; }
+                        }
+                        // 2) Trailing Level-3 GEMM update on rows `jb+kb .. m`!
+                        let rem_m: u64 = m -% (jb +% kb);
+                        if rem_m > 0u64 {
+                            let mut i: u64 = jb +% kb;
+                            while i +% 8u64 <= m {
+                                let mut j: u64 = 0u64;
+                                while j +% 16u64 <= n {
+                                    dgemm_direct_8x16_avx512(a, i *% lda +% jb, lda, b_pan, j, n, b, i *% ldb +% j, ldb, -1.0, 1.0, kb);
+                                    j = j +% 16u64;
+                                }
+                                while j < n {
+                                    for r in 0..8u64 {
+                                        let ir: u64 = i +% r;
+                                        let mut s: f64 = 0.0;
+                                        for p in 0..kb { s = s + a[ir *% lda +% jb +% p] * b_pan[p *% n +% j]; }
+                                        b[ir *% ldb +% j] = b[ir *% ldb +% j] - s;
+                                    }
+                                    j = j +% 1u64;
+                                }
+                                i = i +% 8u64;
+                            }
+                            while i < m {
+                                let dst_row: u64 = i *% ldb;
+                                let arow: u64 = i *% lda;
+                                for p in 0..kb {
+                                    let a_ip: f64 = a[arow +% jb +% p];
+                                    if a_ip != 0.0 {
+                                        let pan_ro: u64 = p *% n;
+                                        for j in 0..n { b[dst_row +% j] = b[dst_row +% j] - a_ip * b_pan[pan_ro +% j]; }
+                                    }
+                                }
+                                i = i +% 1u64;
+                            }
+                        }
+                        jb = jb +% kb;
+                    }
+                }
+            } else {
+                for i in 0..m {
+                    let dst_row: u64 = i *% ldb;
+                    let mut p: u64 = 0u64;
+                    if !trans && ldb >= n {
+                        let arow: u64 = i *% lda;
+                        while p +% 4u64 <= i {
+                            let a0: f64 = a[arow +% p];
+                            let a1: f64 = a[arow +% p +% 1u64];
+                            let a2: f64 = a[arow +% p +% 2u64];
+                            let a3: f64 = a[arow +% p +% 3u64];
+                            let sr0: u64 = p *% ldb;
+                            let sr1: u64 = sr0 +% ldb;
+                            let sr2: u64 = sr1 +% ldb;
+                            let sr3: u64 = sr2 +% ldb;
+                            for j in 0..n {
+                                b[dst_row +% j] = (((b[dst_row +% j] - a0 * b[sr0 +% j]) - a1 * b[sr1 +% j]) - a2 * b[sr2 +% j]) - a3 * b[sr3 +% j];
+                            }
+                            p = p +% 4u64;
+                        }
+                    }
+                    while p < i {
                         let mut a_ip: f64 = 0.0;
                         if !trans { a_ip = a[i *% lda +% p]; } else { a_ip = a[p *% lda +% i]; }
-                        s = s - a_ip * b[p *% ldb +% j];
+                        if a_ip != 0.0 {
+                            let src_row: u64 = p *% ldb;
+                            for j in 0..n { b[dst_row +% j] = b[dst_row +% j] - a_ip * b[src_row +% j]; }
+                        }
+                        p = p +% 1u64;
                     }
-                    b[i *% ldb +% j] = s / diag;
+                    if !unit_diag {
+                        let inv: f64 = 1.0 / a[i *% lda +% i];
+                        for j in 0..n { b[dst_row +% j] = b[dst_row +% j] * inv; }
+                    }
                 }
             }
         }

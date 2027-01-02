@@ -123,6 +123,22 @@ pub fn optimize_module_with_config(module: &mut MirModule, cfg: PassConfig) -> O
             }
         }
     }
+    // Wave-27 (`PLT-031`): O3 Constant-Trip Loop Unrolling (full `<=16`, 4x for `32/48/64` non-FP loops)
+    // followed by non-escaping small constant-index `Array` SROA + cleanup optimize pass!
+    if cfg.vector_hints && cfg.const_fold && cfg.copy_prop && cfg.dce {
+        let post_cfg = PassConfig { vector_hints: false, inline: false, ..cfg };
+        for f in &mut module.funcs {
+            let did_unroll = unroll_const_loops(f, &mut stats);
+            let did_sroa = sroa_small_arrays(f, &fn_inout_masks, &mut stats);
+            if did_unroll || did_sroa {
+                renumber_blocks_rpo(f);
+                optimize_fn(f, &fn_inout_masks, post_cfg, &mut stats);
+                if did_unroll && sroa_small_arrays(f, &fn_inout_masks, &mut stats) {
+                    optimize_fn(f, &fn_inout_masks, post_cfg, &mut stats);
+                }
+            }
+        }
+    }
     if cfg.verify_each_pass {
         if let Err(e) = verify_mir(module) {
             panic!("MIR verification failed after optimize_module_with_config: {}", e);
@@ -2386,7 +2402,11 @@ struct InlineCandidate {
 }
 
 fn is_inline_param_ty(ty: &MirType) -> bool {
-    matches!(ty, MirType::Prim(_) | MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Struct(_))
+    match ty {
+        MirType::Prim(_) | MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Struct(_) => true,
+        MirType::Array { elem, len } => *len >= 1 && *len <= 32 && *elem != PrimType::Void,
+        _ => false,
+    }
 }
 
 fn is_inline_ret_ty(ty: &MirType) -> bool {
@@ -2397,6 +2417,7 @@ fn types_inline_compatible(caller_ty: &MirType, callee_ty: &MirType) -> bool {
     match (caller_ty, callee_ty) {
         (MirType::Prim(a), MirType::Prim(b)) => a == b,
         (MirType::Struct(a), MirType::Struct(b)) => a == b,
+        (MirType::Array { elem: e1, len: n1 }, MirType::Array { elem: e2, len: n2 }) => e1 == e2 && n1 == n2,
         (
             MirType::Slice { elem: e1, .. } | MirType::MutSlice { elem: e1, .. },
             MirType::Slice { elem: e2, .. } | MirType::MutSlice { elem: e2, .. },
@@ -2532,7 +2553,7 @@ fn analyze_inline_candidate(
                     mark_ref(&mut referenced, *agg);
                 }
                 MirInst::InoutWriteBack { param, val, ty } => {
-                    if !matches!(ty, MirType::Prim(_) | MirType::Struct(_)) {
+                    if !matches!(ty, MirType::Prim(_) | MirType::Struct(_) | MirType::Array { .. }) {
                         return None;
                     }
                     if !callee.params.iter().any(|p| p.vreg == *param && p.is_inout && is_value_inout_ty(&p.ty)) {
@@ -3508,8 +3529,8 @@ fn sroa_struct_vregs(
     loop {
         let mut chg = false;
         for &(d, s) in &copy_edges {
-            if eligible[d] != eligible[s] {
-                eligible[d] = false;
+            // If `d` is no longer eligible, `s` (which is copied into non-SROA `d`) cannot be SROA'd either!
+            if !eligible[d] && eligible[s] {
                 eligible[s] = false;
                 chg = true;
             }
@@ -3583,6 +3604,513 @@ fn sroa_struct_vregs(
         }
         bb.insts = new_insts;
     }
+}
+
+    /// Wave-27 (`PLT-031`): Helper to remap VRegs inside a cloned single-block loop body instruction.
+    fn remap_unroll_inst(inst: &MirInst, vmap: &HashMap<VReg, VReg>) -> Option<MirInst> {
+        let rm = |v: VReg| -> VReg { *vmap.get(&v).unwrap_or(&v) };
+        Some(match inst.clone() {
+            MirInst::ConstInt { dst, ty, val } => MirInst::ConstInt { dst: rm(dst), ty, val },
+            MirInst::ConstFloat { dst, ty, bits } => MirInst::ConstFloat { dst: rm(dst), ty, bits },
+            MirInst::ConstBool { dst, val } => MirInst::ConstBool { dst: rm(dst), val },
+            MirInst::Copy { dst, src, ty } => MirInst::Copy { dst: rm(dst), src: rm(src), ty },
+            MirInst::Unary { dst, op, src, ty, span } => MirInst::Unary { dst: rm(dst), op, src: rm(src), ty, span },
+            MirInst::Binary { dst, op, lhs, rhs, ty, no_overflow_proven, span } => MirInst::Binary {
+                dst: rm(dst), op, lhs: rm(lhs), rhs: rm(rhs), ty, no_overflow_proven, span,
+            },
+            MirInst::Cast { dst, src, from, to, span } => MirInst::Cast { dst: rm(dst), src: rm(src), from, to, span },
+            MirInst::SliceLen { dst, slice } => MirInst::SliceLen { dst: rm(dst), slice: rm(slice) },
+            MirInst::Load { dst, base, index, elem, col, bounds, align, alias, span } => MirInst::Load {
+                dst: rm(dst), base: rm(base), index: rm(index), elem, col, bounds, align, alias, span,
+            },
+            MirInst::Store { base, index, val, elem, col, bounds, align, alias, span } => MirInst::Store {
+                base: rm(base), index: rm(index), val: rm(val), elem, col, bounds, align, alias, span,
+            },
+            MirInst::ArrayLoad { dst, base, index, elem, len, bounds, span } => MirInst::ArrayLoad {
+                dst: rm(dst), base: rm(base), index: rm(index), elem, len, bounds, span,
+            },
+            MirInst::ArrayStore { base, index, val, elem, len, bounds, span } => MirInst::ArrayStore {
+                base: rm(base), index: rm(index), val: rm(val), elem, len, bounds, span,
+            },
+            MirInst::ByteLoadLe { dst, base, byte_off, width, bounds, span } => MirInst::ByteLoadLe {
+                dst: rm(dst), base: rm(base), byte_off: rm(byte_off), width, bounds, span,
+            },
+            MirInst::ByteStoreLe { base, byte_off, val, width, bounds, span } => MirInst::ByteStoreLe {
+                base: rm(base), byte_off: rm(byte_off), val: rm(val), width, bounds, span,
+            },
+            MirInst::ByteLoadBe { dst, base, byte_off, width, bounds, span } => MirInst::ByteLoadBe {
+                dst: rm(dst), base: rm(base), byte_off: rm(byte_off), width, bounds, span,
+            },
+            MirInst::ByteStoreBe { base, byte_off, val, width, bounds, span } => MirInst::ByteStoreBe {
+                base: rm(base), byte_off: rm(byte_off), val: rm(val), width, bounds, span,
+            },
+            MirInst::BitRot { dst, val, count, is_left, is_u64 } => MirInst::BitRot {
+                dst: rm(dst), val: rm(val), count: rm(count), is_left, is_u64,
+            },
+            MirInst::MulHiU64 { dst, lhs, rhs } => MirInst::MulHiU64 { dst: rm(dst), lhs: rm(lhs), rhs: rm(rhs) },
+            MirInst::BitCtz64 { dst, src } => MirInst::BitCtz64 { dst: rm(dst), src: rm(src) },
+            MirInst::BitCast { dst, src, from, to } => MirInst::BitCast { dst: rm(dst), src: rm(src), from, to },
+            MirInst::Crc32c { dst, acc, val, is_u64 } => MirInst::Crc32c { dst: rm(dst), acc: rm(acc), val: rm(val), is_u64 },
+            _ => return None,
+        })
+    }
+
+/// Wave-27 (`PLT-031`): O3 Constant-Trip Single-Block Loop Unrolling:
+/// - Full unroll for `2 <= N <= 16` (`N * body_len <= 320`, e.g., `chacha20` 10-round loop & `sha256` 8-word loops).
+/// - 4x partial unroll for `N in {32, 48, 64}` integer/crypto loops (`body_len <= 64`, e.g., `sha256` 64-round loop).
+fn unroll_const_loops(f: &mut MirFn, stats: &mut OptStats) -> bool {
+    if f.is_test || f.expect_trap || f.blocks.len() < 3 {
+        return false;
+    }
+    let nregs = f.vreg_types.len();
+    let nb = f.blocks.len();
+    let mut def_cnt = vec![0u32; nregs];
+    let mut const_u64: Vec<Option<u64>> = vec![None; nregs];
+    let mut preds = vec![0usize; nb];
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if let MirInst::ConstInt { dst, ty: PrimType::U64, val } = *inst {
+                if (dst as usize) < nregs {
+                    def_cnt[dst as usize] += 1;
+                    const_u64[dst as usize] = Some(val);
+                }
+            } else {
+                for_each_mir_def(inst, |d| {
+                    if (d as usize) < nregs {
+                        def_cnt[d as usize] += 1;
+                        const_u64[d as usize] = None;
+                    }
+                });
+            }
+        }
+        match b.term {
+            MirTerm::Goto(t) if (t as usize) < nb => preds[t as usize] += 1,
+            MirTerm::Branch { then_bb, else_bb, .. } => {
+                if (then_bb as usize) < nb { preds[then_bb as usize] += 1; }
+                if (else_bb as usize) < nb { preds[else_bb as usize] += 1; }
+            }
+            _ => {}
+        }
+    }
+    for i in 0..nregs {
+        if def_cnt[i] != 1 { const_u64[i] = None; }
+    }
+
+    let mut did_any = false;
+    let mut modified_bbs: std::collections::HashSet<BlockId> = std::collections::HashSet::new();
+
+    for pre_bi in 0..nb {
+        if modified_bbs.contains(&(pre_bi as BlockId)) { continue; }
+        let hint = f.blocks[pre_bi].insts.iter().enumerate().find_map(|(hi, inst)| {
+            if let MirInst::LoopHint { header, iv, start, end, step: 1, inclusive: false } = *inst {
+                Some((hi, header, iv, start, end))
+            } else { None }
+        });
+        let Some((hint_idx, header, iv, start, end)) = hint else { continue; };
+        let h_bi = header as usize;
+        if h_bi >= nb || preds[h_bi] != 2 || modified_bbs.contains(&header) { continue; }
+        if !matches!(f.blocks[pre_bi].term, MirTerm::Goto(t) if t == header) { continue; }
+        let MirTerm::Branch { cond, then_bb: body_bb, else_bb: exit_bb } = f.blocks[h_bi].term else { continue; };
+        let b_bi = body_bb as usize;
+        if b_bi >= nb || b_bi == pre_bi || b_bi == h_bi || preds[b_bi] != 1 || modified_bbs.contains(&body_bb) { continue; }
+        if !matches!(f.blocks[b_bi].term, MirTerm::Goto(t) if t == header) { continue; }
+        if f.blocks[h_bi].insts.len() != 1 { continue; }
+        let hdr_ok = matches!(
+            f.blocks[h_bi].insts[0],
+            MirInst::Binary { dst, op: BinOp::Lt, lhs, rhs, ty: PrimType::U64, .. }
+                if dst == cond && lhs == iv && rhs == end
+        );
+        if !hdr_ok { continue; }
+
+        // Resolve constant `start_val` and `end_val` (`start_val < end_val`, supports `for i in 16..64` too!)
+        let start_val = const_u64.get(start as usize).copied().flatten().or_else(|| {
+            let mut iv_c: Option<u64> = None;
+            let mut cmap: HashMap<VReg, u64> = HashMap::new();
+            for inst in &f.blocks[pre_bi].insts {
+                match *inst {
+                    MirInst::ConstInt { dst, val, ty: PrimType::U64 } => {
+                        cmap.insert(dst, val);
+                        if dst == iv { iv_c = Some(val); }
+                    }
+                    MirInst::Copy { dst, src, .. } if dst == iv => { iv_c = cmap.get(&src).copied(); }
+                    ref other => {
+                        for_each_mir_def(other, |d| { if d == iv { iv_c = None; } cmap.remove(&d); });
+                    }
+                }
+            }
+            iv_c
+        });
+        let Some(start_v) = start_val else { continue; };
+        let Some(end_v) = const_u64.get(end as usize).copied().flatten() else { continue; };
+        if end_v <= start_v { continue; }
+        let trip = end_v - start_v;
+        let full_unroll = (2..=16).contains(&trip);
+        let partial4_unroll = matches!(trip, 32 | 48 | 64);
+        if !full_unroll && !partial4_unroll { continue; }
+
+        let b_insts = &f.blocks[b_bi].insts;
+        if b_insts.is_empty() { continue; }
+        // Skip FP vector loops on partial unroll so AVX-512 auto-vectorizer handles them!
+        if partial4_unroll && b_insts.iter().any(|i| matches!(
+            i,
+            MirInst::Load { elem: PrimType::F32 | PrimType::F64, .. }
+                | MirInst::Store { elem: PrimType::F32 | PrimType::F64, .. }
+        )) {
+            continue;
+        }
+        // Identify trailing `iv = iv +% 1` step (1 or 2 instructions)
+        let strip_n = if let Some(MirInst::Binary { dst, op: BinOp::AddWrap | BinOp::Add, lhs, rhs, ty: PrimType::U64, .. }) = b_insts.last() {
+            if *dst == iv && *lhs == iv && const_u64.get(*rhs as usize).copied().flatten() == Some(1) { 1 } else { 0 }
+        } else if b_insts.len() >= 2 {
+            match (&b_insts[b_insts.len() - 2], b_insts.last().unwrap()) {
+                (
+                    MirInst::Binary { dst: t, op: BinOp::AddWrap | BinOp::Add, lhs, rhs, ty: PrimType::U64, .. },
+                    MirInst::Copy { dst, src, .. },
+                ) if *dst == iv && *src == *t && *lhs == iv && const_u64.get(*rhs as usize).copied().flatten() == Some(1) => 2,
+                _ => 0,
+            }
+        } else { 0 };
+        if strip_n == 0 { continue; }
+        let core_insts = &b_insts[..b_insts.len() - strip_n];
+        if full_unroll && (trip as usize) * core_insts.len() > 640 { continue; }
+        if partial4_unroll && core_insts.len() > 80 { continue; }
+
+        // Ensure every instruction in `core_insts` is clone-safe, doesn't mutate `iv`/`end`, and identify local temps vs loop-carried vars!
+        let mut ok_body = true;
+        let mut body_defs: std::collections::HashSet<VReg> = std::collections::HashSet::new();
+        for inst in core_insts {
+            if remap_unroll_inst(inst, &HashMap::new()).is_none() {
+                ok_body = false;
+                break;
+            }
+            for_each_mir_def(inst, |d| {
+                if d == iv || d == end { ok_body = false; }
+                body_defs.insert(d);
+            });
+            if !ok_body { break; }
+        }
+        if !ok_body { continue; }
+
+        // Only clone VRegs that are strictly body-local (def-only inside `core_insts` and NOT used outside `body_bb` and NOT read-before-def!)
+        let mut read_before_def: std::collections::HashSet<VReg> = std::collections::HashSet::new();
+        let mut seen_def: std::collections::HashSet<VReg> = std::collections::HashSet::new();
+        let mut def_count_body: HashMap<VReg, u32> = HashMap::new();
+        for inst in core_insts {
+            visit_inst_uses(inst, |u| {
+                if body_defs.contains(&u) && !seen_def.contains(&u) {
+                    read_before_def.insert(u);
+                }
+            });
+            for_each_mir_def(inst, |d| {
+                seen_def.insert(d);
+                *def_count_body.entry(d).or_default() += 1;
+            });
+        }
+        let mut used_outside: std::collections::HashSet<VReg> = std::collections::HashSet::new();
+        for (obi, oblk) in f.blocks.iter().enumerate() {
+            if obi == b_bi { continue; }
+            for inst in &oblk.insts {
+                visit_inst_uses(inst, |u| { if body_defs.contains(&u) { used_outside.insert(u); } });
+            }
+            match oblk.term {
+                MirTerm::Branch { cond: c, .. } if body_defs.contains(&c) => { used_outside.insert(c); }
+                MirTerm::Return(Some(r)) if body_defs.contains(&r) => { used_outside.insert(r); }
+                _ => {}
+            }
+        }
+        let local_temps: Vec<VReg> = body_defs
+            .iter()
+            .copied()
+            .filter(|v| !read_before_def.contains(v) && !used_outside.contains(v) && def_count_body.get(v).copied() == Some(1))
+            .collect();
+        let core_clone: Vec<MirInst> = core_insts.to_vec();
+
+        if full_unroll {
+            // Remove LoopHint from preheader and splice `trip` straight-line copies (`start_v..end_v`) + `iv = end_v; Goto(exit_bb)`!
+            f.blocks[pre_bi].insts.remove(hint_idx);
+            for iter_k in start_v..end_v {
+                let k_vr = f.vreg_types.len() as VReg;
+                f.vreg_types.push(MirType::Prim(PrimType::U64));
+                f.blocks[pre_bi].insts.push(MirInst::ConstInt { dst: k_vr, ty: PrimType::U64, val: iter_k });
+                let mut vmap: HashMap<VReg, VReg> = HashMap::with_capacity(local_temps.len() + 1);
+                vmap.insert(iv, k_vr);
+                for &lt in &local_temps {
+                    let nv = f.vreg_types.len() as VReg;
+                    f.vreg_types.push(f.vreg_types[lt as usize].clone());
+                    vmap.insert(lt, nv);
+                }
+                for inst in &core_clone {
+                    f.blocks[pre_bi].insts.push(remap_unroll_inst(inst, &vmap).unwrap());
+                }
+            }
+            f.blocks[pre_bi].insts.push(MirInst::ConstInt { dst: iv, ty: PrimType::U64, val: end_v });
+            f.blocks[pre_bi].term = MirTerm::Goto(exit_bb);
+            modified_bbs.insert(pre_bi as BlockId);
+            modified_bbs.insert(header);
+            modified_bbs.insert(body_bb);
+            stats.const_folded += trip as usize;
+            did_any = true;
+        } else {
+            // 8x partial unroll for `trip == 64` (eliminates ALL 8-variable state rotation moves in SHA-256!),
+            // 4x partial unroll for `trip in {32, 48}`!
+            let factor: u64 = if trip == 64 && core_clone.len() <= 56 { 8 } else { 4 };
+            f.blocks[pre_bi].insts.remove(hint_idx);
+            let mut new_body = Vec::with_capacity(core_clone.len() * (factor as usize) + 24);
+            for u in 0u64..factor {
+                let mut vmap: HashMap<VReg, VReg> = HashMap::with_capacity(local_temps.len() + 1);
+                if u > 0 {
+                    let c_vr = f.vreg_types.len() as VReg;
+                    f.vreg_types.push(MirType::Prim(PrimType::U64));
+                    let iv_u = f.vreg_types.len() as VReg;
+                    f.vreg_types.push(MirType::Prim(PrimType::U64));
+                    new_body.push(MirInst::ConstInt { dst: c_vr, ty: PrimType::U64, val: u });
+                    new_body.push(MirInst::Binary {
+                        dst: iv_u, op: BinOp::AddWrap, lhs: iv, rhs: c_vr,
+                        ty: PrimType::U64, no_overflow_proven: true, span: Span::default(),
+                    });
+                    vmap.insert(iv, iv_u);
+                }
+                for &lt in &local_temps {
+                    let nv = f.vreg_types.len() as VReg;
+                    f.vreg_types.push(f.vreg_types[lt as usize].clone());
+                    vmap.insert(lt, nv);
+                }
+                for inst in &core_clone {
+                    new_body.push(remap_unroll_inst(inst, &vmap).unwrap());
+                }
+            }
+            let cf = f.vreg_types.len() as VReg;
+            f.vreg_types.push(MirType::Prim(PrimType::U64));
+            new_body.push(MirInst::ConstInt { dst: cf, ty: PrimType::U64, val: factor });
+            new_body.push(MirInst::Binary {
+                dst: iv, op: BinOp::AddWrap, lhs: iv, rhs: cf,
+                ty: PrimType::U64, no_overflow_proven: true, span: Span::default(),
+            });
+            f.blocks[b_bi].insts = new_body;
+            modified_bbs.insert(pre_bi as BlockId);
+            modified_bbs.insert(header);
+            modified_bbs.insert(body_bb);
+            stats.const_folded += factor as usize;
+            did_any = true;
+        }
+    }
+    did_any
+}
+
+/// Wave-27 (`PLT-031`): Scalar Replacement of Aggregates (SROA) for non-escaping small fixed `Array<Prim, N<=16>`
+/// accessed exclusively with compile-time constant indices `0..N` (e.g., `chacha20` `[u32; 16]` state!).
+fn sroa_small_arrays(
+    f: &mut MirFn,
+    fn_inout_masks: &HashMap<String, Vec<bool>>,
+    stats: &mut OptStats,
+) -> bool {
+    let orig_n = f.vreg_types.len();
+    if orig_n == 0 {
+        return false;
+    }
+    let mut eligible = vec![false; orig_n];
+    let mut any_cand = false;
+    for (i, ty) in f.vreg_types.iter().enumerate() {
+        if let MirType::Array { elem, len } = *ty {
+            if elem != PrimType::Void && (1..=16).contains(&len) {
+                eligible[i] = true;
+                any_cand = true;
+            }
+        }
+    }
+    if !any_cand {
+        return false;
+    }
+    for p in &f.params {
+        if (p.vreg as usize) < orig_n { eligible[p.vreg as usize] = false; }
+    }
+
+    // Collect single-def U64 constant indices (including single-def Copy chains)
+    let (defs, _) = count_defs_and_uses_exhaustive(f, fn_inout_masks, orig_n);
+    let mut const_u64: Vec<Option<u64>> = vec![None; orig_n];
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let MirInst::ConstInt { dst, ty: PrimType::U64, val } = *inst {
+                if (dst as usize) < orig_n && defs[dst as usize] == 1 {
+                    const_u64[dst as usize] = Some(val);
+                }
+            }
+        }
+    }
+    for _ in 0..2 {
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let MirInst::Copy { dst, src, .. } = *inst {
+                    let (di, si) = (dst as usize, src as usize);
+                    if di < orig_n && si < orig_n && defs[di] == 1 && const_u64[di].is_none() {
+                        const_u64[di] = const_u64[si];
+                    }
+                }
+            }
+        }
+    }
+
+    let mut has_init = vec![false; orig_n];
+    let mut copy_edges: Vec<(usize, usize)> = Vec::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                MirInst::ArrayInit { dst, elem, len, elems, repeat } => {
+                    let di = *dst as usize;
+                    if di < orig_n && eligible[di] {
+                        let ok = f.vreg_types[di] == MirType::Array { elem: *elem, len: *len }
+                            && ((*repeat && elems.len() == 1) || (!*repeat && elems.len() == *len as usize));
+                        if ok { has_init[di] = true; } else { eligible[di] = false; }
+                    }
+                    for &e in elems {
+                        if (e as usize) < orig_n { eligible[e as usize] = false; }
+                    }
+                }
+                MirInst::ArrayLoad { dst, base, index, len, .. } => {
+                    if (*dst as usize) < orig_n { eligible[*dst as usize] = false; }
+                    let bi = *base as usize;
+                    if bi < orig_n && eligible[bi] {
+                        let ok_idx = const_u64.get(*index as usize).copied().flatten().is_some_and(|k| k < *len as u64);
+                        if !ok_idx { eligible[bi] = false; }
+                    }
+                }
+                MirInst::ArrayStore { base, index, val, len, .. } => {
+                    if (*val as usize) < orig_n { eligible[*val as usize] = false; }
+                    let bi = *base as usize;
+                    if bi < orig_n && eligible[bi] {
+                        let ok_idx = const_u64.get(*index as usize).copied().flatten().is_some_and(|k| k < *len as u64);
+                        if !ok_idx { eligible[bi] = false; }
+                    }
+                }
+                MirInst::Copy { dst, src, .. } => {
+                    let (di, si) = (*dst as usize, *src as usize);
+                    if di < orig_n && si < orig_n && (eligible[di] || eligible[si]) {
+                        if eligible[di] && f.vreg_types[di] == f.vreg_types[si] {
+                            // `dst` can be SROA'd even when `src` is NOT SROA'd (e.g. `let mut x = base;` in chacha20!)
+                            // by expanding `Copy(dst, src)` into `len` `ArrayLoad(src, k)` instructions!
+                            has_init[di] = true;
+                            if eligible[si] {
+                                copy_edges.push((di, si));
+                            }
+                        } else {
+                            eligible[di] = false;
+                            eligible[si] = false;
+                        }
+                    }
+                }
+                other => {
+                    visit_inst_uses(other, |u| { if (u as usize) < orig_n { eligible[u as usize] = false; } });
+                    if let Some(d) = opt_inst_dst(other) {
+                        if (d as usize) < orig_n { eligible[d as usize] = false; }
+                    }
+                    if let MirInst::InoutWriteBack { param, val, .. } = other {
+                        if (*param as usize) < orig_n { eligible[*param as usize] = false; }
+                        if (*val as usize) < orig_n { eligible[*val as usize] = false; }
+                    }
+                }
+            }
+        }
+        match bb.term {
+            MirTerm::Branch { cond, .. } if (cond as usize) < orig_n => eligible[cond as usize] = false,
+            MirTerm::Return(Some(r)) if (r as usize) < orig_n => eligible[r as usize] = false,
+            _ => {}
+        }
+    }
+    for i in 0..orig_n {
+        if eligible[i] && !has_init[i] { eligible[i] = false; }
+    }
+    loop {
+        let mut chg = false;
+        for &(d, s) in &copy_edges {
+            // If `d` is no longer eligible, `s` (which is copied into non-SROA `d`) cannot be SROA'd either!
+            if !eligible[d] && eligible[s] {
+                eligible[s] = false;
+                chg = true;
+            }
+        }
+        if !chg { break; }
+    }
+
+    let mut elem_slots: Vec<Option<(PrimType, Vec<VReg>)>> = vec![None; orig_n];
+    let mut replaced = false;
+    for i in 0..orig_n {
+        if !eligible[i] { continue; }
+        let MirType::Array { elem, len } = f.vreg_types[i] else { continue; };
+        let mut vrs = Vec::with_capacity(len as usize);
+        for _ in 0..len {
+            let nv = f.vreg_types.len() as VReg;
+            f.vreg_types.push(MirType::Prim(elem));
+            vrs.push(nv);
+        }
+        elem_slots[i] = Some((elem, vrs));
+        replaced = true;
+    }
+    if !replaced {
+        return false;
+    }
+
+    for bb in &mut f.blocks {
+        let mut out = Vec::with_capacity(bb.insts.len() + 16);
+        for inst in bb.insts.drain(..) {
+            match inst {
+                MirInst::ArrayInit { dst, elems, repeat, .. }
+                    if (dst as usize) < orig_n && elem_slots[dst as usize].is_some() =>
+                {
+                    let (elem, ref vrs) = *elem_slots[dst as usize].as_ref().unwrap();
+                    let pty = MirType::Prim(elem);
+                    for (k, &sv) in vrs.iter().enumerate() {
+                        let src = if repeat { elems[0] } else { elems[k] };
+                        out.push(MirInst::Copy { dst: sv, src, ty: pty.clone() });
+                    }
+                    stats.copies_propagated += 1;
+                }
+                MirInst::ArrayLoad { dst, base, index, elem, .. }
+                    if (base as usize) < orig_n && elem_slots[base as usize].is_some() =>
+                {
+                    let k = const_u64[index as usize].unwrap() as usize;
+                    let sv = elem_slots[base as usize].as_ref().unwrap().1[k];
+                    out.push(MirInst::Copy { dst, src: sv, ty: MirType::Prim(elem) });
+                    stats.copies_propagated += 1;
+                }
+                MirInst::ArrayStore { base, index, val, elem, .. }
+                    if (base as usize) < orig_n && elem_slots[base as usize].is_some() =>
+                {
+                    let k = const_u64[index as usize].unwrap() as usize;
+                    let sv = elem_slots[base as usize].as_ref().unwrap().1[k];
+                    out.push(MirInst::Copy { dst: sv, src: val, ty: MirType::Prim(elem) });
+                    stats.copies_propagated += 1;
+                }
+                MirInst::Copy { dst, src, .. }
+                    if (dst as usize) < orig_n && (src as usize) < orig_n && elem_slots[dst as usize].is_some() =>
+                {
+                    if dst != src {
+                        let (elem, dv) = elem_slots[dst as usize].as_ref().unwrap().clone();
+                        let pty = MirType::Prim(elem);
+                        if let Some((_, sv)) = elem_slots[src as usize].as_ref() {
+                            for k in 0..dv.len() {
+                                out.push(MirInst::Copy { dst: dv[k], src: sv[k], ty: pty.clone() });
+                            }
+                        } else {
+                            let arr_len = dv.len() as u32;
+                            for (k, &dvr) in dv.iter().enumerate() {
+                                let k_vr = f.vreg_types.len() as VReg;
+                                f.vreg_types.push(MirType::Prim(PrimType::U64));
+                                out.push(MirInst::ConstInt { dst: k_vr, ty: PrimType::U64, val: k as u64 });
+                                out.push(MirInst::ArrayLoad {
+                                    dst: dvr, base: src, index: k_vr, elem, len: arr_len,
+                                    bounds: BoundsProof::StaticProven, span: Span::default(),
+                                });
+                            }
+                        }
+                    }
+                    stats.copies_propagated += 1;
+                }
+                other => out.push(other),
+            }
+        }
+        bb.insts = out;
+    }
+    true
 }
 
 /// v0.10 (P-03): Exact unsigned 64-bit Granlund–Montgomery magic multiplier for `3 <= d < 2^63`, `!d.is_power_of_two()`.

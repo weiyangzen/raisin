@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Wave-27 (`PLT-031`): Full BLAS Level 1/2/3 roofline verification + O3 constant-trip
+// loop unrolling, non-escaping small-array SROA, and `inout [T; N]` inlining.
+module test_v160_blas;
+
+import stdlib::blas;
+import stdlib::math;
+
+fn rot_mix_state(st: inout [u32; 8], salt: u32) -> void effect(pure) {
+    for i in 0..8u64 {
+        st[i] = (st[i] +% salt) ^ ((st[i] << 5u32) | (st[i] >> 27u32));
+    }
+}
+
+fn sroa_unroll_kernel(seed: u32) -> u32 effect(pure) {
+    let mut a: [u32; 8] = [0u32; 8];
+    for i in 0..8u64 {
+        a[i] = seed +% (i as u32) *% 0x9E37_79B9u32;
+    }
+    // Exercises `inout [T; N]` inlining + full 8-iter constant-trip unroll + SROA!
+    rot_mix_state(a, 0x1357_9BDFu32);
+    let mut b: [u32; 8] = a; // Exercises Copy(sroa_dst, sroa_src) scalar unpack
+    let mut acc: u32 = 0u32;
+    for i in 0..8u64 {
+        acc = acc ^ b[i];
+    }
+    return acc;
+}
+
+fn unroll_64_sum(seed: u64) -> u64 effect(pure) {
+    let mut acc: u64 = seed;
+    // Exercises 8x partial unroll on trip == 64!
+    for i in 0..64u64 {
+        acc = (acc *% 6364136223846793005u64) +% (i +% 1u64);
+    }
+    return acc;
+}
+
+@test
+fn test_v160_blas_l1_l2_all_paths() -> u64 effect(pure) {
+    arena a(131072u64) {
+        let n: u64 = 37u64; // Non-multiple of 16/8: exercises 4x/2x AVX-512 + masked tail!
+        let mut sx: MutSlice<f32> = a.alloc_slice::<f32>(n);
+        let mut sy: MutSlice<f32> = a.alloc_slice::<f32>(n);
+        let mut dx: MutSlice<f64> = a.alloc_slice::<f64>(n);
+        let mut dy: MutSlice<f64> = a.alloc_slice::<f64>(n);
+        for i in 0..n {
+            sx[i] = ((i +% 1u64) as f32) * 0.5f32;
+            sy[i] = 2.0f32;
+            dx[i] = ((i +% 1u64) as f64) * 0.5;
+            dy[i] = 2.0;
+        }
+        // sdot / ddot: sum_{k=1}^{37} (0.5*k)*2 = 37*38/2 = 703
+        if math::abs_f32(blas::sdot(n, sx, sy) - 703.0f32) > 1.0e-4f32 { return 1u64; }
+        if math::abs_f64(blas::ddot(n, dx, dy) - 703.0) > 1.0e-11 { return 2u64; }
+        // saxpy / daxpy
+        blas::saxpy(n, 3.0f32, sx, sy);
+        blas::daxpy(n, 3.0, dx, dy);
+        if math::abs_f32(sy[36u64] - 57.5f32) > 1.0e-4f32 { return 3u64; }
+        if math::abs_f64(dy[36u64] - 57.5) > 1.0e-11 { return 4u64; }
+        // snrm2 / dnrm2 + sscal
+        let sn: f32 = blas::snrm2(n, sx);
+        let dn: f64 = blas::dnrm2(n, dx);
+        if math::abs_f64((sn as f64) - dn) > 1.0e-3 { return 5u64; }
+        blas::sscal(n, 2.0f32, sx);
+        if math::abs_f32(sx[0u64] - 1.0f32) > 1.0e-5f32 { return 6u64; }
+
+        // sger / dgemv / sgemv / dtrsv
+        let m2: u64 = 12u64;
+        let n2: u64 = 19u64;
+        let mut ma: MutSlice<f32> = a.alloc_slice::<f32>(m2 *% n2);
+        let mut vx: MutSlice<f32> = a.alloc_slice::<f32>(m2);
+        let mut vy: MutSlice<f32> = a.alloc_slice::<f32>(n2);
+        let mut out_v: MutSlice<f32> = a.alloc_slice::<f32>(m2);
+        for i in 0..m2 { vx[i] = (i +% 1u64) as f32; out_v[i] = 0.0f32; }
+        for j in 0..n2 { vy[j] = 1.0f32; }
+        blas::sger(m2, n2, 2.0f32, vx, vy, ma, n2);
+        // ma[i, j] = 2 * (i+1), so sgemv(ma, vy) = 2 * (i+1) * 19
+        blas::sgemv(false, m2, n2, 1.0f32, ma, n2, vy, 0.0f32, out_v);
+        if math::abs_f32(out_v[11u64] - 456.0f32) > 1.0e-3f32 { return 7u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_v160_blas_l3_gemm_syrk_blocked_dtrsm() -> u64 effect(pure) {
+    arena a(262144u64) {
+        // 32x32 exercises blocked Level-3 dtrsm (nb=16 stack arena + dgemm_direct_8x16_avx512)
+        // and dsyrk + dgemm + sgemm direct/packed microkernels!
+        let n: u64 = 32u64;
+        let mut l: MutSlice<f64> = a.alloc_slice::<f64>(n *% n);
+        let mut b: MutSlice<f64> = a.alloc_slice::<f64>(n *% n);
+        let mut b_orig: MutSlice<f64> = a.alloc_slice::<f64>(n *% n);
+        for i in 0..n {
+            for j in 0..n {
+                if i == j {
+                    l[i *% n +% j] = 4.0;
+                } else if j < i {
+                    l[i *% n +% j] = 0.05;
+                } else {
+                    l[i *% n +% j] = 0.0;
+                }
+                let v: f64 = ((i +% 1u64) as f64) * 0.25 + ((j +% 1u64) as f64) * 0.1;
+                b[i *% n +% j] = v;
+                b_orig[i *% n +% j] = v;
+            }
+        }
+        // Solve L * X = B in-place using blocked Level-3 dtrsm!
+        blas::dtrsm(true, false, false, false, n, n, 1.0, l, n, b, n);
+        // Multiply L * X via dgemm and confirm ||L*X - B||_inf < 1e-11
+        let mut check: MutSlice<f64> = a.alloc_slice::<f64>(n *% n);
+        blas::dgemm(false, false, n, n, n, 1.0, l, n, b, n, 0.0, check, n);
+        for idx in 0..(n *% n) {
+            if math::abs_f64(check[idx] - b_orig[idx]) > 1.0e-10 { return 1u64; }
+        }
+        // Check dsyrk lower triangular: C = A * A^T for n=20
+        let ns: u64 = 20u64;
+        let mut sa: MutSlice<f64> = a.alloc_slice::<f64>(ns *% ns);
+        let mut sc: MutSlice<f64> = a.alloc_slice::<f64>(ns *% ns);
+        for i in 0..ns {
+            for j in 0..ns {
+                sa[i *% ns +% j] = ((i +% j +% 1u64) as f64) * 0.05;
+                sc[i *% ns +% j] = 0.0;
+            }
+        }
+        blas::dsyrk(false, false, ns, ns, 1.0, sa, ns, 0.0, sc, ns);
+        let mut ref_c: f64 = 0.0;
+        for k in 0..ns { ref_c = ref_c + sa[19u64 *% ns +% k] * sa[7u64 *% ns +% k]; }
+        if math::abs_f64(sc[19u64 *% ns +% 7u64] - ref_c) > 1.0e-10 { return 2u64; }
+    }
+    return 0u64;
+}
+
+@test
+fn test_v160_sroa_unroll_and_inout_array_inline() -> u64 effect(pure) {
+    let r1: u32 = sroa_unroll_kernel(0x1234_5678u32);
+    let r2: u32 = sroa_unroll_kernel(0x1234_5678u32);
+    if r1 != r2 || r1 == 0u32 { return 1u64; }
+    let s1: u64 = unroll_64_sum(42u64);
+    let s2: u64 = unroll_64_sum(42u64);
+    if s1 != s2 || s1 == 0u64 { return 2u64; }
+    return 0u64;
+}

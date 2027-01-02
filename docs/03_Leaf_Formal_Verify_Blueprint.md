@@ -287,3 +287,14 @@ budget_enforcement: empirical
   - est_loc: 1320
   - estimate_basis: raisin_verify/src/fuzz_oracle.rs exhaustive 256x256 U8 + 14x14 I32/I64 + F32/F64 lattice + non-SSA/inout/SubSlice random MIR generator + verify_mir/RefEval/CLI-subprocess diff + PassConfig bisector (~680) + mutate.rs MUT-171..176 targeting SubRel/PrvFpBound/GVN/DSE/check_alloc/ZBF (~180) + formal/Proofs/V26OccamSoundness.lean + lakefile.toml proving all 5 V26OccamContracts + negative counterexamples via external leanchecker (~320) + VER-027.sh (~140)
   - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
+
+- [x] [VER-028] Wave-27 Lean 4.29 `V27BlasRooflineSoundness.lean` Certification & Exhaustive Fuzz/Mutation Non-Regression: prove ALL 5 frozen contracts in read-only `formal/Specs/Contracts/V27BlasRooflineContracts.lean` inside `formal/Proofs/V27BlasRooflineSoundness.lean` (`0 sorry`, `0 axiom`, `0 native_decide`, `{propext, Classical.choice, Quot.sound}` only): `LaneAxpyChunkProp`, `PreheaderRangeGuardProp`, `SibDispRingIdentityProp`, `Bmi1AndnEquivProp`, and `CommutativeInPlaceAluProp`; certify via `verify_lean.py oracle lean:Proofs.V27BlasRooflineSoundness.v27_all_sound --project formal --spec-dir formal/Specs/Contracts` (`lake build` + external `leanchecker`); re-run `raisin-verify fuzz` + `176/176` live pass mutants via `verify/gates/VER-028.sh`
+  - layer: L80
+  - depends_on: [VER-027, plt#PLT-031]
+  - owned_paths: formal/Proofs/V27BlasRooflineSoundness.lean, formal/lakefile.toml, verify/gates/VER-028.sh
+  - oracle: verify/gates/VER-028.sh
+  - tier: T2
+  - budget: loc<600
+  - est_loc: 220
+  - estimate_basis: formal/Proofs/V27BlasRooflineSoundness.lean (~140) + VER-028.sh (~80)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]

@@ -522,7 +522,9 @@ struct InvertedLoopInfo {
     exit_bb: BlockId,
     iv: VReg,
     end: VReg,
-    strip_tail_insts: usize, // 1 if coalesced `iv = iv +% 1`, 2 if `t = iv +% 1; iv = t`
+    is_le: bool,
+    step_vreg: Option<VReg>, // None => +1, Some(v) => +v (const imm or loop-invariant GPR)
+    strip_tail_insts: usize, // 1 if coalesced `iv = iv +% step`, 2 if `t = iv +% step; iv = t`
 }
 
 struct FnLayout {
@@ -576,9 +578,10 @@ impl FnLayout {
         fn_map: &HashMap<&str, &MirFn>,
         opt: OptLevel,
         cpu: CpuTarget,
-        has_specialized_loop: bool,
+        specialized_loop_blocks: &HashSet<BlockId>,
         frozen_arena_excl: &HashSet<VReg>,
     ) -> FnPlans {
+        let has_specialized_loop = !specialized_loop_blocks.is_empty();
         let n = f.vreg_types.len();
         let mut cur = 40i32; // Reserve -8..-40 for callee-saved rbx, r12..r15
         let mut slot_off = vec![0i32; n];
@@ -648,7 +651,7 @@ impl FnLayout {
                 if (lv as usize) < n { def_count[lv as usize] += 1; }
             }
         }
-        let mut has_call = false;
+        let mut _has_call = false;
         let mut loop_blocks = HashSet::new();
         for b in &f.blocks {
             for inst in &b.insts {
@@ -672,7 +675,7 @@ impl FnLayout {
                         | MirInst::ExtentMapRo { .. }
                         | MirInst::ExtentUnmap { .. }
                 ) {
-                    has_call = true;
+                    _has_call = true;
                 }
                 if let MirInst::Call { callee, args, is_extern, .. } = inst {
                     // v0.10 (A4 + P-01): Track value-inout mutations for BOTH internal (O(1) fn_map) & extern calls!
@@ -804,8 +807,8 @@ impl FnLayout {
             }
         }
 
-        // v0.7 Tier-1 Zero-Syscall Stack Arena: promote lexically scoped arenas with constant `cap <= 2048B`
-        // (up to 8192B stack budget per function) directly onto the stack frame with 64-byte alignment!
+        // v0.7 -> Wave-27 (`X86-027`) Tier-1 Zero-Syscall Stack Arena: promote lexically scoped arenas with
+        // constant `cap <= 32768B` (up to 65536B stack budget per function) directly onto the stack frame!
         // Wave-22 (`P0-TRAP-04`): NEVER stack-promote any `ArenaInit` that reaches `ArenaFreeze` (locally or via `fn_freezes` / extern)!
         let mut arena_stack_buf: HashMap<VReg, (i32, u64)> = HashMap::new();
         let mut stack_arena_budget: i32 = 0;
@@ -816,9 +819,9 @@ impl FnLayout {
                         continue;
                     }
                     if let Some(cap_val) = const_imm.get(cap_bytes as usize).and_then(|&v| v) {
-                        if cap_val <= 2048 && !arena_stack_buf.contains_key(&dst) {
+                        if cap_val <= 32768 && !arena_stack_buf.contains_key(&dst) {
                             let reserve = ((cap_val as i32) + 71) & !7;
-                            if stack_arena_budget + reserve <= 8192 {
+                            if stack_arena_budget + reserve <= 65536 {
                                 cur = (cur + 15) & !15;
                                 cur += reserve;
                                 arena_stack_buf.insert(dst, (-cur, cap_val));
@@ -854,10 +857,12 @@ impl FnLayout {
         let mut licm_cands: Vec<(BlockId, Vec<BlockId>, VReg, u64)> = Vec::new();
         let mut seen_licm_dst: HashSet<VReg> = HashSet::new();
         let mut no_coalesce: HashSet<VReg> = HashSet::new();
-        if opt != OptLevel::O0 && !has_specialized_loop {
+        if opt != OptLevel::O0 {
             for b in &f.blocks {
+                if specialized_loop_blocks.contains(&b.id) { continue; }
                 for inst in &b.insts {
                     if let MirInst::LoopHint { header, iv, end, step: 1, inclusive: false, .. } = *inst {
+                        if specialized_loop_blocks.contains(&header) { continue; }
                         no_coalesce.insert(iv);
                         no_coalesce.insert(end);
                         if !matches!(b.term, MirTerm::Goto(t) if t == header) { continue; }
@@ -873,8 +878,10 @@ impl FnLayout {
                         let mut work = vec![body_bb];
                         let mut has_side_exit = false;
                         let mut has_loop_call = false;
+                        let mut hits_spec = false;
                         while let Some(cur) = work.pop() {
                             if cur == header || !region.insert(cur) { continue; }
+                            if specialized_loop_blocks.contains(&cur) { hits_spec = true; }
                             let Some(cb) = f.blocks.get(cur as usize) else { has_side_exit = true; break; };
                             if cb.insts.iter().any(|i| matches!(i, MirInst::Call { .. } | MirInst::OsCall { .. })) {
                                 has_loop_call = true;
@@ -898,8 +905,8 @@ impl FnLayout {
                         if region.contains(&latch_bb) {
                             for &rbb in &region { loop_blocks.insert(rbb); }
                         }
-                        if opt == OptLevel::O3 && !has_loop_call && !has_call && region.contains(&latch_bb) {
-                            // v0.10 (A6.1): Include `header` in `reg_vec` so hoisted constants remain pinned across header too!
+                        // Wave-27 (`X86-027` P0-3): Per-loop `!has_loop_call` LICM (removing broken function-wide `!has_call` blocker!).
+                        if opt == OptLevel::O3 && !has_loop_call && !hits_spec && region.contains(&latch_bb) {
                             let mut reg_vec: Vec<BlockId> = region.iter().copied().collect();
                             reg_vec.push(header);
                             reg_vec.push(b.id);
@@ -919,7 +926,7 @@ impl FnLayout {
                             }
                         }
 
-                        if has_side_exit || !region.contains(&latch_bb) { continue; }
+                        if has_side_exit || hits_spec || !region.contains(&latch_bb) { continue; }
                         if hblk.insts.len() != 1 { continue; }
                         let header_ok = matches!(
                             hblk.insts[0],
@@ -954,26 +961,30 @@ impl FnLayout {
                         if iv_or_end_mutated { continue; }
                         if inv_by_preheader.contains_key(&b.id) || inv_by_latch.contains_key(&latch_bb) { continue; }
                         let info = InvertedLoopInfo {
-                            _preheader: b.id, header, body_bb, _latch_bb: latch_bb, exit_bb, iv, end, strip_tail_insts,
+                            _preheader: b.id, header, body_bb, _latch_bb: latch_bb, exit_bb, iv, end,
+                            is_le: false, step_vreg: None, strip_tail_insts,
                         };
                         inv_by_preheader.insert(b.id, InvertedLoopInfo { ..info });
                         inv_by_latch.insert(latch_bb, info);
                     }
                 }
             }
-            // v0.10 (P-04): Generalize 64-bit `movabs` LICM to natural `while`/`loop` loops (not just `LoopHint`)!
-            if opt == OptLevel::O3 && !has_call {
+            // v0.10 (P-04) + Wave-27 (`X86-027` P0-3): Per-loop `!nat_has_call` 64-bit `movabs` LICM
+            // AND generalized bottom-tested loop inversion for natural `while`/`..=` loops!
+            if opt == OptLevel::O3 {
                 for h_idx in 1..nb {
                     let header = h_idx as BlockId;
+                    if specialized_loop_blocks.contains(&header) { continue; }
                     let h_preds = &preds[h_idx];
                     let back_preds: Vec<BlockId> = h_preds.iter().copied().filter(|&p| p >= header).collect();
                     let ext_preds: Vec<BlockId> = h_preds.iter().copied().filter(|&p| p < header).collect();
                     if back_preds.is_empty() || ext_preds.len() != 1 { continue; }
                     let pre_bb = ext_preds[0];
+                    if specialized_loop_blocks.contains(&pre_bb) { continue; }
                     if !matches!(f.blocks[pre_bb as usize].term, MirTerm::Goto(t) if t == header) { continue; }
                     let mut nat_region: HashSet<BlockId> = HashSet::new();
                     nat_region.insert(header);
-                    let mut stk = back_preds;
+                    let mut stk = back_preds.clone();
                     let mut single_entry = true;
                     while let Some(cur_b) = stk.pop() {
                         if !nat_region.insert(cur_b) { continue; }
@@ -983,7 +994,7 @@ impl FnLayout {
                         }
                     }
                     if !single_entry || nat_region.contains(&pre_bb) { continue; }
-                    // Verify every block in nat_region \ {header} only has predecessors inside nat_region
+                    if nat_region.iter().any(|rb| specialized_loop_blocks.contains(rb)) { continue; }
                     for &rb in &nat_region {
                         if rb == header { continue; }
                         if preds[rb as usize].iter().any(|p| !nat_region.contains(p)) {
@@ -992,22 +1003,104 @@ impl FnLayout {
                         }
                     }
                     if !single_entry { continue; }
-                    let mut reg_vec: Vec<BlockId> = nat_region.iter().copied().collect();
-                    reg_vec.push(pre_bb);
-                    // Cap natural-loop hoisted consts to <= 4 per loop so we don't starve loop GPRs!
-                    let mut hoisted_here = 0usize;
-                    for &rbb in &nat_region {
-                        for ri in &f.blocks[rbb as usize].insts {
-                            if hoisted_here >= 4 { break; }
-                            if let MirInst::ConstInt { dst, ty, val } = *ri {
-                                if def_count[dst as usize] == 1
-                                    && matches!(ty, PrimType::U64 | PrimType::I64)
-                                    && val > i32::MAX as u64
-                                    && seen_licm_dst.insert(dst)
-                                {
-                                    no_coalesce.insert(dst);
-                                    licm_cands.push((pre_bb, reg_vec.clone(), dst, val));
-                                    hoisted_here += 1;
+                    let nat_has_call = nat_region.iter().any(|&rb| {
+                        f.blocks[rb as usize].insts.iter().any(|i| matches!(i, MirInst::Call { .. } | MirInst::OsCall { .. }))
+                    });
+                    if !nat_has_call {
+                        let mut reg_vec: Vec<BlockId> = nat_region.iter().copied().collect();
+                        reg_vec.push(pre_bb);
+                        let mut hoisted_here = 0usize;
+                        for &rbb in &nat_region {
+                            for ri in &f.blocks[rbb as usize].insts {
+                                if hoisted_here >= 4 { break; }
+                                if let MirInst::ConstInt { dst, ty, val } = *ri {
+                                    if def_count[dst as usize] == 1
+                                        && matches!(ty, PrimType::U64 | PrimType::I64)
+                                        && val > i32::MAX as u64
+                                        && seen_licm_dst.insert(dst)
+                                    {
+                                        no_coalesce.insert(dst);
+                                        licm_cands.push((pre_bb, reg_vec.clone(), dst, val));
+                                        hoisted_here += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Natural `while`/`..=` bottom-tested loop inversion (single backedge, `iv < end` or `iv <= end`, invariant step)!
+                    if back_preds.len() == 1
+                        && !inv_by_preheader.contains_key(&pre_bb)
+                        && !inv_by_latch.contains_key(&back_preds[0])
+                        && !inv_by_preheader.values().any(|v| v.header == header)
+                    {
+                        let latch_bb = back_preds[0];
+                        let hblk = &f.blocks[header as usize];
+                        if hblk.insts.len() == 1 {
+                            if let MirTerm::Branch { cond, then_bb: body_bb, else_bb: exit_bb } = hblk.term {
+                                if body_bb != header && nat_region.contains(&body_bb) && !nat_region.contains(&exit_bb) {
+                                    if let MirInst::Binary { dst, op: op @ (BinOp::Lt | BinOp::Le), lhs: iv, rhs: end, ty: PrimType::U64, .. } = hblk.insts[0] {
+                                        if dst == cond && iv != end {
+                                            let lblk = &f.blocks[latch_bb as usize];
+                                            if matches!(lblk.term, MirTerm::Goto(t) if t == header) {
+                                                // Verify no side exits in nat_region \ {header}
+                                                let mut has_side_exit = false;
+                                                for &rbb in &nat_region {
+                                                    if rbb == header { continue; }
+                                                    match f.blocks[rbb as usize].term {
+                                                        MirTerm::Goto(t) => if !nat_region.contains(&t) { has_side_exit = true; },
+                                                        MirTerm::Branch { then_bb, else_bb, .. } => {
+                                                            if !nat_region.contains(&then_bb) || !nat_region.contains(&else_bb) { has_side_exit = true; }
+                                                        }
+                                                        MirTerm::Return(_) | MirTerm::Trap(_) => { has_side_exit = true; }
+                                                    }
+                                                }
+                                                let step_match: Option<(VReg, usize)> = if let Some(MirInst::Binary { dst: d, op: BinOp::AddWrap | BinOp::Add, lhs, rhs, ty: PrimType::U64, .. }) = lblk.insts.last() {
+                                                    if *d == iv && *lhs == iv && *rhs != iv { Some((*rhs, 1)) }
+                                                    else if *d == iv && *rhs == iv && *lhs != iv { Some((*lhs, 1)) }
+                                                    else { None }
+                                                } else if lblk.insts.len() >= 2 {
+                                                    match (&lblk.insts[lblk.insts.len() - 2], lblk.insts.last().unwrap()) {
+                                                        (
+                                                            MirInst::Binary { dst: t, op: BinOp::AddWrap | BinOp::Add, lhs, rhs, ty: PrimType::U64, .. },
+                                                            MirInst::Copy { dst: d, src, .. },
+                                                        ) if *d == iv && *src == *t && *lhs == iv && *rhs != iv => Some((*rhs, 2)),
+                                                        (
+                                                            MirInst::Binary { dst: t, op: BinOp::AddWrap | BinOp::Add, lhs, rhs, ty: PrimType::U64, .. },
+                                                            MirInst::Copy { dst: d, src, .. },
+                                                        ) if *d == iv && *src == *t && *rhs == iv && *lhs != iv => Some((*lhs, 2)),
+                                                        _ => None,
+                                                    }
+                                                } else { None };
+                                                if !has_side_exit {
+                                                    if let Some((step_vr, strip_n)) = step_match {
+                                                        let mut mutated = false;
+                                                        for &rbb in &nat_region {
+                                                            if rbb == header { continue; }
+                                                            let bl = &f.blocks[rbb as usize];
+                                                            let lim = if rbb == latch_bb { bl.insts.len() - strip_n } else { bl.insts.len() };
+                                                            for ri in &bl.insts[..lim] {
+                                                                for_each_mir_def(ri, |d| {
+                                                                    if d == iv || d == end || d == step_vr { mutated = true; }
+                                                                });
+                                                            }
+                                                        }
+                                                        if !mutated && !inv_by_preheader.contains_key(&pre_bb) && !inv_by_latch.contains_key(&latch_bb) {
+                                                            no_coalesce.insert(iv);
+                                                            no_coalesce.insert(end);
+                                                            no_coalesce.insert(step_vr);
+                                                            let sv = if const_imm[step_vr as usize] == Some(1) { None } else { Some(step_vr) };
+                                                            let info = InvertedLoopInfo {
+                                                                _preheader: pre_bb, header, body_bb, _latch_bb: latch_bb, exit_bb,
+                                                                iv, end, is_le: op == BinOp::Le, step_vreg: sv, strip_tail_insts: strip_n,
+                                                            };
+                                                            inv_by_preheader.insert(pre_bb, InvertedLoopInfo { ..info });
+                                                            inv_by_latch.insert(latch_bb, info);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1048,10 +1141,13 @@ impl FnLayout {
         for info in inv_by_preheader.values() {
             cmov_skip.insert(info.header);
         }
-        if opt == OptLevel::O3 && !has_specialized_loop {
+        if opt == OptLevel::O3 {
             for b in &f.blocks {
-                if cmov_skip.contains(&b.id) { continue; }
+                if cmov_skip.contains(&b.id) || specialized_loop_blocks.contains(&b.id) { continue; }
                 if let Some(chain) = detect_cmov_chain(f, b.id, &const_imm, &vreg_use_counts, &pred_counts, &def_count, module) {
+                    if chain.absorbed_blocks.iter().any(|sb| specialized_loop_blocks.contains(sb)) {
+                        continue;
+                    }
                     for &sb in &chain.absorbed_blocks {
                         cmov_skip.insert(sb);
                     }
@@ -1086,6 +1182,7 @@ impl FnLayout {
             cmov_spans: &cmov_spans,
             no_coalesce: &no_coalesce,
             has_specialized_loop,
+            specialized_loop_blocks,
         };
         let alloc = allocate_registers(f, opt, &loop_blocks, &const_imm, &slice_const_len, cpu == CpuTarget::Avx512, &pins);
         let used_callee_saved = if has_specialized_loop {
@@ -1420,7 +1517,7 @@ fn lower_fn(
             for inst in &b.insts {
                 if let MirInst::LoopHint { header, iv, start, end, step: 1, inclusive: false } = *inst {
                     if cpu != CpuTarget::Scalar {
-                        if let Some(info) = detect_f32_vector_loop(f, header, iv, start, end, cpu) {
+                        if let Some(info) = detect_f32_vector_loop(f, b.id, header, iv, start, end, cpu) {
                             vec_loop_headers.insert(header, info);
                             continue;
                         }
@@ -1433,8 +1530,16 @@ fn lower_fn(
         }
     }
 
-    let has_specialized = !vec_loop_headers.is_empty() || !crc_loop_headers.is_empty();
-    let plans = FnLayout::compute(f, module, fn_map, opt, cpu, has_specialized, frozen_arena_excl);
+    let mut specialized_loop_blocks: HashSet<BlockId> = HashSet::new();
+    for (&hdr, vi) in &vec_loop_headers {
+        specialized_loop_blocks.insert(hdr);
+        specialized_loop_blocks.insert(vi.body_bb);
+    }
+    for (&hdr, ci) in &crc_loop_headers {
+        specialized_loop_blocks.insert(hdr);
+        specialized_loop_blocks.insert(ci.body_bb);
+    }
+    let plans = FnLayout::compute(f, module, fn_map, opt, cpu, &specialized_loop_blocks, frozen_arena_excl);
     let layout = plans.layout;
     let live_out = plans.live_out;
     let cmov_chains = plans.cmov_chains;
@@ -1882,7 +1987,7 @@ fn lower_fn(
             continue;
         }
 
-        // Inverted bottom-tested loop preheader (63a Cycle 3 #4 & #5!)
+        // Inverted bottom-tested loop preheader (63a Cycle 3 #4 & #5 + Wave-27 `while`/`..=`!)
         if let Some(inv) = inv_by_preheader.get(&bid) {
             for inst in &blk.insts {
                 lower_inst(asm, inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx, &mut zbf)?;
@@ -1895,48 +2000,60 @@ fn lower_fn(
             let iv_r = layout.read_gpr(asm, inv.iv, Reg::Rax);
             let end_r = layout.read_gpr(asm, inv.end, Reg::Rcx);
             asm.cmp_rr(iv_r, end_r);
-            asm.jcc(Cond::Ae, bb_labels[inv.exit_bb as usize]);
+            asm.jcc(if inv.is_le { Cond::A } else { Cond::Ae }, bb_labels[inv.exit_bb as usize]);
             if next_bid != Some(inv.body_bb) {
                 asm.jmp(bb_labels[inv.body_bb as usize]);
             }
             continue;
         }
 
-        // Inverted loop latch (supports BOTH fall-through rotated latch AND bottom-tested latch!)
+        // Inverted loop latch (supports BOTH fall-through rotated latch AND bottom-tested latch, step=1 or invariant step!)
         if let Some(inv) = inv_by_latch.get(&bid) {
             let lim = blk.insts.len().saturating_sub(inv.strip_tail_insts);
             for inst in &blk.insts[..lim] {
                 lower_inst(asm, inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx, &mut zbf)?;
             }
+            let exit_cond = if inv.is_le { Cond::A } else { Cond::Ae };
+            let cont_cond = if inv.is_le { Cond::Be } else { Cond::B };
+            let emit_step_cmp = |asm: &mut X86Asm| {
+                if let Some(iv_reg) = layout.reg_map[inv.iv as usize] {
+                    match inv.step_vreg {
+                        None => asm.add_ri32(iv_reg, 1),
+                        Some(sv) => {
+                            if let Some(imm) = layout.safe_imm32(sv, PrimType::U64) {
+                                asm.add_ri32(iv_reg, imm);
+                            } else {
+                                let sr = layout.read_gpr(asm, sv, Reg::Rdx);
+                                asm.add_rr(iv_reg, sr);
+                            }
+                        }
+                    }
+                    let end_r = layout.read_gpr(asm, inv.end, Reg::Rcx);
+                    asm.cmp_rr(iv_reg, end_r);
+                } else {
+                    let iv_r = layout.read_gpr(asm, inv.iv, Reg::Rax);
+                    match inv.step_vreg {
+                        None => asm.add_ri32(iv_r, 1),
+                        Some(sv) => {
+                            if let Some(imm) = layout.safe_imm32(sv, PrimType::U64) {
+                                asm.add_ri32(iv_r, imm);
+                            } else {
+                                let sr = layout.read_gpr(asm, sv, Reg::Rdx);
+                                asm.add_rr(iv_r, sr);
+                            }
+                        }
+                    }
+                    layout.write_gpr(asm, inv.iv, iv_r);
+                    let end_r = layout.read_gpr(asm, inv.end, Reg::Rcx);
+                    asm.cmp_rr(iv_r, end_r);
+                }
+            };
             if next_bid == Some(inv.body_bb) {
-                // Rotated latch immediately preceding `body_bb`: `add iv, 1; cmp iv, end; jae exit` (falls into body!)
-                if let Some(iv_reg) = layout.reg_map[inv.iv as usize] {
-                    asm.add_ri32(iv_reg, 1);
-                    let end_r = layout.read_gpr(asm, inv.end, Reg::Rcx);
-                    asm.cmp_rr(iv_reg, end_r);
-                    asm.jcc(Cond::Ae, bb_labels[inv.exit_bb as usize]);
-                } else {
-                    let iv_r = layout.read_gpr(asm, inv.iv, Reg::Rax);
-                    asm.add_ri32(iv_r, 1);
-                    layout.write_gpr(asm, inv.iv, iv_r);
-                    let end_r = layout.read_gpr(asm, inv.end, Reg::Rcx);
-                    asm.cmp_rr(iv_r, end_r);
-                    asm.jcc(Cond::Ae, bb_labels[inv.exit_bb as usize]);
-                }
+                emit_step_cmp(asm);
+                asm.jcc(exit_cond, bb_labels[inv.exit_bb as usize]);
             } else {
-                if let Some(iv_reg) = layout.reg_map[inv.iv as usize] {
-                    asm.add_ri32(iv_reg, 1);
-                    let end_r = layout.read_gpr(asm, inv.end, Reg::Rcx);
-                    asm.cmp_rr(iv_reg, end_r);
-                    asm.jcc(Cond::B, bb_labels[inv.body_bb as usize]);
-                } else {
-                    let iv_r = layout.read_gpr(asm, inv.iv, Reg::Rax);
-                    asm.add_ri32(iv_r, 1);
-                    layout.write_gpr(asm, inv.iv, iv_r);
-                    let end_r = layout.read_gpr(asm, inv.end, Reg::Rcx);
-                    asm.cmp_rr(iv_r, end_r);
-                    asm.jcc(Cond::B, bb_labels[inv.body_bb as usize]);
-                }
+                emit_step_cmp(asm);
+                asm.jcc(cont_cond, bb_labels[inv.body_bb as usize]);
                 let ex = inv.exit_bb;
                 if next_bid != Some(ex) {
                     asm.jmp(bb_labels[ex as usize]);
@@ -2082,6 +2199,262 @@ fn lower_fn(
                                     zbf.clear_all();
                                     continue;
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+            // Wave-27 (`X86-027` P0-4): 3-op Fused EVEX 1-uop memory broadcast `vbroadcastss/sd zmm, [base + idx*scale + disp]`
+            if opt != OptLevel::O0 && cpu == CpuTarget::Avx512 && n_non >= 3 {
+                if let (
+                    MirInst::Binary { dst: idx_v, op: BinOp::Add | BinOp::AddWrap, lhs, rhs, ty: PrimType::U64, .. },
+                    MirInst::Load { dst: sc_v, base, index, elem: elem @ (PrimType::F32 | PrimType::F64), col, bounds: BoundsProof::StaticProven, span, .. },
+                    MirInst::SimdBroadcast { dst: vec_v, scalar, ty: sty },
+                ) = (&blk.insts[next_ops_idx[0]], &blk.insts[next_ops_idx[1]], &blk.insts[next_ops_idx[2]]) {
+                    if *index == *idx_v
+                        && *scalar == *sc_v
+                        && sty.elem == *elem
+                        && sty.total_bytes() == 64
+                        && vreg_uses_all[*idx_v as usize] == 1
+                        && vreg_uses_all[*sc_v as usize] == 1
+                    {
+                        let eb = elem.byte_size() as u64;
+                        let base_c = if let Some(c) = layout.const_imm[*rhs as usize] {
+                            Some((*lhs, c))
+                        } else if let Some(c) = layout.const_imm[*lhs as usize] {
+                            Some((*rhs, c))
+                        } else { None };
+                        if let Some((b_idx, c_val)) = base_c {
+                            if let Some(disp) = c_val.checked_mul(eb).filter(|&d| d <= i32::MAX as u64) {
+                                record_line(asm, *span);
+                                used_avx = true;
+                                let breg = load_base_ptr(asm, &layout, *base, *col, Reg::Rax);
+                                let ireg = layout.read_gpr(asm, b_idx, Reg::Rcx);
+                                let target = layout.xmm_map[*vec_v as usize].unwrap_or(0);
+                                if *elem == PrimType::F64 {
+                                    asm.vbroadcastsd_mem_sib_zmm(target, breg, ireg, disp as i32);
+                                } else {
+                                    asm.vbroadcastss_mem_sib_zmm(target, breg, ireg, disp as i32);
+                                }
+                                if layout.xmm_map[*vec_v as usize].is_none() {
+                                    layout.write_vec(asm, *vec_v, true, target);
+                                }
+                                ii = next_ops_idx[2] + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            // Wave-27 (`X86-027` P0-4 & P0-5): 2-op BMI1 `andn`, Fused EVEX `vbroadcastss/sd zmm, [mem]`, and SIB+disp32 folding!
+            if opt != OptLevel::O0 && n_non >= 2 {
+                // 1) BMI1 `andn`: `t = ~a; d = t & b` OR `t = a ^ 0xFFFF_FFFF; d = t & b` (every AVX2/x86-64-v3 CPU has BMI1!)
+                if features.avx2 && !features.dispatch {
+                    let andn_match: Option<(VReg, VReg, VReg, PrimType)> = match (&blk.insts[next_ops_idx[0]], &blk.insts[next_ops_idx[1]]) {
+                        (
+                            MirInst::Unary { dst: t, op: UnaryOp::BitNot, src: a, ty, .. },
+                            MirInst::Binary { dst: d, op: BinOp::BitAnd, lhs, rhs, ty: ty2, .. },
+                        ) if ty == ty2
+                            && matches!(ty, PrimType::U32 | PrimType::I32 | PrimType::U64 | PrimType::I64)
+                            && vreg_uses_all[*t as usize] == 1 =>
+                        {
+                            if *lhs == *t { Some((*d, *a, *rhs, *ty)) }
+                            else if *rhs == *t { Some((*d, *a, *lhs, *ty)) }
+                            else { None }
+                        }
+                        (
+                            MirInst::Binary { dst: t, op: BinOp::BitXor, lhs: x1, rhs: x2, ty: PrimType::U32, .. },
+                            MirInst::Binary { dst: d, op: BinOp::BitAnd, lhs, rhs, ty: PrimType::U32, .. },
+                        ) if vreg_uses_all[*t as usize] == 1 => {
+                            let inv_a = if layout.const_imm[*x2 as usize] == Some(0xFFFF_FFFF) { Some(*x1) }
+                                else if layout.const_imm[*x1 as usize] == Some(0xFFFF_FFFF) { Some(*x2) }
+                                else { None };
+                            inv_a.and_then(|a| {
+                                if *lhs == *t { Some((*d, a, *rhs, PrimType::U32)) }
+                                else if *rhs == *t { Some((*d, a, *lhs, PrimType::U32)) }
+                                else { None }
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some((d, a, b, ty)) = andn_match {
+                        let w64 = matches!(ty, PrimType::U64 | PrimType::I64);
+                        let ar = layout.read_gpr(asm, a, Reg::Rax);
+                        let br = layout.read_gpr(asm, b, Reg::Rcx);
+                        let dreg_opt = layout.reg_map[d as usize];
+                        let target = dreg_opt.unwrap_or(Reg::Rax);
+                        asm.andn_rr(target, ar, br, w64);
+                        if dreg_opt.is_none() {
+                            layout.write_gpr(asm, d, target);
+                        } else if ty == PrimType::U32 {
+                            zbf.mark_u32(target);
+                        } else {
+                            zbf.clear_reg(target);
+                        }
+                        ii = next_ops_idx[1] + 1;
+                        continue;
+                    }
+                }
+                // 2) 2-op Fused EVEX 1-uop memory broadcast `vbroadcastss/sd zmm, [mem]`
+                if cpu == CpuTarget::Avx512 {
+                    if let (
+                        MirInst::Load { dst: sc_v, base, index, elem: elem @ (PrimType::F32 | PrimType::F64), col, bounds: BoundsProof::StaticProven, span, .. },
+                        MirInst::SimdBroadcast { dst: vec_v, scalar, ty: sty },
+                    ) = (&blk.insts[next_ops_idx[0]], &blk.insts[next_ops_idx[1]]) {
+                        if *scalar == *sc_v && sty.elem == *elem && sty.total_bytes() == 64 && vreg_uses_all[*sc_v as usize] == 1 {
+                            record_line(asm, *span);
+                            used_avx = true;
+                            let breg = load_base_ptr(asm, &layout, *base, *col, Reg::Rax);
+                            let target = layout.xmm_map[*vec_v as usize].unwrap_or(0);
+                            let eb = elem.byte_size() as u64;
+                            if let Some(disp) = layout.const_imm[*index as usize].and_then(|iv| iv.checked_mul(eb)).filter(|&d| d <= i32::MAX as u64) {
+                                if *elem == PrimType::F64 {
+                                    asm.vbroadcastsd_mem_disp_zmm(target, breg, disp as i32);
+                                } else {
+                                    asm.vbroadcastss_mem_disp_zmm(target, breg, disp as i32);
+                                }
+                            } else {
+                                let ireg = layout.read_gpr(asm, *index, Reg::Rcx);
+                                if *elem == PrimType::F64 {
+                                    asm.vbroadcastsd_mem_sib_zmm(target, breg, ireg, 0);
+                                } else {
+                                    asm.vbroadcastss_mem_sib_zmm(target, breg, ireg, 0);
+                                }
+                            }
+                            if layout.xmm_map[*vec_v as usize].is_none() {
+                                layout.write_vec(asm, *vec_v, true, target);
+                            }
+                            ii = next_ops_idx[1] + 1;
+                            continue;
+                        }
+                    }
+                }
+                // 3) 2-op Scaled SIB + disp32 folding on StaticProven Load / Store / SimdLoad / SimdStore!
+                if let MirInst::Binary { dst: idx_v, op: BinOp::Add | BinOp::AddWrap, lhs, rhs, ty: PrimType::U64, .. } = &blk.insts[next_ops_idx[0]] {
+                    if vreg_uses_all[*idx_v as usize] == 1 {
+                        let base_c = if let Some(c) = layout.const_imm[*rhs as usize] {
+                            Some((*lhs, c))
+                        } else if let Some(c) = layout.const_imm[*lhs as usize] {
+                            Some((*rhs, c))
+                        } else { None };
+                        if let Some((b_idx, c_val)) = base_c {
+                            match &blk.insts[next_ops_idx[1]] {
+                                MirInst::SimdLoad { dst, base, index, col, ty, bounds: BoundsProof::StaticProven, align, span, .. }
+                                    if *index == *idx_v =>
+                                {
+                                    let eb = ty.elem.byte_size() as u64;
+                                    if let Some(disp) = c_val.checked_mul(eb).filter(|&d| d <= i32::MAX as u64) {
+                                        if let Ok(use_zmm) = simd_use_zmm(cpu, features, *ty, "SimdLoad") {
+                                            record_line(asm, *span);
+                                            used_avx = true;
+                                            let breg = load_base_ptr(asm, &layout, *base, *col, Reg::Rax);
+                                            let ireg = layout.read_gpr(asm, b_idx, Reg::Rcx);
+                                            let target = layout.xmm_map[*dst as usize].unwrap_or(0);
+                                            let scale = eb as u8;
+                                            if use_zmm {
+                                                asm.vmov_load_sib_scale_zmm(target, breg, ireg, scale, disp as i32, *align == AlignProof::Aligned64, 0, false)?;
+                                            } else {
+                                                asm.vmov_load_sib_scale_ymm(target, breg, ireg, scale, disp as i32)?;
+                                            }
+                                            if layout.xmm_map[*dst as usize].is_none() {
+                                                layout.write_vec(asm, *dst, use_zmm, target);
+                                            }
+                                            ii = next_ops_idx[1] + 1;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                MirInst::SimdStore { base, index, val, col, ty, bounds: BoundsProof::StaticProven, align, span, .. }
+                                    if *index == *idx_v =>
+                                {
+                                    let eb = ty.elem.byte_size() as u64;
+                                    if let Some(disp) = c_val.checked_mul(eb).filter(|&d| d <= i32::MAX as u64) {
+                                        if let Ok(use_zmm) = simd_use_zmm(cpu, features, *ty, "SimdStore") {
+                                            record_line(asm, *span);
+                                            used_avx = true;
+                                            let breg = load_base_ptr(asm, &layout, *base, *col, Reg::Rax);
+                                            let ireg = layout.read_gpr(asm, b_idx, Reg::Rcx);
+                                            let rv = layout.read_vec(asm, *val, use_zmm, 0);
+                                            let scale = eb as u8;
+                                            if use_zmm {
+                                                asm.vmov_store_sib_scale_zmm(breg, ireg, scale, disp as i32, rv, *align == AlignProof::Aligned64, 0)?;
+                                            } else {
+                                                asm.vmov_store_sib_scale_ymm(breg, ireg, scale, disp as i32, rv)?;
+                                            }
+                                            ii = next_ops_idx[1] + 1;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                MirInst::Load { dst, base, index, elem, col, bounds: BoundsProof::StaticProven, span, .. }
+                                    if *index == *idx_v =>
+                                {
+                                    let eb = elem.byte_size() as usize;
+                                    if let Some(disp) = c_val.checked_mul(eb as u64).filter(|&d| d <= i32::MAX as u64) {
+                                        record_line(asm, *span);
+                                        let breg = load_base_ptr(asm, &layout, *base, *col, Reg::Rax);
+                                        let ireg = layout.read_gpr(asm, b_idx, Reg::Rcx);
+                                        let d32 = disp as i32;
+                                        if *elem == PrimType::F32 {
+                                            if let Some(x) = layout.xmm_map[*dst as usize] {
+                                                asm.movss_load_sib_disp(x, breg, ireg, d32);
+                                            } else {
+                                                asm.mov_load_sib_disp(Reg::Rdx, breg, ireg, 4, d32, 4);
+                                                layout.write_gpr(asm, *dst, Reg::Rdx);
+                                            }
+                                        } else if *elem == PrimType::F64 {
+                                            if let Some(x) = layout.xmm_map[*dst as usize] {
+                                                asm.movsd_load_sib_disp(x, breg, ireg, d32);
+                                            } else {
+                                                asm.mov_load_sib_disp(Reg::Rdx, breg, ireg, 8, d32, 8);
+                                                layout.write_gpr(asm, *dst, Reg::Rdx);
+                                            }
+                                        } else {
+                                            let target = layout.reg_map[*dst as usize].unwrap_or(Reg::Rdx);
+                                            asm.mov_load_sib_disp(target, breg, ireg, eb as u8, d32, eb);
+                                            if layout.reg_map[*dst as usize].is_none() {
+                                                layout.write_gpr(asm, *dst, target);
+                                            } else if *elem == PrimType::U8 {
+                                                zbf.mark_u8(target);
+                                            } else if *elem == PrimType::U32 {
+                                                zbf.mark_u32(target);
+                                            } else {
+                                                zbf.clear_reg(target);
+                                            }
+                                        }
+                                        ii = next_ops_idx[1] + 1;
+                                        continue;
+                                    }
+                                }
+                                MirInst::Store { base, index, val, elem, col, bounds: BoundsProof::StaticProven, span, .. }
+                                    if *index == *idx_v =>
+                                {
+                                    let eb = elem.byte_size() as usize;
+                                    if let Some(disp) = c_val.checked_mul(eb as u64).filter(|&d| d <= i32::MAX as u64) {
+                                        record_line(asm, *span);
+                                        let breg = load_base_ptr(asm, &layout, *base, *col, Reg::Rax);
+                                        let ireg = layout.read_gpr(asm, b_idx, Reg::Rcx);
+                                        let d32 = disp as i32;
+                                        if *elem == PrimType::F32 {
+                                            if let Some(x) = layout.xmm_map[*val as usize] {
+                                                asm.movss_store_sib_disp(breg, ireg, d32, x);
+                                                ii = next_ops_idx[1] + 1;
+                                                continue;
+                                            }
+                                        } else if *elem == PrimType::F64 {
+                                            if let Some(x) = layout.xmm_map[*val as usize] {
+                                                asm.movsd_store_sib_disp(breg, ireg, d32, x);
+                                                ii = next_ops_idx[1] + 1;
+                                                continue;
+                                            }
+                                        }
+                                        let vreg = layout.read_gpr(asm, *val, Reg::Rdx);
+                                        asm.mov_store_sib_disp(breg, ireg, eb as u8, d32, vreg, eb);
+                                        ii = next_ops_idx[1] + 1;
+                                        continue;
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -2272,20 +2645,33 @@ fn lower_fn(
                 } else if rotated_latches.contains(&t) && ord_idx > 0 && block_order.get(ord_idx - 1).map(|&p| {
                     matches!(f.blocks[p as usize].term, MirTerm::Branch { .. })
                 }).unwrap_or(false) {
-                    // Fallthrough arm immediately after dispatch chain: inline backedge `jb body_bb` (1 taken branch!)
+                    // Fallthrough arm immediately after dispatch chain: inline backedge `jb/jbe body_bb` (1 taken branch!)
                     let inv = &inv_by_latch[&t];
+                    let cont_cond = if inv.is_le { Cond::Be } else { Cond::B };
                     if let Some(iv_reg) = layout.reg_map[inv.iv as usize] {
-                        asm.add_ri32(iv_reg, 1);
+                        match inv.step_vreg {
+                            None => asm.add_ri32(iv_reg, 1),
+                            Some(sv) => {
+                                if let Some(imm) = layout.safe_imm32(sv, PrimType::U64) { asm.add_ri32(iv_reg, imm); }
+                                else { let sr = layout.read_gpr(asm, sv, Reg::Rdx); asm.add_rr(iv_reg, sr); }
+                            }
+                        }
                         let end_r = layout.read_gpr(asm, inv.end, Reg::Rcx);
                         asm.cmp_rr(iv_reg, end_r);
-                        asm.jcc(Cond::B, bb_labels[inv.body_bb as usize]);
+                        asm.jcc(cont_cond, bb_labels[inv.body_bb as usize]);
                     } else {
                         let iv_r = layout.read_gpr(asm, inv.iv, Reg::Rax);
-                        asm.add_ri32(iv_r, 1);
+                        match inv.step_vreg {
+                            None => asm.add_ri32(iv_r, 1),
+                            Some(sv) => {
+                                if let Some(imm) = layout.safe_imm32(sv, PrimType::U64) { asm.add_ri32(iv_r, imm); }
+                                else { let sr = layout.read_gpr(asm, sv, Reg::Rdx); asm.add_rr(iv_r, sr); }
+                            }
+                        }
                         layout.write_gpr(asm, inv.iv, iv_r);
                         let end_r = layout.read_gpr(asm, inv.end, Reg::Rcx);
                         asm.cmp_rr(iv_r, end_r);
-                        asm.jcc(Cond::B, bb_labels[inv.body_bb as usize]);
+                        asm.jcc(cont_cond, bb_labels[inv.body_bb as usize]);
                     }
                     if next_bid != Some(inv.exit_bb) {
                         asm.jmp(bb_labels[inv.exit_bb as usize]);
@@ -2300,18 +2686,31 @@ fn lower_fn(
                     }).unwrap_or(false);
                     if can_inline_latch {
                         let inv = &inv_by_latch[&t];
+                        let cont_cond = if inv.is_le { Cond::Be } else { Cond::B };
                         if let Some(iv_reg) = layout.reg_map[inv.iv as usize] {
-                            asm.add_ri32(iv_reg, 1);
+                            match inv.step_vreg {
+                                None => asm.add_ri32(iv_reg, 1),
+                                Some(sv) => {
+                                    if let Some(imm) = layout.safe_imm32(sv, PrimType::U64) { asm.add_ri32(iv_reg, imm); }
+                                    else { let sr = layout.read_gpr(asm, sv, Reg::Rdx); asm.add_rr(iv_reg, sr); }
+                                }
+                            }
                             let end_r = layout.read_gpr(asm, inv.end, Reg::Rcx);
                             asm.cmp_rr(iv_reg, end_r);
-                            asm.jcc(Cond::B, bb_labels[inv.body_bb as usize]);
+                            asm.jcc(cont_cond, bb_labels[inv.body_bb as usize]);
                         } else {
                             let iv_r = layout.read_gpr(asm, inv.iv, Reg::Rax);
-                            asm.add_ri32(iv_r, 1);
+                            match inv.step_vreg {
+                                None => asm.add_ri32(iv_r, 1),
+                                Some(sv) => {
+                                    if let Some(imm) = layout.safe_imm32(sv, PrimType::U64) { asm.add_ri32(iv_r, imm); }
+                                    else { let sr = layout.read_gpr(asm, sv, Reg::Rdx); asm.add_rr(iv_r, sr); }
+                                }
+                            }
                             layout.write_gpr(asm, inv.iv, iv_r);
                             let end_r = layout.read_gpr(asm, inv.end, Reg::Rcx);
                             asm.cmp_rr(iv_r, end_r);
-                            asm.jcc(Cond::B, bb_labels[inv.body_bb as usize]);
+                            asm.jcc(cont_cond, bb_labels[inv.body_bb as usize]);
                         }
                         if next_bid != Some(inv.exit_bb) {
                             asm.jmp(bb_labels[inv.exit_bb as usize]);
@@ -2573,20 +2972,33 @@ fn lower_inst(
                 return Ok(());
             }
             let s = layout.read_gpr(asm, *src, Reg::Rax);
-            asm.mov_rr(Reg::Rax, s);
+            let dreg_opt = layout.reg_map[*dst as usize];
+            let target = dreg_opt.unwrap_or(Reg::Rax);
             match (op, ty) {
                 (UnaryOp::Neg, _) => {
-                    asm.neg_r(Reg::Rax, !matches!(ty, PrimType::I32 | PrimType::U32 | PrimType::U8));
-                    if *ty == PrimType::U8 { asm.and_ri32(Reg::Rax, 0xFF); }
+                    if target != s { asm.mov_rr(target, s); }
+                    asm.neg_r(target, !matches!(ty, PrimType::I32 | PrimType::U32 | PrimType::U8));
+                    if *ty == PrimType::U8 { asm.and_ri32(target, 0xFF); }
                 }
                 (UnaryOp::BitNot, _) => {
-                    asm.not_r(Reg::Rax, !matches!(ty, PrimType::I32 | PrimType::U32 | PrimType::U8));
-                    if *ty == PrimType::U8 { asm.and_ri32(Reg::Rax, 0xFF); }
+                    if target != s { asm.mov_rr(target, s); }
+                    asm.not_r(target, !matches!(ty, PrimType::I32 | PrimType::U32 | PrimType::U8));
+                    if *ty == PrimType::U8 { asm.and_ri32(target, 0xFF); }
                 }
-                (UnaryOp::Not, _) => { asm.cmp_ri32(Reg::Rax, 0); asm.setcc(Cond::E, Reg::Rax); }
+                (UnaryOp::Not, _) => {
+                    if target != s { asm.mov_rr(target, s); }
+                    asm.cmp_ri32(target, 0);
+                    asm.setcc(Cond::E, target);
+                }
                 (UnaryOp::Sqrt, _) => return Err(format!("F06: UnaryOp::Sqrt requires F32/F64, got {:?}", ty)),
             }
-            layout.write_gpr(asm, *dst, Reg::Rax);
+            if dreg_opt.is_none() {
+                layout.write_gpr(asm, *dst, target);
+            } else if *ty == PrimType::U8 || *op == UnaryOp::Not {
+                zbf.mark_u8(target);
+            } else if *ty == PrimType::U32 {
+                zbf.mark_u32(target);
+            }
         }
         MirInst::Binary { dst, op, lhs, rhs, ty, .. } => {
             if *ty == PrimType::F32 || *ty == PrimType::F64 {
@@ -2628,18 +3040,27 @@ fn lower_inst(
                     layout.write_gpr(asm, *dst, Reg::Rax);
                     return Ok(());
                 }
-                let tx = match layout.xmm_map[*dst as usize] {
-                    Some(dx) if dx != rx => dx,
-                    _ => 0,
+                let is_comm_fp = matches!(op, BinOp::Add | BinOp::AddWrap | BinOp::Mul | BinOp::MulWrap);
+                let (tx, op_r) = match layout.xmm_map[*dst as usize] {
+                    Some(dx) if dx != rx => {
+                        if dx != lx {
+                            if is_f64 { asm.movsd_rr(dx, lx); } else { asm.movss_rr(dx, lx); }
+                        }
+                        (dx, rx)
+                    }
+                    Some(dx) if is_comm_fp => (dx, lx),
+                    _ => {
+                        if 0 != lx {
+                            if is_f64 { asm.movsd_rr(0, lx); } else { asm.movss_rr(0, lx); }
+                        }
+                        (0, rx)
+                    }
                 };
-                if tx != lx {
-                    if is_f64 { asm.movsd_rr(tx, lx); } else { asm.movss_rr(tx, lx); }
-                }
                 match op {
-                    BinOp::Add | BinOp::AddWrap => if is_f64 { asm.addsd(tx, rx); } else { asm.addss(tx, rx); },
-                    BinOp::Sub | BinOp::SubWrap => if is_f64 { asm.subsd(tx, rx); } else { asm.subss(tx, rx); },
-                    BinOp::Mul | BinOp::MulWrap => if is_f64 { asm.mulsd(tx, rx); } else { asm.mulss(tx, rx); },
-                    BinOp::Div => if is_f64 { asm.divsd(tx, rx); } else { asm.divss(tx, rx); },
+                    BinOp::Add | BinOp::AddWrap => if is_f64 { asm.addsd(tx, op_r); } else { asm.addss(tx, op_r); },
+                    BinOp::Sub | BinOp::SubWrap => if is_f64 { asm.subsd(tx, op_r); } else { asm.subss(tx, op_r); },
+                    BinOp::Mul | BinOp::MulWrap => if is_f64 { asm.mulsd(tx, op_r); } else { asm.mulss(tx, op_r); },
+                    BinOp::Div => if is_f64 { asm.divsd(tx, op_r); } else { asm.divss(tx, op_r); },
                     _ => return Err(format!("F24: unsupported FP binary op {:?}", op)),
                 }
                 layout.write_xmm(asm, *dst, is_f64, tx);
@@ -2712,13 +3133,23 @@ fn lower_inst(
                 }
             }
 
-            // General GPR-to-GPR path: put lhs in `target` (safe if target != rreg), rhs in `rreg`
-            let rreg = layout.read_gpr(asm, *rhs, Reg::Rcx);
-            let target = match dreg_opt {
-                Some(d) if d != rreg && !matches!(op, BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr) => d,
-                _ => Reg::Rax,
+            // General GPR-to-GPR path: put lhs in `target` (safe if target != rreg), or swap when commutative & dst == rhs!
+            let is_comm_int = matches!(
+                op,
+                BinOp::Add | BinOp::AddWrap | BinOp::Mul | BinOp::MulWrap | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::And | BinOp::Or
+            );
+            let rreg_raw = layout.read_gpr(asm, *rhs, Reg::Rcx);
+            let (target, rreg) = match dreg_opt {
+                Some(d) if d != rreg_raw && !matches!(op, BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr) => {
+                    if d != lreg { asm.mov_rr(d, lreg); }
+                    (d, rreg_raw)
+                }
+                Some(d) if d == rreg_raw && is_comm_int => (d, lreg),
+                _ => {
+                    if Reg::Rax != lreg { asm.mov_rr(Reg::Rax, lreg); }
+                    (Reg::Rax, rreg_raw)
+                }
             };
-            if target != lreg { asm.mov_rr(target, lreg); }
             match op {
                 BinOp::Add | BinOp::AddWrap => if w64 { asm.add_rr(target, rreg); } else { asm.add_rr32(target, rreg); },
                 BinOp::Sub | BinOp::SubWrap => if w64 { asm.sub_rr(target, rreg); } else { asm.sub_rr32(target, rreg); },
@@ -2926,11 +3357,28 @@ fn lower_inst(
             }
             let breg = load_base_ptr(asm, layout, *base, *col, Reg::Rax);
             let eb = elem.byte_size();
-            if *bounds == BoundsProof::StaticProven && !matches!(*elem, PrimType::F32 | PrimType::F64) {
+            if *bounds == BoundsProof::StaticProven {
                 if let Some(iv) = layout.const_imm[*index as usize] {
                     if let Some(disp) = iv.checked_mul(eb as u64).filter(|&d| d <= i32::MAX as u64) {
-                        let target = layout.reg_map[*dst as usize].unwrap_or(Reg::Rdx);
                         let d32 = disp as i32;
+                        if *elem == PrimType::F32 {
+                            if let Some(x) = layout.xmm_map[*dst as usize] {
+                                asm.movss_load(x, breg, d32);
+                            } else {
+                                asm.mov_load32(Reg::Rdx, breg, d32);
+                                layout.write_gpr(asm, *dst, Reg::Rdx);
+                            }
+                            return Ok(());
+                        } else if *elem == PrimType::F64 {
+                            if let Some(x) = layout.xmm_map[*dst as usize] {
+                                asm.movsd_load(x, breg, d32);
+                            } else {
+                                asm.mov_load64(Reg::Rdx, breg, d32);
+                                layout.write_gpr(asm, *dst, Reg::Rdx);
+                            }
+                            return Ok(());
+                        }
+                        let target = layout.reg_map[*dst as usize].unwrap_or(Reg::Rdx);
                         match eb {
                             1 => asm.movzx_load8_disp(target, breg, d32),
                             2 => asm.movzx_load16_disp(target, breg, d32),
@@ -2986,11 +3434,22 @@ fn lower_inst(
             }
             let breg = load_base_ptr(asm, layout, *base, *col, Reg::Rax);
             let eb = elem.byte_size();
-            if *bounds == BoundsProof::StaticProven && !matches!(*elem, PrimType::F32 | PrimType::F64) {
+            if *bounds == BoundsProof::StaticProven {
                 if let Some(iv) = layout.const_imm[*index as usize] {
                     if let Some(disp) = iv.checked_mul(eb as u64).filter(|&d| d <= i32::MAX as u64) {
-                        let vreg = layout.read_gpr(asm, *val, Reg::Rdx);
                         let d32 = disp as i32;
+                        if *elem == PrimType::F32 {
+                            if let Some(x) = layout.xmm_map[*val as usize] {
+                                asm.movss_store(breg, d32, x);
+                                return Ok(());
+                            }
+                        } else if *elem == PrimType::F64 {
+                            if let Some(x) = layout.xmm_map[*val as usize] {
+                                asm.movsd_store(breg, d32, x);
+                                return Ok(());
+                            }
+                        }
+                        let vreg = layout.read_gpr(asm, *val, Reg::Rdx);
                         match eb {
                             1 => asm.mov_store8_disp(breg, d32, vreg),
                             2 => asm.mov_store16_disp(breg, d32, vreg),
@@ -4422,6 +4881,43 @@ fn lower_inst(
             }
             let base_off = layout.slot_off[*base as usize];
             let eb = elem.byte_size();
+            // Wave-27 (`X86-027` P0-4): Fold constant-index `ArrayLoad` directly to `[rbp + base_off + k*eb]` (0 lea/mov/cmp)!
+            if let Some(iv) = layout.const_imm[*index as usize] {
+                if iv < (*len as u64) {
+                    let disp = base_off + (iv as i32) * (eb as i32);
+                    if *elem == PrimType::F32 {
+                        if let Some(x) = layout.xmm_map[*dst as usize] {
+                            asm.movss_load(x, Reg::Rbp, disp);
+                        } else {
+                            asm.mov_load32(Reg::Rdx, Reg::Rbp, disp);
+                            layout.write_gpr(asm, *dst, Reg::Rdx);
+                        }
+                    } else if *elem == PrimType::F64 {
+                        if let Some(x) = layout.xmm_map[*dst as usize] {
+                            asm.movsd_load(x, Reg::Rbp, disp);
+                        } else {
+                            asm.mov_load64(Reg::Rdx, Reg::Rbp, disp);
+                            layout.write_gpr(asm, *dst, Reg::Rdx);
+                        }
+                    } else {
+                        let target = layout.reg_map[*dst as usize].unwrap_or(Reg::Rdx);
+                        match eb {
+                            1 => asm.movzx_load8_disp(target, Reg::Rbp, disp),
+                            2 => asm.movzx_load16_disp(target, Reg::Rbp, disp),
+                            4 => asm.mov_load32(target, Reg::Rbp, disp),
+                            _ => asm.mov_load64(target, Reg::Rbp, disp),
+                        }
+                        if layout.reg_map[*dst as usize].is_none() {
+                            layout.write_gpr(asm, *dst, target);
+                        } else if *elem == PrimType::U8 {
+                            zbf.mark_u8(target);
+                        } else if *elem == PrimType::U32 {
+                            zbf.mark_u32(target);
+                        }
+                    }
+                    return Ok(());
+                }
+            }
             let ireg = layout.read_gpr(asm, *index, Reg::Rcx);
             if *bounds == BoundsProof::RuntimeChecked {
                 let ok = asm.new_label();
@@ -4462,6 +4958,31 @@ fn lower_inst(
             }
             let base_off = layout.slot_off[*base as usize];
             let eb = elem.byte_size();
+            // Wave-27 (`X86-027` P0-4): Fold constant-index `ArrayStore` directly to `[rbp + base_off + k*eb]`!
+            if let Some(iv) = layout.const_imm[*index as usize] {
+                if iv < (*len as u64) {
+                    let disp = base_off + (iv as i32) * (eb as i32);
+                    if *elem == PrimType::F32 {
+                        if let Some(x) = layout.xmm_map[*val as usize] {
+                            asm.movss_store(Reg::Rbp, disp, x);
+                            return Ok(());
+                        }
+                    } else if *elem == PrimType::F64 {
+                        if let Some(x) = layout.xmm_map[*val as usize] {
+                            asm.movsd_store(Reg::Rbp, disp, x);
+                            return Ok(());
+                        }
+                    }
+                    let vreg = layout.read_gpr(asm, *val, Reg::Rdx);
+                    match eb {
+                        1 => asm.mov_store8_disp(Reg::Rbp, disp, vreg),
+                        2 => asm.mov_store16_disp(Reg::Rbp, disp, vreg),
+                        4 => asm.mov_store32(Reg::Rbp, disp, vreg),
+                        _ => asm.mov_store64(Reg::Rbp, disp, vreg),
+                    }
+                    return Ok(());
+                }
+            }
             let ireg = layout.read_gpr(asm, *index, Reg::Rcx);
             if *bounds == BoundsProof::RuntimeChecked {
                 let ok = asm.new_label();
@@ -12779,16 +13300,25 @@ fn emit_crc_fast_loop_wrapper(asm: &mut X86Asm, layout: &FnLayout, info: &CrcLoo
 // Auto-SoA AVX-512 (2x Unrolled 32x f32 + {k1}{z} Tail) / AVX2 Vector Loops
 // ============================================================================
 
+type VecMemKey = (VReg, Option<u32>, Option<VReg>);
+
 #[derive(Debug, Clone)]
 struct VecLoopInfo {
     body_bb: BlockId,
     exit_bb: BlockId,
     iv: VReg,
     end: VReg,
+    elem: PrimType, // PrimType::F32 or PrimType::F64
     body_ops: Vec<VecOp>,
-    /// P0-01: Pairs of `(write_col, other_mem_col)` whose disjointness is NOT statically proven
-    /// and therefore require a runtime byte-range non-overlap guard branching to exact sequential scalar fallback.
-    overlap_guards: Vec<((VReg, Option<u32>), (VReg, Option<u32>))>,
+    /// ConstFloat bit patterns defined inside `body_bb` (broadcast directly without needing stack slot).
+    const_floats: HashMap<VReg, u64>,
+    /// Wave-27 (`X86-027`): Unique `(base, off_opt)` pairs that had `BoundsProof::RuntimeChecked`
+    /// and are hoisted to a single O(1) preheader range guard before entering the vector loop.
+    bounds_checks: Vec<(VReg, Option<VReg>)>,
+    /// P0-01 + Wave-27: Pairs of `(write_key, other_mem_key)` whose disjointness is NOT statically proven
+    /// (including same-slice accesses with different affine row offsets!) requiring a runtime byte-range
+    /// non-overlap guard branching to exact sequential scalar fallback.
+    overlap_guards: Vec<(VecMemKey, VecMemKey)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12803,11 +13333,11 @@ enum FmaKind {
 
 #[derive(Debug, Clone)]
 enum VecOp {
-    LoadF32 { dst: VReg, base: VReg, col: Option<u32> },
-    StoreF32 { base: VReg, col: Option<u32>, val: VReg },
+    Load { dst: VReg, base: VReg, col: Option<u32>, off: Option<VReg> },
+    Store { base: VReg, col: Option<u32>, off: Option<VReg>, val: VReg },
     BroadcastScalar { dst: VReg, src: VReg },
-    BinF32 { dst: VReg, op: BinOp, lhs: VReg, rhs: VReg },
-    FmaF32 { dst: VReg, kind: FmaKind, a: VReg, b: VReg, c: VReg },
+    Bin { dst: VReg, op: BinOp, lhs: VReg, rhs: VReg },
+    Fma { dst: VReg, kind: FmaKind, a: VReg, b: VReg, c: VReg },
 }
 
 fn mir_inst_def_uses(inst: &MirInst) -> (Option<VReg>, Vec<VReg>) {
@@ -12880,9 +13410,9 @@ fn plan_vec_loop_regs(
     let mut last_use: HashMap<VReg, usize> = HashMap::new();
     for (idx, op) in ops.iter().enumerate() {
         match op {
-            VecOp::StoreF32 { val, .. } => { last_use.insert(*val, idx); }
-            VecOp::BinF32 { lhs, rhs, .. } => { last_use.insert(*lhs, idx); last_use.insert(*rhs, idx); }
-            VecOp::FmaF32 { a, b, c, .. } => { last_use.insert(*a, idx); last_use.insert(*b, idx); last_use.insert(*c, idx); }
+            VecOp::Store { val, .. } => { last_use.insert(*val, idx); }
+            VecOp::Bin { lhs, rhs, .. } => { last_use.insert(*lhs, idx); last_use.insert(*rhs, idx); }
+            VecOp::Fma { a, b, c, .. } => { last_use.insert(*a, idx); last_use.insert(*b, idx); last_use.insert(*c, idx); }
             _ => {}
         }
     }
@@ -12924,13 +13454,13 @@ fn plan_vec_loop_regs(
     for (idx, op) in ops.iter().enumerate() {
         let mut reused_vr: Option<VReg> = None;
         match op {
-            VecOp::LoadF32 { dst, .. } => {
+            VecOp::Load { dst, .. } => {
                 if !vreg_to_vec.contains_key(dst) {
                     let r = alloc_reg(&mut free_regs, &mut next_vec)?;
                     vreg_to_vec.insert(*dst, r);
                 }
             }
-            VecOp::BinF32 { dst, op: bop, lhs, rhs } => {
+            VecOp::Bin { dst, op: bop, lhs, rhs } => {
                 if !vreg_to_vec.contains_key(dst) {
                     let can_reuse_rhs = matches!(bop, BinOp::Add | BinOp::Mul);
                     let r = if is_dead_here(*lhs, idx, &last_use, &bcast_vregs, &vreg_to_vec) {
@@ -12945,7 +13475,7 @@ fn plan_vec_loop_regs(
                     vreg_to_vec.insert(*dst, r);
                 }
             }
-            VecOp::FmaF32 { dst, a, b, c, .. } => {
+            VecOp::Fma { dst, a, b, c, .. } => {
                 if !vreg_to_vec.contains_key(dst) {
                     // Prefer reusing a dead operand directly (`231` for `c`, `132` for `a`, `213` for `b` -> 0 `vmovaps`!)
                     let r = if is_dead_here(*c, idx, &last_use, &bcast_vregs, &vreg_to_vec) {
@@ -12963,7 +13493,7 @@ fn plan_vec_loop_regs(
                     vreg_to_vec.insert(*dst, r);
                 }
             }
-            VecOp::StoreF32 { .. } | VecOp::BroadcastScalar { .. } => {}
+            VecOp::Store { .. } | VecOp::BroadcastScalar { .. } => {}
         }
         // Release any dead operand registers NOT reused by `dst` so subsequent ops recycle them!
         let mut release = |vr: VReg| {
@@ -12978,9 +13508,9 @@ fn plan_vec_loop_regs(
             }
         };
         match op {
-            VecOp::StoreF32 { val, .. } => release(*val),
-            VecOp::BinF32 { lhs, rhs, .. } => { release(*lhs); release(*rhs); }
-            VecOp::FmaF32 { a, b, c, .. } => { release(*a); release(*b); release(*c); }
+            VecOp::Store { val, .. } => release(*val),
+            VecOp::Bin { lhs, rhs, .. } => { release(*lhs); release(*rhs); }
+            VecOp::Fma { a, b, c, .. } => { release(*a); release(*b); release(*c); }
             _ => {}
         }
     }
@@ -12988,11 +13518,8 @@ fn plan_vec_loop_regs(
     Some((vreg_to_vec, bcast_vregs, n_bcast, next_vec as u8))
 }
 
-/// Emit zero-copy `132`/`213`/`231` FMA/FMSUB/FNMADD instruction on ZMM/YMM/scalar SS!
-fn emit_vec_fma_op(asm: &mut X86Asm, cpu: CpuTarget, scalar: bool, kind: FmaKind, d: u8, a: u8, b: u8, c: u8) {
-    // 231: d = a*b ± d  (when d == c)
-    // 132: d = d*b ± c  (when d == a)
-    // 213: d = a*d ± c  (when d == b)
+/// Emit zero-copy `132`/`213`/`231` FMA/FMSUB/FNMADD instruction on ZMM/YMM/scalar SS or SD!
+fn emit_vec_fma_op(asm: &mut X86Asm, cpu: CpuTarget, is_f64: bool, scalar: bool, kind: FmaKind, d: u8, a: u8, b: u8, c: u8) {
     let (form, s1, s2) = if d == c {
         (231u16, a, b)
     } else if d == a {
@@ -13001,7 +13528,7 @@ fn emit_vec_fma_op(asm: &mut X86Asm, cpu: CpuTarget, scalar: bool, kind: FmaKind
         (213u16, a, c)
     } else {
         if scalar {
-            asm.movss_rr(d, c);
+            if is_f64 { asm.movsd_rr(d, c); } else { asm.movss_rr(d, c); }
         } else if cpu == CpuTarget::Avx512 {
             asm.vmovaps_masked_zmm(d, c, 0);
         } else {
@@ -13021,27 +13548,119 @@ fn emit_vec_fma_op(asm: &mut X86Asm, cpu: CpuTarget, scalar: bool, kind: FmaKind
         (FmaKind::Fnmadd, _) => 0xBCu8,
     };
     if scalar {
-        asm.vfma_ss(opc + 1, d, s1, s2);
+        if is_f64 { asm.vfma_sd(opc + 1, d, s1, s2); } else { asm.vfma_ss(opc + 1, d, s1, s2); }
     } else if cpu == CpuTarget::Avx512 {
-        asm.vfma_ps_zmm(opc, d, s1, s2);
+        if is_f64 { asm.vfma_pd_zmm(opc, d, s1, s2); } else { asm.vfma_ps_zmm(opc, d, s1, s2); }
     } else {
-        asm.vfma_ps_ymm(opc, d, s1, s2);
+        if is_f64 { asm.vfma_pd_ymm(opc, d, s1, s2); } else { asm.vfma_ps_ymm(opc, d, s1, s2); }
     }
 }
 
-fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, end: VReg, cpu: CpuTarget) -> Option<VecLoopInfo> {
+fn is_single_def_const_zero(f: &MirFn, target: VReg) -> bool {
+    let mut defs = 0u32;
+    let mut is_zero = false;
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if let MirInst::ConstInt { dst, val: 0, ty: PrimType::U64 } = *inst {
+                if dst == target {
+                    defs += 1;
+                    is_zero = true;
+                }
+            } else {
+                for_each_mir_def(inst, |d| {
+                    if d == target {
+                        defs += 1;
+                        is_zero = false;
+                    }
+                });
+            }
+        }
+    }
+    defs == 1 && is_zero
+}
+
+fn preheader_sets_iv_zero(f: &MirFn, preheader_bb: BlockId, iv: VReg, start: VReg) -> bool {
+    if is_single_def_const_zero(f, start) {
+        return true;
+    }
+    let Some(pblk) = f.blocks.get(preheader_bb as usize) else { return false; };
+    let mut iv_zero = false;
+    let mut zero_vregs: HashSet<VReg> = HashSet::new();
+    for inst in &pblk.insts {
+        match *inst {
+            MirInst::ConstInt { dst, val: 0, ty: PrimType::U64 } => {
+                zero_vregs.insert(dst);
+                if dst == iv { iv_zero = true; }
+            }
+            MirInst::Copy { dst, src, .. } if dst == iv => {
+                iv_zero = zero_vregs.contains(&src);
+            }
+            ref other => {
+                for_each_mir_def(other, |d| {
+                    if d == iv { iv_zero = false; }
+                    zero_vregs.remove(&d);
+                });
+            }
+        }
+    }
+    iv_zero
+}
+
+fn detect_f32_vector_loop(f: &MirFn, preheader_bb: BlockId, header: BlockId, iv: VReg, start: VReg, end: VReg, cpu: CpuTarget) -> Option<VecLoopInfo> {
     let hblk = f.blocks.get(header as usize)?;
     let MirTerm::Branch { cond, then_bb: body_bb, else_bb: exit_bb } = hblk.term else { return None; };
     if !header_checks_iv_lt_end(hblk, cond, iv, end) { return None; }
     let bblk = f.blocks.get(body_bb as usize)?;
     if !matches!(bblk.term, MirTerm::Goto(h) if h == header) { return None; }
 
+    // Determine element type (`F32` or `F64`) from the first FP Load/Store inside `body_bb`
+    let mut loop_elem: Option<PrimType> = None;
+    for inst in &bblk.insts {
+        match *inst {
+            MirInst::Load { elem: e @ (PrimType::F32 | PrimType::F64), .. }
+            | MirInst::Store { elem: e @ (PrimType::F32 | PrimType::F64), .. } => {
+                if let Some(prev) = loop_elem {
+                    if prev != e { return None; }
+                } else {
+                    loop_elem = Some(e);
+                }
+            }
+            _ => {}
+        }
+    }
+    let elem = loop_elem?;
+    // Wave-27: Never vectorize tiny constant-trip loops (`end < lanes`, e.g., nbody `0..5`!)
+    // — let `unroll_const_loops` unroll them in-place without clobbering outer loop registers!
+    let min_lanes: u64 = match (cpu, elem == PrimType::F64) {
+        (CpuTarget::Avx512, false) => 16,
+        (CpuTarget::Avx512, true) => 8,
+        (_, false) => 8,
+        (_, true) => 4,
+    };
+    {
+        let mut end_defs = 0u32;
+        let mut end_const: Option<u64> = None;
+        for b in &f.blocks {
+            for inst in &b.insts {
+                if let MirInst::ConstInt { dst, val, ty: PrimType::U64 } = *inst {
+                    if dst == end { end_defs += 1; end_const = Some(val); }
+                } else {
+                    for_each_mir_def(inst, |d| { if d == end { end_defs += 1; end_const = None; } });
+                }
+            }
+        }
+        if end_defs == 1 && end_const.is_some_and(|v| v < min_lanes) {
+            return None;
+        }
+    }
+    let start_is_zero = preheader_sets_iv_zero(f, preheader_bb, iv, start);
+
     // P0-2 / F06: Collect all non-IV VRegs defined in `body_bb` and reject:
     // (1) ANY loop-carried read-before-def inside `body_bb` (e.g. `y = s[i] + y;`),
     // (2) ANY duplicate definition of the same VReg inside `body_bb`,
     // (3) ANY live-out use of a body-defined VReg in ANY block outside `body_bb` (e.g. `return y;`).
     let mut body_defs: HashSet<VReg> = HashSet::new();
-    let mut body_const_floats: HashSet<VReg> = HashSet::new();
+    let mut body_const_floats: HashMap<VReg, u64> = HashMap::new();
     for inst in &bblk.insts {
         let (def, _) = mir_inst_def_uses(inst);
         if let Some(d) = def {
@@ -13049,8 +13668,10 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
                 if !body_defs.insert(d) {
                     return None; // duplicate non-IV def inside body
                 }
-                if matches!(inst, MirInst::ConstFloat { ty: PrimType::F32, .. }) {
-                    body_const_floats.insert(d);
+                if let MirInst::ConstFloat { ty, bits, .. } = *inst {
+                    if ty == elem {
+                        body_const_floats.insert(d, bits);
+                    }
                 }
             }
         }
@@ -13087,40 +13708,72 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
     let const_ones = collect_single_def_ones(f);
     let mut vec_vregs = HashSet::new();
     let mut copy_alias: HashMap<VReg, VReg> = HashMap::new();
+    // Affine index map inside body: `idx_vreg -> (inv_off_vreg, is_wrapping)`
+    let mut affine_idx: HashMap<VReg, (VReg, bool)> = HashMap::new();
     let resolve = |r: VReg, map: &HashMap<VReg, VReg>| -> VReg { *map.get(&r).unwrap_or(&r) };
     let mut ops = Vec::new();
-    let mut mem_reads: Vec<(VReg, Option<u32>, AliasClass)> = Vec::new();
-    let mut mem_writes: Vec<(VReg, Option<u32>, AliasClass)> = Vec::new();
+    let mut mem_reads: Vec<(VReg, Option<u32>, Option<VReg>, AliasClass)> = Vec::new();
+    let mut mem_writes: Vec<(VReg, Option<u32>, Option<VReg>, AliasClass)> = Vec::new();
+    let mut bounds_checks: Vec<(VReg, Option<VReg>)> = Vec::new();
+    let mut bounds_seen: HashSet<(VReg, Option<VReg>)> = HashSet::new();
     let mut has_store = false;
     let mut iv_next: Option<VReg> = None;
     let mut iv_updated = false;
 
     for inst in &bblk.insts {
         match inst {
-            MirInst::Load { dst, base, index, elem: PrimType::F32, col, bounds: BoundsProof::StaticProven, alias, .. }
-                if *index == iv =>
+            MirInst::Load { dst, base, index, elem: e, col, bounds, alias, .. }
+                if *e == elem && matches!(bounds, BoundsProof::StaticProven | BoundsProof::RuntimeChecked) =>
             {
+                let (off_opt, is_wrap) = if *index == iv {
+                    (None, false)
+                } else if let Some(&(off_v, w)) = affine_idx.get(index) {
+                    (Some(off_v), w)
+                } else {
+                    return None;
+                };
+                if *bounds == BoundsProof::RuntimeChecked {
+                    if is_wrap && !start_is_zero { return None; }
+                    if bounds_seen.insert((*base, off_opt)) {
+                        bounds_checks.push((*base, off_opt));
+                    }
+                }
                 vec_vregs.insert(*dst);
-                mem_reads.push((*base, *col, *alias));
-                ops.push(VecOp::LoadF32 { dst: *dst, base: *base, col: *col });
+                mem_reads.push((*base, *col, off_opt, *alias));
+                ops.push(VecOp::Load { dst: *dst, base: *base, col: *col, off: off_opt });
             }
-            MirInst::Store { base, index, val, elem: PrimType::F32, col, bounds: BoundsProof::StaticProven, alias, .. }
-                if *index == iv && vec_vregs.contains(&resolve(*val, &copy_alias)) =>
+            MirInst::Store { base, index, val, elem: e, col, bounds, alias, .. }
+                if *e == elem
+                    && matches!(bounds, BoundsProof::StaticProven | BoundsProof::RuntimeChecked)
+                    && vec_vregs.contains(&resolve(*val, &copy_alias)) =>
             {
+                let (off_opt, is_wrap) = if *index == iv {
+                    (None, false)
+                } else if let Some(&(off_v, w)) = affine_idx.get(index) {
+                    (Some(off_v), w)
+                } else {
+                    return None;
+                };
+                if *bounds == BoundsProof::RuntimeChecked {
+                    if is_wrap && !start_is_zero { return None; }
+                    if bounds_seen.insert((*base, off_opt)) {
+                        bounds_checks.push((*base, off_opt));
+                    }
+                }
                 let v = resolve(*val, &copy_alias);
                 has_store = true;
-                mem_writes.push((*base, *col, *alias));
-                ops.push(VecOp::StoreF32 { base: *base, col: *col, val: v });
+                mem_writes.push((*base, *col, off_opt, *alias));
+                ops.push(VecOp::Store { base: *base, col: *col, off: off_opt, val: v });
             }
-            MirInst::Binary { dst, op, lhs, rhs, ty: PrimType::F32, .. }
-                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) =>
+            MirInst::Binary { dst, op, lhs, rhs, ty, .. }
+                if *ty == elem && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) =>
             {
                 let l = resolve(*lhs, &copy_alias);
                 let r = resolve(*rhs, &copy_alias);
                 if !vec_vregs.contains(&l) && !vec_vregs.contains(&r) { return None; }
                 if !vec_vregs.contains(&l) {
-                    if l == iv || (body_defs.contains(&l) && !body_const_floats.contains(&l))
-                        || f.vreg_types.get(l as usize) != Some(&MirType::Prim(PrimType::F32))
+                    if l == iv || (body_defs.contains(&l) && !body_const_floats.contains_key(&l))
+                        || f.vreg_types.get(l as usize) != Some(&MirType::Prim(elem))
                     {
                         return None;
                     }
@@ -13128,8 +13781,8 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
                     vec_vregs.insert(l);
                 }
                 if !vec_vregs.contains(&r) {
-                    if r == iv || (body_defs.contains(&r) && !body_const_floats.contains(&r))
-                        || f.vreg_types.get(r as usize) != Some(&MirType::Prim(PrimType::F32))
+                    if r == iv || (body_defs.contains(&r) && !body_const_floats.contains_key(&r))
+                        || f.vreg_types.get(r as usize) != Some(&MirType::Prim(elem))
                     {
                         return None;
                     }
@@ -13137,9 +13790,9 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
                     vec_vregs.insert(r);
                 }
                 vec_vregs.insert(*dst);
-                ops.push(VecOp::BinF32 { dst: *dst, op: *op, lhs: l, rhs: r });
+                ops.push(VecOp::Bin { dst: *dst, op: *op, lhs: l, rhs: r });
             }
-            MirInst::Copy { dst, src, ty: MirType::Prim(PrimType::F32) } => {
+            MirInst::Copy { dst, src, ty } if *ty == MirType::Prim(elem) => {
                 let s = resolve(*src, &copy_alias);
                 if vec_vregs.contains(&s) {
                     copy_alias.insert(*dst, s);
@@ -13148,17 +13801,27 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
                     return None;
                 }
             }
-            // R3-5: Recognize ONLY exact `iv = iv +% 1` recurrence!
+            // R3-5: Recognize exact `iv = iv +% 1` recurrence FIRST, or loop-invariant affine index `off + iv`!
             MirInst::ConstInt { dst, val: 1, ty: PrimType::U64 } if const_ones.contains(dst) => {}
-            MirInst::Binary { dst, op: BinOp::Add | BinOp::AddWrap, lhs, rhs, ty: PrimType::U64, .. }
-                if *lhs == iv && const_ones.contains(rhs) && !iv_updated =>
-            {
-                if *dst == iv { iv_updated = true; } else { iv_next = Some(*dst); }
+            MirInst::Binary { dst, op: op @ (BinOp::Add | BinOp::AddWrap), lhs, rhs, ty: PrimType::U64, .. } => {
+                if *lhs == iv && const_ones.contains(rhs) && !iv_updated {
+                    if *dst == iv { iv_updated = true; } else { iv_next = Some(*dst); }
+                } else if *dst != iv && *lhs == iv && *rhs != iv && !body_defs.contains(rhs) {
+                    affine_idx.insert(*dst, (*rhs, *op == BinOp::AddWrap));
+                } else if *dst != iv && *rhs == iv && *lhs != iv && !body_defs.contains(lhs) {
+                    affine_idx.insert(*dst, (*lhs, *op == BinOp::AddWrap));
+                } else {
+                    return None;
+                }
             }
             MirInst::Copy { dst, src, .. } if *dst == iv && iv_next == Some(*src) && !iv_updated => {
                 iv_updated = true;
             }
-            MirInst::ConstFloat { dst, ty: PrimType::F32, .. } => {
+            MirInst::Copy { dst, src, ty: MirType::Prim(PrimType::U64) } if affine_idx.contains_key(src) => {
+                let ent = affine_idx[src];
+                affine_idx.insert(*dst, ent);
+            }
+            MirInst::ConstFloat { dst, ty, .. } if *ty == elem => {
                 ops.push(VecOp::BroadcastScalar { dst: *dst, src: *dst });
                 vec_vregs.insert(*dst);
             }
@@ -13168,12 +13831,12 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
 
     if !has_store || !iv_updated || ops.len() > 40 { return None; }
 
-    // F17.a: Reject vectorization if distinct `(base, col)` count exceeds 8 GPR pointer budget (no modulo-8 aliasing!)
-    let mut distinct_cols: HashSet<(VReg, Option<u32>)> = HashSet::new();
+    // F17.a: Reject vectorization if distinct `(base, col, off)` count exceeds 8 GPR pointer budget!
+    let mut distinct_cols: HashSet<VecMemKey> = HashSet::new();
     for op in &ops {
         match op {
-            VecOp::LoadF32 { base, col, .. } | VecOp::StoreF32 { base, col, .. } => {
-                distinct_cols.insert((*base, *col));
+            VecOp::Load { base, col, off, .. } | VecOp::Store { base, col, off, .. } => {
+                distinct_cols.insert((*base, *col, *off));
             }
             _ => {}
         }
@@ -13184,13 +13847,12 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
     // Without `@fast_math`, strict IEEE-754 bit-exact separate ops are preserved untouched.
     let mut fused = ops;
     if f.fast_math {
-        // Pass 1: General non-adjacent DAG contraction of single-use `Mul(a, b)` into `Add`/`Sub` -> `Fma`/`Fmsub`/`Fnmadd`!
         let mut use_cnt: HashMap<VReg, usize> = HashMap::new();
         let mut mul_defs: HashMap<VReg, (usize, VReg, VReg)> = HashMap::new();
         for (idx, op) in fused.iter().enumerate() {
             match op {
-                VecOp::StoreF32 { val, .. } => *use_cnt.entry(*val).or_default() += 1,
-                VecOp::BinF32 { dst, op: bop, lhs, rhs } => {
+                VecOp::Store { val, .. } => *use_cnt.entry(*val).or_default() += 1,
+                VecOp::Bin { dst, op: bop, lhs, rhs } => {
                     *use_cnt.entry(*lhs).or_default() += 1;
                     *use_cnt.entry(*rhs).or_default() += 1;
                     if *bop == BinOp::Mul {
@@ -13203,18 +13865,18 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
         let mut dead_idx: HashSet<usize> = HashSet::new();
         let mut next_ops: Vec<Option<VecOp>> = fused.into_iter().map(Some).collect();
         for idx in 0..next_ops.len() {
-            let repl = if let Some(VecOp::BinF32 { dst, op: bop, lhs, rhs }) = next_ops[idx].clone() {
+            let repl = if let Some(VecOp::Bin { dst, op: bop, lhs, rhs }) = next_ops[idx].clone() {
                 match bop {
                     BinOp::Add => {
                         if let Some(&(mi, a, b)) = mul_defs.get(&rhs) {
                             if use_cnt.get(&rhs).copied().unwrap_or(0) == 1 && !dead_idx.contains(&mi) {
                                 dead_idx.insert(mi);
-                                Some(VecOp::FmaF32 { dst, kind: FmaKind::Fma, a, b, c: lhs })
+                                Some(VecOp::Fma { dst, kind: FmaKind::Fma, a, b, c: lhs })
                             } else { None }
                         } else if let Some(&(mi, a, b)) = mul_defs.get(&lhs) {
                             if use_cnt.get(&lhs).copied().unwrap_or(0) == 1 && !dead_idx.contains(&mi) {
                                 dead_idx.insert(mi);
-                                Some(VecOp::FmaF32 { dst, kind: FmaKind::Fma, a, b, c: rhs })
+                                Some(VecOp::Fma { dst, kind: FmaKind::Fma, a, b, c: rhs })
                             } else { None }
                         } else { None }
                     }
@@ -13222,12 +13884,12 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
                         if let Some(&(mi, a, b)) = mul_defs.get(&lhs) {
                             if use_cnt.get(&lhs).copied().unwrap_or(0) == 1 && !dead_idx.contains(&mi) {
                                 dead_idx.insert(mi);
-                                Some(VecOp::FmaF32 { dst, kind: FmaKind::Fmsub, a, b, c: rhs })
+                                Some(VecOp::Fma { dst, kind: FmaKind::Fmsub, a, b, c: rhs })
                             } else { None }
                         } else if let Some(&(mi, a, b)) = mul_defs.get(&rhs) {
                             if use_cnt.get(&rhs).copied().unwrap_or(0) == 1 && !dead_idx.contains(&mi) {
                                 dead_idx.insert(mi);
-                                Some(VecOp::FmaF32 { dst, kind: FmaKind::Fnmadd, a, b, c: lhs })
+                                Some(VecOp::Fma { dst, kind: FmaKind::Fnmadd, a, b, c: lhs })
                             } else { None }
                         } else { None }
                     }
@@ -13244,21 +13906,18 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
             .filter_map(|(i, o)| if dead_idx.contains(&i) { None } else { o })
             .collect();
 
-        // Pass 2: Algebraic `@fast_math` FMA-chain leaf reassociation:
-        //   `Sub(root, r)` where `root = Fma(..., Fma(..., Mul(a, b)))` (single-use chain & `def(r) < def(leaf)`)
-        //   => rewrite leaf `Mul(a, b)` into `Fmsub(a, b, r)` and forward `Sub`'s dst to `root`!
         let mut use_cnt2: HashMap<VReg, usize> = HashMap::new();
         let mut def_pos: HashMap<VReg, usize> = HashMap::new();
         for (idx, op) in fused.iter().enumerate() {
             match op {
-                VecOp::LoadF32 { dst, .. } | VecOp::BroadcastScalar { dst, .. } => { def_pos.insert(*dst, idx); }
-                VecOp::StoreF32 { val, .. } => *use_cnt2.entry(*val).or_default() += 1,
-                VecOp::BinF32 { dst, lhs, rhs, .. } => {
+                VecOp::Load { dst, .. } | VecOp::BroadcastScalar { dst, .. } => { def_pos.insert(*dst, idx); }
+                VecOp::Store { val, .. } => *use_cnt2.entry(*val).or_default() += 1,
+                VecOp::Bin { dst, lhs, rhs, .. } => {
                     def_pos.insert(*dst, idx);
                     *use_cnt2.entry(*lhs).or_default() += 1;
                     *use_cnt2.entry(*rhs).or_default() += 1;
                 }
-                VecOp::FmaF32 { dst, a, b, c, .. } => {
+                VecOp::Fma { dst, a, b, c, .. } => {
                     def_pos.insert(*dst, idx);
                     *use_cnt2.entry(*a).or_default() += 1;
                     *use_cnt2.entry(*b).or_default() += 1;
@@ -13270,8 +13929,7 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
         let mut remove_sub: HashSet<usize> = HashSet::new();
         let mut leaf_rewrites: HashMap<usize, VecOp> = HashMap::new();
         for (idx, op) in fused.iter().enumerate() {
-            if let VecOp::BinF32 { dst, op: BinOp::Sub, lhs, rhs } = *op {
-                // Walk single-use `Fma(..., c)` chain from `lhs` down to a single-use `Mul(a, b)` leaf
+            if let VecOp::Bin { dst, op: BinOp::Sub, lhs, rhs } = *op {
                 let mut cur = lhs;
                 let mut steps = 0usize;
                 let mut leaf_idx: Option<(usize, VReg, VReg, VReg)> = None;
@@ -13280,11 +13938,11 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
                     let Some(&ci) = def_pos.get(&cur) else { break; };
                     if leaf_rewrites.contains_key(&ci) { break; }
                     match fused[ci] {
-                        VecOp::FmaF32 { kind: FmaKind::Fma, c, .. } => {
+                        VecOp::Fma { kind: FmaKind::Fma, c, .. } => {
                             cur = c;
                             steps += 1;
                         }
-                        VecOp::BinF32 { dst: ld, op: BinOp::Mul, lhs: a, rhs: b } if steps > 0 => {
+                        VecOp::Bin { dst: ld, op: BinOp::Mul, lhs: a, rhs: b } if steps > 0 => {
                             leaf_idx = Some((ci, ld, a, b));
                             break;
                         }
@@ -13294,7 +13952,7 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
                 if let Some((li, ld, a, b)) = leaf_idx {
                     let rhs_def_before = def_pos.get(&rhs).map(|&rp| rp < li).unwrap_or(true);
                     if rhs_def_before {
-                        leaf_rewrites.insert(li, VecOp::FmaF32 { dst: ld, kind: FmaKind::Fmsub, a, b, c: rhs });
+                        leaf_rewrites.insert(li, VecOp::Fma { dst: ld, kind: FmaKind::Fmsub, a, b, c: rhs });
                         remap.insert(dst, lhs);
                         remove_sub.insert(idx);
                     }
@@ -13313,11 +13971,11 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
                     if remove_sub.contains(&i) { return None; }
                     let op = leaf_rewrites.remove(&i).unwrap_or(op);
                     Some(match op {
-                        VecOp::StoreF32 { base, col, val } => VecOp::StoreF32 { base, col, val: resolve_r(val, &remap) },
-                        VecOp::BinF32 { dst, op: bop, lhs, rhs } => VecOp::BinF32 {
+                        VecOp::Store { base, col, off, val } => VecOp::Store { base, col, off, val: resolve_r(val, &remap) },
+                        VecOp::Bin { dst, op: bop, lhs, rhs } => VecOp::Bin {
                             dst, op: bop, lhs: resolve_r(lhs, &remap), rhs: resolve_r(rhs, &remap),
                         },
-                        VecOp::FmaF32 { dst, kind, a, b, c } => VecOp::FmaF32 {
+                        VecOp::Fma { dst, kind, a, b, c } => VecOp::Fma {
                             dst, kind, a: resolve_r(a, &remap), b: resolve_r(b, &remap), c: resolve_r(c, &remap),
                         },
                         other => other,
@@ -13325,13 +13983,12 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
                 })
                 .collect();
         }
-        // Pass 3: Demand-schedule pre-store `LoadF32` right before its first consumer to overlap loads & FMAs!
-        let first_store = fused.iter().position(|o| matches!(o, VecOp::StoreF32 { .. })).unwrap_or(fused.len());
+        let first_store = fused.iter().position(|o| matches!(o, VecOp::Store { .. })).unwrap_or(fused.len());
         let mut pinned_loads: Vec<(VReg, VecOp)> = Vec::new();
         let mut remaining: Vec<VecOp> = Vec::with_capacity(fused.len());
         for (idx, op) in fused.into_iter().enumerate() {
             if idx < first_store {
-                if let VecOp::LoadF32 { dst, .. } = op {
+                if let VecOp::Load { dst, .. } = op {
                     pinned_loads.push((dst, op));
                     continue;
                 }
@@ -13340,12 +13997,11 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
         }
         let mut scheduled = Vec::with_capacity(remaining.len() + pinned_loads.len());
         for op in remaining {
-            // Emit any pending load consumed by `op` immediately before `op`
             let mut needed: Vec<VReg> = Vec::new();
             match &op {
-                VecOp::StoreF32 { val, .. } => needed.push(*val),
-                VecOp::BinF32 { lhs, rhs, .. } => { needed.push(*lhs); needed.push(*rhs); }
-                VecOp::FmaF32 { a, b, c, .. } => { needed.push(*a); needed.push(*b); needed.push(*c); }
+                VecOp::Store { val, .. } => needed.push(*val),
+                VecOp::Bin { lhs, rhs, .. } => { needed.push(*lhs); needed.push(*rhs); }
+                VecOp::Fma { a, b, c, .. } => { needed.push(*a); needed.push(*b); needed.push(*c); }
                 _ => {}
             }
             let mut i = 0;
@@ -13364,8 +14020,11 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
         }
         fused = scheduled;
     }
+
     // Classify every `(write_mem, other_mem)` pair using prover `AliasClass` + dominating `DisjointCheck`
-    // + Law 3 entry `inout` parameter exclusivity. NEVER treat `(NoAlias, MayAlias)` as statically disjoint!
+    // + Law 3 entry `inout` parameter exclusivity. When `wb == ob && wc == oc && off_w != off_o`
+    // (same buffer at different affine row offsets, e.g. `dtrsm` `B[row_i + j]` vs `B[row_k + j]`),
+    // ALWAYS require a runtime overlap guard!
     let mut disjoint_pairs: HashSet<(VReg, VReg)> = HashSet::new();
     let dom_bbs = compute_dominators_of(f, header);
     for &dbb in &dom_bbs {
@@ -13378,7 +14037,6 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
             }
         }
     }
-    // Seed entry parameter exclusivity (Law 3 enforced at every call site by the prover!)
     for (i, pi) in f.params.iter().enumerate() {
         let pi_buf = matches!(pi.ty, MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. });
         if !pi_buf { continue; }
@@ -13392,21 +14050,29 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
         }
     }
 
-    let mut overlap_guards: Vec<((VReg, Option<u32>), (VReg, Option<u32>))> = Vec::new();
-    let mut guard_seen: HashSet<((VReg, Option<u32>), (VReg, Option<u32>))> = HashSet::new();
-    for &(wb, wc, wa) in &mem_writes {
-        for &(ob, oc, oa) in mem_reads.iter().chain(mem_writes.iter()) {
-            if wb == ob { continue; }
-            if disjoint_pairs.contains(&(wb, ob)) { continue; }
-            let statically_disjoint = match (wa, oa) {
-                (AliasClass::NoAlias(id_w), AliasClass::NoAlias(id_o)) => id_w != id_o,
-                (AliasClass::NoAlias(_), AliasClass::MayAlias) => false,
-                (AliasClass::MayAlias, AliasClass::NoAlias(_)) => false,
-                (AliasClass::MayAlias, AliasClass::MayAlias) => false,
+    let mut overlap_guards: Vec<(VecMemKey, VecMemKey)> = Vec::new();
+    let mut guard_seen: HashSet<(VecMemKey, VecMemKey)> = HashSet::new();
+    for &(wb, wc, wo, wa) in &mem_writes {
+        for &(ob, oc, oo, oa) in mem_reads.iter().chain(mem_writes.iter()) {
+            if wb == ob && wc == oc && wo == oo {
+                continue; // Exact same element index `base[off + iv]` (zero loop-carried dep!)
+            }
+            if wb == ob && wc != oc {
+                continue; // Distinct columns of same SoA Table!
+            }
+            let statically_disjoint = if wb == ob {
+                false // Same slice/col with different affine offsets -> runtime overlap guard!
+            } else if disjoint_pairs.contains(&(wb, ob)) {
+                true
+            } else {
+                match (wa, oa) {
+                    (AliasClass::NoAlias(id_w), AliasClass::NoAlias(id_o)) => id_w != id_o,
+                    _ => false,
+                }
             };
             if !statically_disjoint {
-                let k1 = ((wb, wc), (ob, oc));
-                let k2 = ((ob, oc), (wb, wc));
+                let k1 = ((wb, wc, wo), (ob, oc, oo));
+                let k2 = ((ob, oc, oo), (wb, wc, wo));
                 if !guard_seen.contains(&k1) && !guard_seen.contains(&k2) {
                     guard_seen.insert(k1);
                     overlap_guards.push(k1);
@@ -13419,84 +14085,139 @@ fn detect_f32_vector_loop(f: &MirFn, header: BlockId, iv: VReg, _start: VReg, en
     let max_vregs: usize = if cpu == CpuTarget::Avx512 && overlap_guards.is_empty() { 32 } else { 16 };
     plan_vec_loop_regs(&fused, max_vregs)?;
 
-    Some(VecLoopInfo { body_bb, exit_bb, iv, end, body_ops: fused, overlap_guards })
+    Some(VecLoopInfo {
+        body_bb,
+        exit_bb,
+        iv,
+        end,
+        elem,
+        body_ops: fused,
+        const_floats: body_const_floats,
+        bounds_checks,
+        overlap_guards,
+    })
 }
 
 fn emit_vectorized_f32_loop(
     asm: &mut X86Asm,
-    f: &MirFn,
+    _f: &MirFn,
     layout: &FnLayout,
     info: &VecLoopInfo,
     cpu: CpuTarget,
     bb_labels: &[usize],
 ) -> Result<(), String> {
-    let lanes: i32 = if cpu == CpuTarget::Avx512 { 16 } else { 8 };
+    let is_f64 = info.elem == PrimType::F64;
+    let elem_bytes: i32 = if is_f64 { 8 } else { 4 };
+    let elem_shift: u8 = if is_f64 { 3 } else { 2 };
+    let lanes: i32 = match (cpu, is_f64) {
+        (CpuTarget::Avx512, false) => 16,
+        (CpuTarget::Avx512, true) => 8,
+        (_, false) => 8,
+        (_, true) => 4,
+    };
     let max_vregs: usize = if cpu == CpuTarget::Avx512 && info.overlap_guards.is_empty() { 32 } else { 16 };
 
     let (vreg_to_vec, bcast_vregs, n_bcast, next_vec) = plan_vec_loop_regs(&info.body_ops, max_vregs)
         .ok_or_else(|| "vector loop register budget exceeded".to_string())?;
 
     let ptr_regs = [Reg::R8, Reg::R9, Reg::R10, Reg::R11, Reg::R12, Reg::R14, Reg::R15, Reg::R13];
-    let mut col_to_gpr: HashMap<(VReg, Option<u32>), Reg> = HashMap::new();
+    let mut col_to_gpr: HashMap<VecMemKey, Reg> = HashMap::new();
 
-    for inst in &f.blocks[info.body_bb as usize].insts {
-        if let MirInst::ConstFloat { dst, bits, .. } = inst {
-            asm.mov_ri64(Reg::Rax, *bits);
-            asm.mov_store64(Reg::Rbp, layout.slot_off[*dst as usize], Reg::Rax);
-        }
-    }
-
-    // Broadcast loop-invariant scalars into their assigned vector registers
+    // Broadcast loop-invariant scalars & body ConstFloats into their assigned vector registers
     let mut emitted_bcast: HashSet<VReg> = HashSet::new();
     for op in &info.body_ops {
         if let VecOp::BroadcastScalar { dst, src } = op {
             if emitted_bcast.insert(*dst) {
                 let vr = vreg_to_vec[dst];
-                asm.movss_load(vr, Reg::Rbp, layout.slot_off[*src as usize]);
-                if cpu == CpuTarget::Avx512 { asm.vbroadcastss_zmm(vr, vr); } else { asm.vbroadcastss_ymm(vr, vr); }
+                if let Some(&bits) = info.const_floats.get(src) {
+                    asm.mov_ri64(Reg::Rax, bits);
+                    if is_f64 { asm.movq_x_r(vr, Reg::Rax); } else { asm.movd_x_r(vr, Reg::Rax); }
+                } else {
+                    let sx = layout.read_xmm(asm, *src, is_f64, vr);
+                    if sx != vr {
+                        if is_f64 { asm.movsd_rr(vr, sx); } else { asm.movss_rr(vr, sx); }
+                    }
+                }
+                match (cpu == CpuTarget::Avx512, is_f64) {
+                    (true, false) => asm.vbroadcastss_zmm(vr, vr),
+                    (true, true) => asm.vbroadcastsd_zmm(vr, vr),
+                    (false, false) => asm.vbroadcastss_ymm(vr, vr),
+                    (false, true) => asm.vbroadcastsd_ymm(vr, vr),
+                }
             }
         }
     }
 
-    // Load column base pointers into pinned pointer GPRs
+    // Load column base pointers (shifted by affine `off * elem_bytes` if present) into pinned pointer GPRs
     for op in &info.body_ops {
         match op {
-            VecOp::LoadF32 { base, col, .. } | VecOp::StoreF32 { base, col, .. } => {
-                if !col_to_gpr.contains_key(&(*base, *col)) {
+            VecOp::Load { base, col, off, .. } | VecOp::Store { base, col, off, .. } => {
+                let key = (*base, *col, *off);
+                if !col_to_gpr.contains_key(&key) {
                     let r = ptr_regs[col_to_gpr.len() % ptr_regs.len()];
                     load_base_ptr(asm, layout, *base, *col, r);
-                    col_to_gpr.insert((*base, *col), r);
+                    if let Some(off_vr) = *off {
+                        let off_r = layout.read_gpr(asm, off_vr, Reg::Rax);
+                        if off_r != Reg::Rax { asm.mov_rr(Reg::Rax, off_r); }
+                        asm.shift_imm(4, Reg::Rax, elem_shift, true);
+                        asm.add_rr(r, Reg::Rax);
+                    }
+                    col_to_gpr.insert(key, r);
                 }
             }
             _ => {}
         }
     }
 
-    // R3-4 (F15.a): Materialize literal/register loop bounds via `read_gpr`!
-    let iv_r = layout.read_gpr(asm, info.iv, Reg::Rbx);
-    if iv_r != Reg::Rbx { asm.mov_rr(Reg::Rbx, iv_r); }
-    let end_r = layout.read_gpr(asm, info.end, Reg::Rsi);
-    if end_r != Reg::Rsi { asm.mov_rr(Reg::Rsi, end_r); }
+    // R3-4 (F15.a) + Wave-27: Parallel-safe staging of (iv -> Rbx, end -> Rsi) so neither can clobber the other!
+    let mut bound_moves: Vec<(Reg, Reg)> = Vec::with_capacity(2);
+    if let Some(r) = layout.reg_map[info.iv as usize] { bound_moves.push((Reg::Rbx, r)); }
+    if let Some(r) = layout.reg_map[info.end as usize] { bound_moves.push((Reg::Rsi, r)); }
+    emit_parallel_moves(asm, &bound_moves, Reg::Rax);
+    if layout.reg_map[info.iv as usize].is_none() {
+        let iv_r = layout.read_gpr(asm, info.iv, Reg::Rbx);
+        if iv_r != Reg::Rbx { asm.mov_rr(Reg::Rbx, iv_r); }
+    }
+    if layout.reg_map[info.end as usize].is_none() {
+        let end_r = layout.read_gpr(asm, info.end, Reg::Rsi);
+        if end_r != Reg::Rsi { asm.mov_rr(Reg::Rsi, end_r); }
+    }
 
-    // 2× Unrolled Vector Main Loop on BOTH AVX-512 (32 f32/iter) AND AVX2 (16 f32/iter)!
+    // 2× Unrolled Vector Main Loop on BOTH AVX-512 (32 f32 / 16 f64 per iter) AND AVX2 (16 f32 / 8 f64)!
     let n_non_bcast = next_vec.saturating_sub(n_bcast);
     let can_unroll2 = (n_bcast as usize + 2 * n_non_bcast as usize) <= max_vregs;
     let copy2_delta: u8 = if cpu == CpuTarget::Avx512 && next_vec <= 16 && max_vregs >= 32 { 16 } else { n_non_bcast };
-    let unroll2_disp: i32 = lanes * 4;
+    let unroll2_disp: i32 = lanes * elem_bytes;
     let unroll2_lbl = asm.new_label();
     let vec_loop_lbl = asm.new_label();
     let tail_lbl = asm.new_label();
     let scalar_fallback_lbl = asm.new_label();
     let done_lbl = asm.new_label();
     let zero_trip_lbl = asm.new_label();
+    let bounds_trap_lbl = asm.new_label();
 
     asm.cmp_rr(Reg::Rbx, Reg::Rsi);
     asm.jcc(Cond::Ae, zero_trip_lbl);
 
+    // Wave-27 (`X86-027` P0-1): Hoisted O(1) preheader range check for any `RuntimeChecked` loads/stores!
+    for &(base, off_opt) in &info.bounds_checks {
+        let &loff = layout.len_slot.get(&base)
+            .ok_or_else(|| "F15: missing len_slot for hoisted vector loop bounds check".to_string())?;
+        asm.mov_load64(Reg::Rdx, Reg::Rbp, loff);
+        if let Some(off_vr) = off_opt {
+            let off_r = layout.read_gpr(asm, off_vr, Reg::Rax);
+            asm.cmp_rr(off_r, Reg::Rdx);
+            asm.jcc(Cond::A, bounds_trap_lbl);
+            asm.sub_rr(Reg::Rdx, off_r);
+        }
+        asm.cmp_rr(Reg::Rdx, Reg::Rsi);
+        asm.jcc(Cond::B, bounds_trap_lbl);
+    }
+
     if !info.overlap_guards.is_empty() {
         asm.mov_rr(Reg::Rcx, Reg::Rsi);
         asm.sub_rr(Reg::Rcx, Reg::Rbx);
-        asm.shift_imm(4, Reg::Rcx, 2, true);
+        asm.shift_imm(4, Reg::Rcx, elem_shift, true);
         for &(w_col, m_col) in &info.overlap_guards {
             let pw = col_to_gpr[&w_col];
             let pm = col_to_gpr[&m_col];
@@ -13510,13 +14231,81 @@ fn emit_vectorized_f32_loop(
         }
     }
 
-    // X86-005: Use byte-scaled index (`scale = 1`, `rbx = iv * 4`, `rdx = end * 4`) inside 2× & 1× vector loops
-    // to eliminate complex 3-source `[base + idx*4 + disp]` AGU latency stalls on Zen 2 & Zen 4!
-    let vec_bytes: i32 = lanes * 4;
-    let unroll2_bytes: i32 = lanes * 8;
-    asm.shift_imm(4, Reg::Rbx, 2, true); // rbx = iv_bytes
+    // X86-005 + Wave-27: Byte-scaled index (`scale = 1`, `rbx = iv * elem_bytes`, `rdx = end * elem_bytes`)
+    // with 4× ZMM unroll (256B / 64 f32 / 32 f64 per iter!) when AVX-512 register budget allows!
+    let vec_bytes: i32 = lanes * elem_bytes;
+    let unroll2_bytes: i32 = vec_bytes * 2;
+    let unroll4_bytes: i32 = vec_bytes * 4;
+    let can_unroll4 = cpu == CpuTarget::Avx512
+        && info.overlap_guards.is_empty()
+        && n_non_bcast > 0
+        && (n_bcast as usize + 4 * n_non_bcast as usize) <= 32;
+    asm.shift_imm(4, Reg::Rbx, elem_shift, true);
     asm.mov_rr(Reg::Rdx, Reg::Rsi);
-    asm.shift_imm(4, Reg::Rdx, 2, true); // rdx = end_bytes
+    asm.shift_imm(4, Reg::Rdx, elem_shift, true);
+
+    if can_unroll4 {
+        let u4_lbl = asm.new_label();
+        let u4_skip = asm.new_label();
+        asm.mov_rr(Reg::Rax, Reg::Rdx);
+        asm.sub_rr(Reg::Rax, Reg::Rbx);
+        asm.cmp_ri32(Reg::Rax, unroll4_bytes);
+        asm.jcc(Cond::B, u4_skip);
+        asm.mov_rr(Reg::Rdi, Reg::Rdx);
+        asm.sub_ri32(Reg::Rdi, unroll4_bytes);
+        asm.align16_anchor();
+        asm.bind_label(u4_lbl);
+        let regk = |vr: &VReg, k: u8| -> u8 {
+            let base = vreg_to_vec[vr];
+            if bcast_vregs.contains(vr) { base } else { base + k * n_non_bcast }
+        };
+        for op in &info.body_ops {
+            match op {
+                VecOp::Load { dst, base, col, off } => {
+                    let p = col_to_gpr[&(*base, *col, *off)];
+                    for k in 0u8..4u8 {
+                        let d = (k as i32) * vec_bytes;
+                        if is_f64 {
+                            asm.vmovpd_load_sib_scale_zmm(regk(dst, k), p, Reg::Rbx, 1, d, false, 0, false);
+                        } else {
+                            let _ = asm.vmov_load_sib_scale_zmm(regk(dst, k), p, Reg::Rbx, 1, d, false, 0, false);
+                        }
+                    }
+                }
+                VecOp::Store { base, col, off, val } => {
+                    let p = col_to_gpr[&(*base, *col, *off)];
+                    for k in 0u8..4u8 {
+                        let d = (k as i32) * vec_bytes;
+                        if is_f64 {
+                            asm.vmovpd_store_sib_scale_zmm(p, Reg::Rbx, 1, d, regk(val, k), false, 0);
+                        } else {
+                            let _ = asm.vmov_store_sib_scale_zmm(p, Reg::Rbx, 1, d, regk(val, k), false, 0);
+                        }
+                    }
+                }
+                VecOp::Bin { dst, op, lhs, rhs } => {
+                    let opc = match op { BinOp::Add => 0x58, BinOp::Sub => 0x5C, BinOp::Mul => 0x59, _ => 0x5E };
+                    for k in 0u8..4u8 {
+                        if is_f64 {
+                            asm.vpd_bin_zmm(opc, regk(dst, k), regk(lhs, k), regk(rhs, k));
+                        } else {
+                            asm.vps_bin_zmm(opc, regk(dst, k), regk(lhs, k), regk(rhs, k));
+                        }
+                    }
+                }
+                VecOp::Fma { dst, kind, a, b, c } => {
+                    for k in 0u8..4u8 {
+                        emit_vec_fma_op(asm, cpu, is_f64, false, *kind, regk(dst, k), regk(a, k), regk(b, k), regk(c, k));
+                    }
+                }
+                VecOp::BroadcastScalar { .. } => {}
+            }
+        }
+        asm.add_ri32(Reg::Rbx, unroll4_bytes);
+        asm.cmp_rr(Reg::Rbx, Reg::Rdi);
+        asm.jcc(Cond::Be, u4_lbl);
+        asm.bind_label(u4_skip);
+    }
 
     if can_unroll2 {
         let u2_skip = asm.new_label();
@@ -13534,39 +14323,60 @@ fn emit_vectorized_f32_loop(
         };
         for op in &info.body_ops {
             match op {
-                VecOp::LoadF32 { dst, base, col } => {
-                    let p = col_to_gpr[&(*base, *col)];
+                VecOp::Load { dst, base, col, off } => {
+                    let p = col_to_gpr[&(*base, *col, *off)];
                     if cpu == CpuTarget::Avx512 {
-                        let _ = asm.vmov_load_sib_scale_zmm(vreg_to_vec[dst], p, Reg::Rbx, 1, 0, false, 0, false);
-                        let _ = asm.vmov_load_sib_scale_zmm(reg2(dst), p, Reg::Rbx, 1, unroll2_disp, false, 0, false);
+                        if is_f64 {
+                            asm.vmovpd_load_sib_scale_zmm(vreg_to_vec[dst], p, Reg::Rbx, 1, 0, false, 0, false);
+                            asm.vmovpd_load_sib_scale_zmm(reg2(dst), p, Reg::Rbx, 1, unroll2_disp, false, 0, false);
+                        } else {
+                            let _ = asm.vmov_load_sib_scale_zmm(vreg_to_vec[dst], p, Reg::Rbx, 1, 0, false, 0, false);
+                            let _ = asm.vmov_load_sib_scale_zmm(reg2(dst), p, Reg::Rbx, 1, unroll2_disp, false, 0, false);
+                        }
                     } else {
                         let _ = asm.vmov_load_sib_scale_ymm(vreg_to_vec[dst], p, Reg::Rbx, 1, 0);
                         let _ = asm.vmov_load_sib_scale_ymm(reg2(dst), p, Reg::Rbx, 1, unroll2_disp);
                     }
                 }
-                VecOp::StoreF32 { base, col, val } => {
-                    let p = col_to_gpr[&(*base, *col)];
+                VecOp::Store { base, col, off, val } => {
+                    let p = col_to_gpr[&(*base, *col, *off)];
                     if cpu == CpuTarget::Avx512 {
-                        let _ = asm.vmov_store_sib_scale_zmm(p, Reg::Rbx, 1, 0, vreg_to_vec[val], false, 0);
-                        let _ = asm.vmov_store_sib_scale_zmm(p, Reg::Rbx, 1, unroll2_disp, reg2(val), false, 0);
+                        if is_f64 {
+                            asm.vmovpd_store_sib_scale_zmm(p, Reg::Rbx, 1, 0, vreg_to_vec[val], false, 0);
+                            asm.vmovpd_store_sib_scale_zmm(p, Reg::Rbx, 1, unroll2_disp, reg2(val), false, 0);
+                        } else {
+                            let _ = asm.vmov_store_sib_scale_zmm(p, Reg::Rbx, 1, 0, vreg_to_vec[val], false, 0);
+                            let _ = asm.vmov_store_sib_scale_zmm(p, Reg::Rbx, 1, unroll2_disp, reg2(val), false, 0);
+                        }
                     } else {
                         let _ = asm.vmov_store_sib_scale_ymm(p, Reg::Rbx, 1, 0, vreg_to_vec[val]);
                         let _ = asm.vmov_store_sib_scale_ymm(p, Reg::Rbx, 1, unroll2_disp, reg2(val));
                     }
                 }
-                VecOp::BinF32 { dst, op, lhs, rhs } => {
+                VecOp::Bin { dst, op, lhs, rhs } => {
                     let opc = match op { BinOp::Add => 0x58, BinOp::Sub => 0x5C, BinOp::Mul => 0x59, _ => 0x5E };
-                    if cpu == CpuTarget::Avx512 {
-                        asm.vps_bin_zmm(opc, vreg_to_vec[dst], vreg_to_vec[lhs], vreg_to_vec[rhs]);
-                        asm.vps_bin_zmm(opc, reg2(dst), reg2(lhs), reg2(rhs));
-                    } else {
-                        asm.vps_bin_ymm(opc, vreg_to_vec[dst], vreg_to_vec[lhs], vreg_to_vec[rhs]);
-                        asm.vps_bin_ymm(opc, reg2(dst), reg2(lhs), reg2(rhs));
+                    match (cpu == CpuTarget::Avx512, is_f64) {
+                        (true, false) => {
+                            asm.vps_bin_zmm(opc, vreg_to_vec[dst], vreg_to_vec[lhs], vreg_to_vec[rhs]);
+                            asm.vps_bin_zmm(opc, reg2(dst), reg2(lhs), reg2(rhs));
+                        }
+                        (true, true) => {
+                            asm.vpd_bin_zmm(opc, vreg_to_vec[dst], vreg_to_vec[lhs], vreg_to_vec[rhs]);
+                            asm.vpd_bin_zmm(opc, reg2(dst), reg2(lhs), reg2(rhs));
+                        }
+                        (false, false) => {
+                            asm.vps_bin_ymm(opc, vreg_to_vec[dst], vreg_to_vec[lhs], vreg_to_vec[rhs]);
+                            asm.vps_bin_ymm(opc, reg2(dst), reg2(lhs), reg2(rhs));
+                        }
+                        (false, true) => {
+                            asm.vpd_bin_ymm(opc, vreg_to_vec[dst], vreg_to_vec[lhs], vreg_to_vec[rhs]);
+                            asm.vpd_bin_ymm(opc, reg2(dst), reg2(lhs), reg2(rhs));
+                        }
                     }
                 }
-                VecOp::FmaF32 { dst, kind, a, b, c } => {
-                    emit_vec_fma_op(asm, cpu, false, *kind, vreg_to_vec[dst], vreg_to_vec[a], vreg_to_vec[b], vreg_to_vec[c]);
-                    emit_vec_fma_op(asm, cpu, false, *kind, reg2(dst), reg2(a), reg2(b), reg2(c));
+                VecOp::Fma { dst, kind, a, b, c } => {
+                    emit_vec_fma_op(asm, cpu, is_f64, false, *kind, vreg_to_vec[dst], vreg_to_vec[a], vreg_to_vec[b], vreg_to_vec[c]);
+                    emit_vec_fma_op(asm, cpu, is_f64, false, *kind, reg2(dst), reg2(a), reg2(b), reg2(c));
                 }
                 VecOp::BroadcastScalar { .. } => {}
             }
@@ -13590,26 +14400,38 @@ fn emit_vectorized_f32_loop(
     asm.bind_label(vec_loop_lbl);
     for op in &info.body_ops {
         match op {
-            VecOp::LoadF32 { dst, base, col } => {
-                let p = col_to_gpr[&(*base, *col)];
+            VecOp::Load { dst, base, col, off } => {
+                let p = col_to_gpr[&(*base, *col, *off)];
                 let v = vreg_to_vec[dst];
-                if cpu == CpuTarget::Avx512 { let _ = asm.vmov_load_sib_scale_zmm(v, p, Reg::Rbx, 1, 0, false, 0, false); }
-                else { let _ = asm.vmov_load_sib_scale_ymm(v, p, Reg::Rbx, 1, 0); }
+                if cpu == CpuTarget::Avx512 {
+                    if is_f64 { asm.vmovpd_load_sib_scale_zmm(v, p, Reg::Rbx, 1, 0, false, 0, false); }
+                    else { let _ = asm.vmov_load_sib_scale_zmm(v, p, Reg::Rbx, 1, 0, false, 0, false); }
+                } else {
+                    let _ = asm.vmov_load_sib_scale_ymm(v, p, Reg::Rbx, 1, 0);
+                }
             }
-            VecOp::StoreF32 { base, col, val } => {
-                let p = col_to_gpr[&(*base, *col)];
+            VecOp::Store { base, col, off, val } => {
+                let p = col_to_gpr[&(*base, *col, *off)];
                 let v = vreg_to_vec[val];
-                if cpu == CpuTarget::Avx512 { let _ = asm.vmov_store_sib_scale_zmm(p, Reg::Rbx, 1, 0, v, false, 0); }
-                else { let _ = asm.vmov_store_sib_scale_ymm(p, Reg::Rbx, 1, 0, v); }
+                if cpu == CpuTarget::Avx512 {
+                    if is_f64 { asm.vmovpd_store_sib_scale_zmm(p, Reg::Rbx, 1, 0, v, false, 0); }
+                    else { let _ = asm.vmov_store_sib_scale_zmm(p, Reg::Rbx, 1, 0, v, false, 0); }
+                } else {
+                    let _ = asm.vmov_store_sib_scale_ymm(p, Reg::Rbx, 1, 0, v);
+                }
             }
-            VecOp::BinF32 { dst, op, lhs, rhs } => {
+            VecOp::Bin { dst, op, lhs, rhs } => {
                 let opc = match op { BinOp::Add => 0x58, BinOp::Sub => 0x5C, BinOp::Mul => 0x59, _ => 0x5E };
                 let (d, l, r) = (vreg_to_vec[dst], vreg_to_vec[lhs], vreg_to_vec[rhs]);
-                if cpu == CpuTarget::Avx512 { asm.vps_bin_zmm(opc, d, l, r); }
-                else { asm.vps_bin_ymm(opc, d, l, r); }
+                match (cpu == CpuTarget::Avx512, is_f64) {
+                    (true, false) => asm.vps_bin_zmm(opc, d, l, r),
+                    (true, true) => asm.vpd_bin_zmm(opc, d, l, r),
+                    (false, false) => asm.vps_bin_ymm(opc, d, l, r),
+                    (false, true) => asm.vpd_bin_ymm(opc, d, l, r),
+                }
             }
-            VecOp::FmaF32 { dst, kind, a, b, c } => {
-                emit_vec_fma_op(asm, cpu, false, *kind, vreg_to_vec[dst], vreg_to_vec[a], vreg_to_vec[b], vreg_to_vec[c]);
+            VecOp::Fma { dst, kind, a, b, c } => {
+                emit_vec_fma_op(asm, cpu, is_f64, false, *kind, vreg_to_vec[dst], vreg_to_vec[a], vreg_to_vec[b], vreg_to_vec[c]);
             }
             VecOp::BroadcastScalar { .. } => {}
         }
@@ -13620,8 +14442,7 @@ fn emit_vectorized_f32_loop(
 
     // Convert byte offset back to element index before tail
     asm.bind_label(tail_convert_lbl);
-    asm.shift_imm(5, Reg::Rbx, 2, true); // rbx >>= 2
-    // v0.10 (P-05): Zero upper YMM before entering AVX2 legacy-SSE scalar remainder tail (prevents ~70c Intel stall)!
+    asm.shift_imm(5, Reg::Rbx, elem_shift, true);
     if cpu == CpuTarget::Avx2 {
         asm.vzeroupper();
     }
@@ -13640,20 +14461,32 @@ fn emit_vectorized_f32_loop(
         asm.kmovw_kr(1, Reg::Rax);
         for op in &info.body_ops {
             match op {
-                VecOp::LoadF32 { dst, base, col } => {
-                    let p = col_to_gpr[&(*base, *col)];
-                    asm.vmovps_load_sib_zmm(vreg_to_vec[dst], p, Reg::Rbx, false, 1, true);
+                VecOp::Load { dst, base, col, off } => {
+                    let p = col_to_gpr[&(*base, *col, *off)];
+                    if is_f64 {
+                        asm.vmovpd_load_sib_scale_zmm(vreg_to_vec[dst], p, Reg::Rbx, 8, 0, false, 1, true);
+                    } else {
+                        asm.vmovps_load_sib_zmm(vreg_to_vec[dst], p, Reg::Rbx, false, 1, true);
+                    }
                 }
-                VecOp::StoreF32 { base, col, val } => {
-                    let p = col_to_gpr[&(*base, *col)];
-                    asm.vmovps_store_sib_zmm(p, Reg::Rbx, vreg_to_vec[val], false, 1);
+                VecOp::Store { base, col, off, val } => {
+                    let p = col_to_gpr[&(*base, *col, *off)];
+                    if is_f64 {
+                        asm.vmovpd_store_sib_scale_zmm(p, Reg::Rbx, 8, 0, vreg_to_vec[val], false, 1);
+                    } else {
+                        asm.vmovps_store_sib_zmm(p, Reg::Rbx, vreg_to_vec[val], false, 1);
+                    }
                 }
-                VecOp::BinF32 { dst, op, lhs, rhs } => {
+                VecOp::Bin { dst, op, lhs, rhs } => {
                     let opc = match op { BinOp::Add => 0x58, BinOp::Sub => 0x5C, BinOp::Mul => 0x59, _ => 0x5E };
-                    asm.vps_bin_zmm(opc, vreg_to_vec[dst], vreg_to_vec[lhs], vreg_to_vec[rhs]);
+                    if is_f64 {
+                        asm.vpd_bin_zmm(opc, vreg_to_vec[dst], vreg_to_vec[lhs], vreg_to_vec[rhs]);
+                    } else {
+                        asm.vps_bin_zmm(opc, vreg_to_vec[dst], vreg_to_vec[lhs], vreg_to_vec[rhs]);
+                    }
                 }
-                VecOp::FmaF32 { dst, kind, a, b, c } => {
-                    emit_vec_fma_op(asm, cpu, false, *kind, vreg_to_vec[dst], vreg_to_vec[a], vreg_to_vec[b], vreg_to_vec[c]);
+                VecOp::Fma { dst, kind, a, b, c } => {
+                    emit_vec_fma_op(asm, cpu, is_f64, false, *kind, vreg_to_vec[dst], vreg_to_vec[a], vreg_to_vec[b], vreg_to_vec[c]);
                 }
                 VecOp::BroadcastScalar { .. } => {}
             }
@@ -13668,19 +14501,43 @@ fn emit_vectorized_f32_loop(
         asm.bind_label(scalar_lbl);
         for op in &info.body_ops {
             match op {
-                VecOp::LoadF32 { dst, base, col } => asm.movss_load_sib(vreg_to_vec[dst], col_to_gpr[&(*base, *col)], Reg::Rbx),
-                VecOp::StoreF32 { base, col, val } => asm.movss_store_sib(col_to_gpr[&(*base, *col)], Reg::Rbx, vreg_to_vec[val]),
-                VecOp::BinF32 { dst, op, lhs, rhs } => {
+                VecOp::Load { dst, base, col, off } => {
+                    let p = col_to_gpr[&(*base, *col, *off)];
+                    if is_f64 { asm.movsd_load_sib(vreg_to_vec[dst], p, Reg::Rbx); }
+                    else { asm.movss_load_sib(vreg_to_vec[dst], p, Reg::Rbx); }
+                }
+                VecOp::Store { base, col, off, val } => {
+                    let p = col_to_gpr[&(*base, *col, *off)];
+                    if is_f64 { asm.movsd_store_sib(p, Reg::Rbx, vreg_to_vec[val]); }
+                    else { asm.movss_store_sib(p, Reg::Rbx, vreg_to_vec[val]); }
+                }
+                VecOp::Bin { dst, op, lhs, rhs } => {
                     let (d, l, r) = (vreg_to_vec[dst], vreg_to_vec[lhs], vreg_to_vec[rhs]);
                     if d == r && d != l && matches!(op, BinOp::Add | BinOp::Mul) {
-                        match op { BinOp::Add => asm.addss(d, l), _ => asm.mulss(d, l) }
+                        match (is_f64, op) {
+                            (true, BinOp::Add) => asm.addsd(d, l),
+                            (true, _) => asm.mulsd(d, l),
+                            (false, BinOp::Add) => asm.addss(d, l),
+                            (false, _) => asm.mulss(d, l),
+                        }
                     } else {
-                        if d != l { asm.movss_rr(d, l); }
-                        match op { BinOp::Add => asm.addss(d, r), BinOp::Sub => asm.subss(d, r), BinOp::Mul => asm.mulss(d, r), _ => asm.divss(d, r) }
+                        if d != l {
+                            if is_f64 { asm.movsd_rr(d, l); } else { asm.movss_rr(d, l); }
+                        }
+                        match (is_f64, op) {
+                            (true, BinOp::Add) => asm.addsd(d, r),
+                            (true, BinOp::Sub) => asm.subsd(d, r),
+                            (true, BinOp::Mul) => asm.mulsd(d, r),
+                            (true, _) => asm.divsd(d, r),
+                            (false, BinOp::Add) => asm.addss(d, r),
+                            (false, BinOp::Sub) => asm.subss(d, r),
+                            (false, BinOp::Mul) => asm.mulss(d, r),
+                            (false, _) => asm.divss(d, r),
+                        }
                     }
                 }
-                VecOp::FmaF32 { dst, kind, a, b, c } => {
-                    emit_vec_fma_op(asm, cpu, true, *kind, vreg_to_vec[dst], vreg_to_vec[a], vreg_to_vec[b], vreg_to_vec[c]);
+                VecOp::Fma { dst, kind, a, b, c } => {
+                    emit_vec_fma_op(asm, cpu, is_f64, true, *kind, vreg_to_vec[dst], vreg_to_vec[a], vreg_to_vec[b], vreg_to_vec[c]);
                 }
                 VecOp::BroadcastScalar { .. } => {}
             }
@@ -13691,9 +14548,13 @@ fn emit_vectorized_f32_loop(
     }
 
     asm.bind_label(done_lbl);
-    asm.mov_store64(Reg::Rbp, layout.slot_off[info.iv as usize], Reg::Rsi);
+    layout.write_gpr(asm, info.iv, Reg::Rsi);
     asm.bind_label(zero_trip_lbl);
     asm.jmp(bb_labels[info.exit_bb as usize]);
+    if !info.bounds_checks.is_empty() {
+        asm.bind_label(bounds_trap_lbl);
+        asm.ud2();
+    }
     Ok(())
 }
 

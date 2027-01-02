@@ -2885,4 +2885,167 @@ impl X86Asm {
         self.emit(0x52);
         self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
     }
+
+    // =========================================================================
+    // Wave-27 (`X86-027`): f64 Masked ZMM Load/Store, FMA PD/SD, Fused EVEX
+    // Memory Broadcast (`vbroadcastss/sd zmm, [mem]`), BMI1 `andn`, SIB+disp32
+    // =========================================================================
+
+    /// `vmovupd zmm{k}{z}, [base + idx*scale + disp]` (`EVEX.512.66.0F.W1 10 /r`)
+    pub fn vmovpd_load_sib_scale_zmm(&mut self, zmm: u8, base: Reg, idx: Reg, scale: u8, disp: i32, aligned64: bool, opmask: u8, zeroing: bool) {
+        self.evex(1, 1, 2, true, zmm, 0, idx as u8, base as u8, opmask, zeroing);
+        self.emit(if aligned64 { 0x28 } else { 0x10 });
+        self.emit_evex_mem_sib(zmm & 7, base, idx, scale, disp, 64);
+    }
+
+    /// `vmovupd [base + idx*scale + disp]{k}, zmm` (`EVEX.512.66.0F.W1 11 /r`)
+    pub fn vmovpd_store_sib_scale_zmm(&mut self, base: Reg, idx: Reg, scale: u8, disp: i32, zmm: u8, aligned64: bool, opmask: u8) {
+        self.evex(1, 1, 2, true, zmm, 0, idx as u8, base as u8, opmask, false);
+        self.emit(if aligned64 { 0x29 } else { 0x11 });
+        self.emit_evex_mem_sib(zmm & 7, base, idx, scale, disp, 64);
+    }
+
+    /// Scalar FMA SD (`VEX.LIG.66.0F38.W1 opc /r`, opc = 0x99/0xA9/0xB9/0x9B/0xAB/0xBB/0x9D/0xAD/0xBD)
+    pub fn vfma_sd(&mut self, opcode: u8, dst: u8, src1: u8, src2: u8) {
+        self.vex3(2, 1, false, true, dst, src1, 0, src2);
+        self.emit(opcode);
+        self.emit(0xC0 | ((dst & 7) << 3) | (src2 & 7));
+    }
+
+    /// 1-uop EVEX memory broadcast `vbroadcastss zmm, dword ptr [base + idx*4 + disp]`
+    pub fn vbroadcastss_mem_sib_zmm(&mut self, dst_zmm: u8, base: Reg, idx: Reg, disp: i32) {
+        self.evex(2, 1, 2, false, dst_zmm, 0, idx as u8, base as u8, 0, false);
+        self.emit(0x18);
+        self.emit_evex_mem_sib(dst_zmm & 7, base, idx, 4, disp, 4);
+    }
+
+    /// 1-uop EVEX memory broadcast `vbroadcastss zmm, dword ptr [base + disp]`
+    pub fn vbroadcastss_mem_disp_zmm(&mut self, dst_zmm: u8, base: Reg, disp: i32) {
+        self.evex(2, 1, 2, false, dst_zmm, 0, 0, base as u8, 0, false);
+        self.emit(0x18);
+        self.emit_evex_mem_disp(dst_zmm & 7, base, disp, 4);
+    }
+
+    /// 1-uop EVEX memory broadcast `vbroadcastsd zmm, qword ptr [base + idx*8 + disp]`
+    pub fn vbroadcastsd_mem_sib_zmm(&mut self, dst_zmm: u8, base: Reg, idx: Reg, disp: i32) {
+        self.evex(2, 1, 2, true, dst_zmm, 0, idx as u8, base as u8, 0, false);
+        self.emit(0x19);
+        self.emit_evex_mem_sib(dst_zmm & 7, base, idx, 8, disp, 8);
+    }
+
+    /// 1-uop EVEX memory broadcast `vbroadcastsd zmm, qword ptr [base + disp]`
+    pub fn vbroadcastsd_mem_disp_zmm(&mut self, dst_zmm: u8, base: Reg, disp: i32) {
+        self.evex(2, 1, 2, true, dst_zmm, 0, 0, base as u8, 0, false);
+        self.emit(0x19);
+        self.emit_evex_mem_disp(dst_zmm & 7, base, disp, 8);
+    }
+
+    /// BMI1 `andn dst, src1, src2`: `dst = (~src1) & src2` (`VEX.LZ.0F38.W0/W1 F2 /r`)
+    pub fn andn_rr(&mut self, dst: Reg, src1: Reg, src2: Reg, w64: bool) {
+        self.vex3(2, 0, false, w64, dst as u8, src1 as u8, 0, src2 as u8);
+        self.emit(0xF2);
+        self.emit(0xC0 | (dst.lo() << 3) | src2.lo());
+    }
+
+    fn emit_sib_disp(&mut self, reg_field: u8, base: Reg, idx: Reg, scale: u8, disp: i32) {
+        debug_assert_ne!(idx, Reg::Rsp);
+        let ss = match scale { 1 => 0, 2 => 1, 4 => 2, 8 => 3, _ => 0 };
+        let b = base.lo();
+        let sib = (ss << 6) | (idx.lo() << 3) | b;
+        if disp == 0 && b != 5 {
+            self.emit((reg_field << 3) | 4);
+            self.emit(sib);
+        } else if (-128..=127).contains(&disp) {
+            self.emit(0x40 | (reg_field << 3) | 4);
+            self.emit(sib);
+            self.emit(disp as i8 as u8);
+        } else {
+            self.emit(0x80 | (reg_field << 3) | 4);
+            self.emit(sib);
+            self.emit_i32(disp);
+        }
+    }
+
+    /// Scaled SIB + displacement scalar integer load: `[base + idx*scale + disp]`
+    pub fn mov_load_sib_disp(&mut self, dst: Reg, base: Reg, idx: Reg, scale: u8, disp: i32, bytes: usize) {
+        match bytes {
+            1 => {
+                self.rex(false, dst.hi(), idx.hi(), base.hi());
+                self.emit(0x0F); self.emit(0xB6);
+                self.emit_sib_disp(dst.lo(), base, idx, scale, disp);
+            }
+            2 => {
+                self.rex(false, dst.hi(), idx.hi(), base.hi());
+                self.emit(0x0F); self.emit(0xB7);
+                self.emit_sib_disp(dst.lo(), base, idx, scale, disp);
+            }
+            4 => {
+                self.rex(false, dst.hi(), idx.hi(), base.hi());
+                self.emit(0x8B);
+                self.emit_sib_disp(dst.lo(), base, idx, scale, disp);
+            }
+            _ => {
+                self.rex(true, dst.hi(), idx.hi(), base.hi());
+                self.emit(0x8B);
+                self.emit_sib_disp(dst.lo(), base, idx, scale, disp);
+            }
+        }
+    }
+
+    /// Scaled SIB + displacement scalar integer store: `[base + idx*scale + disp] = src`
+    pub fn mov_store_sib_disp(&mut self, base: Reg, idx: Reg, scale: u8, disp: i32, src: Reg, bytes: usize) {
+        match bytes {
+            1 => {
+                if src.hi() != 0 || idx.hi() != 0 || base.hi() != 0 || matches!(src, Reg::Rsp | Reg::Rbp | Reg::Rsi | Reg::Rdi) {
+                    self.emit(0x40 | (src.hi() << 2) | (idx.hi() << 1) | base.hi());
+                }
+                self.emit(0x88);
+                self.emit_sib_disp(src.lo(), base, idx, scale, disp);
+            }
+            2 => {
+                self.emit(0x66);
+                self.rex(false, src.hi(), idx.hi(), base.hi());
+                self.emit(0x89);
+                self.emit_sib_disp(src.lo(), base, idx, scale, disp);
+            }
+            4 => {
+                self.rex(false, src.hi(), idx.hi(), base.hi());
+                self.emit(0x89);
+                self.emit_sib_disp(src.lo(), base, idx, scale, disp);
+            }
+            _ => {
+                self.rex(true, src.hi(), idx.hi(), base.hi());
+                self.emit(0x89);
+                self.emit_sib_disp(src.lo(), base, idx, scale, disp);
+            }
+        }
+    }
+
+    pub fn movss_load_sib_disp(&mut self, xmm: u8, base: Reg, idx: Reg, disp: i32) {
+        self.emit(0xF3);
+        self.rex(false, (xmm >> 3) & 1, idx.hi(), base.hi());
+        self.emit(0x0F); self.emit(0x10);
+        self.emit_sib_disp(xmm & 7, base, idx, 4, disp);
+    }
+
+    pub fn movsd_load_sib_disp(&mut self, xmm: u8, base: Reg, idx: Reg, disp: i32) {
+        self.emit(0xF2);
+        self.rex(false, (xmm >> 3) & 1, idx.hi(), base.hi());
+        self.emit(0x0F); self.emit(0x10);
+        self.emit_sib_disp(xmm & 7, base, idx, 8, disp);
+    }
+
+    pub fn movss_store_sib_disp(&mut self, base: Reg, idx: Reg, disp: i32, xmm: u8) {
+        self.emit(0xF3);
+        self.rex(false, (xmm >> 3) & 1, idx.hi(), base.hi());
+        self.emit(0x0F); self.emit(0x11);
+        self.emit_sib_disp(xmm & 7, base, idx, 4, disp);
+    }
+
+    pub fn movsd_store_sib_disp(&mut self, base: Reg, idx: Reg, disp: i32, xmm: u8) {
+        self.emit(0xF2);
+        self.rex(false, (xmm >> 3) & 1, idx.hi(), base.hi());
+        self.emit(0x0F); self.emit(0x11);
+        self.emit_sib_disp(xmm & 7, base, idx, 8, disp);
+    }
 }

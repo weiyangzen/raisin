@@ -83,7 +83,11 @@
     "L74",
     "L75",
     "L76",
-    "L77"
+    "L77",
+    "L78",
+    "L79",
+    "L80",
+    "L81"
   ],
   "blueprints": [
     {
@@ -164,7 +168,10 @@
     "raisin_v150_occam_codegen_verify_rule_of_two",
     "raisin_v150_occam_x86_cone_batch_zbf",
     "raisin_v150_occam_arm64_fp_neon_diff",
-    "raisin_v150_occam_formal_fuzz_closure"
+    "raisin_v150_occam_formal_fuzz_closure",
+    "raisin_v160_blas_level123_roofline_and_unroll_sroa",
+    "raisin_v160_x86_autovec_licm_sib_andn_stack32k",
+    "raisin_v160_blas_roofline_formal_closure"
   ],
   "boundaries": {
     "platform_root": "platform",

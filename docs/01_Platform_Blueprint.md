@@ -348,3 +348,15 @@ budget_enforcement: empirical
   - estimate_basis: codegen_common.rs/lib.rs InstRegContract + backward non-SSA check_alloc + vaddr-page/p_filesz=0 verify_emitted_elf64 + MH_OBJECT/A64 GPR-class x18 decoder verify_emitted_macho_arm64 (~680) + cache.rs/lib.rs OnceLock current_exe() fingerprint + 8-field TestConeSpec + inlined rodata/layout/contract canonical SHA-256 cone hasher + pure-cone IO/extern gate (~240) + tests/v150/codegen_verify/ & PLT-030.sh (~200)
   - capability: raisin_v150_occam_codegen_verify_rule_of_two
   - canon: [C-VURO-CORE, C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP]
+
+- [x] [PLT-031] Wave-27 Full `stdlib/blas.rsn` Level 1/2/3 Roofline Overhaul & Mid-End Constant-Trip Loop Unrolling + Small-Array SROA (`stdlib/blas.rsn`, `platform/raisin_prove_opt/src/opt.rs`): add `requires` bounds + 4-acc FMA unrolling on `sdot`/`ddot` & 2x unrolling on `saxpy`/`daxpy`; vectorize `snrm2`/`dnrm2` (AVX-512 sum-of-squares w/ overflow/underflow Blue fallback), `sscal`/`dscal`/`scopy`/`dcopy`/`sasum`/`dasum`, `sger`/`dger`, `strsv`/`dtrsv`, 4-row fused `sgemv`/`dgemv`; overhaul `sgemm`/`dgemm` with direct ZMM/YMM interior-tile `C` update (zero scalar `c_tile` unpack), 4x K-unrolled pointer-induction microkernels, vectorized `pack_b`/`pack_a`, `sgemm_ws`/`dgemm_ws` + clamped scratch + zero-pack small-GEMM fast path, AVX-512 `ssyrk`/`dsyrk`, and cache-friendly `i,p,j` AVX-512 `strsm`/`dtrsm`; add O3 constant-trip loop unrolling (`trip <= 16` full, `trip == 64` 8x) + non-escaping constant-index small `Array`/`ArenaAllocSlice(<=32)` SROA + `inout [T; N]` inlining in `opt.rs`, verified via `verify/gates/PLT-031.sh`
+  - layer: L79
+  - depends_on: [PLT-030, top#M-032]
+  - owned_paths: stdlib/blas.rsn, platform/raisin_core/src/codegen_common.rs, platform/raisin_prove_opt/src/opt.rs, platform/raisin_prove_opt/src/lib.rs, tests/v160/blas_roofline/, verify/gates/PLT-031.sh
+  - oracle: verify/gates/PLT-031.sh
+  - tier: T2
+  - budget: loc<2200
+  - est_loc: 1180
+  - estimate_basis: stdlib/blas.rsn Level 1/2/3 AVX-512/AVX2 overhaul & direct-C GEMM microkernels (~680) + opt.rs constant-trip loop unrolling + small-array/slice SROA + inout [T;N] inlining (~320) + tests/v160/blas_roofline/ & PLT-031.sh (~180)
+  - capability: raisin_v160_blas_level123_roofline_and_unroll_sroa
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

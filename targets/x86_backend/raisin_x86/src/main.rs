@@ -1001,15 +1001,22 @@ fn caller() -> u64 effect(pure) { return many(1u64, 2u64, 3u64, 4u64, 5u64, 6u64
         let comp_abi = compile_module_x86(&mir_abi, CpuTarget::Avx512, OptLevel::O3).unwrap();
         assert_eq!(comp_abi.funcs.len(), 2);
 
-        // X86-002: Local ArenaInit + ArenaAllocSlice + ArenaAllocTable now lower cleanly with sys_mmap + ud2 guards!
+        // X86-002 + Wave-27 X86-027: Small ArenaInit (<= 32768B) promotes zero-syscall onto stack;
+        // Large ArenaInit (> 32768B) lowers cleanly with sys_mmap + ud2 guards!
         let src_arena = r#"
 module m_arena;
 struct P2 { x: f32, y: f32 }
 fn local_a() -> u64 effect(pure) {
-    arena tmp(4096u64) {
+    arena tmp(65536u64) {
         let s = tmp.alloc_slice::<u32>(4u64);
         let t = tmp.alloc_table::<P2>(8u64);
         return s.len +% t.len;
+    }
+}
+fn local_stack_tier1() -> u64 effect(pure) {
+    arena tmp(4096u64) {
+        let s = tmp.alloc_slice::<u32>(4u64);
+        return s.len;
     }
 }
 "#;
