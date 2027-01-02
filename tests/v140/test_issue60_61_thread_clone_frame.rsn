@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Issues #60 & #61 regression: `os::thread_spawn_raw` must keep child `rsp` strictly inside
+// the caller-supplied `stack` slice (zero bytes past `stack` touched, #60) and give the child
+// a private copy of the caller's stack frame so spilled locals (including the returned `tid`)
+// never race between parent and child (#61).
+module test_issue60_61_thread_clone_frame;
+
+import stdlib::os;
+
+fn worker_60_61(job: MutSlice<u64>) -> void effect(io)
+    requires(job.len >= 2u64)
+{
+    let mut acc: u64 = 0u64;
+    for i in 0..64u64 { acc = acc +% (i *% 3u64); }
+    atomic::store_u64(job, 0u64, 0xCAFEBABEu64 +% acc);
+    atomic::store_u64(job, 1u64, 1u64);
+}
+
+fn main() -> u64 effect(io) {
+    arena mem(1048576u64) {
+        let mut stack: MutSlice<u8> = mem.alloc_slice::<u8>(262144u64);
+        let mut canary: MutSlice<u8> = mem.alloc_slice::<u8>(512u64);
+        let mut tid: MutSlice<u32> = mem.alloc_slice::<u32>(4u64);
+        let mut job: MutSlice<u64> = mem.alloc_slice::<u64>(4u64);
+        for i in 0..512u64 { canary[i] = 0xAAu8; }
+        tid[0u64] = 1u32;
+        job[0u64] = 0u64;
+        job[1u64] = 0u64;
+
+        let k0: u64 = 11u64; let k1: u64 = 13u64; let k2: u64 = 17u64; let k3: u64 = 19u64; let k4: u64 = 23u64;
+        let k5: u64 = 29u64; let k6: u64 = 31u64; let k7: u64 = 37u64; let k8: u64 = 41u64; let k9: u64 = 43u64;
+
+        let t: i64 = os::thread_spawn_raw(stack, tid);
+        if t == 0i64 {
+            worker_60_61(job);
+            os::thread_exit(0i32);
+        }
+        if t < 0i64 { return 10u64; }
+
+        let mut spins: u64 = 0u64;
+        while atomic::load_u64(job, 1u64) == 0u64 && spins < 10000000u64 {
+            spins = spins +% 1u64;
+        }
+        let _w: i64 = os::sleep_ms(5u64);
+        let sum_k: u64 = k0 +% k1 +% k2 +% k3 +% k4 +% k5 +% k6 +% k7 +% k8 +% k9;
+        if sum_k != 264u64 { return 20u64; }
+        if t == 0i64 { return 21u64; }
+        if atomic::load_u64(job, 0u64) != 0xCAFEBABEu64 +% 6048u64 { return 22u64; }
+        for i in 0..512u64 {
+            if canary[i] != 0xAAu8 { return 30u64 +% (i & 31u64); }
+        }
+    }
+    return 0u64;
+}

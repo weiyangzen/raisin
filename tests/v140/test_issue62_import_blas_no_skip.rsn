@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Issue #62 regression: importing `stdlib::blas` (which contains 64B AVX-512 kernels)
+// must NOT silently skip native execution of scalar/AVX2 `@test` functions that do not
+// call those 64B SIMD functions.
+module test_issue62_import_blas_no_skip;
+
+import stdlib::blas;
+import stdlib::random;
+
+@test
+fn test_nothing_to_do_with_blas() -> u64 effect(pure) {
+    let mut rng: Pcg64 = random::pcg64_seed(0u64, 42u64, 0u64, 7u64);
+    let x: u64 = random::pcg64_next_u64(rng);
+    if x == 0u64 { return 1u64; }
+    return 0u64;
+}

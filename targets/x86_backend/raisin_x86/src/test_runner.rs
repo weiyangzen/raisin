@@ -25,7 +25,8 @@ use crate::elf64::{emit_elf64_exec, emit_elf64_exec_with_stub, emit_elf64_obj};
 use crate::lower_x86::{compile_module_x86_with_features, CompiledModule};
 use raisin_core::{
     compile_file_to_mir_with_stdlib, eval_fn_with_config, lex, lower_module, parse,
-    render_diagnostics, EvalConfig, EvalHeap, MirFn, MirModule, MirType, PrimType, SourceMap, Val,
+    render_diagnostics, EvalConfig, EvalHeap, MirFn, MirInst, MirModule, MirType, PrimType,
+    SourceMap, Val,
 };
 use raisin_prove_opt::{optimize_module, prove_module, sha256_hex, IncrementalCache, OptLevel};
 use raisin_tt::{batch::dedup_obligations, check_batch_parallel, obligations_from_mir};
@@ -55,6 +56,8 @@ pub struct TestReport {
     pub twin_pairs_verified: usize,
     pub ref_test_runs: usize,
     pub native_test_runs: usize,
+    pub native_skipped: usize,
+    pub skipped_details: Vec<String>,
     pub ref_trap_runs: usize,
     pub native_trap_runs: usize,
     pub theorems_proven: usize,
@@ -106,8 +109,8 @@ pub fn parse_test_args(args: &[String]) -> Result<TestOpts, String> {
             }
             "--cpu" => {
                 let v = need_val("--cpu")?;
-                if !matches!(v.as_str(), "auto" | "scalar" | "avx2" | "avx512" | "all") {
-                    return Err(format!("invalid --cpu `{}` (expected auto|scalar|avx2|avx512|all)", v));
+                if !matches!(v.as_str(), "auto" | "scalar" | "avx2" | "avx512" | "dispatch" | "all") {
+                    return Err(format!("invalid --cpu `{}` (expected auto|scalar|avx2|avx512|dispatch|all)", v));
                 }
                 cpu_mode = v;
             }
@@ -216,7 +219,10 @@ fn detect_host_cpus(mode: &str, specs: &[String]) -> Result<Vec<(CpuTarget, CpuF
     Ok(out)
 }
 
-fn cpu_name(c: CpuTarget) -> &'static str {
+fn cpu_name_for(c: CpuTarget, feats: CpuFeatures) -> &'static str {
+    if feats.dispatch {
+        return "dispatch";
+    }
     match c {
         CpuTarget::Scalar => "scalar",
         CpuTarget::Avx2 => "avx2",
@@ -259,6 +265,13 @@ fn emit_test_probe_elf64(compiled: &CompiledModule, fn_offset: usize, is_float_r
     stub.mov_store64_rip_bss(0, Reg::Rax);
     stub.lea_disp(Reg::Rax, Reg::Rsp, 8);
     stub.mov_store64_rip_bss(8, Reg::Rax);
+    // Initialize `.bss[16]` runtime CPUID caps if module was compiled with `--cpu dispatch`!
+    if compiled.reloc_bss.iter().any(|&(_, off)| off == 16) {
+        stub.emit_runtime_cpuid_probe();
+        stub.mov_ri64(Reg::Rcx, 0x8000_0000_0000_0000u64);
+        stub.or_rr(Reg::Rax, Reg::Rcx);
+        stub.mov_store64_rip_bss(16, Reg::Rax);
+    }
     // Disable core-dump / Ubuntu apport interception so intentional @expect_trap SIGILL/SIGFPE exits fast.
     stub.mov_ri64(Reg::Rdi, 4);
     stub.xor_rr32(Reg::Rsi, Reg::Rsi);
@@ -282,6 +295,7 @@ fn emit_test_probe_elf64(compiled: &CompiledModule, fn_offset: usize, is_float_r
     stub.xor_rr32(Reg::Rdi, Reg::Rdi);
     stub.mov_ri64(Reg::Rax, 231);   // SYS_exit_group = 231
     stub.syscall();
+    stub.finalize()?;
     stub.align16();
 
     let stub_len = stub.code.len();
@@ -367,19 +381,68 @@ fn vals_bit_equal(a: &Val, b: &Val) -> bool {
     }
 }
 
-fn module_max_simd_bytes(mir: &MirModule) -> u32 {
+fn fn_max_simd_bytes(f: &MirFn) -> u32 {
     let mut max_b = 0u32;
-    for f in &mir.funcs {
-        for ty in &f.vreg_types {
-            if let MirType::Simd(st) = ty {
-                max_b = max_b.max(st.total_bytes());
-            }
+    for ty in &f.vreg_types {
+        if let MirType::Simd(st) = ty {
+            max_b = max_b.max(st.total_bytes());
         }
     }
     max_b
 }
 
-fn cpu_supports_module(cpu: CpuTarget, max_simd_bytes: u32) -> bool {
+/// Issue #62: Compute the set of functions reachable from `roots` via `MirInst::Call`.
+fn reachable_fn_names(mir: &MirModule, roots: &[&str]) -> BTreeSet<String> {
+    let fn_map: BTreeMap<&str, &MirFn> = mir.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut work: Vec<&str> = Vec::new();
+    for &r in roots {
+        if fn_map.contains_key(r) && visited.insert(r.to_string()) {
+            work.push(r);
+        }
+    }
+    while let Some(name) = work.pop() {
+        if let Some(f) = fn_map.get(name) {
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let MirInst::Call { callee, .. } = inst {
+                        if let Some(cf) = fn_map.get(callee.as_str()) {
+                            if visited.insert(cf.name.clone()) {
+                                work.push(cf.name.as_str());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    visited
+}
+
+fn reachable_max_simd_bytes(mir: &MirModule, root: &str) -> u32 {
+    let reach = reachable_fn_names(mir, &[root]);
+    let mut max_b = 0u32;
+    for f in &mir.funcs {
+        if reach.contains(&f.name) {
+            max_b = max_b.max(fn_max_simd_bytes(f));
+        }
+    }
+    max_b
+}
+
+fn prune_module_to_reachable(mir: &MirModule, reach: &BTreeSet<String>) -> MirModule {
+    let mut pruned = mir.clone();
+    pruned.funcs.retain(|f| reach.contains(&f.name));
+    pruned
+}
+
+fn cpu_supports_simd(cpu: CpuTarget, feats: CpuFeatures, max_simd_bytes: u32) -> bool {
+    if feats.dispatch {
+        let (_, host) = CpuFeatures::detect_host();
+        if host.avx512 { return true; }
+        if host.avx2 { return max_simd_bytes <= 32; }
+        return max_simd_bytes == 0;
+    }
     match cpu {
         CpuTarget::Scalar => max_simd_bytes == 0,
         CpuTarget::Avx2 => max_simd_bytes <= 32,
@@ -503,8 +566,11 @@ fn verify_one_module(
     optimize_module(&mut mir_o2, OptLevel::O2);
     optimize_module(&mut mir_o3, OptLevel::O3);
 
-    let max_simd = module_max_simd_bytes(&base_mir);
     let test_fns: Vec<&MirFn> = base_mir.funcs.iter().filter(|f| f.is_test && f.params.is_empty()).collect();
+    let test_simd_bytes: Vec<(&MirFn, u32)> = test_fns
+        .iter()
+        .map(|&tf| (tf, reachable_max_simd_bytes(&base_mir, &tf.name)))
+        .collect();
 
     // Always cross-compile O3 ET_REL for every supported CPU target (even on non-x86 hosts!)
     let compile_targets: Vec<(CpuTarget, CpuFeatures)> = if native_cpus.is_empty() {
@@ -517,13 +583,44 @@ fn verify_one_module(
         native_cpus.to_vec()
     };
 
+    // Issue #62: Decide eligibility per `@test` reachable call graph (NOT whole-module imports!),
+    // prune unreachable higher-SIMD functions before compiling for `cpu`, and explicitly record &
+    // report any skipped (test, cpu) pairs instead of silently dropping them!
     let mut compiled_matrix: Vec<(OptLevel, CpuTarget, CompiledModule)> = Vec::new();
-    for &(opt, mir) in &[(OptLevel::O0, &mir_o0), (OptLevel::O2, &mir_o2), (OptLevel::O3, &mir_o3)] {
-        for &(cpu, feats) in &compile_targets {
-            if !cpu_supports_module(cpu, max_simd) {
-                continue;
+    for &(cpu, feats) in &compile_targets {
+        let mut eligible_roots: Vec<&str> = Vec::new();
+        for &(tf, req_simd) in &test_simd_bytes {
+            if cpu_supports_simd(cpu, feats, req_simd) {
+                eligible_roots.push(tf.name.as_str());
+            } else if !native_cpus.is_empty() {
+                report.native_skipped += 3;
+                report.skipped_details.push(format!(
+                    "{}::{}: {} skipped ({}-byte SIMD)",
+                    disp,
+                    tf.name,
+                    cpu_name_for(cpu, feats),
+                    req_simd
+                ));
             }
-            match compile_module_x86_with_features(mir, feats, opt) {
+        }
+        // If the module has no `@test` functions, still compile functions supported by `cpu` (e.g. `main`)
+        let reach_set: BTreeSet<String> = if test_fns.is_empty() {
+            let roots: Vec<&str> = base_mir
+                .funcs
+                .iter()
+                .filter(|f| cpu_supports_simd(cpu, feats, reachable_max_simd_bytes(&base_mir, &f.name)))
+                .map(|f| f.name.as_str())
+                .collect();
+            reachable_fn_names(&base_mir, &roots)
+        } else {
+            reachable_fn_names(&base_mir, &eligible_roots)
+        };
+        if reach_set.is_empty() {
+            continue;
+        }
+        for &(opt, mir) in &[(OptLevel::O0, &mir_o0), (OptLevel::O2, &mir_o2), (OptLevel::O3, &mir_o3)] {
+            let pruned = prune_module_to_reachable(mir, &reach_set);
+            match compile_module_x86_with_features(&pruned, feats, opt) {
                 Ok(cm) => {
                     let _obj = emit_elf64_obj(&cm);
                     compiled_matrix.push((opt, cpu, cm));
@@ -903,10 +1000,12 @@ struct Particle { x: f32, vx: f32 }
 
 extern fn c_ext_triple_plus(x: u64) -> u64 effect(io);
 
+@export("call_ext_probe")
 fn call_ext_probe(x: u64) -> u64 effect(io) {
     return c_ext_triple_plus(x) +% 19u64;
 }
 
+@export("cp_may_alias")
 fn cp_may_alias(s: MutSlice<f32>, d: MutSlice<f32>, n: u64) -> void
     effect(pure)
     requires(s.len >= n)
@@ -917,6 +1016,7 @@ fn cp_may_alias(s: MutSlice<f32>, d: MutSlice<f32>, n: u64) -> void
     }
 }
 
+@export("saxpy_disjoint")
 fn saxpy_disjoint(n: u64, a: f32, x: Slice<f32>, y: inout MutSlice<f32>) -> void
     effect(pure)
     requires(x.len >= n)
@@ -927,6 +1027,7 @@ fn saxpy_disjoint(n: u64, a: f32, x: Slice<f32>, y: inout MutSlice<f32>) -> void
     }
 }
 
+@export("crc_words_probe")
 fn crc_words_probe(data: Slice<u64>, n: u64) -> u64
     effect(pure)
     requires(data.len >= n)
@@ -940,6 +1041,7 @@ fn crc_words_probe(data: Slice<u64>, n: u64) -> u64
 
 fn helper_id(x: u64) -> u64 effect(pure) { return (x *% 3u64) +% 7u64; }
 
+@export("pool5_call")
 fn pool5_call(a: u64) -> u64 effect(pure) {
     let v1: u64 = a +% 1u64; let v2: u64 = a +% 2u64; let v3: u64 = a +% 3u64; let v4: u64 = a +% 4u64;
     let v5: u64 = a +% 5u64; let v6: u64 = a +% 6u64; let v7: u64 = a +% 7u64; let v8: u64 = a +% 8u64;
@@ -948,6 +1050,7 @@ fn pool5_call(a: u64) -> u64 effect(pure) {
     return (((((((((((c +% v1) +% v2) +% v3) +% v4) +% v5) +% v6) +% v7) +% v8) +% v9) +% v10) +% v11) +% v12;
 }
 
+@export("pool8_arena")
 fn pool8_arena(ar: inout Arena, a: u64) -> u64 effect(pure) {
     let v1: u64 = a +% 1u64; let v2: u64 = a +% 2u64; let v3: u64 = a +% 3u64; let v4: u64 = a +% 4u64;
     let v5: u64 = a +% 5u64; let v6: u64 = a +% 6u64; let v7: u64 = a +% 7u64; let v8: u64 = a +% 8u64;
@@ -965,6 +1068,7 @@ fn pool8_arena(ar: inout Arena, a: u64) -> u64 effect(pure) {
     return (((((((((((s[0u64] +% v2) +% v3) +% v4) +% v5) +% v6) +% v7) +% v8) +% v9) +% v10) +% v11) +% v12) +% (tbl[7u64].x as u64);
 }
 
+@export("pool11_leaf")
 fn pool11_leaf(a: u64) -> u64 effect(pure) {
     let v1: u64 = a +% 1u64; let v2: u64 = a +% 2u64; let v3: u64 = a +% 3u64; let v4: u64 = a +% 4u64;
     let v5: u64 = a +% 5u64; let v6: u64 = a +% 6u64; let v7: u64 = a +% 7u64; let v8: u64 = a +% 8u64;
@@ -1257,6 +1361,12 @@ fn verify_twins(files: &[PathBuf], report: &mut TestReport) {
 
 pub fn report_to_json(r: &TestReport) -> String {
     let cpus_json = r.native_cpus.iter().map(|c| format!("\"{}\"", c)).collect::<Vec<_>>().join(",");
+    let skips_json = r
+        .skipped_details
+        .iter()
+        .map(|s| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")))
+        .collect::<Vec<_>>()
+        .join(",");
     let fails_json = r
         .failures
         .iter()
@@ -1264,11 +1374,11 @@ pub fn report_to_json(r: &TestReport) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\n  \"status\": \"{}\",\n  \"host_os\": \"{}\",\n  \"host_arch\": \"{}\",\n  \"native_cpus\": [{}],\n  \"files_scanned\": {},\n  \"positive_modules\": {},\n  \"negative_modules\": {},\n  \"twin_pairs_verified\": {},\n  \"ref_test_runs\": {},\n  \"native_test_runs\": {},\n  \"ref_trap_runs\": {},\n  \"native_trap_runs\": {},\n  \"theorems_proven\": {},\n  \"theorems_rejected_ok\": {},\n  \"rand_programs_verified\": {},\n  \"overlap_cases_verified\": {},\n  \"crc_lengths_verified\": {},\n  \"abi_canary_checks\": {},\n  \"guard_page_checks\": {},\n  \"cache_tamper_checks\": {},\n  \"elapsed_ms\": {},\n  \"failures\": [{}]\n}}\n",
+        "{{\n  \"status\": \"{}\",\n  \"host_os\": \"{}\",\n  \"host_arch\": \"{}\",\n  \"native_cpus\": [{}],\n  \"files_scanned\": {},\n  \"positive_modules\": {},\n  \"negative_modules\": {},\n  \"twin_pairs_verified\": {},\n  \"ref_test_runs\": {},\n  \"native_test_runs\": {},\n  \"native_skipped\": {},\n  \"skipped_details\": [{}],\n  \"ref_trap_runs\": {},\n  \"native_trap_runs\": {},\n  \"theorems_proven\": {},\n  \"theorems_rejected_ok\": {},\n  \"rand_programs_verified\": {},\n  \"overlap_cases_verified\": {},\n  \"crc_lengths_verified\": {},\n  \"abi_canary_checks\": {},\n  \"guard_page_checks\": {},\n  \"cache_tamper_checks\": {},\n  \"elapsed_ms\": {},\n  \"failures\": [{}]\n}}\n",
         if r.failures.is_empty() { "PASS" } else { "FAIL" },
         r.host_os, r.host_arch, cpus_json,
         r.files_scanned, r.positive_modules, r.negative_modules, r.twin_pairs_verified,
-        r.ref_test_runs, r.native_test_runs, r.ref_trap_runs, r.native_trap_runs,
+        r.ref_test_runs, r.native_test_runs, r.native_skipped, skips_json, r.ref_trap_runs, r.native_trap_runs,
         r.theorems_proven, r.theorems_rejected_ok, r.rand_programs_verified,
         r.overlap_cases_verified, r.crc_lengths_verified, r.abi_canary_checks,
         r.guard_page_checks, r.cache_tamper_checks, r.elapsed_ms, fails_json
@@ -1303,7 +1413,7 @@ pub fn cmd_test(args: &[String]) {
     let mut report = TestReport {
         host_os: std::env::consts::OS.to_string(),
         host_arch: std::env::consts::ARCH.to_string(),
-        native_cpus: native_cpus.iter().map(|&(c, _)| cpu_name(c).to_string()).collect(),
+        native_cpus: native_cpus.iter().map(|&(c, f)| cpu_name_for(c, f).to_string()).collect(),
         files_scanned: files.len(),
         ..Default::default()
     };
@@ -1336,14 +1446,17 @@ pub fn cmd_test(args: &[String]) {
         print!("{}", js);
     } else {
         println!(
-            "raisin test ({}/{}, cpus={:?}): {} files ({} pos, {} neg, {} twins), RefTest={} NativeTest={}, RefTrap={} NativeTrap={}, Theorems={}ok/{}rej, Rand={}, Overlap={}, CRC={}, ABI={}, GuardPage={}, Cache={} in {} ms",
+            "raisin test ({}/{}, cpus={:?}): {} files ({} pos, {} neg, {} twins), RefTest={} NativeTest={} Skipped={}, RefTrap={} NativeTrap={}, Theorems={}ok/{}rej, Rand={}, Overlap={}, CRC={}, ABI={}, GuardPage={}, Cache={} in {} ms",
             report.host_os, report.host_arch, report.native_cpus,
             report.files_scanned, report.positive_modules, report.negative_modules, report.twin_pairs_verified,
-            report.ref_test_runs, report.native_test_runs, report.ref_trap_runs, report.native_trap_runs,
+            report.ref_test_runs, report.native_test_runs, report.native_skipped, report.ref_trap_runs, report.native_trap_runs,
             report.theorems_proven, report.theorems_rejected_ok, report.rand_programs_verified,
             report.overlap_cases_verified, report.crc_lengths_verified, report.abi_canary_checks,
             report.guard_page_checks, report.cache_tamper_checks, report.elapsed_ms
         );
+        for sk in &report.skipped_details {
+            eprintln!("SKIP: {}", sk);
+        }
         for f in &report.failures {
             eprintln!("FAIL: {}", f);
         }

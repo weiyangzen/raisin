@@ -9196,7 +9196,8 @@ fn emit_os_call(
             if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
         }
         OsOp::StdinRaw => {
-            // SYS_ioctl(0, TCGETS=0x5401 / TCSETS=0x5402, &termios) using .bss[16]=saved_flag, .bss[24..88]=saved_termios
+            // SYS_ioctl(0, TCGETS=0x5401 / TCSETS=0x5402, &termios) using .bss[32]=saved_flag, .bss[40..104]=saved_termios
+            // (.bss[0]=argc, .bss[8]=argv, .bss[16]=runtime CPUID caps — never collide with .bss[16]!)
             let on_r = layout.read_gpr(asm, args[0], Reg::R8);
             if on_r != Reg::R8 { asm.mov_rr(Reg::R8, on_r); }
             asm.sub_ri32(Reg::Rsp, 64);
@@ -9209,24 +9210,24 @@ fn emit_os_call(
             asm.test_rr32(Reg::R8, Reg::R8);
             asm.jcc(Cond::E, disable_lbl);
 
-            // Enable raw mode: save original termios once if .bss[16] == 0
-            asm.mov_load64_rip_bss(Reg::Rax, 16);
+            // Enable raw mode: save original termios once if .bss[32] == 0
+            asm.mov_load64_rip_bss(Reg::Rax, 32);
             asm.test_rr(Reg::Rax, Reg::Rax);
             asm.jcc(Cond::Ne, already_saved);
 
             asm.xor_rr32(Reg::Rdi, Reg::Rdi);        // fd = 0
             asm.mov_ri64(Reg::Rsi, 0x5401);          // TCGETS
-            asm.lea_rip_bss(Reg::Rdx, 24);           // &saved_termios
+            asm.lea_rip_bss(Reg::Rdx, 40);           // &saved_termios
             asm.mov_ri64(Reg::Rax, 16);              // SYS_ioctl
             asm.syscall();
             asm.test_rr(Reg::Rax, Reg::Rax);
             asm.jcc(Cond::L, done);
             asm.mov_ri64(Reg::Rcx, 1);
-            asm.mov_store64_rip_bss(16, Reg::Rcx);
+            asm.mov_store64_rip_bss(32, Reg::Rcx);
 
             asm.bind_label(already_saved);
-            // Copy 64 bytes from .bss[24..88] to [rsp..rsp+64]
-            asm.lea_rip_bss(Reg::Rcx, 24);
+            // Copy 64 bytes from .bss[40..104] to [rsp..rsp+64]
+            asm.lea_rip_bss(Reg::Rcx, 40);
             emit_memcpy_words(asm, Reg::Rsp, 0, Reg::Rcx, 0, 64);
             // Clear ICANON (0x2) | ECHO (0x8) = 0xA in u32 c_lflag at [rsp+12] (upper 32 bits of [rsp+8])
             asm.mov_load64(Reg::Rax, Reg::Rsp, 8);
@@ -9246,18 +9247,18 @@ fn emit_os_call(
             asm.syscall();
             asm.jmp(done);
 
-            // Disable raw mode: restore saved termios if .bss[16] != 0, else no-op returning 0
+            // Disable raw mode: restore saved termios if .bss[32] != 0, else no-op returning 0
             asm.bind_label(disable_lbl);
-            asm.mov_load64_rip_bss(Reg::Rax, 16);
+            asm.mov_load64_rip_bss(Reg::Rax, 32);
             asm.test_rr(Reg::Rax, Reg::Rax);
             asm.jcc(Cond::E, ret_zero);
             asm.xor_rr32(Reg::Rdi, Reg::Rdi);
             asm.mov_ri64(Reg::Rsi, 0x5402);          // TCSETS
-            asm.lea_rip_bss(Reg::Rdx, 24);
+            asm.lea_rip_bss(Reg::Rdx, 40);
             asm.mov_ri64(Reg::Rax, 16);              // SYS_ioctl
             asm.syscall();
             asm.xor_rr32(Reg::Rcx, Reg::Rcx);
-            asm.mov_store64_rip_bss(16, Reg::Rcx);
+            asm.mov_store64_rip_bss(32, Reg::Rcx);
             asm.jmp(done);
 
             asm.bind_label(ret_zero);
@@ -11222,6 +11223,15 @@ fn emit_os_call(
         OsOp::ThreadClone => {
             // args: [stack: MutSlice<u8>, tid_slot: MutSlice<u32>] -> i64
             // Linux SYS_clone = 56: flags = CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_CHILD_CLEARTID (0x00210f00)
+            // Issues #60 & #61: copy caller's frame `[rbp - frame_size .. rbp)` into top of `stack`
+            // (`child_rbp = ((stack.ptr + stack.len) & !15) - 16`, `child_rsp = child_rbp - frame_size`),
+            // pass `child_rsp` to SYS_clone, and on the child branch switch `rbp = rsp + frame_size` while
+            // skipping the parent's `add rsp, 32` so child locals never race with parent AND child `rsp`
+            // stays strictly inside `stack`!
+            let frame_sz = layout.frame_size;
+            let frame_qwords = (frame_sz as u64) / 8;
+            let min_stack = (frame_sz + 2048).max(4096);
+
             asm.sub_ri32(Reg::Rsp, 32);
             let sr = layout.read_gpr(asm, args[0], Reg::Rax);
             asm.mov_store64(Reg::Rsp, 0, sr);
@@ -11235,28 +11245,54 @@ fn emit_os_call(
             asm.mov_store64(Reg::Rsp, 24, Reg::Rax);
 
             let ret_einval = asm.new_label();
-            let done = asm.new_label();
+            let copy_loop = asm.new_label();
+            let parent_done = asm.new_label();
+            let after_cleanup = asm.new_label();
             asm.mov_load64(Reg::R8, Reg::Rsp, 8);
-            asm.cmp_ri32(Reg::R8, 4096);
+            asm.cmp_ri32(Reg::R8, min_stack);
             asm.jcc(Cond::B, ret_einval);
             asm.mov_load64(Reg::R9, Reg::Rsp, 24);
             asm.cmp_ri32(Reg::R9, 1);
             asm.jcc(Cond::B, ret_einval);
-            // child_stack = (stack.ptr + stack.len) & ~15
-            asm.mov_load64(Reg::Rsi, Reg::Rsp, 0);
-            asm.add_rr(Reg::Rsi, Reg::R8);
-            asm.alu_ri_w(4, Reg::Rsi, -16, true);
+
+            // child_rbp = ((stack.ptr + stack.len) & !15) - 16
+            // child_rsp = child_rbp - frame_sz (16B aligned, strictly inside `stack`)
+            asm.mov_load64(Reg::Rdi, Reg::Rsp, 0);
+            asm.add_rr(Reg::Rdi, Reg::R8);
+            asm.alu_ri_w(4, Reg::Rdi, -16, true);
+            asm.sub_ri32(Reg::Rdi, 16 + frame_sz);
+            asm.mov_store64(Reg::Rsp, 0, Reg::Rdi); // save child_rsp
+
+            // Copy caller frame `[rbp - frame_sz .. rbp)` -> `[child_rsp .. child_rbp)`
+            asm.lea_disp(Reg::Rsi, Reg::Rbp, -frame_sz);
+            asm.mov_ri64(Reg::Rcx, frame_qwords);
+            asm.bind_label(copy_loop);
+            asm.mov_load64(Reg::R9, Reg::Rsi, 0);
+            asm.mov_store64(Reg::Rdi, 0, Reg::R9);
+            asm.add_ri32(Reg::Rsi, 8);
+            asm.add_ri32(Reg::Rdi, 8);
+            asm.dec_r64(Reg::Rcx);
+            asm.jcc(Cond::Ne, copy_loop);
+
             asm.mov_ri64(Reg::Rdi, 0x0021_0F00); // CLONE_VM|FS|FILES|SIGHAND|THREAD|CHILD_CLEARTID
+            asm.mov_load64(Reg::Rsi, Reg::Rsp, 0); // child_rsp
             asm.xor_rr32(Reg::Rdx, Reg::Rdx);    // parent_tidptr = NULL
             asm.mov_load64(Reg::R10, Reg::Rsp, 16); // child_tidptr = tid_slot.ptr
             asm.xor_rr32(Reg::R8, Reg::R8);      // tls = 0
             asm.mov_ri64(Reg::Rax, 56);          // SYS_clone
             asm.syscall();
-            asm.jmp(done);
+            asm.test_rr(Reg::Rax, Reg::Rax);
+            asm.jcc(Cond::Ne, parent_done);
+
+            // Child (`rax == 0`): point `rbp` at private frame copy and skip parent `add rsp, 32`!
+            asm.lea_disp(Reg::Rbp, Reg::Rsp, frame_sz);
+            asm.jmp(after_cleanup);
+
             asm.bind_label(ret_einval);
             asm.mov_ri64(Reg::Rax, EINVAL);
-            asm.bind_label(done);
+            asm.bind_label(parent_done);
             asm.add_ri32(Reg::Rsp, 32);
+            asm.bind_label(after_cleanup);
             if let Some(d) = dst { layout.write_gpr(asm, d, Reg::Rax); }
         }
         OsOp::ThreadExit => {

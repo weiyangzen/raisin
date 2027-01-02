@@ -2,7 +2,6 @@
 module stdlib::random;
 
 import stdlib::math;
-import stdlib::linalg_factor;
 
 // ============================================================================
 // Raisin v0.16 Wave-17: Reproducible BitGenerators (`SplitMix64`, `Pcg64`,
@@ -370,15 +369,29 @@ fn geometric(rng: inout Pcg64, p: f64) -> u64 effect(pure) {
     return (math::floor_f64(math::log_f64(u) / math::log_f64(1.0 - p)) as u64) +% 1u64;
 }
 
-/// Draw `d`-dimensional multivariate normal `N(mean, cov)` using Cholesky `L L^T = cov`.
+/// Draw `d`-dimensional multivariate normal `N(mean, cov)` using inline lower-triangular Cholesky `L L^T = cov`.
+/// Zero dependency on `stdlib::blas` so `stdlib::random` stays pure-scalar across all x86-64/ARM64 targets (#62).
 @verify(strict)
 fn multivariate_normal(rng: inout Pcg64, d: u64, mean: Slice<f64>, cov: Slice<f64>, out: inout MutSlice<f64>) -> i64 effect(pure) {
+    if d == 0u64 { return 0i64; }
     arena scratch(65536u64) {
         let mut l: MutSlice<f64> = scratch.alloc_slice::<f64>(d *% d);
         let mut z: MutSlice<f64> = scratch.alloc_slice::<f64>(d);
-        for i in 0..(d *% d) { fset(l, i, fget(cov, i)); }
-        let rc: i64 = linalg_factor::dpotrf(false, d, l, d);
-        if rc != 0i64 { return rc; }
+        for i in 0..(d *% d) { fset(l, i, 0.0); }
+        for i in 0..d {
+            for j in 0..(i +% 1u64) {
+                let mut sum: f64 = fget(cov, i *% d +% j);
+                for k in 0..j {
+                    sum = sum - fget(l, i *% d +% k) * fget(l, j *% d +% k);
+                }
+                if i == j {
+                    if sum <= 0.0 { return (i +% 1u64) as i64; }
+                    fset(l, i *% d +% j, math::sqrt_f64(sum));
+                } else {
+                    fset(l, i *% d +% j, sum / fget(l, j *% d +% j));
+                }
+            }
+        }
         for i in 0..d { fset(z, i, standard_normal(rng)); }
         for i in 0..d {
             let mut s: f64 = fget(mean, i);
