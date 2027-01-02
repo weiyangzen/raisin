@@ -3734,7 +3734,8 @@ fn m226() -> MutationResult {
             all_ok = false;
         }
     }
-    let neg = "module m226_err; fn f(doc: Slice<u8>, len: u64, at: u64, end: u64) -> u64 effect(pure) requires(end <= len) requires(at <= end) { let mut s: u64 = 0u64; let n: u64 = end - at; for i in 0..n { let idx: u64 = at + i; s = s +% idx; } return s; }";
+    // True overflow witness: iterating `i in 0..len` (instead of `0..(end - at)`) allows `at + i` to wrap u64!
+    let neg = "module m226_err; fn f(doc: Slice<u8>, len: u64, at: u64, end: u64) -> u64 effect(pure) requires(end <= len) requires(at <= end) { let mut s: u64 = 0u64; for i in 0..len { let idx: u64 = at + i; s = s +% idx; } return s; }";
     let neg_ok = matches!(
         compile_to_mir(neg).and_then(|mut m| prove_module(&mut m)),
         Err(ref es) if es.iter().any(|d| d.code == "E_ARITH_OVERFLOW")

@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Wave-26 (`X86-026`): 32-bit U32/U8 bitwise ops, intra-block ZBF, I32 sign-extension safety,
+// 8-field TestConeSpec warm caching, and single-binary 8*(N+1)-byte batched `@test` harness.
+module test_v150_x86_occam;
+
+fn mix_u32_zbf(a: u32, b: u32) -> u64 effect(pure) {
+    let x: u32 = (a & b) ^ (a | 0x5A5Au32);
+    let y: u32 = (x +% 17u32) ^ (b *% 3u32);
+    // ZBF elides redundant zero-extension on allocated U32 GPR -> u64:
+    let w1: u64 = x as u64;
+    let w2: u64 = y as u64;
+    return (w1 +% w2) ^ 0x1234u64;
+}
+
+fn mix_u8_and_i32_safety(x: u8, s: i32) -> i64 effect(pure) {
+    let b: u8 = (x ^ 0xAAu8) & 0xF0u8;
+    let w: u64 = b as u64;
+    // I32 MUST remain sign-extended when cast to i64 (ZBF NEVER treats I32 as zero-extended!)
+    let neg: i32 = s -% 100i32;
+    let wide: i64 = neg as i64;
+    return wide +% (w as i64);
+}
+
+@test
+fn test_x86_u32_bitwise_and_zbf() -> u64 effect(pure) {
+    let r1: u64 = mix_u32_zbf(0xFFFF_FFF0u32, 0x00FF_00FFu32);
+    let r2: u64 = mix_u32_zbf(0xDEAD_BEEFu32, 0xCAFE_BABEu32);
+    if r1 == 0u64 || r2 == 0u64 { return 1u64; }
+    return 0u64;
+}
+
+@test
+fn test_x86_u8_mask_and_i32_sign_ext() -> u64 effect(pure) {
+    let v: i64 = mix_u8_and_i32_safety(0x55u8, 20i32);
+    // b = (0x55 ^ 0xAA) & 0xF0 = 0xF0 = 240; neg = -80; wide + 240 = 160
+    if v != 160i64 { return 1u64; }
+    let v2: i64 = mix_u8_and_i32_safety(0x00u8, 0i32);
+    // b = 0xA0 = 160; neg = -100; 160 - 100 = 60
+    if v2 != 60i64 { return 2u64; }
+    return 0u64;
+}
+
+@test
+fn test_x86_rodata_cone_digest_sensitivity() -> u64 effect(pure) {
+    let tag: Slice<u8> = b"raisin-v1.5-occam-cone";
+    if tag.len != 22u64 || tag[0u64] != 114u8 || tag[21u64] != 101u8 {
+        return 1u64;
+    }
+    return 0u64;
+}
+
+@test
+fn test_x86_batched_float_return_bits() -> f64 effect(pure) {
+    let mut s: f64 = 0.0;
+    for i in 0..8u64 {
+        s = s + ((i +% 1u64) as f64) * 0.5;
+    }
+    return s; // 18.0 exact IEEE-754 bits
+}

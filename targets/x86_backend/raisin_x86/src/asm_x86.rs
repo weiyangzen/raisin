@@ -906,7 +906,9 @@ impl X86Asm {
     pub fn adc_rr(&mut self, dst: Reg, src: Reg) { self.alu_rr(0x11, dst, src, true); }
     pub fn sub_rr(&mut self, dst: Reg, src: Reg) { self.alu_rr(0x29, dst, src, true); }
     pub fn and_rr(&mut self, dst: Reg, src: Reg) { self.alu_rr(0x21, dst, src, true); }
+    pub fn and_rr32(&mut self, dst: Reg, src: Reg) { self.alu_rr(0x21, dst, src, false); }
     pub fn or_rr(&mut self, dst: Reg, src: Reg)  { self.alu_rr(0x09, dst, src, true); }
+    pub fn or_rr32(&mut self, dst: Reg, src: Reg) { self.alu_rr(0x09, dst, src, false); }
     pub fn xor_rr(&mut self, dst: Reg, src: Reg) { self.alu_rr(0x31, dst, src, true); }
     pub fn cmp_rr(&mut self, a: Reg, b: Reg)     { self.alu_rr(0x39, a, b, true); }
     /// v0.10 (P-05): Single-instruction `cmp r64, qword ptr [base + disp]` (`REX.W 3B /r`)!

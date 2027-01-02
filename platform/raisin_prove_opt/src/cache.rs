@@ -3,6 +3,8 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use raisin_core::{MirInst, MirModule};
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -116,5 +118,172 @@ impl IncrementalCache {
         if fs::write(&tmp_path, &frame).is_ok() {
             let _ = fs::rename(&tmp_path, &final_path);
         }
+    }
+}
+
+/// Wave-26 (`PLT-030`, Carbon `P1-FIX-04`):
+/// Process-cached SHA-256 fingerprint of `std::env::current_exe()` (`< 1.5 ms`, zero `build.rs` drift).
+/// Guarantees any compiler binary rebuild automatically invalidates all `TestConeSpec` cache entries!
+pub fn compiler_exe_fingerprint() -> &'static str {
+    static FP: OnceLock<String> = OnceLock::new();
+    FP.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| fs::read(p).ok())
+            .map(|bytes| sha256_hex(&bytes))
+            .unwrap_or_else(|| "unknown-exe".to_string())
+    })
+}
+
+/// Wave-26 (`PLT-030`, Carbon `P1-FIX-04`):
+/// Bitmask of process-level evaluation/optimizer env toggles affecting semantics or codegen.
+pub fn current_eval_config_bits() -> u64 {
+    let mut bits = 0u64;
+    if std::env::var("RAISIN_NO_INLINE").ok().as_deref() == Some("1") { bits |= 1 << 0; }
+    if std::env::var("RAISIN_LEGACY_PROVER").ok().as_deref() == Some("1") { bits |= 1 << 1; }
+    if cfg!(debug_assertions) { bits |= 1 << 2; }
+    bits
+}
+
+pub const TEST_CONE_SCHEMA_VER: u32 = 1;
+
+/// Wave-26 (`PLT-030`, Carbon `P0-TRAP-07` + `P1-FIX-04`):
+/// Hardened 8-field content-addressed key for pure per-`@test` cone verdict caching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestConeSpec {
+    pub compiler_fingerprint: String,
+    pub schema_ver: u32,
+    pub target_triple: String,
+    pub cpu_features_bits: u64,
+    pub eval_config_bits: u64,
+    pub opt_level: u8,
+    pub test_symbol: String,
+    pub canonical_cone_sha256: String,
+}
+
+impl TestConeSpec {
+    pub fn key_hex(&self) -> String {
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(b"RSN_TEST_CONE_V1\0");
+        buf.extend_from_slice(self.compiler_fingerprint.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&self.schema_ver.to_le_bytes());
+        buf.extend_from_slice(self.target_triple.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(&self.cpu_features_bits.to_le_bytes());
+        buf.extend_from_slice(&self.eval_config_bits.to_le_bytes());
+        buf.push(self.opt_level);
+        buf.extend_from_slice(self.test_symbol.as_bytes());
+        buf.push(0);
+        buf.extend_from_slice(self.canonical_cone_sha256.as_bytes());
+        sha256_hex(&buf)
+    }
+}
+
+/// Wave-26 (`PLT-030`, Carbon `P0-TRAP-07` + Lean `ConeProjection`):
+/// Compute canonical SHA-256 over all BFS-reachable functions in `reachable_funcs` (sorted),
+/// inlining `module.rodata[rodata_id]` bytes, struct/SoA/enum layouts, and callee `requires`/`ensures`.
+/// Returns `(canonical_sha256_hex, is_pure_cone)` where `is_pure_cone == false` if ANY reachable
+/// function contains `MirInst::OsCall` or `MirInst::Call { is_extern: true, .. }`!
+pub fn compute_canonical_test_cone_hash(
+    module: &MirModule,
+    reachable_funcs: &[usize],
+) -> (String, bool) {
+    let mut ids: Vec<usize> = reachable_funcs.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+
+    let mut is_pure = true;
+    let mut payload = Vec::with_capacity(4096);
+    payload.extend_from_slice(b"RSN_CONE_PROJ_V1\0");
+
+    // Hash canonical struct/SoA/enum layouts sorted by name
+    let mut struct_names: Vec<&String> = module.struct_layouts.keys().collect();
+    struct_names.sort();
+    for sn in struct_names {
+        let layout = &module.struct_layouts[sn];
+        payload.extend_from_slice(format!("S:{}:{:?}\n", sn, layout.fields).as_bytes());
+    }
+    let mut soa_names: Vec<&String> = module.structs.keys().collect();
+    soa_names.sort();
+    for sn in soa_names {
+        let layout = &module.structs[sn];
+        payload.extend_from_slice(format!("T:{}:{:?}\n", sn, layout.columns).as_bytes());
+    }
+    let mut enum_names: Vec<&String> = module.enums.keys().collect();
+    enum_names.sort();
+    for en in enum_names {
+        let layout = &module.enums[en];
+        payload.extend_from_slice(format!("E:{}:{:?}\n", en, layout.variants).as_bytes());
+    }
+
+    // Hash each reachable function body, contracts, and inline referenced `.rodata[rodata_id]` bytes!
+    for &fi in &ids {
+        let Some(f) = module.funcs.get(fi) else { continue; };
+        payload.extend_from_slice(
+            format!(
+                "FN:{}:{:?}:{:?}:{:?}:{:?}:{:?}\n",
+                f.name, f.effect, f.verify_mode, f.params, f.ret_ty, f.vreg_types
+            )
+            .as_bytes(),
+        );
+        payload.extend_from_slice(format!("REQ:{:?}\nENS:{:?}\n", f.requires, f.ensures).as_bytes());
+        for blk in &f.blocks {
+            payload.extend_from_slice(format!("BB:{}\n", blk.id).as_bytes());
+            for inst in &blk.insts {
+                match inst {
+                    MirInst::OsCall { .. } => is_pure = false,
+                    MirInst::Call { is_extern: true, .. } => is_pure = false,
+                    MirInst::RodataSlice { rodata_id, len, .. } => {
+                        payload.extend_from_slice(b"RODATA:");
+                        payload.extend_from_slice(&len.to_le_bytes());
+                        if let Some(bytes) = module.rodata.get(*rodata_id as usize) {
+                            payload.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                            payload.extend_from_slice(bytes);
+                        }
+                        payload.push(b'\n');
+                    }
+                    _ => {}
+                }
+                payload.extend_from_slice(format!("{:?}\n", inst).as_bytes());
+            }
+            payload.extend_from_slice(format!("TERM:{:?}\n", blk.term).as_bytes());
+        }
+    }
+    (sha256_hex(&payload), is_pure)
+}
+
+#[cfg(test)]
+mod v150_cone_tests {
+    use super::*;
+    use raisin_core::compile_to_mir;
+
+    #[test]
+    fn test_cone_spec_hashes_rodata_and_flags_impure_os_calls() {
+        assert!(!compiler_exe_fingerprint().is_empty());
+        let m1 = compile_to_mir(r#"module m; fn f() -> u64 effect(pure) { let s: Slice<u8> = b"alpha"; return s.len; }"#).unwrap();
+        let m2 = compile_to_mir(r#"module m; fn f() -> u64 effect(pure) { let s: Slice<u8> = b"omega"; return s.len; }"#).unwrap();
+        let (h1, p1) = compute_canonical_test_cone_hash(&m1, &[0]);
+        let (h2, p2) = compute_canonical_test_cone_hash(&m2, &[0]);
+        assert!(p1 && p2, "pure rodata cones must report is_pure = true");
+        assert_ne!(h1, h2, "rodata byte change MUST invalidate canonical cone hash!");
+
+        let m_io = compile_to_mir(r#"module m; fn f() -> u64 effect(io) { return os::monotonic_ns(); }"#).unwrap();
+        let (_, p_io) = compute_canonical_test_cone_hash(&m_io, &[0]);
+        assert!(!p_io, "cone containing OsCall MUST report is_pure = false!");
+
+        let s1 = TestConeSpec {
+            compiler_fingerprint: compiler_exe_fingerprint().into(),
+            schema_ver: TEST_CONE_SCHEMA_VER,
+            target_triple: "x86_64-linux".into(),
+            cpu_features_bits: 0x3,
+            eval_config_bits: current_eval_config_bits(),
+            opt_level: 3,
+            test_symbol: "f".into(),
+            canonical_cone_sha256: h1,
+        };
+        let mut s2 = s1.clone();
+        s2.cpu_features_bits = 0x1;
+        assert_ne!(s1.key_hex(), s2.key_hex(), "CPU feature change MUST change TestConeSpec key!");
     }
 }

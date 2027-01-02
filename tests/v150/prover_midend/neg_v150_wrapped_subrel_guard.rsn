@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Wave-26 (`PLT-029`, Carbon `P0-TRAP-01`): Negative twin proving a runtime wrapped guard
+// `if (off +% len) <= buf.len` MUST NOT prove `buf[off +% i]` bounds (5 + (2^64-3) wraps to 2 <= 10)!
+@expect_err("E_BOUNDS_UNPROVEN")
+module neg_v150_wrapped_subrel_guard;
+
+@verify(strict)
+fn bad_wrapped_guard(buf: MutSlice<u8>, off: u64, len: u64) -> u64 effect(pure) {
+    if (off +% len) <= buf.len {
+        let mut i: u64 = 0u64;
+        let mut s: u64 = 0u64;
+        while i < len {
+            s = s +% buf[off +% i] as u64;
+            i = i +% 1u64;
+        }
+        return s;
+    }
+    return 0u64;
+}

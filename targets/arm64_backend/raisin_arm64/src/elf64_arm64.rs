@@ -5,8 +5,9 @@
 
 use raisin_core::codegen_common::{
     align_up_u64, align_vec, build_dwarf_v4_debug_line, emit_elf64_reloc_obj, push_cstr, put_u16,
-    put_u32, put_u64, write_elf64_ehdr, write_elf64_phdr, write_elf64_shdr, Elf64RelaEntry,
-    Elf64RelocTarget, ObjFuncSym, ELF_PAGE_ARM64, EM_AARCH64, ET_EXEC, PF_R, PF_W, PF_X,
+    put_u32, put_u64, verify_emitted_elf64, write_elf64_ehdr, write_elf64_phdr, write_elf64_shdr,
+    Elf64RelaEntry, Elf64RelocTarget, ObjFuncSym, TargetArch, ELF_PAGE_ARM64, EM_AARCH64, ET_EXEC,
+    PF_R, PF_W, PF_X,
 };
 use crate::asm_arm64::{A64Cond, A64Reg, Arm64Asm};
 use crate::lower_arm64::CompiledArm64Module;
@@ -241,6 +242,7 @@ pub fn emit_arm64_elf64_exec(
         put_u16(&mut elf, 62, 6);
     }
 
+    verify_emitted_elf64(&elf, TargetArch::Arm64Linux)?;
     Ok(elf)
 }
 
@@ -301,7 +303,7 @@ pub fn emit_arm64_elf64_obj(compiled: &CompiledArm64Module, with_debug_info: boo
         });
     }
 
-    Ok(emit_elf64_reloc_obj(
+    let obj = emit_elf64_reloc_obj(
         EM_AARCH64,
         &compiled.code,
         &compiled.rodata,
@@ -313,5 +315,7 @@ pub fn emit_arm64_elf64_obj(compiled: &CompiledArm64Module, with_debug_info: boo
         with_debug_info,
         R_AARCH64_ABS64,
         4,
-    ))
+    );
+    verify_emitted_elf64(&obj, TargetArch::Arm64Linux)?;
+    Ok(obj)
 }

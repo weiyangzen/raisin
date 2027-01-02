@@ -1058,6 +1058,576 @@ pub fn compute_frozen_arena_exclusions(module: &MirModule) -> Vec<HashSet<VReg>>
     out
 }
 
+// =================================================================================================
+// Wave-26 (`PLT-030`, Rule-of-Two): Target-Neutral `check_alloc` RA Validator & `verify_emitted_*`
+// =================================================================================================
+
+/// Per-instruction physical register clobber contract emitted by each target backend (`x86` or `arm`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InstRegContract {
+    pub clobber_gpr_before: u32,
+    pub clobber_gpr_after: u32,
+    pub clobber_fp_before: u32,
+    pub clobber_fp_after: u32,
+}
+
+/// Target-neutral register assignment summary checked by `check_alloc`.
+#[derive(Debug, Clone, Default)]
+pub struct PhysRegAssignment {
+    pub gpr_map: Vec<Option<u8>>,
+    pub fp_map: Vec<Option<u8>>,
+    pub used_callee_saved_gpr: u32,
+    pub used_callee_saved_fp: u32,
+    pub callee_saved_gpr_mask: u32,
+    pub callee_saved_fp_mask: u32,
+    pub forbidden_gpr_mask: u32,
+    pub forbidden_fp_mask: u32,
+    pub stack_slot_off: Vec<Option<i32>>,
+    pub protected_save_range: Option<(i32, i32)>,
+    pub skip_verify: bool,
+}
+
+/// Wave-26 (`PLT-030`, Carbon `P0-TRAP-05`):
+/// Independent backward non-SSA CFG liveness & register-allocation verifier shared by BOTH `x86` and `arm`.
+pub fn check_alloc(
+    f: &crate::mir::MirFn,
+    assign: &PhysRegAssignment,
+    inst_contracts: &[Vec<InstRegContract>],
+) -> Result<(), String> {
+    if assign.skip_verify || f.blocks.is_empty() {
+        return Ok(());
+    }
+    let n_vregs = f.vreg_types.len();
+    let n_blocks = f.blocks.len();
+    if inst_contracts.len() != n_blocks {
+        return Err(format!("check_alloc[{}]: contract block count {} != {}", f.name, inst_contracts.len(), n_blocks));
+    }
+
+    for (v, &gopt) in assign.gpr_map.iter().enumerate() {
+        if let Some(r) = gopt {
+            if r >= 32 {
+                return Err(format!("check_alloc[{}]: vreg {} invalid GPR {}", f.name, v, r));
+            }
+            let bit = 1u32 << r;
+            if (assign.forbidden_gpr_mask & bit) != 0 {
+                return Err(format!("check_alloc[{}]: vreg {} assigned forbidden GPR {}", f.name, v, r));
+            }
+            if (assign.callee_saved_gpr_mask & bit) != 0 && (assign.used_callee_saved_gpr & bit) == 0 {
+                return Err(format!("check_alloc[{}]: vreg {} uses callee-saved GPR {} missing from prologue save mask", f.name, v, r));
+            }
+        }
+    }
+    for (v, &fopt) in assign.fp_map.iter().enumerate() {
+        if let Some(r) = fopt {
+            if r >= 32 {
+                return Err(format!("check_alloc[{}]: vreg {} invalid FP reg {}", f.name, v, r));
+            }
+            let bit = 1u32 << r;
+            if (assign.forbidden_fp_mask & bit) != 0 {
+                return Err(format!("check_alloc[{}]: vreg {} assigned forbidden FP reg {}", f.name, v, r));
+            }
+            if (assign.callee_saved_fp_mask & bit) != 0 && (assign.used_callee_saved_fp & bit) == 0 {
+                return Err(format!("check_alloc[{}]: vreg {} uses callee-saved FP reg {} missing from prologue save mask", f.name, v, r));
+            }
+        }
+    }
+    if let Some((save_lo, save_hi)) = assign.protected_save_range {
+        for (v, &off_opt) in assign.stack_slot_off.iter().enumerate() {
+            if let Some(off) = off_opt {
+                if off >= save_lo && off < save_hi {
+                    return Err(format!(
+                        "check_alloc[{}]: vreg {} stack slot offset {} collides with protected callee-save range [{}, {})",
+                        f.name, v, off, save_lo, save_hi
+                    ));
+                }
+            }
+        }
+    }
+
+    let words = (n_vregs + 63) / 64;
+    let mut id_to_idx: HashMap<crate::mir::BlockId, usize> = HashMap::with_capacity(n_blocks);
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        id_to_idx.insert(blk.id, bi);
+    }
+    let mut blk_use = vec![vec![0u64; words]; n_blocks];
+    let mut blk_def = vec![vec![0u64; words]; n_blocks];
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        for inst in &blk.insts {
+            crate::mir::for_each_mir_use(inst, |u| {
+                let ui = u as usize;
+                if ui < n_vregs && (blk_def[bi][ui >> 6] & (1u64 << (ui & 63))) == 0 {
+                    blk_use[bi][ui >> 6] |= 1u64 << (ui & 63);
+                }
+            });
+            crate::mir::for_each_mir_def(inst, |d| {
+                let di = d as usize;
+                if di < n_vregs {
+                    blk_def[bi][di >> 6] |= 1u64 << (di & 63);
+                }
+            });
+        }
+        match blk.term {
+            crate::mir::MirTerm::Branch { cond, .. } => {
+                let ci = cond as usize;
+                if ci < n_vregs && (blk_def[bi][ci >> 6] & (1u64 << (ci & 63))) == 0 {
+                    blk_use[bi][ci >> 6] |= 1u64 << (ci & 63);
+                }
+            }
+            crate::mir::MirTerm::Return(Some(rv)) => {
+                let ri = rv as usize;
+                if ri < n_vregs && (blk_def[bi][ri >> 6] & (1u64 << (ri & 63))) == 0 {
+                    blk_use[bi][ri >> 6] |= 1u64 << (ri & 63);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut live_in = vec![vec![0u64; words]; n_blocks];
+    let mut live_out = vec![vec![0u64; words]; n_blocks];
+    let mut changed = true;
+    let mut iters = 0usize;
+    while changed && iters < n_blocks.saturating_mul(8).max(16) {
+        changed = false;
+        iters += 1;
+        for bi in (0..n_blocks).rev() {
+            let mut out = vec![0u64; words];
+            match f.blocks[bi].term {
+                crate::mir::MirTerm::Goto(t) => {
+                    if let Some(&ti) = id_to_idx.get(&t) {
+                        for w in 0..words { out[w] |= live_in[ti][w]; }
+                    }
+                }
+                crate::mir::MirTerm::Branch { then_bb, else_bb, .. } => {
+                    for tid in [then_bb, else_bb] {
+                        if let Some(&ti) = id_to_idx.get(&tid) {
+                            for w in 0..words { out[w] |= live_in[ti][w]; }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut inn = vec![0u64; words];
+            for w in 0..words {
+                inn[w] = blk_use[bi][w] | (out[w] & !blk_def[bi][w]);
+            }
+            if out != live_out[bi] { live_out[bi] = out; changed = true; }
+            if inn != live_in[bi] { live_in[bi] = inn; changed = true; }
+        }
+    }
+
+    let check_live_unique = |live: &[u64], blk_id: u32, where_str: &str| -> Result<(), String> {
+        let mut seen_gpr = [u32::MAX; 32];
+        let mut seen_fp = [u32::MAX; 32];
+        for (w, &bits) in live.iter().enumerate() {
+            let mut m = bits;
+            while m != 0 {
+                let tz = m.trailing_zeros() as usize;
+                let v = (w << 6) + tz;
+                m &= m - 1;
+                if let Some(r) = assign.gpr_map.get(v).copied().flatten() {
+                    let prev = seen_gpr[r as usize];
+                    if prev != u32::MAX {
+                        return Err(format!(
+                            "check_alloc[{}]: bb{} {} simultaneous live GPR {} collision between v{} and v{}",
+                            f.name, blk_id, where_str, r, prev, v
+                        ));
+                    }
+                    seen_gpr[r as usize] = v as u32;
+                }
+                if let Some(r) = assign.fp_map.get(v).copied().flatten() {
+                    let prev = seen_fp[r as usize];
+                    if prev != u32::MAX {
+                        return Err(format!(
+                            "check_alloc[{}]: bb{} {} simultaneous live FP reg {} collision between v{} and v{}",
+                            f.name, blk_id, where_str, r, prev, v
+                        ));
+                    }
+                    seen_fp[r as usize] = v as u32;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        let contracts = &inst_contracts[bi];
+        if contracts.len() != blk.insts.len() {
+            return Err(format!("check_alloc[{}]: bb{} contract inst count {} != {}", f.name, blk.id, contracts.len(), blk.insts.len()));
+        }
+        let mut live = live_out[bi].clone();
+        match blk.term {
+            crate::mir::MirTerm::Branch { cond, .. } => {
+                let ci = cond as usize;
+                if ci < n_vregs { live[ci >> 6] |= 1u64 << (ci & 63); }
+            }
+            crate::mir::MirTerm::Return(Some(rv)) => {
+                let ri = rv as usize;
+                if ri < n_vregs { live[ri >> 6] |= 1u64 << (ri & 63); }
+            }
+            _ => {}
+        }
+        check_live_unique(&live, blk.id, "term")?;
+
+        for ii in (0..blk.insts.len()).rev() {
+            let inst = &blk.insts[ii];
+            let c = contracts[ii];
+            let mut live_across = live.clone();
+            let mut defs_here = Vec::new();
+            crate::mir::for_each_mir_def(inst, |d| {
+                defs_here.push(d);
+                let di = d as usize;
+                if di < n_vregs { live_across[di >> 6] &= !(1u64 << (di & 63)); }
+            });
+            let clob_g = c.clobber_gpr_before | c.clobber_gpr_after;
+            let clob_f = c.clobber_fp_before | c.clobber_fp_after;
+            if clob_g != 0 || clob_f != 0 {
+                for (w, &bits) in live_across.iter().enumerate() {
+                    let mut m = bits;
+                    while m != 0 {
+                        let tz = m.trailing_zeros() as usize;
+                        let v = (w << 6) + tz;
+                        m &= m - 1;
+                        if let Some(r) = assign.gpr_map.get(v).copied().flatten() {
+                            if (clob_g & (1u32 << r)) != 0 {
+                                return Err(format!(
+                                    "check_alloc[{}]: bb{} inst #{} clobbers live-across v{} in GPR {}",
+                                    f.name, blk.id, ii, v, r
+                                ));
+                            }
+                        }
+                        if let Some(r) = assign.fp_map.get(v).copied().flatten() {
+                            if (clob_f & (1u32 << r)) != 0 {
+                                return Err(format!(
+                                    "check_alloc[{}]: bb{} inst #{} clobbers live-across v{} in FP reg {}",
+                                    f.name, blk.id, ii, v, r
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            if c.clobber_gpr_after != 0 || c.clobber_fp_after != 0 {
+                for d in &defs_here {
+                    if let Some(r) = assign.gpr_map.get(*d as usize).copied().flatten() {
+                        if (c.clobber_gpr_after & (1u32 << r)) != 0 {
+                            return Err(format!(
+                                "check_alloc[{}]: bb{} inst #{} clobber_gpr_after collides with def v{} in GPR {}",
+                                f.name, blk.id, ii, d, r
+                            ));
+                        }
+                    }
+                    if let Some(r) = assign.fp_map.get(*d as usize).copied().flatten() {
+                        if (c.clobber_fp_after & (1u32 << r)) != 0 {
+                            return Err(format!(
+                                "check_alloc[{}]: bb{} inst #{} clobber_fp_after collides with def v{} in FP reg {}",
+                                f.name, blk.id, ii, d, r
+                            ));
+                        }
+                    }
+                }
+            }
+            live = live_across;
+            crate::mir::for_each_mir_use(inst, |u| {
+                let ui = u as usize;
+                if ui < n_vregs { live[ui >> 6] |= 1u64 << (ui & 63); }
+            });
+            check_live_unique(&live, blk.id, &format!("inst#{}", ii))?;
+        }
+    }
+    Ok(())
+}
+
+/// Wave-26 (`PLT-030`, Carbon `P0-TRAP-06` + `P1-FIX-03`):
+/// Always-on post-emit ELF64 verifier (`ET_EXEC` and `ET_REL`).
+pub fn verify_emitted_elf64(bytes: &[u8], expected_arch: TargetArch) -> Result<(), String> {
+    if bytes.len() < 64 {
+        return Err(format!("E_EMIT_VERIFY: ELF64 too short ({} bytes)", bytes.len()));
+    }
+    if &bytes[0..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
+        return Err("E_EMIT_VERIFY: invalid ELF64 little-endian magic/class".into());
+    }
+    let rd16 = |off: usize| u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+    let rd32 = |off: usize| u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+    let rd64 = |off: usize| u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+
+    let e_type = rd16(16);
+    let e_machine = rd16(18);
+    if e_machine != expected_arch.elf_machine() {
+        return Err(format!("E_EMIT_VERIFY: e_machine {} != expected {}", e_machine, expected_arch.elf_machine()));
+    }
+    let e_entry = rd64(24);
+    let e_phoff = rd64(32) as usize;
+    let e_shoff = rd64(40) as usize;
+    let e_phentsize = rd16(54) as usize;
+    let e_phnum = rd16(56) as usize;
+    let e_shentsize = rd16(58) as usize;
+    let e_shnum = rd16(60) as usize;
+
+    if e_type == ET_EXEC {
+        if e_phnum == 0 || e_phentsize != 56 {
+            return Err("E_EMIT_VERIFY: ET_EXEC missing valid program headers".into());
+        }
+        let ph_end = e_phoff.checked_add(e_phnum.saturating_mul(e_phentsize)).ok_or("E_EMIT_VERIFY: phdr overflow")?;
+        if ph_end > bytes.len() {
+            return Err("E_EMIT_VERIFY: program headers out of bounds".into());
+        }
+        let mut vaddr_pages: Vec<(u64, u64)> = Vec::new();
+        let mut file_spans: Vec<(u64, u64)> = Vec::new();
+        let mut entry_in_exec = false;
+        for i in 0..e_phnum {
+            let p = e_phoff + i * 56;
+            let p_type = rd32(p);
+            let p_flags = rd32(p + 4);
+            let p_offset = rd64(p + 8);
+            let p_vaddr = rd64(p + 16);
+            let p_filesz = rd64(p + 32);
+            let p_memsz = rd64(p + 40);
+            let p_align = rd64(p + 48);
+            if p_type == 1 {
+                if (p_flags & PF_W) != 0 && (p_flags & PF_X) != 0 {
+                    return Err(format!("E_EMIT_VERIFY: PT_LOAD #{} violates W^X (flags={:#x})", i, p_flags));
+                }
+                if p_filesz > p_memsz {
+                    return Err(format!("E_EMIT_VERIFY: PT_LOAD #{} filesz > memsz", i));
+                }
+                if p_offset.checked_add(p_filesz).map_or(true, |e| e > bytes.len() as u64) {
+                    return Err(format!("E_EMIT_VERIFY: PT_LOAD #{} file range out of bounds", i));
+                }
+                let align = p_align.max(1);
+                if !align.is_power_of_two() {
+                    return Err(format!("E_EMIT_VERIFY: PT_LOAD #{} non-power-of-two p_align {}", i, p_align));
+                }
+                if (p_offset & (align - 1)) != (p_vaddr & (align - 1)) {
+                    return Err(format!(
+                        "E_EMIT_VERIFY: PT_LOAD #{} misaligned p_offset={:#x} vs p_vaddr={:#x} (p_align={:#x})",
+                        i, p_offset, p_vaddr, align
+                    ));
+                }
+                let v_lo = p_vaddr & !(align - 1);
+                let v_hi = align_up_u64(p_vaddr.saturating_add(p_memsz.max(1)), align);
+                for &(ov_lo, ov_hi) in &vaddr_pages {
+                    if v_lo < ov_hi && ov_lo < v_hi {
+                        return Err(format!(
+                            "E_EMIT_VERIFY: PT_LOAD #{} vaddr page range [{:#x},{:#x}) overlaps [{:#x},{:#x})",
+                            i, v_lo, v_hi, ov_lo, ov_hi
+                        ));
+                    }
+                }
+                vaddr_pages.push((v_lo, v_hi));
+                if p_filesz > 0 {
+                    let f_lo = p_offset;
+                    let f_hi = p_offset + p_filesz;
+                    for &(of_lo, of_hi) in &file_spans {
+                        if f_lo < of_hi && of_lo < f_hi {
+                            return Err(format!(
+                                "E_EMIT_VERIFY: PT_LOAD #{} file span [{:#x},{:#x}) overlaps [{:#x},{:#x})",
+                                i, f_lo, f_hi, of_lo, of_hi
+                            ));
+                        }
+                    }
+                    file_spans.push((f_lo, f_hi));
+                }
+                if (p_flags & PF_X) != 0 && e_entry >= p_vaddr && e_entry < p_vaddr.saturating_add(p_filesz) {
+                    entry_in_exec = true;
+                }
+            }
+        }
+        if !entry_in_exec {
+            return Err(format!("E_EMIT_VERIFY: e_entry {:#x} not inside any PF_X PT_LOAD", e_entry));
+        }
+    }
+
+    if e_shnum > 0 {
+        if e_shentsize != 64 {
+            return Err(format!("E_EMIT_VERIFY: unexpected e_shentsize {}", e_shentsize));
+        }
+        let sh_end = e_shoff.checked_add(e_shnum.saturating_mul(64)).ok_or("E_EMIT_VERIFY: shdr overflow")?;
+        if sh_end > bytes.len() {
+            return Err("E_EMIT_VERIFY: section headers out of bounds".into());
+        }
+        for i in 0..e_shnum {
+            let s = e_shoff + i * 64;
+            let sh_type = rd32(s + 4);
+            let sh_offset = rd64(s + 24);
+            let sh_size = rd64(s + 32);
+            if sh_type != 0 && sh_type != 8 {
+                if sh_offset.checked_add(sh_size).map_or(true, |e| e > bytes.len() as u64) {
+                    return Err(format!("E_EMIT_VERIFY: section #{} out of bounds", i));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Exact AArch64 instruction-class GPR `x18` detector (`PLT-030`, Carbon `P0-TRAP-06` + `P1-FIX-03`).
+pub fn a64_insn_uses_gpr18(insn: u32) -> bool {
+    let op0 = (insn >> 25) & 0xF;
+    let rd = insn & 0x1F;
+    let rn = (insn >> 5) & 0x1F;
+    let rt2_ra = (insn >> 10) & 0x1F;
+    let rm_rs = (insn >> 16) & 0x1F;
+
+    match op0 {
+        0x8 | 0x9 => {
+            let op_dp = (insn >> 23) & 0x7;
+            match op_dp {
+                0 | 1 => rd == 18,
+                5 => rd == 18,
+                2 | 3 | 4 | 6 => rd == 18 || rn == 18,
+                7 => rd == 18 || rn == 18 || rm_rs == 18,
+                _ => false,
+            }
+        }
+        0xA | 0xB => {
+            let top3 = (insn >> 29) & 0x7;
+            let op1 = (insn >> 22) & 0xF;
+            if (insn & 0x7C00_0000) == 0x1400_0000 {
+                false
+            } else if (insn & 0xFF00_0010) == 0x5400_0000 {
+                false
+            } else if (insn & 0x7E00_0000) == 0x3400_0000 || (insn & 0x7E00_0000) == 0x3600_0000 {
+                rd == 18
+            } else if top3 == 0x6 && (op1 & 0xC) == 0x8 {
+                rn == 18
+            } else if (insn & 0xFFE0_0000) == 0xD510_0000 || (insn & 0xFFE0_0000) == 0xD530_0000 {
+                rd == 18
+            } else {
+                false
+            }
+        }
+        0x4 | 0x6 | 0xC | 0xE => {
+            let is_fp_simd = ((insn >> 26) & 1) == 1;
+            let op_hi = (insn >> 28) & 0xF;
+            if (insn & 0x3B00_0000) == 0x1800_0000 {
+                !is_fp_simd && rd == 18
+            } else if (insn & 0x3E00_0000) == 0x0800_0000 {
+                rd == 18 || rn == 18 || rm_rs == 18
+            } else if (insn & 0x3A00_0000) == 0x2800_0000 {
+                rn == 18 || (!is_fp_simd && (rd == 18 || rt2_ra == 18))
+            } else if (insn & 0x3A00_0000) == 0x3800_0000 {
+                let has_rm = ((insn >> 24) & 1) == 0 && ((insn >> 21) & 1) == 1;
+                rn == 18 || (has_rm && rm_rs == 18) || (!is_fp_simd && rd == 18)
+            } else if (op_hi & 0x3) == 0 && is_fp_simd {
+                rn == 18
+            } else {
+                false
+            }
+        }
+        0x5 | 0xD => {
+            let is_3src = ((insn >> 24) & 0x1F) == 0x1B;
+            rd == 18 || rn == 18 || rm_rs == 18 || (is_3src && rt2_ra == 18)
+        }
+        0x7 | 0xF => {
+            if (insn & 0x5F20_FC00) == 0x1E20_0000 {
+                let opcode = (insn >> 16) & 0x7;
+                let rmode = (insn >> 19) & 0x3;
+                match (rmode, opcode) {
+                    (0, 6) | (1, 6) => rd == 18,
+                    (0, 7) | (1, 7) => rn == 18,
+                    (_, 2) | (_, 3) => rn == 18,
+                    (_, 0) | (_, 1) => rd == 18,
+                    _ => false,
+                }
+            } else if (insn & 0xBF20_FC00) == 0x0E00_0C00 || (insn & 0xBF20_FC00) == 0x0E00_1C00 {
+                rn == 18
+            } else if (insn & 0xBF20_FC00) == 0x0E00_3C00 {
+                rd == 18
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Wave-26 (`PLT-030`, Carbon `P0-TRAP-06` + `P1-FIX-03`):
+/// Always-on post-emit Apple Silicon Mach-O 64-bit `MH_OBJECT` verifier.
+pub fn verify_emitted_macho_arm64(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 32 {
+        return Err(format!("E_EMIT_VERIFY: Mach-O too short ({} bytes)", bytes.len()));
+    }
+    let rd32 = |off: usize| u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+    let rd64 = |off: usize| u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+
+    if rd32(0) != 0xFEED_FACF {
+        return Err(format!("E_EMIT_VERIFY: invalid Mach-O64 magic {:#x}", rd32(0)));
+    }
+    if rd32(4) != 0x0100_000C {
+        return Err(format!("E_EMIT_VERIFY: expected CPU_TYPE_ARM64, got {:#x}", rd32(4)));
+    }
+    if rd32(12) != 1 {
+        return Err(format!("E_EMIT_VERIFY: expected MH_OBJECT (1), got {}", rd32(12)));
+    }
+    let ncmds = rd32(16) as usize;
+    let sizeofcmds = rd32(20) as usize;
+    if 32 + sizeofcmds > bytes.len() {
+        return Err("E_EMIT_VERIFY: Mach-O load commands exceed file length".into());
+    }
+    let mut off = 32usize;
+    let mut saw_seg = false;
+    let mut saw_build_ver = false;
+    for _ in 0..ncmds {
+        if off + 8 > 32 + sizeofcmds {
+            return Err("E_EMIT_VERIFY: truncated Mach-O load command".into());
+        }
+        let cmd = rd32(off);
+        let cmdsize = rd32(off + 4) as usize;
+        if cmdsize < 8 || off + cmdsize > 32 + sizeofcmds {
+            return Err("E_EMIT_VERIFY: invalid Mach-O load command size".into());
+        }
+        if cmd == 0x19 {
+            saw_seg = true;
+            if cmdsize < 72 {
+                return Err("E_EMIT_VERIFY: truncated LC_SEGMENT_64".into());
+            }
+            let nsects = rd32(off + 64) as usize;
+            if 72 + nsects * 80 > cmdsize {
+                return Err("E_EMIT_VERIFY: LC_SEGMENT_64 sections exceed cmdsize".into());
+            }
+            for si in 0..nsects {
+                let s = off + 72 + si * 80;
+                let sect_size = rd64(s + 40) as usize;
+                let sect_off = rd32(s + 48) as usize;
+                let reloff = rd32(s + 56) as usize;
+                let nreloc = rd32(s + 60) as usize;
+                let flags = rd32(s + 64);
+                let is_zerofill = (flags & 0xFF) == 1;
+                if !is_zerofill && sect_off.checked_add(sect_size).map_or(true, |e| e > bytes.len()) {
+                    return Err(format!("E_EMIT_VERIFY: Mach-O section #{} file range out of bounds", si));
+                }
+                if nreloc > 0 && reloff.checked_add(nreloc.saturating_mul(8)).map_or(true, |e| e > bytes.len()) {
+                    return Err(format!("E_EMIT_VERIFY: Mach-O section #{} relocations out of bounds", si));
+                }
+                if (flags & 0x8000_0000) != 0 {
+                    if sect_size % 4 != 0 {
+                        return Err("E_EMIT_VERIFY: ARM64 __text size not 4-byte aligned".into());
+                    }
+                    for woff in (0..sect_size).step_by(4) {
+                        let insn = rd32(sect_off + woff);
+                        if insn == 0xD400_0001 {
+                            return Err(format!("E_EMIT_VERIFY: Mach-O __text+{:#x} contains forbidden Linux svc #0", woff));
+                        }
+                        if a64_insn_uses_gpr18(insn) {
+                            return Err(format!("E_EMIT_VERIFY: Mach-O __text+{:#x} ({:#010x}) references Darwin-reserved GPR x18", woff, insn));
+                        }
+                    }
+                }
+            }
+        } else if cmd == 0x32 {
+            saw_build_ver = true;
+        }
+        off += cmdsize;
+    }
+    if !saw_seg {
+        return Err("E_EMIT_VERIFY: Mach-O missing LC_SEGMENT_64".into());
+    }
+    if !saw_build_ver {
+        return Err("E_EMIT_VERIFY: Mach-O missing LC_BUILD_VERSION".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1137,5 +1707,54 @@ fn caller() -> u64 effect(mem) {
         let excl = compute_frozen_arena_exclusions(&mir);
         let caller_idx = mir.funcs.iter().position(|f| f.name == "caller").unwrap();
         assert!(!excl[caller_idx].is_empty(), "transitive ArenaFreeze must exclude stack promotion!");
+    }
+
+    #[test]
+    fn plt030_a64_x18_decoder_and_check_alloc_and_verify_emitted() {
+        // 1. BL +72 bytes has low 5 bits == 18 (0b10010), MUST NOT false-positive!
+        assert!(!a64_insn_uses_gpr18(0x9400_0012));
+        // 2. Pure NEON `fadd v18.4s, v18.4s, v18.4s` (0x4E20_D400 | 18 | (18<<5) | (18<<16)), MUST NOT false-positive!
+        assert!(!a64_insn_uses_gpr18(0x4E32_D652));
+        // 3. `cbz x18, +8` (0xB400_0052) MUST be caught!
+        assert!(a64_insn_uses_gpr18(0xB400_0052));
+        // 4. `ldr q0, [x18]` (0x3DC0_0240) MUST be caught (base Rn = x18)!
+        assert!(a64_insn_uses_gpr18(0x3DC0_0240));
+        // 5. `add x0, x1, x18` (0x8B12_0020) MUST be caught!
+        assert!(a64_insn_uses_gpr18(0x8B12_0020));
+
+        // 6. check_alloc catches live-across clobber, protected stack collision & forbidden reg
+        let mir = compile_to_mir("module m; fn f(a: u64, b: u64) -> u64 effect(pure) { let c: u64 = a +% b; return c +% a; }").unwrap();
+        let f = &mir.funcs[0];
+        let mut assign = PhysRegAssignment {
+            gpr_map: vec![None; f.vreg_types.len()],
+            fp_map: vec![None; f.vreg_types.len()],
+            used_callee_saved_gpr: 1u32 << 19,
+            callee_saved_gpr_mask: 0x0FF8_0000,
+            forbidden_gpr_mask: 1u32 << 18,
+            stack_slot_off: vec![None; f.vreg_types.len()],
+            protected_save_range: Some((16, 32)),
+            ..PhysRegAssignment::default()
+        };
+        assign.gpr_map[f.params[0].vreg as usize] = Some(19);
+        let contracts: Vec<Vec<InstRegContract>> = f.blocks.iter().map(|b| vec![InstRegContract::default(); b.insts.len()]).collect();
+        assert!(check_alloc(f, &assign, &contracts).is_ok());
+
+        // Inject forbidden x18 -> rejected!
+        assign.gpr_map[f.params[1].vreg as usize] = Some(18);
+        assert!(check_alloc(f, &assign, &contracts).is_err());
+
+        // Inject vreg_off = 16 protected save-range collision -> rejected!
+        assign.gpr_map[f.params[1].vreg as usize] = None;
+        assign.stack_slot_off[f.params[1].vreg as usize] = Some(16);
+        assert!(check_alloc(f, &assign, &contracts).is_err());
+
+        // 7. verify_emitted_elf64 validates clean ARM64 ET_REL object
+        let ret_code = 0xD65F_03C0u32.to_le_bytes();
+        let obj = emit_elf64_reloc_obj(
+            EM_AARCH64, &ret_code, &[1, 2, 3, 4], 64,
+            &[ObjFuncSym { name: "f".into(), offset: 0, size: 4, is_global: true }],
+            &[], &["m.rsn".into()], &[(0, 0, 1)], true, 257, 4,
+        );
+        assert!(verify_emitted_elf64(&obj, TargetArch::Arm64Linux).is_ok());
     }
 }

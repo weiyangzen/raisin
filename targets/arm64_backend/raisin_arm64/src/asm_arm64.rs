@@ -814,6 +814,168 @@ impl Arm64Asm {
         self.emit32(0x9E38_0000 | (ftype << 22) | (u << 16) | (((vn as u32) & 31) << 5) | rd.enc());
     }
 
+    // ---- Scalar FP Load/Store (`S`/`D`) & Pair Save/Restore (`d8..d15`, Wave-26 `ARM-005`) ----
+
+    pub fn stp_d_signed(&mut self, vt1: u8, vt2: u8, rn: A64Reg, off_bytes: i32) {
+        let imm7 = ((off_bytes >> 3) as u32) & 0x7F;
+        self.emit32(0x6D00_0000 | (imm7 << 15) | (((vt2 as u32) & 31) << 10) | (rn.enc() << 5) | ((vt1 as u32) & 31));
+    }
+
+    pub fn ldp_d_signed(&mut self, vt1: u8, vt2: u8, rn: A64Reg, off_bytes: i32) {
+        let imm7 = ((off_bytes >> 3) as u32) & 0x7F;
+        self.emit32(0x6D40_0000 | (imm7 << 15) | (((vt2 as u32) & 31) << 10) | (rn.enc() << 5) | ((vt1 as u32) & 31));
+    }
+
+    pub fn ldr_fp_uoff(&mut self, vt: u8, rn: A64Reg, byte_off: u32, is64: bool) {
+        let (size, shift) = if is64 { (3u32, 3u32) } else { (2u32, 2u32) };
+        let imm12 = (byte_off >> shift) & 0xFFF;
+        self.emit32((size << 30) | 0x3D40_0000 | (imm12 << 10) | (rn.enc() << 5) | ((vt as u32) & 31));
+    }
+
+    pub fn str_fp_uoff(&mut self, vt: u8, rn: A64Reg, byte_off: u32, is64: bool) {
+        let (size, shift) = if is64 { (3u32, 3u32) } else { (2u32, 2u32) };
+        let imm12 = (byte_off >> shift) & 0xFFF;
+        self.emit32((size << 30) | 0x3D00_0000 | (imm12 << 10) | (rn.enc() << 5) | ((vt as u32) & 31));
+    }
+
+    pub fn ldr_fp_off(&mut self, vt: u8, rn: A64Reg, off: i32, is64: bool, tmp: A64Reg) {
+        let step = if is64 { 8i32 } else { 4i32 };
+        let shift = if is64 { 3 } else { 2 };
+        if off >= 0 && off % step == 0 && (off >> shift) < 4096 {
+            self.ldr_fp_uoff(vt, rn, off as u32, is64);
+        } else {
+            if off >= 0 {
+                self.add_u64_const(tmp, rn, off as u64, tmp);
+            } else {
+                self.sub_u64_const(tmp, rn, (-off) as u64, tmp);
+            }
+            self.ldr_fp_uoff(vt, tmp, 0, is64);
+        }
+    }
+
+    pub fn str_fp_off(&mut self, vt: u8, rn: A64Reg, off: i32, is64: bool, tmp: A64Reg) {
+        let step = if is64 { 8i32 } else { 4i32 };
+        let shift = if is64 { 3 } else { 2 };
+        if off >= 0 && off % step == 0 && (off >> shift) < 4096 {
+            self.str_fp_uoff(vt, rn, off as u32, is64);
+        } else {
+            if off >= 0 {
+                self.add_u64_const(tmp, rn, off as u64, tmp);
+            } else {
+                self.sub_u64_const(tmp, rn, (-off) as u64, tmp);
+            }
+            self.str_fp_uoff(vt, tmp, 0, is64);
+        }
+    }
+
+    pub fn ldr_fp_reg(&mut self, vt: u8, rn: A64Reg, rm: A64Reg, is64: bool) {
+        let size = if is64 { 3u32 } else { 2u32 };
+        self.emit32((size << 30) | 0x3C60_7800 | (rm.enc() << 16) | (rn.enc() << 5) | ((vt as u32) & 31));
+    }
+
+    pub fn str_fp_reg(&mut self, vt: u8, rn: A64Reg, rm: A64Reg, is64: bool) {
+        let size = if is64 { 3u32 } else { 2u32 };
+        self.emit32((size << 30) | 0x3C20_7800 | (rm.enc() << 16) | (rn.enc() << 5) | ((vt as u32) & 31));
+    }
+
+    // ---- 128-Bit NEON (`Q`/`V`) Vector Arithmetic (`4s`/`2d`, Wave-26 `ARM-005`) ----
+
+    pub fn fadd_vec(&mut self, vd: u8, vn: u8, vm: u8, is64: bool) {
+        let sz = if is64 { 1u32 } else { 0u32 };
+        self.emit32(0x4E20_D400 | (sz << 22) | (((vm as u32) & 31) << 16) | (((vn as u32) & 31) << 5) | ((vd as u32) & 31));
+    }
+
+    pub fn fsub_vec(&mut self, vd: u8, vn: u8, vm: u8, is64: bool) {
+        let sz = if is64 { 1u32 } else { 0u32 };
+        self.emit32(0x4EA0_D400 | (sz << 22) | (((vm as u32) & 31) << 16) | (((vn as u32) & 31) << 5) | ((vd as u32) & 31));
+    }
+
+    pub fn fmul_vec(&mut self, vd: u8, vn: u8, vm: u8, is64: bool) {
+        let sz = if is64 { 1u32 } else { 0u32 };
+        self.emit32(0x6E20_DC00 | (sz << 22) | (((vm as u32) & 31) << 16) | (((vn as u32) & 31) << 5) | ((vd as u32) & 31));
+    }
+
+    pub fn fdiv_vec(&mut self, vd: u8, vn: u8, vm: u8, is64: bool) {
+        let sz = if is64 { 1u32 } else { 0u32 };
+        self.emit32(0x6E20_FC00 | (sz << 22) | (((vm as u32) & 31) << 16) | (((vn as u32) & 31) << 5) | ((vd as u32) & 31));
+    }
+
+    /// NEON `FMLA Vd.<4s|2d>, Vn, Vm`: `Vd = Vd + Vn * Vm` (preload `c -> Vd`, `a -> Vn`, `b -> Vm`!).
+    pub fn fmla_vec(&mut self, vd: u8, vn: u8, vm: u8, is64: bool) {
+        let sz = if is64 { 1u32 } else { 0u32 };
+        self.emit32(0x4E20_CC00 | (sz << 22) | (((vm as u32) & 31) << 16) | (((vn as u32) & 31) << 5) | ((vd as u32) & 31));
+    }
+
+    pub fn fsqrt_vec(&mut self, vd: u8, vn: u8, is64: bool) {
+        let sz = if is64 { 1u32 } else { 0u32 };
+        self.emit32(0x6EA1_F800 | (sz << 22) | (((vn as u32) & 31) << 5) | ((vd as u32) & 31));
+    }
+
+    pub fn fmin_vec(&mut self, vd: u8, vn: u8, vm: u8, is64: bool) {
+        let sz = if is64 { 1u32 } else { 0u32 };
+        self.emit32(0x4EA0_F400 | (sz << 22) | (((vm as u32) & 31) << 16) | (((vn as u32) & 31) << 5) | ((vd as u32) & 31));
+    }
+
+    pub fn fmax_vec(&mut self, vd: u8, vn: u8, vm: u8, is64: bool) {
+        let sz = if is64 { 1u32 } else { 0u32 };
+        self.emit32(0x4E20_F400 | (sz << 22) | (((vm as u32) & 31) << 16) | (((vn as u32) & 31) << 5) | ((vd as u32) & 31));
+    }
+
+    pub fn fcmgt_vec(&mut self, vd: u8, vn: u8, vm: u8, is64: bool) {
+        let sz = if is64 { 1u32 } else { 0u32 };
+        self.emit32(0x6EA0_E400 | (sz << 22) | (((vm as u32) & 31) << 16) | (((vn as u32) & 31) << 5) | ((vd as u32) & 31));
+    }
+
+    pub fn fcmge_vec(&mut self, vd: u8, vn: u8, vm: u8, is64: bool) {
+        let sz = if is64 { 1u32 } else { 0u32 };
+        self.emit32(0x6E20_E400 | (sz << 22) | (((vm as u32) & 31) << 16) | (((vn as u32) & 31) << 5) | ((vd as u32) & 31));
+    }
+
+    pub fn fcmeq_vec(&mut self, vd: u8, vn: u8, vm: u8, is64: bool) {
+        let sz = if is64 { 1u32 } else { 0u32 };
+        self.emit32(0x4E20_E400 | (sz << 22) | (((vm as u32) & 31) << 16) | (((vn as u32) & 31) << 5) | ((vd as u32) & 31));
+    }
+
+    pub fn bsl_16b(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit32(0x6E60_1C00 | (((vm as u32) & 31) << 16) | (((vn as u32) & 31) << 5) | ((vd as u32) & 31));
+    }
+
+    pub fn orr_16b(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit32(0x4EA0_1C00 | (((vm as u32) & 31) << 16) | (((vn as u32) & 31) << 5) | ((vd as u32) & 31));
+    }
+
+    pub fn sub_4s(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit32(0x6EA0_8400 | (((vm as u32) & 31) << 16) | (((vn as u32) & 31) << 5) | ((vd as u32) & 31));
+    }
+
+    pub fn mul_4s(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit32(0x4EA0_9C00 | (((vm as u32) & 31) << 16) | (((vn as u32) & 31) << 5) | ((vd as u32) & 31));
+    }
+
+    pub fn add_2d(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit32(0x4EE0_8400 | (((vm as u32) & 31) << 16) | (((vn as u32) & 31) << 5) | ((vd as u32) & 31));
+    }
+
+    pub fn sub_2d(&mut self, vd: u8, vn: u8, vm: u8) {
+        self.emit32(0x6EE0_8400 | (((vm as u32) & 31) << 16) | (((vn as u32) & 31) << 5) | ((vd as u32) & 31));
+    }
+
+    pub fn dup_4s_gpr(&mut self, vd: u8, rn: A64Reg) {
+        self.emit32(0x4E04_0C00 | (rn.enc() << 5) | ((vd as u32) & 31));
+    }
+
+    pub fn dup_2d_gpr(&mut self, vd: u8, rn: A64Reg) {
+        self.emit32(0x4E08_0C00 | (rn.enc() << 5) | ((vd as u32) & 31));
+    }
+
+    pub fn dup_4s_elem0(&mut self, vd: u8, vn: u8) {
+        self.emit32(0x4E04_0400 | (((vn as u32) & 31) << 5) | ((vd as u32) & 31));
+    }
+
+    pub fn dup_2d_elem0(&mut self, vd: u8, vn: u8) {
+        self.emit32(0x4E08_0400 | (((vn as u32) & 31) << 5) | ((vd as u32) & 31));
+    }
+
     // ---- 128-Bit NEON (`Q`/`V`) & ARMv8 Crypto / CRC32 (`ARM-002`) ----
 
     pub fn ldr_q(&mut self, vt: u8, rn: A64Reg, byte_off: u32) {

@@ -262,7 +262,16 @@ pub fn emit_elf64_exec_with_stub_full_opts(
         put_u16(&mut elf, 60, shnum as u16); // e_shnum
         put_u16(&mut elf, 62, 6);            // e_shstrndx
     }
+    let res = verify_emitted_elf64_x86(&elf);
+    res?;
     Ok(elf)
+}
+
+fn verify_emitted_elf64_x86(bytes: &[u8]) -> Result<(), String> {
+    raisin_core::codegen_common::verify_emitted_elf64(
+        bytes,
+        raisin_core::codegen_common::TargetArch::X86_64Linux,
+    )
 }
 
 fn c_prim_type(p: PrimType) -> Result<&'static str, String> {
@@ -673,6 +682,7 @@ pub fn emit_elf64_obj_opts(compiled: &CompiledModule, with_debug_info: bool) -> 
     put_u16(&mut out, 60, shnum as u16);
     put_u16(&mut out, 62, sec_shstrtab);
 
+    debug_assert!(verify_emitted_elf64_x86(&out).is_ok(), "emit_elf64_obj produced invalid ELF64");
     out
 }
 

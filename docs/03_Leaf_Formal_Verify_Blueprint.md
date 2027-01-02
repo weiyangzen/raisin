@@ -5,7 +5,7 @@ blueprint_id: ver
 role: leaf
 same_name_gantt: docs/03_Leaf_Formal_Verify_Gantt.md
 stable_id_pattern: ^VER-\d{3}$
-revision: v3.3
+revision: v3.5.1
 budget_enforcement: empirical
 ```
 
@@ -275,4 +275,15 @@ budget_enforcement: empirical
   - budget: loc<700
   - est_loc: 260
   - estimate_basis: formal/Proofs/V25UsageLedgerSoundness.lean & lakefile.toml (~180) + verify/gates/VER-026.sh (~80)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]
+
+- [x] [VER-027] Wave-26 `v1.5-occam` Exhaustive `U8`/`I32`/`I64`/`F32`/`F64` Rewrite Oracle, Non-SSA Random MIR Pass-Diff Fuzzer & `PassConfig` Bisector, Live Pass Mutants (`MUT-171..176`) & Lean 4.29 `V26OccamSoundness.lean` Certification: implement `raisin_verify/src/fuzz_oracle.rs` (exhaustive `256x256` `U8` + `14x14` signed `I32`/`I64` + IEEE-754 `F32`/`F64` boundary rewrite oracle + seeded non-SSA/`let mut`/`inout`/`SubSlice` random MIR pass-diff fuzzer checking `verify_mir` + `RefEval(O0/O2/O3)` + CLI-subprocess native diff + automatic `PassConfig` single-pass bisector); add live pass fault-injection mutants `MUT-171..176` (`SubRel`, `PrvFpBound`, `GVN`, `LocalDSE`, `check_alloc`, `ZBF`) in `mutate.rs` (`0` survivors); prove ALL 5 frozen contracts + negative counterexamples in read-only `formal/Specs/Contracts/V26OccamContracts.lean` inside `formal/Proofs/V26OccamSoundness.lean` (`0 sorry`, `0 axiom`, `0 native_decide`, `{propext, Classical.choice, Quot.sound}` only) and certify via `verify_lean.py oracle lean:Proofs.V26OccamSoundness.v26_all_sound --project formal --spec-dir formal/Specs/Contracts` (`lake build` + external `leanchecker`) via `verify/gates/VER-027.sh`
+  - layer: L76
+  - depends_on: [VER-026, plt#PLT-030]
+  - owned_paths: targets/formal_verify/raisin_verify/src/, formal/Proofs/V26OccamSoundness.lean, formal/lakefile.toml, verify/gates/VER-027.sh
+  - oracle: verify/gates/VER-027.sh
+  - tier: T3
+  - budget: loc<2000
+  - est_loc: 1320
+  - estimate_basis: raisin_verify/src/fuzz_oracle.rs exhaustive 256x256 U8 + 14x14 I32/I64 + F32/F64 lattice + non-SSA/inout/SubSlice random MIR generator + verify_mir/RefEval/CLI-subprocess diff + PassConfig bisector (~680) + mutate.rs MUT-171..176 targeting SubRel/PrvFpBound/GVN/DSE/check_alloc/ZBF (~180) + formal/Proofs/V26OccamSoundness.lean + lakefile.toml proving all 5 V26OccamContracts + negative counterexamples via external leanchecker (~320) + VER-027.sh (~140)
   - canon: [C-VURO-CORE, C-RATTLE-GAP, C-NGP-EXP]

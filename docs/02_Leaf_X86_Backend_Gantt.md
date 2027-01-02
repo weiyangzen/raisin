@@ -1,9 +1,9 @@
 # 02_Leaf_X86_Backend — Read-Only Gantt Projection
 
-> **READ-ONLY PROJECTION** generated from `docs/02_Leaf_X86_Backend_Blueprint.md` (`blueprint_id: x86`, `sha256: c018a4e034d3964e`).
+> **READ-ONLY PROJECTION** generated from `docs/02_Leaf_X86_Backend_Blueprint.md` (`blueprint_id: x86`, `sha256: bf5dc1b44159f206`).
 > Do not edit manually or parse back as authority (b3ehive Law 1).
 
-- Items: **23** | Accepted `[x]`: **23** | Submitted `[_]`: **0** | Open `[ ]`: **0** | Total Est LOC: **31,140**
+- Items: **24** | Accepted `[x]`: **24** | Submitted `[_]`: **0** | Open `[ ]`: **0** | Total Est LOC: **31,960**
 
 | Layer | Mark | ID | Title | Est / Budget | Depends On | Oracle |
 |:---:|:---:|:---:|---|:---:|---|---|
@@ -29,6 +29,7 @@
 | `L60` | `[x]` | `X86-023` | Wave-22 `v1.1-mem` x86-64 Backend — Packed `[T; N]` (`#8`), Non-Stack-Promoted `ArenaFreeze` (`0` `SYS_mseal`), `ExtentMapRo`, Complete `#25` GSO/GRO/Signal/UDS Syscalls & PIE `ET_REL` `raisin_slab_kernel.o` (`targets/x86_backend/raisin_x86/`): Lower packed `MirType::Array` runtime `ArrayLoad`/`ArrayStore` & strided `Table<T>` (`#8`); **exclude any `ArenaInit` reaching `ArenaFreeze` (locally or via `fn_freezes` / extern `inout Arena`) from Tier-1 `arena_stack_buf` promotion (`lower_x86.rs:751`)**, assert `(base & 4095) == 0` (`ud2`), emit `SYS_mprotect(base, align_up_4096(max(cap, 4096)), PROT_READ)` with `ud2` on nonzero return and **ZERO `SYS_mseal`** (expose `os::mseal_permanent` separately for Zygote singletons); lower `ExtentMapRo` (Mode-1 sealed `memfd` + `close(fd)`; Mode-2 non-shrinking WORM `close(fd)` OR retained-FD `flock` until `ExtentUnmap`), complete `#25` (`rt_sigprocmask`, `signalfd`, `eventfd`, `timerfd_*`, `setsockopt`/`getsockopt`, `UDP_SEGMENT`/`UDP_GRO`, `AF_UNIX`, `sendmsg_scm_rights`/`recvmsg_scm_rights`), and emit PIE `ET_REL` `raisin_slab_kernel.o` + `--emit header` `raisin_slab_kernel.h` (`<= 6` SysV GPRs/export) verified against `verify/conformance/slab_abi_v1.tsv` + live Linux `smaps_rollup` multi-process PSS (`<= 450 KiB` marginal PSS/proc) + `X86-023.sh` | `840 / loc<1800` | `[plt#PLT-024]` | `verify/gates/X86-023.sh` |
 | `L64` | `[x]` | `X86-024` | Wave-23 `v1.2-pi` x86-64 Backend — Hardware `AES-NI` + 4-Block `VAES` + `PCLMULQDQ`/`VPCLMULQDQ` Lowering (`#7`), Freestanding `raisin-pi` Build & 200-Process Zygote Silicon PSS Benchmark (`targets/x86_backend/raisin_x86/`): Emit `AESENC`/`AESENCLAST`/`AESKEYGENASSIST` + 4-block `VAESENC`/`VAESENCLAST` + `PCLMULQDQ`/`VPCLMULQDQ` GHASH (gated cleanly behind `CpuFeatures` + `--cpu dispatch` scalar fallback so baseline `--cpu scalar` stays `0-SIGILL`, honestly closing `#7`!); compile freestanding `tools/raisin_pi/` (`raisin-pi` & `raisin-pi-attach` `<= 96 KiB` static ELF64); benchmark live Linux `1` Main `100 MiB` + `20` `/btw` + `50` Idle + `200`-Proc Zygote `os::fork()` fleet measuring `/proc/<pid>/smaps_rollup` `Pss`/`Shared_Clean`/`Private_Dirty` (`<= 450 KiB` marginal PSS/proc, `0` CoW dirtying on frozen pages) + `X86-024.sh` | `680 / loc<1600` | `[plt#PLT-026]` | `verify/gates/X86-024.sh` |
 | `L72` | `[x]` | `X86-025` | Wave-25 x86-64 `raisin_slab_kernel_x86_64.o` + `raisin_slab_kernel.h` + `raisin-pi-x86_64` Rebuild & SysV `<= 6`-GPR Audit (`verify/artifacts/raisin_slab_kernel_x86_64.o`, `verify/artifacts/raisin_slab_kernel.h`, `verify/artifacts/raisin-pi-x86_64`): rebuild x86-64 PIE `ET_REL` object, C99 header, and freestanding `raisin-pi-x86_64` including `raisin_usage_normalize`, `raisin_usage_encode_turn`, and `raisin_usage_scan_jsonl`; verify all 7 exported C-ABI symbols obey `<= 6` SysV GPRs and zero external relocations via `verify/gates/X86-025.sh` | `110 / loc<600` | `[plt#PLT-028]` | `verify/gates/X86-025.sh` |
+| `L76` | `[x]` | `X86-026` | Wave-26 `v1.5-occam` x86-64 Codegen Verification (`check_alloc` + `verify_emitted_elf64`), 32-Bit `U32`/`U8` Bitwise Ops & Intra-Block `ZBF`, Hardened `TestConeSpec` Warm Cache & Single-Binary `8*(N+1)`-Byte Sentinel Batched `@test` Harness: wire `InstRegContract` + `codegen_common::check_alloc` into `regalloc.rs`/`lower_x86.rs` and always-on `verify_emitted_elf64` into `elf64.rs`; emit 32-bit `and_rr32`/`or_rr32`/`xor_rr32` (`U32`) / `0xFF` mask (`U8`) and strictly intra-block allocated-GPR `ZBF` peephole; wire 8-field `TestConeSpec` warm verdict cache (exact `TestReport` counters, always running `prove_module`/`@expect_err`/`theorems` on source change, never caching `OsCall`/`is_extern` execution, `--no-cache` bypass) and single-binary batched `_start` harness writing `8*(N+1)` exact return bits + sentinel `0x5253_4E5F_4241_5431` via one `SYS_write(1, ...)` into `test_runner.rs`; re-verify x86-64 Wave-25 artifacts & dual-CPU (`Zen 4` + `EPYC 7B12` + `VirtualApple`) parity via `tests/v150/x86_occam/` & `verify/gates/X86-026.sh` | `820 / loc<1400` | `[X86-025, plt#PLT-030]` | `verify/gates/X86-026.sh` |
 | `L9` | `[x]` | `X86-005` | SOTA x86-64 / AVX2 / AVX-512 Backend (`targets/x86_backend/raisin_x86/`): Unified Linear-Scan Live-Interval Register Allocator (`regalloc.rs`, GPR + XMM/YMM/ZMM with Explicit `Call`/`syscall`(`rcx,r11`)/`div`/`shift`/`crc`/`vec` Clobber Masks & Parallel-Move Cycle Breaking, 0 Loop-Body Spills Measured by Loop-Scoped X-Ray), 3-Segment ELF64 `ET_EXEC` (`.text` RX + `.rodata` R + `.bss` RW 16B `argc/argv` Preserving `rsp%16==0`) & `ET_REL` (`STT_SECTION` Local-First + `R_X86_64_PC32`), Freestanding Linux Syscalls (`openat` Stack-NUL `<4096`/No-Embedded-NUL + Short-`read`/`write`/`EINTR` Loops + `exit_group=231`), Sound `(NoAlias, MayAlias)` Vector Guard + Dominator `DisjointCheck`, `SubSlice`/`PayloadEnum`/Internal-SROA Lowering, `B6 ExprC` Zero-Spill Constant-LICM + Empirically Selected Dispatch (`<45 µs`, Fixing R4 Regression & Beating `rustc`/`gcc -O3`), `B5 RayTrace` `@fast_math`-Gated General DAG `vfmadd`/`vfmsub` + Zero-Copy `132`/`213` (`<265 µs` `50.165` / `<640 µs` `50.55`, Beating `gcc -O3` Hand-SoA), & 4-Way Full-Buffer-Accumulate CRC32C (`B3` 4 MiB `<95 µs`, Bit-Exact `0..524288`) | `2,950 / loc<4900` | `[X86-004, plt#PLT-005]` | `verify/gates/X86-005.sh` |
 
 ```mermaid
@@ -56,6 +57,7 @@ flowchart LR
     X86_023["X86-023 [x]"]
     X86_024["X86-024 [x]"]
     X86_025["X86-025 [x]"]
+    X86_026["X86-026 [x]"]
     X86_001 --> X86_002
     X86_002 --> X86_003
     X86_004 --> X86_005
@@ -73,4 +75,5 @@ flowchart LR
     X86_018 --> X86_019
     X86_019 --> X86_020
     X86_020 --> X86_021
+    X86_025 --> X86_026
 ```

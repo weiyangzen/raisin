@@ -15,7 +15,7 @@
 //!   instruction appears in `.text`!
 
 use std::collections::HashMap;
-use raisin_core::codegen_common::{align_vec, push_cstr, put_u32, put_u64};
+use raisin_core::codegen_common::{align_vec, push_cstr, put_u32, put_u64, verify_emitted_macho_arm64};
 use crate::lower_arm64::CompiledArm64Module;
 
 const MH_MAGIC_64: u32 = 0xFEED_FACF;
@@ -333,5 +333,6 @@ pub fn emit_arm64_macho_obj(compiled: &CompiledArm64Module) -> Result<Vec<u8>, S
     put_u32(&mut out, lc + 16, stroff);
     put_u32(&mut out, lc + 20, strsize);
 
+    verify_emitted_macho_arm64(&out)?;
     Ok(out)
 }

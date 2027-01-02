@@ -57,6 +57,286 @@ const FLAG_SLICE_LEN: u8 = 1 << 3;
 const FLAG_DISJOINT: u8 = 1 << 4;
 const FLAG_CMP_DEF: u8 = 1 << 5;
 const FLAG_OTHER: u8 = 1 << 6;
+/// Wave-26 (`PLT-029` / `#59`): Dedicated bit-7 flag for ternary `SubRel(a, b, c, k)` (`a + b - c <= k`).
+const FLAG_SUB_REL: u8 = 1 << 7;
+
+const MAX_SUB_RELS: usize = 64;
+const MAX_FP_LE: usize = 32;
+
+/// Wave-26 (`PLT-029` / `#58`, Carbon `P0-TRAP-03`):
+/// 4-state IEEE-754 finite-height interval lattice evaluated natively in Rust `f32`/`f64`
+/// under fixed `roundTiesToEven` (bit-tight for `uniform01 < 1.0`, zero `next_up` bloat on `Mul`,
+/// explicit `can_be_nan` + `can_be_neg_zero` tracking).
+#[derive(Debug, Clone, Copy)]
+pub struct FpInterval {
+    pub lo: f64,
+    pub hi: f64,
+    pub can_be_nan: bool,
+    pub can_be_neg_zero: bool,
+    pub is_f32: bool,
+}
+
+impl PartialEq for FpInterval {
+    fn eq(&self, other: &Self) -> bool {
+        self.lo.to_bits() == other.lo.to_bits()
+            && self.hi.to_bits() == other.hi.to_bits()
+            && self.can_be_nan == other.can_be_nan
+            && self.can_be_neg_zero == other.can_be_neg_zero
+            && self.is_f32 == other.is_f32
+    }
+}
+
+impl Eq for FpInterval {}
+
+impl FpInterval {
+    pub fn top(is_f32: bool) -> Self {
+        Self { lo: f64::NEG_INFINITY, hi: f64::INFINITY, can_be_nan: true, can_be_neg_zero: true, is_f32 }
+    }
+
+    pub fn exact_bits(ty: PrimType, bits: u64) -> Self {
+        let is_f32 = ty == PrimType::F32;
+        let v = if is_f32 { f32::from_bits(bits as u32) as f64 } else { f64::from_bits(bits) };
+        if v.is_nan() {
+            Self { lo: f64::INFINITY, hi: f64::NEG_INFINITY, can_be_nan: true, can_be_neg_zero: false, is_f32 }
+        } else {
+            let neg_zero = v == 0.0 && v.is_sign_negative();
+            let norm = if v == 0.0 { 0.0 } else { v };
+            Self { lo: norm, hi: norm, can_be_nan: false, can_be_neg_zero: neg_zero, is_f32 }
+        }
+    }
+
+    pub fn exact_val(is_f32: bool, v: f64) -> Self {
+        if is_f32 {
+            Self::exact_bits(PrimType::F32, (v as f32).to_bits() as u64)
+        } else {
+            Self::exact_bits(PrimType::F64, v.to_bits())
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool {
+        !self.can_be_nan && self.lo > self.hi
+    }
+
+    #[inline]
+    pub fn has_non_nan_range(self) -> bool {
+        self.lo <= self.hi
+    }
+
+    pub fn hull(self, other: Self) -> Self {
+        let (lo, hi) = match (self.has_non_nan_range(), other.has_non_nan_range()) {
+            (true, true) => (self.lo.min(other.lo), self.hi.max(other.hi)),
+            (true, false) => (self.lo, self.hi),
+            (false, true) => (other.lo, other.hi),
+            (false, false) => (f64::INFINITY, f64::NEG_INFINITY),
+        };
+        Self {
+            lo: if lo == 0.0 { 0.0 } else { lo },
+            hi: if hi == 0.0 { 0.0 } else { hi },
+            can_be_nan: self.can_be_nan || other.can_be_nan,
+            can_be_neg_zero: self.can_be_neg_zero || other.can_be_neg_zero,
+            is_f32: self.is_f32,
+        }
+    }
+
+    pub fn neg(self) -> Self {
+        if !self.has_non_nan_range() {
+            return self;
+        }
+        let nlo = -self.hi;
+        let nhi = -self.lo;
+        // Negating +0.0 produces -0.0; negating -0.0 produces +0.0.
+        let may_pos_zero = self.lo <= 0.0 && self.hi >= 0.0;
+        Self {
+            lo: if nlo == 0.0 { 0.0 } else { nlo },
+            hi: if nhi == 0.0 { 0.0 } else { nhi },
+            can_be_nan: self.can_be_nan,
+            can_be_neg_zero: may_pos_zero,
+            is_f32: self.is_f32,
+        }
+    }
+
+    fn next_up_val(is_f32: bool, v: f64) -> f64 {
+        if is_f32 {
+            let f = v as f32;
+            if f == 0.0 { f32::from_bits(1) as f64 }
+            else if f.is_nan() || f == f32::INFINITY { f as f64 }
+            else if f == f32::NEG_INFINITY { f32::MIN as f64 }
+            else if f > 0.0 { f32::from_bits(f.to_bits() + 1) as f64 }
+            else {
+                let b = f.to_bits() - 1;
+                if b == 0x8000_0000 { 0.0 } else { f32::from_bits(b) as f64 }
+            }
+        } else if v == 0.0 {
+            f64::from_bits(1)
+        } else if v.is_nan() || v == f64::INFINITY {
+            v
+        } else if v == f64::NEG_INFINITY {
+            f64::MIN
+        } else if v > 0.0 {
+            f64::from_bits(v.to_bits() + 1)
+        } else {
+            let b = v.to_bits() - 1;
+            if b == 0x8000_0000_0000_0000 { 0.0 } else { f64::from_bits(b) }
+        }
+    }
+
+    fn next_down_val(is_f32: bool, v: f64) -> f64 {
+        -Self::next_up_val(is_f32, -v)
+    }
+
+    /// Narrow `self` on a **positive** IEEE-754 comparison `self <op> c` (`!c.is_nan()`).
+    pub fn narrow_cmp_const(self, op: BinOp, c: f64) -> Self {
+        if c.is_nan() {
+            return if op == BinOp::Ne {
+                self
+            } else {
+                Self { lo: f64::INFINITY, hi: f64::NEG_INFINITY, can_be_nan: false, can_be_neg_zero: false, is_f32: self.is_f32 }
+            };
+        }
+        let c_norm = if c == 0.0 { 0.0 } else { c };
+        match op {
+            BinOp::Ge => {
+                // `x >= c`: excludes NaN; if `c == 0.0`, `-0.0 >= 0.0` is TRUE so keep `can_be_neg_zero`!
+                let nlo = self.lo.max(c_norm);
+                let neg_z = if c_norm > 0.0 { false } else { self.can_be_neg_zero };
+                Self { lo: if nlo == 0.0 { 0.0 } else { nlo }, hi: self.hi, can_be_nan: false, can_be_neg_zero: neg_z, is_f32: self.is_f32 }
+            }
+            BinOp::Gt => {
+                // `x > c`: excludes NaN; if `c >= 0.0`, `-0.0 > 0.0` is FALSE so clear `can_be_neg_zero`!
+                let bound = Self::next_up_val(self.is_f32, c_norm);
+                let nlo = self.lo.max(bound);
+                let neg_z = if c_norm >= 0.0 { false } else { self.can_be_neg_zero };
+                Self { lo: if nlo == 0.0 { 0.0 } else { nlo }, hi: self.hi, can_be_nan: false, can_be_neg_zero: neg_z, is_f32: self.is_f32 }
+            }
+            BinOp::Le => {
+                let nhi = self.hi.min(c_norm);
+                let neg_z = if c_norm < 0.0 { false } else { self.can_be_neg_zero };
+                Self { lo: self.lo, hi: if nhi == 0.0 { 0.0 } else { nhi }, can_be_nan: false, can_be_neg_zero: neg_z, is_f32: self.is_f32 }
+            }
+            BinOp::Lt => {
+                let bound = Self::next_down_val(self.is_f32, c_norm);
+                let nhi = self.hi.min(bound);
+                let neg_z = if c_norm <= 0.0 { false } else { self.can_be_neg_zero };
+                Self { lo: self.lo, hi: if nhi == 0.0 { 0.0 } else { nhi }, can_be_nan: false, can_be_neg_zero: neg_z, is_f32: self.is_f32 }
+            }
+            BinOp::Eq => {
+                let nlo = self.lo.max(c_norm);
+                let nhi = self.hi.min(c_norm);
+                let neg_z = if c_norm == 0.0 { self.can_be_neg_zero } else { false };
+                Self { lo: if nlo == 0.0 { 0.0 } else { nlo }, hi: if nhi == 0.0 { 0.0 } else { nhi }, can_be_nan: false, can_be_neg_zero: neg_z, is_f32: self.is_f32 }
+            }
+            BinOp::Ne => self, // `x != c` can still be NaN!
+            _ => self,
+        }
+    }
+
+    /// Check whether every value in `self` satisfies `x <op> c` under IEEE-754 semantics.
+    pub fn proves_cmp_const(self, op: BinOp, c: f64) -> bool {
+        if c.is_nan() {
+            return op == BinOp::Ne;
+        }
+        if self.can_be_nan {
+            return false;
+        }
+        if !self.has_non_nan_range() {
+            return true; // bottom / unreachable
+        }
+        match op {
+            BinOp::Ge => self.lo >= c,
+            BinOp::Gt => self.lo > c,
+            BinOp::Le => self.hi <= c,
+            BinOp::Lt => self.hi < c,
+            BinOp::Eq => self.lo == c && self.hi == c,
+            BinOp::Ne => self.hi < c || self.lo > c,
+            _ => false,
+        }
+    }
+
+    /// Native IEEE-754 `roundTiesToEven` 4-corner arithmetic transfer (bit-tight in `f32` or `f64`).
+    pub fn eval_bin(op: BinOp, a: Self, b: Self) -> Self {
+        let is_f32 = a.is_f32;
+        if !a.has_non_nan_range() || !b.has_non_nan_range() {
+            return Self::top(is_f32);
+        }
+        let mut can_nan = a.can_be_nan || b.can_be_nan;
+        // Guard division by an interval containing ±0.0 -> ±inf or NaN
+        if op == BinOp::Div && b.lo <= 0.0 && b.hi >= 0.0 {
+            let mut out = Self::top(is_f32);
+            // Only preserve finite sign if divisor is strictly +0.0? Too fragile with -0.0; stay conservative TOP!
+            out.can_be_nan = true;
+            return out;
+        }
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let mut neg_zero = false;
+        let a_pts = [a.lo, a.hi];
+        let b_pts = [b.lo, b.hi];
+        for &av in &a_pts {
+            for &bv in &b_pts {
+                let r = if is_f32 {
+                    let af = av as f32;
+                    let bf = bv as f32;
+                    let rf = match op {
+                        BinOp::Add => af + bf,
+                        BinOp::Sub => af - bf,
+                        BinOp::Mul => af * bf,
+                        BinOp::Div => af / bf,
+                        _ => f32::NAN,
+                    };
+                    if rf == 0.0 && rf.is_sign_negative() { neg_zero = true; }
+                    rf as f64
+                } else {
+                    let rf = match op {
+                        BinOp::Add => av + bv,
+                        BinOp::Sub => av - bv,
+                        BinOp::Mul => av * bv,
+                        BinOp::Div => av / bv,
+                        _ => f64::NAN,
+                    };
+                    if rf == 0.0 && rf.is_sign_negative() { neg_zero = true; }
+                    rf
+                };
+                if r.is_nan() {
+                    can_nan = true;
+                } else {
+                    if r < lo { lo = r; }
+                    if r > hi { hi = r; }
+                }
+            }
+        }
+        // Check interior 0 * inf or inf - inf hazards
+        if matches!(op, BinOp::Add | BinOp::Sub) && (a.lo.is_infinite() || a.hi.is_infinite() || b.lo.is_infinite() || b.hi.is_infinite()) {
+            let a_has_pos_inf = a.hi == f64::INFINITY;
+            let a_has_neg_inf = a.lo == f64::NEG_INFINITY;
+            let b_has_pos_inf = if op == BinOp::Add { b.hi == f64::INFINITY } else { b.lo == f64::NEG_INFINITY };
+            let b_has_neg_inf = if op == BinOp::Add { b.lo == f64::NEG_INFINITY } else { b.hi == f64::INFINITY };
+            if (a_has_pos_inf && b_has_neg_inf) || (a_has_neg_inf && b_has_pos_inf) {
+                can_nan = true;
+            }
+        }
+        if op == BinOp::Mul {
+            let a_has_zero = a.lo <= 0.0 && a.hi >= 0.0;
+            let b_has_zero = b.lo <= 0.0 && b.hi >= 0.0;
+            let a_has_inf = a.lo.is_infinite() || a.hi.is_infinite();
+            let b_has_inf = b.lo.is_infinite() || b.hi.is_infinite();
+            if (a_has_zero && b_has_inf) || (b_has_zero && a_has_inf) {
+                can_nan = true;
+            }
+            if (a.can_be_neg_zero && b.hi >= 0.0) || (b.can_be_neg_zero && a.hi >= 0.0)
+                || (a.lo < 0.0 && b_has_zero) || (b.lo < 0.0 && a_has_zero)
+            {
+                neg_zero = true;
+            }
+        }
+        if matches!(op, BinOp::Add | BinOp::Sub) && lo <= 0.0 && hi >= 0.0 && (a.can_be_neg_zero || b.can_be_neg_zero) {
+            neg_zero = true;
+        }
+        if lo == 0.0 { lo = 0.0; }
+        if hi == 0.0 { hi = 0.0; }
+        Self { lo, hi, can_be_nan: can_nan, can_be_neg_zero: neg_zero, is_f32 }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DbmCacheState {
@@ -295,6 +575,13 @@ pub struct ProofEnv {
     pub subslice_defs: FastMap<VReg, (VReg, VReg)>,
     /// v0.11 (#23): Final post-state VReg written back for each `inout` parameter via `InoutWriteBack`.
     pub inout_final: FastMap<VReg, VReg>,
+    /// Wave-26 (`PLT-029` / `#59`): Wrap-safe ternary affine relations `(a, b, c, k)` meaning `a + b - c <= k`
+    /// (mathematical non-wrapping sum when operands are non-negative and `c` fits type width).
+    pub sub_rels: Vec<(VReg, VReg, VReg, i128)>,
+    /// Wave-26 (`PLT-029` / `#58`): 4-state IEEE-754 float interval bounds (`F32`/`F64`).
+    pub fp_intervals: FastMap<VReg, FpInterval>,
+    /// Wave-26 (`PLT-029` / `#58`): Path-sensitive non-NaN float partial-order `(a, b, strict)` (`a <= b` / `a < b`).
+    pub fp_le: Vec<(VReg, VReg, bool)>,
     /// F02: Strict LIFO lease stack on this path
     pub lease_stack: Vec<VReg>,
     /// R3-3/F02: Active leased VRegs + backing regions (UNION at CFG join!)
@@ -336,6 +623,9 @@ impl PartialEq for ProofEnv {
             && self.cast_defs == other.cast_defs
             && self.subslice_defs == other.subslice_defs
             && self.inout_final == other.inout_final
+            && self.sub_rels == other.sub_rels
+            && self.fp_intervals == other.fp_intervals
+            && self.fp_le == other.fp_le
             && self.active_leases == other.active_leases
             && self.leased_regions == other.leased_regions
             && self.frozen_regions == other.frozen_regions
@@ -386,6 +676,125 @@ impl ProofEnv {
     fn insert_interval(&mut self, v: VReg, iv: Interval) {
         self.intervals.insert(v, iv);
         self.mark_flag(v, FLAG_INTERVAL);
+    }
+
+    #[inline]
+    fn insert_sub_rel(&mut self, a: VReg, b: VReg, c: VReg, k: i128) {
+        if !in_dbm_range(k) { return; }
+        let (x, y) = if a <= b { (a, b) } else { (b, a) };
+        if let Some(ex) = self.sub_rels.iter_mut().find(|(ea, eb, ec, _)| *ea == x && *eb == y && *ec == c) {
+            if k < ex.3 { ex.3 = k; }
+            return;
+        }
+        if self.sub_rels.len() < MAX_SUB_RELS {
+            self.sub_rels.push((x, y, c, k));
+            self.mark_flag(x, FLAG_SUB_REL);
+            self.mark_flag(y, FLAG_SUB_REL);
+            self.mark_flag(c, FLAG_SUB_REL);
+        }
+    }
+
+    #[inline]
+    fn insert_fp_interval(&mut self, v: VReg, iv: FpInterval) {
+        self.fp_intervals.insert(v, iv);
+        self.mark_flag(v, FLAG_OTHER);
+    }
+
+    #[inline]
+    fn insert_fp_le(&mut self, a: VReg, b: VReg, strict: bool) {
+        if a == b && !strict { return; }
+        if let Some(ex) = self.fp_le.iter_mut().find(|(ea, eb, _)| *ea == a && *eb == b) {
+            if strict { ex.2 = true; }
+            return;
+        }
+        if self.fp_le.len() < MAX_FP_LE {
+            self.fp_le.push((a, b, strict));
+            self.mark_flag(a, FLAG_OTHER);
+            self.mark_flag(b, FLAG_OTHER);
+        }
+    }
+
+    /// Wave-26 (`#58`): Check if `fp_le` or `fp_intervals` proves `a <= b` (`strict=false`) or `a < b` (`strict=true`)
+    /// with both operands guaranteed non-NaN.
+    fn proves_fp_le(&self, a: VReg, b: VReg, strict: bool) -> bool {
+        let fa = self.fp_intervals.get(&a).copied();
+        let fb = self.fp_intervals.get(&b).copied();
+        if fa.is_some_and(|x| x.can_be_nan) || fb.is_some_and(|x| x.can_be_nan) {
+            return false;
+        }
+        if a == b && !strict {
+            return fa.is_some_and(|x| !x.can_be_nan);
+        }
+        if self.fp_le.iter().any(|&(ea, eb, es)| ea == a && eb == b && (!strict || es)) {
+            return true;
+        }
+        // 1-hop transitivity: a <= m <= b
+        for &(ea, em, s1) in &self.fp_le {
+            if ea == a {
+                for &(em2, eb, s2) in &self.fp_le {
+                    if em2 == em && eb == b && (!strict || s1 || s2) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let (Some(xa), Some(xb)) = (fa, fb) {
+            if !xa.can_be_nan && !xb.can_be_nan && xa.has_non_nan_range() && xb.has_non_nan_range() {
+                return if strict { xa.hi < xb.lo } else { xa.hi <= xb.lo };
+            }
+        }
+        false
+    }
+
+    /// Wave-26 (`#59`): Query `sub_rels` for any bound `(base_len, slack)` such that `lhs + rhs - base_len <= slack`
+    /// where `slack <= 0` (proving `lhs + rhs <= base_len + slack`).
+    fn prove_sub_rel_sum_bounds(&self, lhs: VReg, rhs: VReg, legacy_prover: bool) -> Vec<(VReg, i128)> {
+        let mut out: Vec<(VReg, i128)> = Vec::new();
+        if self.sub_rels.is_empty() {
+            return out;
+        }
+        if !legacy_prover && ((self.get_flag(lhs) | self.get_flag(rhs)) & FLAG_SUB_REL) == 0 {
+            // Still check if lhs or rhs has a diff edge to a SubRel member (e.g., `i < len` where `len` has FLAG_SUB_REL!)
+            if ((self.get_flag(lhs) | self.get_flag(rhs)) & FLAG_DIFF) == 0 {
+                return out;
+            }
+        }
+        for &(ra, rb, rc, rk) in &self.sub_rels {
+            // Match either `(lhs <= ra, rhs <= rb)` or `(lhs <= rb, rhs <= ra)` with tightest diff slack!
+            for (pa, pb) in [(ra, rb), (rb, ra)] {
+                // Check strict (`-1`) first, then non-strict (`0`) on each pair.
+                let da = if lhs == pa {
+                    Some(0)
+                } else if self.proves_diff_mode(lhs, pa, -1, legacy_prover) {
+                    Some(-1)
+                } else if self.proves_diff_mode(lhs, pa, 0, legacy_prover) {
+                    Some(0)
+                } else {
+                    None
+                };
+                let Some(da) = da else { continue; };
+                let db = if rhs == pb {
+                    Some(0)
+                } else if self.proves_diff_mode(rhs, pb, -1, legacy_prover) {
+                    Some(-1)
+                } else if self.proves_diff_mode(rhs, pb, 0, legacy_prover) {
+                    Some(0)
+                } else {
+                    None
+                };
+                let Some(db) = db else { continue; };
+                if let Some(total) = rk.checked_add(da).and_then(|s| s.checked_add(db)) {
+                    if total <= 0 {
+                        if let Some(ex) = out.iter_mut().find(|(ec, _)| *ec == rc) {
+                            if total < ex.1 { ex.1 = total; }
+                        } else {
+                            out.push((rc, total));
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     #[inline]
@@ -536,6 +945,9 @@ impl ProofEnv {
     /// v0.11 (#32/#40): Soundly detect an unreachable/contradictory abstract state (empty interval or negative DBM cycle).
     fn is_bottom(&self) -> bool {
         if self.intervals.values().any(|iv| iv.lo > iv.hi) {
+            return true;
+        }
+        if self.fp_intervals.values().any(|fp| fp.is_empty()) {
             return true;
         }
         self.ensure_dbm_consistent() == DbmCacheState::Inconsistent
@@ -732,6 +1144,15 @@ impl ProofEnv {
             if !self.inout_final.is_empty() {
                 self.inout_final.retain(|&p, &mut v| p != dst && v != dst);
             }
+            if !self.fp_intervals.is_empty() {
+                self.fp_intervals.remove(&dst);
+            }
+            if !self.fp_le.is_empty() {
+                self.fp_le.retain(|&(a, b, _)| a != dst && b != dst);
+            }
+        }
+        if (fl & FLAG_SUB_REL) != 0 && !self.sub_rels.is_empty() {
+            self.sub_rels.retain(|&(a, b, c, _)| a != dst && b != dst && c != dst);
         }
         if (fl & FLAG_DISJOINT) != 0 && !self.disjoint_pairs.is_empty() {
             self.disjoint_pairs.retain(|&(a, b)| a != dst && b != dst);
@@ -833,6 +1254,11 @@ impl ProofEnv {
         for &(w, _, bv) in &self.const_product_bounds {
             keep.insert(w);
             keep.insert(bv);
+        }
+        for &(a, b, c, _) in &self.sub_rels {
+            keep.insert(a);
+            keep.insert(b);
+            keep.insert(c);
         }
         for _ in 0..3 {
             let before = keep.len();
@@ -1114,6 +1540,42 @@ impl ProofEnv {
         self.inout_final.retain(|k, v1| other.inout_final.get(k) == Some(v1));
         if self.inout_final.len() != before_iof { changed = true; }
 
+        // Wave-26 (`#59`): Meet `sub_rels` keeping common `(a, b, c)` with `k1.max(k2)`.
+        let before_sr = self.sub_rels.clone();
+        self.sub_rels.retain_mut(|(a, b, c, k1)| {
+            if let Some((_, _, _, k2)) = other.sub_rels.iter().find(|&&(oa, ob, oc, _)| oa == *a && ob == *b && oc == *c) {
+                *k1 = (*k1).max(*k2);
+                true
+            } else {
+                false
+            }
+        });
+        if self.sub_rels != before_sr { changed = true; }
+
+        // Wave-26 (`#58`): Meet `fp_intervals` via hull & `fp_le` via intersection.
+        let mut next_fp: FastMap<VReg, FpInterval> = fast_map_with_cap(self.fp_intervals.len());
+        for (&v, &f1) in &self.fp_intervals {
+            if let Some(&f2) = other.fp_intervals.get(&v) {
+                let h = f1.hull(f2);
+                if h != f1 { changed = true; }
+                next_fp.insert(v, h);
+            } else {
+                changed = true;
+            }
+        }
+        if next_fp.len() != self.fp_intervals.len() { changed = true; }
+        self.fp_intervals = next_fp;
+        let before_fple = self.fp_le.clone();
+        self.fp_le.retain_mut(|(a, b, s1)| {
+            if let Some(&(_, _, s2)) = other.fp_le.iter().find(|&&(oa, ob, _)| oa == *a && ob == *b) {
+                *s1 = *s1 && s2;
+                true
+            } else {
+                false
+            }
+        });
+        if self.fp_le != before_fple { changed = true; }
+
         for &v in &other.active_leases {
             if self.active_leases.insert(v) { changed = true; }
         }
@@ -1320,6 +1782,36 @@ impl ProofEnv {
         self.inout_final.retain(|k, v1| next.inout_final.get(k) == Some(v1));
         if self.inout_final.len() != before_iof { changed = true; }
 
+        // Wave-26 (`#59`): Widen `sub_rels` keeping `(a, b, c, k_old)` iff `next` proves `k_next <= k_old`.
+        let before_sr = self.sub_rels.len();
+        self.sub_rels.retain(|&(a, b, c, k_old)| {
+            next.sub_rels.iter().any(|&(na, nb, nc, k_next)| na == a && nb == b && nc == c && k_next <= k_old)
+        });
+        if self.sub_rels.len() != before_sr { changed = true; }
+
+        // Wave-26 (`#58`): Widen `fp_intervals` (standard float widening to ±inf on moving endpoints) & `fp_le`.
+        let mut next_fp: FastMap<VReg, FpInterval> = fast_map_with_cap(self.fp_intervals.len());
+        for (&v, &f1) in &self.fp_intervals {
+            if let Some(&f2) = next.fp_intervals.get(&v) {
+                let mut w = f1;
+                if f2.lo < f1.lo { w.lo = f64::NEG_INFINITY; }
+                if f2.hi > f1.hi { w.hi = f64::INFINITY; }
+                w.can_be_nan = f1.can_be_nan || f2.can_be_nan;
+                w.can_be_neg_zero = f1.can_be_neg_zero || f2.can_be_neg_zero;
+                if w != f1 { changed = true; }
+                next_fp.insert(v, w);
+            } else {
+                changed = true;
+            }
+        }
+        if next_fp.len() != self.fp_intervals.len() { changed = true; }
+        self.fp_intervals = next_fp;
+        let before_fple = self.fp_le.len();
+        self.fp_le.retain(|&(a, b, s1)| {
+            next.fp_le.iter().any(|&(na, nb, s2)| na == a && nb == b && (!s1 || s2))
+        });
+        if self.fp_le.len() != before_fple { changed = true; }
+
         for &v in &next.active_leases {
             if self.active_leases.insert(v) { changed = true; }
         }
@@ -1372,6 +1864,9 @@ impl ProofEnv {
         if !self.mul_defs.is_empty() { self.mul_defs.clear(); changed = true; }
         if !self.cast_defs.is_empty() { self.cast_defs.clear(); changed = true; }
         if !self.subslice_defs.is_empty() { self.subslice_defs.clear(); changed = true; }
+        if !self.sub_rels.is_empty() { self.sub_rels.clear(); changed = true; }
+        if !self.fp_intervals.is_empty() { self.fp_intervals.clear(); changed = true; }
+        if !self.fp_le.is_empty() { self.fp_le.clear(); changed = true; }
         changed
     }
 
@@ -1830,6 +2325,7 @@ pub struct CmpDef {
     pub op: BinOp,
     pub lhs: VReg,
     pub rhs: VReg,
+    pub is_float: bool,
 }
 
 /// v0.11 (#44): Interprocedural return-slice provenance summary for Raisin functions.
@@ -1866,6 +2362,13 @@ fn fmt_contract(c: &ContractExpr) -> String {
     match c {
         ContractExpr::Bool(b) => b.to_string(),
         ContractExpr::Int(k) => k.to_string(),
+        ContractExpr::Float { ty, bits } => {
+            if *ty == PrimType::F32 {
+                format!("{}f32", f32::from_bits(*bits as u32))
+            } else {
+                format!("{}", f64::from_bits(*bits))
+            }
+        }
         ContractExpr::Var(s) => s.clone(),
         ContractExpr::Len(s) => format!("{}.len", s),
         ContractExpr::Field(p, f) => format!("{}.{}", p, f),
@@ -2616,6 +3119,57 @@ fn compute_rpo_ranks(f: &MirFn, id_to_idx: &FastMap<BlockId, usize>) -> Vec<usiz
 }
 
 fn refine_edge_guard(env: &mut ProofEnv, cmp: CmpDef, truth: bool, legacy_prover: bool) {
+    if cmp.is_float {
+        // Wave-26 (`#58`, Carbon `P0-TRAP-03`): On IEEE-754 float comparisons:
+        // - `truth == true` (`then`) on `<`/`<=`/`>`/`>=`/`==` proves BOTH operands are non-NaN and narrows intervals + `fp_le`.
+        // - `truth == false` (`else`) MUST retain `can_be_nan = true` because `NaN` takes the `else` branch!
+        if !truth {
+            return;
+        }
+        let lf = env.fp_intervals.get(&cmp.lhs).copied().unwrap_or_else(|| FpInterval::top(false));
+        let rf = env.fp_intervals.get(&cmp.rhs).copied().unwrap_or_else(|| FpInterval::top(false));
+        let (nl, nr) = match cmp.op {
+            BinOp::Ge => {
+                let nl = if !rf.can_be_nan && rf.has_non_nan_range() { lf.narrow_cmp_const(BinOp::Ge, rf.lo) } else { FpInterval { can_be_nan: false, ..lf } };
+                let nr = if !lf.can_be_nan && lf.has_non_nan_range() { rf.narrow_cmp_const(BinOp::Le, lf.hi) } else { FpInterval { can_be_nan: false, ..rf } };
+                env.insert_fp_le(cmp.rhs, cmp.lhs, false);
+                (nl, nr)
+            }
+            BinOp::Gt => {
+                let nl = if !rf.can_be_nan && rf.has_non_nan_range() { lf.narrow_cmp_const(BinOp::Gt, rf.lo) } else { FpInterval { can_be_nan: false, ..lf } };
+                let nr = if !lf.can_be_nan && lf.has_non_nan_range() { rf.narrow_cmp_const(BinOp::Lt, lf.hi) } else { FpInterval { can_be_nan: false, ..rf } };
+                env.insert_fp_le(cmp.rhs, cmp.lhs, true);
+                (nl, nr)
+            }
+            BinOp::Le => {
+                let nl = if !rf.can_be_nan && rf.has_non_nan_range() { lf.narrow_cmp_const(BinOp::Le, rf.hi) } else { FpInterval { can_be_nan: false, ..lf } };
+                let nr = if !lf.can_be_nan && lf.has_non_nan_range() { rf.narrow_cmp_const(BinOp::Ge, lf.lo) } else { FpInterval { can_be_nan: false, ..rf } };
+                env.insert_fp_le(cmp.lhs, cmp.rhs, false);
+                (nl, nr)
+            }
+            BinOp::Lt => {
+                let nl = if !rf.can_be_nan && rf.has_non_nan_range() { lf.narrow_cmp_const(BinOp::Lt, rf.hi) } else { FpInterval { can_be_nan: false, ..lf } };
+                let nr = if !lf.can_be_nan && lf.has_non_nan_range() { rf.narrow_cmp_const(BinOp::Gt, lf.lo) } else { FpInterval { can_be_nan: false, ..rf } };
+                env.insert_fp_le(cmp.lhs, cmp.rhs, true);
+                (nl, nr)
+            }
+            BinOp::Eq => {
+                let nl = if !rf.can_be_nan && rf.has_non_nan_range() && rf.lo == rf.hi {
+                    lf.narrow_cmp_const(BinOp::Eq, rf.lo)
+                } else {
+                    FpInterval { lo: lf.lo.max(rf.lo), hi: lf.hi.min(rf.hi), can_be_nan: false, can_be_neg_zero: lf.can_be_neg_zero || rf.can_be_neg_zero, is_f32: lf.is_f32 }
+                };
+                let nr = FpInterval { lo: nl.lo, hi: nl.hi, can_be_nan: false, can_be_neg_zero: nl.can_be_neg_zero, is_f32: rf.is_f32 };
+                env.insert_fp_le(cmp.lhs, cmp.rhs, false);
+                env.insert_fp_le(cmp.rhs, cmp.lhs, false);
+                (nl, nr)
+            }
+            _ => return,
+        };
+        env.insert_fp_interval(cmp.lhs, nl);
+        env.insert_fp_interval(cmp.rhs, nr);
+        return;
+    }
     let eff_op = if truth {
         cmp.op
     } else {
@@ -2976,12 +3530,50 @@ fn apply_binary_transfer(
     } else {
         Vec::new()
     };
+    // Wave-26 (`#58`): Handle IEEE-754 float binary ops & float comparisons before integer transfers!
+    let is_fp_cmp = matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne)
+        && (env.fp_intervals.contains_key(&lhs) || env.fp_intervals.contains_key(&rhs));
+    if ty.is_float() || is_fp_cmp {
+        let is_f32 = ty == PrimType::F32
+            || env.fp_intervals.get(&lhs).is_some_and(|x| x.is_f32)
+            || env.fp_intervals.get(&rhs).is_some_and(|x| x.is_f32);
+        let lf = env.fp_intervals.get(&lhs).copied().unwrap_or_else(|| FpInterval::top(is_f32));
+        let rf = env.fp_intervals.get(&rhs).copied().unwrap_or_else(|| FpInterval::top(is_f32));
+        env.kill_vreg_mode(dst, legacy_prover);
+        if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne) {
+            if lhs != dst && rhs != dst {
+                env.insert_cmp_def(dst, CmpDef { op, lhs, rhs, is_float: true });
+            }
+            env.insert_interval(dst, Interval { lo: 0, hi: 1 });
+            return (Some(Interval { lo: 0, hi: 1 }), true);
+        }
+        if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
+            let res_fp = FpInterval::eval_bin(op, lf, rf);
+            env.insert_fp_interval(dst, res_fp);
+        }
+        return (None, true);
+    }
+
+    // Wave-26 (`#59`, Carbon `P0-TRAP-02`): Snapshot wrap-safe `SubRel` sum bounds BEFORE killing `dst`!
+    let sub_rel_bounds: Vec<(VReg, i128)> = if matches!(op, BinOp::Add | BinOp::AddWrap)
+        && matches!(ty, PrimType::U64 | PrimType::U32 | PrimType::U8)
+        && li.lo >= 0 && ri.lo >= 0
+    {
+        env.prove_sub_rel_sum_bounds(lhs, rhs, legacy_prover)
+    } else {
+        Vec::new()
+    };
+    let sub_rhs_le_lhs = matches!(op, BinOp::Sub | BinOp::SubWrap)
+        && matches!(ty, PrimType::U64 | PrimType::U32 | PrimType::U8)
+        && li.lo >= 0 && ri.lo >= 0
+        && env.proves_diff_mode(rhs, lhs, 0, legacy_prover);
+
     let nonneg_operands = li.lo >= 0 && ri.lo >= 0;
     // Kill stale facts on dst BEFORE storing new ones (F01.a)!
     env.kill_vreg_mode(dst, legacy_prover);
 
     if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne) && lhs != dst && rhs != dst {
-        env.insert_cmp_def(dst, CmpDef { op, lhs, rhs });
+        env.insert_cmp_def(dst, CmpDef { op, lhs, rhs, is_float: false });
     }
 
     match op {
@@ -3050,8 +3642,50 @@ fn apply_binary_transfer(
                             if let Some(d2) = d.checked_add(li.hi) { env.set_diff(dst, k, d2); }
                         }
                     }
+                    // Wave-26 (`#59`): Also emit any tighter `SubRel` bounds `dst - bv <= slack` alongside exact diffs!
+                    if !sub_rel_bounds.is_empty() && nonneg_operands {
+                        for (bv, slack) in sub_rel_bounds {
+                            if slack <= 0 && env.intervals.get(&bv).is_some_and(|b_iv| b_iv.hi <= phi) {
+                                env.set_diff(dst, bv, slack);
+                            }
+                        }
+                    }
                     return (Some(Interval { lo, hi }), true);
                 } else {
+                    // Wave-26 (`#59`, Carbon `P0-TRAP-02`): When `!fits` (e.g. `integers_u64` `lo +% rem_v`
+                    // where `lo.hi + rem_v.hi > u64::MAX`), override via wrap-safe `SubRel` if `b_iv.hi <= phi`!
+                    if !sub_rel_bounds.is_empty() && nonneg_operands {
+                        let mut best_hi: Option<i128> = None;
+                        let mut valid_sr: Vec<(VReg, i128)> = Vec::new();
+                        for (bound_v, slack) in sub_rel_bounds {
+                            if slack <= 0 {
+                                if let Some(b_iv) = env.intervals.get(&bound_v).copied() {
+                                    if b_iv.hi <= phi {
+                                        let rh = b_iv.hi.saturating_add(slack).max(0);
+                                        best_hi = Some(best_hi.map_or(rh, |prev: i128| prev.min(rh)));
+                                        valid_sr.push((bound_v, slack));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(bh) = best_hi {
+                            let res_lo = plo.max(0).max(raw_lo.max(0));
+                            let res_hi = bh.min(raw_hi).max(res_lo);
+                            let res_iv = Interval { lo: res_lo, hi: res_hi };
+                            env.insert_interval(dst, res_iv);
+                            if res_lo > 0 { env.insert_nonzero(dst); }
+                            for (bv, slack) in valid_sr {
+                                env.set_diff(dst, bv, slack);
+                            }
+                            if lhs != dst {
+                                if let Some(nlo) = ri.lo.checked_neg() { env.set_diff(lhs, dst, nlo); }
+                            }
+                            if rhs != dst {
+                                if let Some(nlo) = li.lo.checked_neg() { env.set_diff(rhs, dst, nlo); }
+                            }
+                            return (Some(res_iv), true);
+                        }
+                    }
                     // R3-1/F05: Runtime wraps when overflowing! NEVER store out-of-range `[256,256]` as nonzero!
                     if lo == hi {
                         if let Some(w) = wrap_exact_prim(lo, ty) {
@@ -3072,7 +3706,7 @@ fn apply_binary_transfer(
             let mut lo = li.lo.checked_sub(ri.hi).unwrap_or(Interval::TOP.lo);
             let hi = li.hi.checked_sub(ri.lo).unwrap_or(Interval::TOP.hi);
             // v0.10 (P5): If DBM proves `rhs <= lhs` (`diff(rhs, lhs) <= 0`), then `lhs - rhs >= 0`!
-            if lo < 0 && env.proves_diff_mode(rhs, lhs, 0, legacy_prover) {
+            if lo < 0 && sub_rhs_le_lhs {
                 lo = 0;
             }
             if let Some((plo, phi)) = prim_bounds(ty) {
@@ -3080,6 +3714,10 @@ fn apply_binary_transfer(
                 if fits {
                     env.insert_interval(dst, Interval { lo, hi });
                     if lo > 0 || hi < 0 { env.insert_nonzero(dst); }
+                    if sub_rhs_le_lhs && lhs != dst && rhs != dst {
+                        // Wave-26 (`#59` / `#57`): Exact non-underflowing `span = hi - lo` => `lo + span <= hi`!
+                        env.insert_sub_rel(rhs, dst, lhs, 0);
+                    }
                     if ri.lo == ri.hi && ri.lo >= 0 {
                         if lhs != dst {
                             env.set_diff(dst, lhs, -ri.lo);
@@ -3835,6 +4473,8 @@ fn prove_fn(
         if let MirType::Prim(pt) = p.ty {
             if let Some((lo, hi)) = prim_bounds(pt) {
                 entry_env.insert_interval(p.vreg, Interval { lo, hi });
+            } else if pt.is_float() {
+                entry_env.insert_fp_interval(p.vreg, FpInterval::top(pt == PrimType::F32));
             } else {
                 entry_env.insert_interval(p.vreg, Interval::TOP);
             }
@@ -4199,8 +4839,12 @@ fn prove_fn(
                     // so soundly widen to `[plo, phi]` whenever `INT_MIN` is possible (`siv.lo <= plo`) and
                     // propagate exact negated `[-hi, -lo]` only when proven strictly above `INT_MIN`!
                     let src_iv = env.intervals.get(src).copied();
+                    let src_fp = env.fp_intervals.get(src).copied();
                     env.kill_vreg_mode(*dst, legacy_prover);
-                    if let Some((plo, phi)) = prim_bounds(*ty) {
+                    if ty.is_float() {
+                        let fp = src_fp.unwrap_or_else(|| FpInterval::top(*ty == PrimType::F32)).neg();
+                        env.insert_fp_interval(*dst, fp);
+                    } else if let Some((plo, phi)) = prim_bounds(*ty) {
                         if let Some(siv) = src_iv {
                             let nlo = siv.hi.checked_neg().unwrap_or(Interval::TOP.lo);
                             let nhi = siv.lo.checked_neg().unwrap_or(Interval::TOP.hi);
@@ -6216,7 +6860,8 @@ fn transfer_single_inst_non_diag(
             let src_iv = env.intervals.get(src).copied();
             env.kill_vreg_mode(*dst, legacy_prover);
             if let Some(cd) = src_cmp {
-                if cd.lhs != *dst && cd.rhs != *dst {
+                // Wave-26 (`#58`): NEVER invert float `CmpDef` under `!` because `!(x >= 0.0)` includes `NaN`!
+                if !cd.is_float && cd.lhs != *dst && cd.rhs != *dst {
                     let inv_op = match cd.op {
                         BinOp::Lt => BinOp::Ge,
                         BinOp::Le => BinOp::Gt,
@@ -6226,7 +6871,7 @@ fn transfer_single_inst_non_diag(
                         BinOp::Ne => BinOp::Eq,
                         other => other,
                     };
-                    env.insert_cmp_def(*dst, CmpDef { op: inv_op, lhs: cd.lhs, rhs: cd.rhs });
+                    env.insert_cmp_def(*dst, CmpDef { op: inv_op, lhs: cd.lhs, rhs: cd.rhs, is_float: false });
                 }
             }
             if let Some(siv) = src_iv {
@@ -6239,8 +6884,12 @@ fn transfer_single_inst_non_diag(
         }
         MirInst::Unary { dst, op: UnaryOp::Neg, src, ty, .. } => {
             let src_iv = env.intervals.get(src).copied();
+            let src_fp = env.fp_intervals.get(src).copied();
             env.kill_vreg_mode(*dst, legacy_prover);
-            if let Some((plo, phi)) = prim_bounds(*ty) {
+            if ty.is_float() {
+                let fp = src_fp.unwrap_or_else(|| FpInterval::top(*ty == PrimType::F32)).neg();
+                env.insert_fp_interval(*dst, fp);
+            } else if let Some((plo, phi)) = prim_bounds(*ty) {
                 if let Some(siv) = src_iv {
                     let nlo = siv.hi.checked_neg().unwrap_or(Interval::TOP.lo);
                     let nhi = siv.lo.checked_neg().unwrap_or(Interval::TOP.hi);
@@ -6268,8 +6917,11 @@ fn transfer_single_inst_non_diag(
             env.insert_interval(*dst, Interval { lo: 0, hi: u64::MAX as i128 });
         }
         MirInst::Prefetch { .. } => {}
-        MirInst::ConstFloat { dst, .. }
-        | MirInst::Unary { dst, .. }
+        MirInst::ConstFloat { dst, ty, bits } => {
+            env.kill_vreg_mode(*dst, legacy_prover);
+            env.insert_fp_interval(*dst, FpInterval::exact_bits(*ty, *bits));
+        }
+        MirInst::Unary { dst, .. }
         | MirInst::SimdBroadcast { dst, .. } | MirInst::SimdBin { dst, .. }
         | MirInst::SimdFma { dst, .. } | MirInst::SimdUnary { dst, .. }
         | MirInst::SimdReduce { dst, .. } | MirInst::SimdSelect { dst, .. }
@@ -6278,12 +6930,50 @@ fn transfer_single_inst_non_diag(
         }
         MirInst::Cast { dst, src, from, to, .. } => {
             let src_iv = env.intervals.get(src).copied();
+            let src_fp = env.fp_intervals.get(src).copied();
             // v0.11 (#27): Reuse prior identical cast `(src, to) -> prev_dst` so repeated casts stay linked!
             let prev_cast = env.cast_defs.get(&(*src, *to)).copied().filter(|&p| p != *dst);
             let prev_iv = prev_cast.and_then(|p| env.intervals.get(&p).copied());
             let prev_nz = prev_cast.is_some_and(|p| env.nonzero.contains(&p));
             env.kill_vreg_mode(*dst, legacy_prover);
-            if to.is_int() {
+            if to.is_float() {
+                let dst_f32 = *to == PrimType::F32;
+                let res_fp = if from.is_int() {
+                    if let Some(siv) = src_iv {
+                        if siv.lo <= siv.hi {
+                            if dst_f32 {
+                                let lo = (siv.lo as f32) as f64;
+                                let hi = (siv.hi as f32) as f64;
+                                FpInterval { lo: if lo == 0.0 { 0.0 } else { lo }, hi: if hi == 0.0 { 0.0 } else { hi }, can_be_nan: false, can_be_neg_zero: false, is_f32: true }
+                            } else {
+                                // Exact for `|x| <= 2^53` (incl. `uniform01`: `[0, 2^53 - 1]` -> `[0.0, 9007199254740991.0]`)
+                                // and monotone IEEE-754 roundTiesToEven for all i64/u64 endpoints!
+                                let lo = siv.lo as f64;
+                                let hi = siv.hi as f64;
+                                FpInterval { lo: if lo == 0.0 { 0.0 } else { lo }, hi: if hi == 0.0 { 0.0 } else { hi }, can_be_nan: false, can_be_neg_zero: false, is_f32: false }
+                            }
+                        } else {
+                            FpInterval::top(dst_f32)
+                        }
+                    } else {
+                        FpInterval::top(dst_f32)
+                    }
+                } else if from.is_float() {
+                    let sf = src_fp.unwrap_or_else(|| FpInterval::top(*from == PrimType::F32));
+                    if !sf.has_non_nan_range() {
+                        FpInterval { is_f32: dst_f32, ..sf }
+                    } else if dst_f32 {
+                        let lo = (sf.lo as f32) as f64;
+                        let hi = (sf.hi as f32) as f64;
+                        FpInterval { lo: if lo == 0.0 { 0.0 } else { lo }, hi: if hi == 0.0 { 0.0 } else { hi }, can_be_nan: sf.can_be_nan, can_be_neg_zero: sf.can_be_neg_zero || (sf.lo < 0.0 && lo == 0.0), is_f32: true }
+                    } else {
+                        FpInterval { is_f32: false, ..sf }
+                    }
+                } else {
+                    FpInterval::top(dst_f32)
+                };
+                env.insert_fp_interval(*dst, res_fp);
+            } else if to.is_int() {
                 if let Some((plo, phi)) = prim_bounds(*to) {
                     let mut final_iv = Interval { lo: plo, hi: phi };
                     let mut value_preserving = false;
@@ -6340,6 +7030,15 @@ fn transfer_single_inst_non_diag(
             let pr = env.provs.get(src).copied();
             let al = env.base_aligned64.contains(src);
             let st = env.iv_stride.get(src).copied();
+            let fp_iv = env.fp_intervals.get(src).copied();
+            let fp_le_out: Vec<(VReg, bool)> = env.fp_le.iter()
+                .filter(|&&(a, b, _)| a == *src && b != *dst)
+                .map(|&(_, b, s)| (b, s))
+                .collect();
+            let fp_le_in: Vec<(VReg, bool)> = env.fp_le.iter()
+                .filter(|&&(a, b, _)| b == *src && a != *dst)
+                .map(|&(a, _, s)| (a, s))
+                .collect();
             let copied_fields: Vec<(u32, VReg)> = if matches!(ty, MirType::Struct(_)) {
                 env.agg_fields.iter()
                     .filter(|&(&(ag, _), _)| ag == *src)
@@ -6376,6 +7075,15 @@ fn transfer_single_inst_non_diag(
             if let Some(v) = pr { env.insert_prov(*dst, v); }
             if al { env.insert_aligned64(*dst); }
             if let Some(v) = st { env.insert_iv_stride(*dst, v); }
+            if let Some(fv) = fp_iv {
+                env.insert_fp_interval(*dst, fv);
+                for (b, s) in fp_le_out { env.insert_fp_le(*dst, b, s); }
+                for (a, s) in fp_le_in { env.insert_fp_le(a, *dst, s); }
+                if !fv.can_be_nan {
+                    env.insert_fp_le(*dst, *src, false);
+                    env.insert_fp_le(*src, *dst, false);
+                }
+            }
             for (fidx, fv) in copied_fields { env.insert_agg_field(*dst, fidx, fv); }
             if is_num {
                 for (b, c) in diffs_out { env.set_diff(*dst, b, c); }
@@ -6649,6 +7357,70 @@ fn contract_const_int(c: &ContractExpr) -> Option<i128> {
     }
 }
 
+fn contract_const_float(c: &ContractExpr) -> Option<(bool /* is_f32 */, f64)> {
+    match c {
+        ContractExpr::Float { ty, bits } => {
+            if *ty == PrimType::F32 {
+                Some((true, f32::from_bits(*bits as u32) as f64))
+            } else {
+                Some((false, f64::from_bits(*bits)))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Wave-26 (`#59`): Prove mathematical `a + b <= c` (`strict=false`) or `a + b < c` (`strict=true`)
+/// at call sites or return postconditions using `a == 0` / `b == 0`, existing `SubRel`, or interval hull!
+fn check_sum_bound_entailed(
+    a: VReg,
+    b: VReg,
+    c: VReg,
+    strict: bool,
+    env: &ProofEnv,
+    legacy_prover: bool,
+) -> bool {
+    let req_slack: i128 = if strict { -1 } else { 0 };
+    if let Some(ia) = env.intervals.get(&a).copied() {
+        if ia.lo == 0 && ia.hi == 0 && env.proves_diff_mode(b, c, req_slack, legacy_prover) {
+            return true;
+        }
+    }
+    if let Some(ib) = env.intervals.get(&b).copied() {
+        if ib.lo == 0 && ib.hi == 0 && env.proves_diff_mode(a, c, req_slack, legacy_prover) {
+            return true;
+        }
+    }
+    if env.prove_sub_rel_sum_bounds(a, b, legacy_prover)
+        .iter()
+        .any(|&(bc, sl)| bc == c && sl <= req_slack)
+    {
+        return true;
+    }
+    if let Some(ia) = env.intervals.get(&a).copied() {
+        if ia.lo == ia.hi && ia.lo >= 0 {
+            if let Some(rhs_d) = req_slack.checked_sub(ia.lo) {
+                if env.proves_diff_mode(b, c, rhs_d, legacy_prover) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(ib) = env.intervals.get(&b).copied() {
+        if ib.lo == ib.hi && ib.lo >= 0 {
+            if let Some(rhs_d) = req_slack.checked_sub(ib.lo) {
+                if env.proves_diff_mode(a, c, rhs_d, legacy_prover) {
+                    return true;
+                }
+            }
+        }
+    }
+    matches!(
+        (env.intervals.get(&a), env.intervals.get(&b), env.intervals.get(&c)),
+        (Some(ia), Some(ib), Some(ic)) if ia.hi.checked_add(ib.hi).is_some_and(|s| if strict { s < ic.lo } else { s <= ic.lo })
+    )
+}
+
 fn extract_var_plus_const(
     c: &ContractExpr,
     vars: &FastMap<String, VReg>,
@@ -6729,8 +7501,8 @@ fn is_contract_supported(
             let lv = resolve_contract_vreg(l, vars, lens);
             let rv = resolve_contract_vreg(r, vars, lens);
             if lv.is_some() && rv.is_some() { return true; }
-            if lv.is_some() && contract_const_int(r).is_some() { return true; }
-            if contract_const_int(l).is_some() && rv.is_some() { return true; }
+            if lv.is_some() && (contract_const_int(r).is_some() || contract_const_float(r).is_some()) { return true; }
+            if (contract_const_int(l).is_some() || contract_const_float(l).is_some()) && rv.is_some() { return true; }
             if matches!(op, BinOp::Le | BinOp::Lt) && extract_var_plus_var(l, vars, lens).is_some() && (contract_const_int(r).is_some() || rv.is_some()) {
                 return true;
             }
@@ -6787,10 +7559,17 @@ fn check_contract_entailed(
                     let a = rv.unwrap();
                     return check_var_cmp_const(flip_cmp_op(*op), a, k, env);
                 }
+                if let Some((_, cf)) = contract_const_float(l) {
+                    let a = rv.unwrap();
+                    return env.fp_intervals.get(&a).is_some_and(|fp| fp.proves_cmp_const(flip_cmp_op(*op), cf));
+                }
             }
             if lv.is_some() && rv.is_none() {
                 if let Some(k) = contract_const_int(r) {
                     return check_var_cmp_const(*op, lv.unwrap(), k, env);
+                }
+                if let Some((_, cf)) = contract_const_float(r) {
+                    return env.fp_intervals.get(&lv.unwrap()).is_some_and(|fp| fp.proves_cmp_const(*op, cf));
                 }
             }
             // Wave-21 (#49): Fallback to finite-height `slice_len_intervals` when a slice length VReg
@@ -6875,16 +7654,48 @@ fn check_contract_entailed(
                 }
             }
             match (op, lv, rv) {
-                (BinOp::Ge, Some(a), Some(b)) => env.proves_diff_mode(b, a, 0, legacy_prover),
-                (BinOp::Gt, Some(a), Some(b)) => env.proves_diff_mode(b, a, -1, legacy_prover),
-                (BinOp::Le, Some(a), Some(b)) => env.proves_diff_mode(a, b, 0, legacy_prover),
-                (BinOp::Lt, Some(a), Some(b)) => env.proves_diff_mode(a, b, -1, legacy_prover),
+                (BinOp::Ge, Some(a), Some(b)) => {
+                    if env.fp_intervals.contains_key(&a) || env.fp_intervals.contains_key(&b) {
+                        env.proves_fp_le(b, a, false)
+                    } else {
+                        env.proves_diff_mode(b, a, 0, legacy_prover)
+                    }
+                }
+                (BinOp::Gt, Some(a), Some(b)) => {
+                    if env.fp_intervals.contains_key(&a) || env.fp_intervals.contains_key(&b) {
+                        env.proves_fp_le(b, a, true)
+                    } else {
+                        env.proves_diff_mode(b, a, -1, legacy_prover)
+                    }
+                }
+                (BinOp::Le, Some(a), Some(b)) => {
+                    if env.fp_intervals.contains_key(&a) || env.fp_intervals.contains_key(&b) {
+                        env.proves_fp_le(a, b, false)
+                    } else {
+                        env.proves_diff_mode(a, b, 0, legacy_prover)
+                    }
+                }
+                (BinOp::Lt, Some(a), Some(b)) => {
+                    if env.fp_intervals.contains_key(&a) || env.fp_intervals.contains_key(&b) {
+                        env.proves_fp_le(a, b, true)
+                    } else {
+                        env.proves_diff_mode(a, b, -1, legacy_prover)
+                    }
+                }
                 (BinOp::Eq, Some(a), Some(b)) => {
-                    (env.proves_diff_mode(a, b, 0, legacy_prover) && env.proves_diff_mode(b, a, 0, legacy_prover))
-                        || matches!((env.intervals.get(&a), env.intervals.get(&b)), (Some(ia), Some(ib)) if ia.lo == ia.hi && ib.lo == ib.hi && ia.lo == ib.lo)
+                    if env.fp_intervals.contains_key(&a) || env.fp_intervals.contains_key(&b) {
+                        env.proves_fp_le(a, b, false) && env.proves_fp_le(b, a, false)
+                    } else {
+                        (env.proves_diff_mode(a, b, 0, legacy_prover) && env.proves_diff_mode(b, a, 0, legacy_prover))
+                            || matches!((env.intervals.get(&a), env.intervals.get(&b)), (Some(ia), Some(ib)) if ia.lo == ia.hi && ib.lo == ib.hi && ia.lo == ib.lo)
+                    }
                 }
                 (BinOp::Ne, Some(a), Some(b)) => {
-                    env.proves_diff_mode(a, b, -1, legacy_prover) || env.proves_diff_mode(b, a, -1, legacy_prover)
+                    if env.fp_intervals.contains_key(&a) || env.fp_intervals.contains_key(&b) {
+                        env.proves_fp_le(a, b, true) || env.proves_fp_le(b, a, true)
+                    } else {
+                        env.proves_diff_mode(a, b, -1, legacy_prover) || env.proves_diff_mode(b, a, -1, legacy_prover)
+                    }
                 }
                 (BinOp::Ge, Some(len_r), None) => {
                     if let Some((nv, k)) = extract_var_plus_const(r, vars, lens) {
@@ -6894,8 +7705,7 @@ fn check_contract_entailed(
                     } else if let Some((w, k)) = extract_var_mul_const(r, vars, lens) {
                         check_scaled_bound_entailed(w, k, len_r, false, env, legacy_prover)
                     } else if let Some((a, b)) = extract_var_plus_var(r, vars, lens) {
-                        matches!((env.intervals.get(&a), env.intervals.get(&b), env.intervals.get(&len_r)),
-                            (Some(ia), Some(ib), Some(il)) if ia.hi.checked_add(ib.hi).is_some_and(|s| s <= il.lo))
+                        check_sum_bound_entailed(a, b, len_r, false, env, legacy_prover)
                     } else {
                         false
                     }
@@ -6908,6 +7718,8 @@ fn check_contract_entailed(
                     } else if let Some((xa, xb)) = extract_var_mul_var(r, vars, lens) {
                         matches!((env.intervals.get(&xa), env.intervals.get(&xb), env.intervals.get(&len_r)),
                             (Some(ia), Some(ib), Some(il)) if ia.lo >= 0 && ib.lo >= 0 && ia.hi.checked_mul(ib.hi).is_some_and(|p| p < il.lo))
+                    } else if let Some((a, b)) = extract_var_plus_var(r, vars, lens) {
+                        check_sum_bound_entailed(a, b, len_r, true, env, legacy_prover)
                     } else {
                         false
                     }
@@ -6920,8 +7732,7 @@ fn check_contract_entailed(
                     } else if let Some((w, k)) = extract_var_mul_const(l, vars, lens) {
                         check_scaled_bound_entailed(w, k, len_r, false, env, legacy_prover)
                     } else if let Some((a, b)) = extract_var_plus_var(l, vars, lens) {
-                        matches!((env.intervals.get(&a), env.intervals.get(&b), env.intervals.get(&len_r)),
-                            (Some(ia), Some(ib), Some(il)) if ia.hi.checked_add(ib.hi).is_some_and(|s| s <= il.lo))
+                        check_sum_bound_entailed(a, b, len_r, false, env, legacy_prover)
                     } else {
                         false
                     }
@@ -6934,6 +7745,8 @@ fn check_contract_entailed(
                     } else if let Some((xa, xb)) = extract_var_mul_var(l, vars, lens) {
                         matches!((env.intervals.get(&xa), env.intervals.get(&xb), env.intervals.get(&len_r)),
                             (Some(ia), Some(ib), Some(il)) if ia.lo >= 0 && ib.lo >= 0 && ia.hi.checked_mul(ib.hi).is_some_and(|p| p < il.lo))
+                    } else if let Some((a, b)) = extract_var_plus_var(l, vars, lens) {
+                        check_sum_bound_entailed(a, b, len_r, true, env, legacy_prover)
                     } else {
                         false
                     }
@@ -7270,8 +8083,15 @@ fn ingest_contract(
             let mut env_r = env.clone();
             ingest_contract(l, vars, lens, &mut env_l);
             ingest_contract(r, vars, lens, &mut env_r);
-            env_l.meet_in_place(&env_r);
-            *env = env_l;
+            // Wave-26 (`#57`): Prune provably infeasible disjuncts!
+            if env_l.is_bottom() {
+                *env = env_r;
+            } else if env_r.is_bottom() {
+                *env = env_l;
+            } else {
+                env_l.meet_in_place(&env_r);
+                *env = env_l;
+            }
         }
         ContractExpr::Bin(op, l, r) => {
             let lv = resolve_contract_vreg(l, vars, lens);
@@ -7281,10 +8101,22 @@ fn ingest_contract(
                     ingest_var_cmp_const(flip_cmp_op(*op), rv.unwrap(), k, env);
                     return;
                 }
+                if let Some((is_f32, cf)) = contract_const_float(l) {
+                    let v = rv.unwrap();
+                    let cur = env.fp_intervals.get(&v).copied().unwrap_or_else(|| FpInterval::top(is_f32));
+                    env.insert_fp_interval(v, cur.narrow_cmp_const(flip_cmp_op(*op), cf));
+                    return;
+                }
             }
             if lv.is_some() && rv.is_none() {
                 if let Some(k) = contract_const_int(r) {
                     ingest_var_cmp_const(*op, lv.unwrap(), k, env);
+                    return;
+                }
+                if let Some((is_f32, cf)) = contract_const_float(r) {
+                    let v = lv.unwrap();
+                    let cur = env.fp_intervals.get(&v).copied().unwrap_or_else(|| FpInterval::top(is_f32));
+                    env.insert_fp_interval(v, cur.narrow_cmp_const(*op, cf));
                     return;
                 }
             }
@@ -7317,6 +8149,12 @@ fn ingest_contract(
                             }
                         }
                     }
+                    return;
+                }
+            }
+            if let (Some(a), Some(b)) = (lv, rv) {
+                if env.fp_intervals.contains_key(&a) || env.fp_intervals.contains_key(&b) {
+                    refine_edge_guard(env, CmpDef { op: *op, lhs: a, rhs: b, is_float: true }, true, false);
                     return;
                 }
             }
@@ -7456,6 +8294,7 @@ fn ingest_contract(
                             if ia.lo >= 0 && ib.lo >= 0 {
                                 env.set_diff(a, len_r, 0);
                                 env.set_diff(b, len_r, 0);
+                                env.insert_sub_rel(a, b, len_r, 0);
                             }
                         }
                     }
@@ -7478,6 +8317,14 @@ fn ingest_contract(
                             if iw.lo >= 0 && k >= 1 {
                                 env.insert_const_product_bound(w, k, len_r);
                                 env.set_diff(w, len_r, -1);
+                            }
+                        }
+                    } else if let Some((a, b)) = extract_var_plus_var(r, vars, lens) {
+                        if let (Some(ia), Some(ib)) = (env.intervals.get(&a).copied(), env.intervals.get(&b).copied()) {
+                            if ia.lo >= 0 && ib.lo >= 0 {
+                                env.set_diff(a, len_r, -1);
+                                env.set_diff(b, len_r, -1);
+                                env.insert_sub_rel(a, b, len_r, -1);
                             }
                         }
                     }
@@ -7521,6 +8368,7 @@ fn ingest_contract(
                             if ia.lo >= 0 && ib.lo >= 0 {
                                 env.set_diff(a, len_r, 0);
                                 env.set_diff(b, len_r, 0);
+                                env.insert_sub_rel(a, b, len_r, 0);
                             }
                         }
                     }

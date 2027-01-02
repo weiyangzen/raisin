@@ -5,7 +5,7 @@ blueprint_id: x86
 role: leaf
 same_name_gantt: docs/02_Leaf_X86_Backend_Gantt.md
 stable_id_pattern: ^X86-\d{3}$
-revision: v3.3
+revision: v3.5.1
 budget_enforcement: empirical
 ```
 
@@ -264,4 +264,16 @@ budget_enforcement: empirical
   - budget: loc<600
   - est_loc: 110
   - estimate_basis: verify/gates/X86-025.sh (~110) + rebuilt binary/header artifacts
+  - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [X86-026] Wave-26 `v1.5-occam` x86-64 Codegen Verification (`check_alloc` + `verify_emitted_elf64`), 32-Bit `U32`/`U8` Bitwise Ops & Intra-Block `ZBF`, Hardened `TestConeSpec` Warm Cache & Single-Binary `8*(N+1)`-Byte Sentinel Batched `@test` Harness: wire `InstRegContract` + `codegen_common::check_alloc` into `regalloc.rs`/`lower_x86.rs` and always-on `verify_emitted_elf64` into `elf64.rs`; emit 32-bit `and_rr32`/`or_rr32`/`xor_rr32` (`U32`) / `0xFF` mask (`U8`) and strictly intra-block allocated-GPR `ZBF` peephole; wire 8-field `TestConeSpec` warm verdict cache (exact `TestReport` counters, always running `prove_module`/`@expect_err`/`theorems` on source change, never caching `OsCall`/`is_extern` execution, `--no-cache` bypass) and single-binary batched `_start` harness writing `8*(N+1)` exact return bits + sentinel `0x5253_4E5F_4241_5431` via one `SYS_write(1, ...)` into `test_runner.rs`; re-verify x86-64 Wave-25 artifacts & dual-CPU (`Zen 4` + `EPYC 7B12` + `VirtualApple`) parity via `tests/v150/x86_occam/` & `verify/gates/X86-026.sh`
+  - layer: L76
+  - depends_on: [X86-025, plt#PLT-030]
+  - owned_paths: targets/x86_backend/raisin_x86/src/, verify/artifacts/raisin_slab_kernel_x86_64.o, verify/artifacts/raisin_slab_kernel.h, verify/artifacts/raisin-pi-x86_64, tests/v150/x86_occam/, verify/gates/X86-026.sh
+  - oracle: verify/gates/X86-026.sh
+  - tier: T3
+  - budget: loc<1400
+  - est_loc: 820
+  - estimate_basis: regalloc.rs + lower_x86.rs InstRegContract wiring + check_alloc gate + 32-bit U32/U8 bitwise ops + allocated-reg intra-block ZBF (~260) + elf64.rs always-on verify_emitted_elf64 (~40) + test_runner.rs 8-field TestConeSpec warm replay (exact TestReport counters, always prove/theorems/IO-live, --no-cache) + single-binary 8*(N+1)-byte sentinel batched @test probe (~340) + tests/v150/x86_occam/ & X86-026.sh (~180)
+  - capability: [raisin_v150_occam_codegen_verify_rule_of_two, raisin_v150_occam_x86_cone_batch_zbf]
   - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

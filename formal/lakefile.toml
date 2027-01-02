@@ -1,5 +1,5 @@
 name = "RaisinFormal"
-defaultTargets = ["RaisinFormal", "V05Soundness", "V06Soundness", "V07Soundness", "V071Soundness", "V09Soundness", "V10Soundness", "V11Soundness", "V12Soundness", "V13Soundness", "V14Soundness", "V15Soundness", "V16Soundness", "V17Soundness", "V18Soundness", "V19Soundness", "V20_22Contracts", "V20ProverHardening", "V21ExtentAndSlabAbi", "V22AesAndZygote", "V24Arm64Contracts", "V24Arm64Refinement", "V25UsageLedgerContracts", "V25UsageLedgerSoundness"]
+defaultTargets = ["RaisinFormal", "V05Soundness", "V06Soundness", "V07Soundness", "V071Soundness", "V09Soundness", "V10Soundness", "V11Soundness", "V12Soundness", "V13Soundness", "V14Soundness", "V15Soundness", "V16Soundness", "V17Soundness", "V18Soundness", "V19Soundness", "V20_22Contracts", "V20ProverHardening", "V21ExtentAndSlabAbi", "V22AesAndZygote", "V24Arm64Contracts", "V24Arm64Refinement", "V25UsageLedgerContracts", "V25UsageLedgerSoundness", "V26OccamContracts", "V26OccamSoundness"]
 
 [[lean_lib]]
 name = "RaisinFormal"
@@ -96,3 +96,11 @@ roots = ["Specs.Contracts.V25UsageLedgerContracts"]
 [[lean_lib]]
 name = "V25UsageLedgerSoundness"
 roots = ["Proofs.V25UsageLedgerSoundness"]
+
+[[lean_lib]]
+name = "V26OccamContracts"
+roots = ["Specs.Contracts.V26OccamContracts"]
+
+[[lean_lib]]
+name = "V26OccamSoundness"
+roots = ["Proofs.V26OccamSoundness"]

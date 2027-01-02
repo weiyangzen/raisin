@@ -6,7 +6,7 @@ blueprint_id: arm
 role: leaf
 same_name_gantt: docs/04_Leaf_Arm64_Backend_Gantt.md
 stable_id_pattern: ^ARM-\d{3}$
-revision: v3.3
+revision: v3.5.1
 budget_enforcement: empirical
 ```
 
@@ -59,4 +59,16 @@ budget_enforcement: empirical
   - budget: loc<700
   - est_loc: 280
   - estimate_basis: tests/v140/macho/test_usage_ffi_arm64.c (~160) + verify/gates/ARM-004.sh (~120)
+  - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [ARM-005] Wave-26 `v1.5-occam` ARM64 `d8..d15` Scalar FP RA + `neon_crypto.rs` `v8..v10->v16,17,19` Fix + Value-`inout` Disjoint Slot Fix + 16B Chunk-Looped NEON `4s`/`2d` + 16B Loop Align + Intra-Block `ZBF` + `check_alloc`/`verify_emitted` + Native `raisin-arm64 test --diff` (macOS Mach-O & Linux `aarch64`): fix `emit_helper_sha256` clobbering callee-saved `v8..v10` (`neon_crypto.rs:331-351`) -> `v16,17,19`; exclude value-`inout` call args from `vreg_reg`/`fp_reg` (eliminating `[x29+16]` saved-`x19` collision), fix `visit_inst_vregs` exhaustiveness, and allocate top 8 scalar `F32`/`F64` VRegs into AAPCS64 callee-saved `d8..d15` (`stp d8, d9` 16B-aligned frame, `q0..q3` strictly for 128-bit NEON) in `regalloc_arm64.rs` + `lower_arm64.rs`; emit 16B chunk-looped NEON `4s`/`2d` `SimdBin`/`SimdFma` (`c->q0`)/bitmask `Cmp`/`fcmgt+bsl` `FastMin`/`FastMax`, 16B inner loop align, and intra-block allocated-GPR `ZBF`; wire `codegen_common::check_alloc`, `verify_emitted_elf64`, and `verify_emitted_macho_arm64`; implement native `raisin-arm64 test --diff` (lowering macOS `ArenaInit(>4096B)`/`ArenaDestroy`/`ArenaFreeze` to 25-line `__raisin_macos_mmap`/`munmap`/`mprotect` `MAP_PRIVATE|MAP_ANON=0x1002` C shim with per-test cone pruning, zero `x86 <-> arm` imports); re-verify ARM64 Wave-25 artifacts (`<= 256 KiB`, `0 svc #0`, `0 x18`) via `tests/v150/arm64_occam/` & `verify/gates/ARM-005.sh`
+  - layer: L76
+  - depends_on: [ARM-004, plt#PLT-030]
+  - owned_paths: targets/arm64_backend/raisin_arm64/src/, verify/artifacts/raisin_slab_kernel_arm64.o, verify/artifacts/raisin_slab_kernel_linux_arm64.o, verify/artifacts/raisin_slab_kernel_arm64.h, verify/artifacts/raisin-pi-arm64, verify/artifacts/raisin-pi-mikrotik-arm64.tar, tests/v150/arm64_occam/, verify/gates/ARM-005.sh
+  - oracle: verify/gates/ARM-005.sh
+  - tier: T3
+  - budget: loc<1800
+  - est_loc: 1080
+  - estimate_basis: neon_crypto.rs v8..v10->v16,17,19 fix (~20) + regalloc_arm64.rs d8..d15 scalar FP RA + value-inout call-arg slot exclusion + exhaustive vreg visitor + check_alloc contract (~280) + lower_arm64.rs d8..d15 direct fadd/fmadd/fcmp + 16B chunk-looped NEON 4s/2d SimdBin/SimdFma/FastMin/Cmp + 16B loop align + intra-block ZBF + macOS TargetArch __raisin_macos_mmap/munmap/mprotect lowering (~360) + elf64_arm64.rs & macho_arm64.rs verify_emitted (~40) + main.rs raisin-arm64 test --diff (per-test cone prune + 25-line Darwin MAP_ANON=0x1002 C shim + Linux ELF64 runner) (~240) + tests/v150/arm64_occam/ & ARM-005.sh (~140)
+  - capability: [raisin_v150_occam_codegen_verify_rule_of_two, raisin_v150_occam_arm64_fp_neon_diff]
   - canon: [C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]

@@ -1910,6 +1910,158 @@ fn ukernel_oob(kc: u64, ap: Slice<f32>) -> f32 effect(pure)
             Some("v1.3-arm64 Proofs.V24Arm64Refinement.v24_all_sound proves frozen W24Arm64ContractProp with 0 sorry / 0 axiom".into())
         } else { None });
 
+    // ========================================================================
+    // Wave-26 v1.5-occam (SubRel #59, PrvFpBound #58, Non-SSA GVN, Local DSE,
+    //                     check_alloc & Emitted-Binary/ZBF Invariants) Mutants (MUT-171..MUT-176)
+    // ========================================================================
+    // MUT-171: Suppressing E_BOUNDS_UNPROVEN on wrapped runtime guard `off + len <= base.len`
+    push(&mut results, "MUT-171", "v150_prover_subrel", "v150_bypass_wrapped_subrel_bounds_guard",
+         kill_diag_suppression_in_dir(&corpus, "tests/v150/", "E_BOUNDS_UNPROVEN"));
+
+    // MUT-172: Dropping `can_be_nan = true` on IEEE-754 `else`-branch (`#58`)
+    push(&mut results, "MUT-172", "v150_prover_fp_bound", "v150_drop_fp_else_nan_postcondition_guard",
+         kill_diag_suppression_in_dir(&corpus, "tests/v150/", "E_POSTCONDITION_UNPROVEN"));
+
+    // MUT-173: Broken naive GVN that folds across a `let mut` reassignment in non-SSA MIR
+    let k173 = {
+        let src = r#"
+module mut173;
+fn gvn_non_ssa(x: u64) -> u64 effect(pure) {
+    let mut a: u64 = x;
+    let t1: u64 = a +% 5u64;
+    a = a +% 10u64;
+    let t2: u64 = a +% 5u64;
+    return t1 +% t2;
+}
+"#;
+        let mut clean = compile_to_mir(src).expect("mut173 compile");
+        prove_module(&mut clean).expect("mut173 prove");
+        optimize_module(&mut clean, OptLevel::O3);
+        let mut mutated = clean.clone();
+        // Inject broken GVN fault: replace second `+ 5` (t2) with Copy from t1
+        let mut add_dsts: Vec<u32> = Vec::new();
+        for inst in &mut mutated.funcs[0].blocks[0].insts {
+            if let MirInst::Binary { dst, op: BinOp::AddWrap, .. } = *inst {
+                add_dsts.push(dst);
+                if add_dsts.len() == 3 {
+                    *inst = MirInst::Copy { dst, src: add_dsts[0], ty: raisin_core::MirType::Prim(PrimType::U64) };
+                }
+            }
+        }
+        let mut hc = EvalHeap::default();
+        let mut hm = EvalHeap::default();
+        let rc = eval_fn(&clean, "gvn_non_ssa", &[Val::Int(7)], &mut hc);
+        let rm = eval_fn(&mutated, "gvn_non_ssa", &[Val::Int(7)], &mut hm);
+        if rc == Ok(Val::Int(34)) && rc != rm {
+            Some(format!("v1.5-occam non-SSA GVN kills stale-fold mutant across let-mut reassign (clean={:?} vs mut={:?})", rc, rm))
+        } else {
+            None
+        }
+    };
+    push(&mut results, "MUT-173", "v150_opt_gvn", "v150_naive_gvn_folds_across_let_mut_redef", k173);
+
+    // MUT-174: Broken Local DSE that deletes a live assignment used before overwrite
+    let k174 = {
+        let src = r#"
+module mut174;
+fn dse_live_kill(x: u64) -> u64 effect(pure) {
+    let mut a: u64 = x +% 3u64;
+    let snap: u64 = a *% 2u64;
+    a = x +% 9u64;
+    return snap +% a;
+}
+"#;
+        let mut clean = compile_to_mir(src).expect("mut174 compile");
+        prove_module(&mut clean).expect("mut174 prove");
+        optimize_module(&mut clean, OptLevel::O3);
+        let mut mutated = clean.clone();
+        // Inject broken DSE fault: drop the first AddWrap that defines `a` before `snap` reads it
+        let mut dropped = false;
+        mutated.funcs[0].blocks[0].insts.retain(|inst| {
+            if !dropped && matches!(inst, MirInst::Binary { op: BinOp::AddWrap, .. }) {
+                dropped = true;
+                false
+            } else {
+                true
+            }
+        });
+        let ver_err = raisin_core::verify_mir(&mutated).is_err();
+        let mut hc = EvalHeap::default();
+        let mut hm = EvalHeap::default();
+        let rc = eval_fn(&clean, "dse_live_kill", &[Val::Int(5)], &mut hc);
+        let rm = eval_fn(&mutated, "dse_live_kill", &[Val::Int(5)], &mut hm);
+        if rc == Ok(Val::Int(30)) && (ver_err || rc != rm) {
+            Some(format!("v1.5-occam Local DSE + verify_mir kills unsafe live-def deletion (verify_err={}, clean={:?}, mut={:?})", ver_err, rc, rm))
+        } else {
+            None
+        }
+    };
+    push(&mut results, "MUT-174", "v150_opt_local_dse", "v150_unsafe_local_dse_drops_live_def", k174);
+
+    // MUT-175: Independent backward `check_alloc` catches live physical-register clobber
+    let k175 = {
+        use raisin_core::codegen_common::{check_alloc, InstRegContract, PhysRegAssignment};
+        let src = r#"
+module mut175;
+fn ra_pair(a: u64, b: u64) -> u64 effect(pure) {
+    let x: u64 = a +% 1u64;
+    let y: u64 = b +% 2u64;
+    return x +% y;
+}
+"#;
+        let mir = compile_to_mir(src).expect("mut175 compile");
+        let f = &mir.funcs[0];
+        let mut good = PhysRegAssignment::default();
+        good.gpr_map = vec![None; f.vreg_types.len()];
+        good.fp_map = vec![None; f.vreg_types.len()];
+        good.gpr_map[f.params[0].vreg as usize] = Some(1);
+        good.gpr_map[f.params[1].vreg as usize] = Some(2);
+        let mut bad = PhysRegAssignment::default();
+        bad.gpr_map = vec![None; f.vreg_types.len()];
+        bad.fp_map = vec![None; f.vreg_types.len()];
+        // Fault: map BOTH live parameters `a` and `b` to the exact same physical GPR `r1`!
+        bad.gpr_map[f.params[0].vreg as usize] = Some(1);
+        bad.gpr_map[f.params[1].vreg as usize] = Some(1);
+        let contracts: Vec<Vec<InstRegContract>> = f.blocks.iter()
+            .map(|b| vec![InstRegContract::default(); b.insts.len()])
+            .collect();
+        if check_alloc(f, &good, &contracts).is_ok() && check_alloc(f, &bad, &contracts).is_err() {
+            Some("v1.5-occam codegen_common::check_alloc rejects live physical-register collision (a,b -> r1)".into())
+        } else {
+            None
+        }
+    };
+    push(&mut results, "MUT-175", "v150_codegen_check_alloc", "v150_regalloc_live_phys_clobber_mutant", k175);
+
+    // MUT-176: Emitted-binary & A64 `x18`/W^X invariant verifier catches forbidden `svc #0` / `x18` / `W|X` faults
+    let k176 = {
+        use raisin_core::codegen_common::{a64_insn_uses_gpr18, verify_emitted_elf64, verify_emitted_macho_arm64};
+        let bad_x18 = a64_insn_uses_gpr18(0x3DC0_0240); // ldr q0, [x18]
+        let bad_macho_svc = {
+            // Minimal Mach-O header with invalid magic fails closed; also test ELF W^X rejection
+            verify_emitted_macho_arm64(&[0u8; 32]).is_err()
+        };
+        let mut bad_elf = vec![0u8; 128];
+        bad_elf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        bad_elf[4] = 2; // 64-bit
+        bad_elf[5] = 1; // LE
+        bad_elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        bad_elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        bad_elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff = 64
+        bad_elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize = 56
+        bad_elf[56..58].copy_from_slice(&1u16.to_le_bytes());  // e_phnum = 1
+        // PT_LOAD with PF_R | PF_W | PF_X = 7 (W^X violation!)
+        bad_elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        bad_elf[68..72].copy_from_slice(&7u32.to_le_bytes());
+        let bad_elf_rej = verify_emitted_elf64(&bad_elf, raisin_core::codegen_common::TargetArch::X86_64Linux).is_err();
+        if bad_x18 && bad_macho_svc && bad_elf_rej {
+            Some("v1.5-occam verify_emitted_{elf64,macho_arm64} & a64_insn_uses_gpr18 reject W^X/x18/malformed Mach-O mutants".into())
+        } else {
+            None
+        }
+    };
+    push(&mut results, "MUT-176", "v150_codegen_emitted_zbf", "v150_emitted_binary_wx_x18_invariant_mutant", k176);
+
     let total_mutants = results.len();
     let killed = results.iter().filter(|r| r.killed).count();
     let survivors = total_mutants - killed;

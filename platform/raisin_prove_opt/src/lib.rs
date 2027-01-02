@@ -5,15 +5,18 @@ pub mod cache;
 pub mod opt;
 pub mod prover;
 
-pub use cache::{sha256, sha256_hex, IncrementalCache};
+pub use cache::{
+    compiler_exe_fingerprint, compute_canonical_test_cone_hash, current_eval_config_bits, sha256,
+    sha256_hex, IncrementalCache, TestConeSpec, TEST_CONE_SCHEMA_VER,
+};
 pub use opt::{
     optimize_module, optimize_module_with_config, prune_unreachable_funcs,
     prune_unreachable_funcs_mode, run_const_fold, run_copy_coalesce, run_copy_prop, run_dce,
-    run_strength_reduce, OptLevel, OptStats, PassConfig,
+    run_gvn, run_local_dse, run_strength_reduce, OptLevel, OptStats, PassConfig,
 };
 pub use prover::{
-    compute_frozen_arena_exclusions, decide_dbm_edges, prove_module, DbmVerdict, Interval,
-    ProofEnv, ProofSummary,
+    compute_frozen_arena_exclusions, decide_dbm_edges, prove_module, DbmVerdict, FpInterval,
+    Interval, ProofEnv, ProofSummary,
 };
 
 #[cfg(test)]
@@ -1328,7 +1331,7 @@ fn run() -> u64 effect(pure) {
         let mut hf = EvalHeap::default();
         assert_eq!(eval_fn(&frz_pre, "run", &[], &mut hf).unwrap(), Val::Int(77));
         // P0-TRAP-04: compute_frozen_arena_exclusions MUST flag `a` in `run` (interprocedurally via `freeze_it`)!
-        let excl = compute_frozen_arena_exclusions(&frz_pre);
+        let excl = super::prover::compute_frozen_arena_exclusions(&frz_pre);
         let run_idx = frz_pre.funcs.iter().position(|f| f.name == "run").unwrap();
         assert!(!excl[run_idx].is_empty(), "P0-TRAP-04: arena reaching ArenaFreeze via fn_freezes MUST be excluded from stack_buf!");
 

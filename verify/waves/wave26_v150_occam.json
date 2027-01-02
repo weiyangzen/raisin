@@ -1,0 +1,132 @@
+{
+  "wave": 26,
+  "version": "v1.5-occam",
+  "blueprint": "docs/V15_OCCAM_BLOOD_LEARN_REFACTOR_BLUEPRINT.md",
+  "b3ehive_version": "v3.5.1",
+  "carbon_grill_rounds": 3,
+  "carbon_signoff": "SIGNOFF-PASS",
+  "issues_closed": ["#57", "#58", "#59"],
+  "lean_certification": {
+    "contract_module": "Specs.Contracts.V26OccamContracts",
+    "proof_module": "Proofs.V26OccamSoundness",
+    "master_theorem": "Proofs.V26OccamSoundness.v26_all_sound",
+    "leanchecker_passed": true,
+    "sorry_count": 0,
+    "custom_axiom_count": 0,
+    "native_decide_count": 0,
+    "b3elean_nodes": 110,
+    "b3elean_edges": 193
+  },
+  "verification_assurance": {
+    "live_pass_mutants_total": 176,
+    "live_pass_mutants_killed": 176,
+    "live_pass_mutants_survivors": 0,
+    "fuzz_oracle": {
+      "u8_pairs_checked": 65536,
+      "i32_pairs_checked": 196,
+      "i64_pairs_checked": 196,
+      "f32_pairs_checked": 100,
+      "f64_pairs_checked": 100,
+      "non_ssa_mir_programs": 64,
+      "native_diff_programs_apple_silicon": 4,
+      "native_diff_programs_zen4_x86_64": 4,
+      "bisector_self_test_ok": true,
+      "failures": 0
+    }
+  },
+  "silicon_hosts": {
+    "zen4_50_228": {
+      "cpu": "AMD Ryzen 9 7945HX (Zen 4, AVX-512 + VAES + VPCLMULQDQ + SHA-NI)",
+      "stdlib_cold_batched": {
+        "files": 57,
+        "ref_test_runs": 231,
+        "native_test_runs": 579,
+        "theorems_proven": 565,
+        "batched_native_binaries": 87,
+        "elapsed_ms": 4457,
+        "failures": 0
+      },
+      "stdlib_warm_cone_cache": {
+        "files": 57,
+        "ref_test_runs": 231,
+        "native_test_runs": 579,
+        "theorems_proven": 565,
+        "cone_cache_hits": 69,
+        "cone_cache_misses_impure_io": 8,
+        "elapsed_ms": 1601,
+        "speedup_vs_cold": 2.78,
+        "failures": 0
+      },
+      "virtual_apple_profile_avx2_nosha": {
+        "files": 57,
+        "native_test_runs": 174,
+        "batched_native_binaries": 27,
+        "elapsed_ms": 3905,
+        "failures": 0
+      },
+      "v150_full_diff_suite": {
+        "native_test_runs": 60,
+        "batched_native_binaries": 15,
+        "rand_programs_verified": 30,
+        "overlap_cases_verified": 945,
+        "crc_lengths_verified": 279,
+        "abi_canary_checks": 36,
+        "guard_page_checks": 180,
+        "cache_tamper_checks": 4,
+        "elapsed_ms": 653,
+        "failures": 0
+      }
+    },
+    "epyc_7b12_50_55": {
+      "cpu": "AMD EPYC 7B12 (Zen 2, AVX2 + AES-NI + SHA-NI, no AVX-512)",
+      "stdlib_cold_batched": {
+        "files": 57,
+        "ref_test_runs": 231,
+        "native_test_runs": 348,
+        "theorems_proven": 565,
+        "batched_native_binaries": 54,
+        "elapsed_ms": 16146,
+        "failures": 0
+      },
+      "stdlib_warm_cone_cache": {
+        "files": 57,
+        "ref_test_runs": 231,
+        "native_test_runs": 348,
+        "theorems_proven": 565,
+        "cone_cache_hits": 69,
+        "cone_cache_misses_impure_io": 8,
+        "elapsed_ms": 7285,
+        "speedup_vs_cold": 2.22,
+        "failures": 0
+      },
+      "virtual_apple_profile_avx2_nosha": {
+        "files": 57,
+        "native_test_runs": 174,
+        "batched_native_binaries": 27,
+        "elapsed_ms": 17163,
+        "failures": 0
+      }
+    },
+    "apple_silicon_local": {
+      "cpu": "Apple Silicon (aarch64-apple-darwin)",
+      "arm64_neon_f32_fma_ms": 336.74,
+      "apple_clang_o2_f32_dot_ms": 350.83,
+      "arm64_neon_speedup_vs_clang_o2": 1.042,
+      "arm64_usage_10k_turns_ms": 51.53,
+      "raisin_pi_arm64_bytes": 243520,
+      "mikrotik_tar_bytes": 255488,
+      "macho_svc_count": 0,
+      "macho_x18_count": 0,
+      "native_diff_suites_passed": [
+        "tests/v150/arm64_occam/test_arm64_fp_neon_inout.rsn",
+        "tests/v150/prover_midend/pos_v150_prover_midend.rsn",
+        "stdlib/simd.rsn",
+        "stdlib/random.rsn",
+        "stdlib/blas.rsn",
+        "stdlib/crypto_sha256.rsn",
+        "stdlib/crypto_chacha.rsn",
+        "stdlib/crypto_tls13.rsn"
+      ]
+    }
+  }
+}

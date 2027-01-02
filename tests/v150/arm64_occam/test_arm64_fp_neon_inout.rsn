@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Wave-26 (`ARM-005`): Native Apple Silicon & Linux AArch64 differential suite verifying:
+//   1. `d8..d15` scalar FP RA + `neon_crypto.rs` `v16,v17,v19` fix (live FP values survive SHA-256!)
+//   2. Value-`inout` scalar call-arg stack slot disjointness (zero `[x29+16]` saved-`x19` collision!)
+//   3. 16B chunk-looped NEON `4s`/`2d` (`v8f32` / `v4f64`) `Add`/`Sub`/`Mul`/`Div`/`Fma`/`FastMin`/`FastMax`/`Cmp`/`Select`/`Sqrt`
+//   4. Large `> 4096B` Arena (`__raisin_macos_mmap`/`munmap`) + `ArenaFreeze` (`__raisin_macos_mprotect`)
+module test_v150_arm64_occam;
+
+fn bump_both(a: inout u64, b: inout f64, k: u64) -> u64 effect(pure) {
+    a = (a +% k) *% 3u64;
+    b = b + 2.5;
+    return a +% 7u64;
+}
+
+@test
+fn test_arm64_value_inout_and_d8_d15_fp_across_sha256() -> u64 effect(pure) {
+    // Hold 6 hot scalar f64 values in d8..d13 while invoking SHA-256 helper + value-inout call!
+    let mut f0: f64 = 1.25;
+    let mut f1: f64 = 2.50;
+    let mut f2: f64 = 3.75;
+    let mut f3: f64 = 4.125;
+    let mut f4: f64 = 5.5;
+    let mut f5: f64 = 6.25;
+    let mut acc: u64 = 11u64;
+    for i in 0..8u64 {
+        f0 = f0 + 0.5;
+        f1 = f1 * 1.25 - 0.25;
+        f2 = f2 + f0 * 0.125;
+        f3 = f3 + f1 * 0.25;
+        f4 = f4 + 0.75;
+        f5 = f5 - 0.125;
+        acc = acc +% i;
+    }
+    // Value-inout call with hot register-candidate locals (must NEVER collide with saved x19!)
+    let mut io_u: u64 = acc;
+    let mut io_f: f64 = f0;
+    let ret: u64 = bump_both(io_u, io_f, 5u64);
+
+    // Invoke SHA-256 compress across live d8..d15 registers (verifies v8..v10->v16,17,19 fix!)
+    arena a(8192u64) {
+        let mut st: MutSlice<u8> = a.alloc_slice::<u8>(32u64);
+        let mut blk: MutSlice<u8> = a.alloc_slice::<u8>(64u64);
+        for j in 0..32u64 { st[j] = (j +% 1u64) as u8; }
+        for j in 0..64u64 { blk[j] = (j *% 3u64) as u8; }
+        let _rc: i64 = crypto::sha256_compress(st, blk, 0u64, 1u64);
+        let h0: u64 = st[0u64] as u64;
+        // All 6 d8..d13 values MUST remain intact after SHA-256!
+        let sum_f: f64 = f0 + f1 + f2 + f3 + f4 + f5 + io_f;
+        let scaled: u64 = (sum_f * 16.0) as u64;
+        let chk: u64 = (ret ^ io_u ^ h0 ^ scaled) & 0xFFFF_FFFFu64;
+        if chk != 890u64 { return 1u64; }
+        return 0u64;
+    }
+}
+
+@test
+fn test_arm64_neon_chunked_f32_f64_and_large_arena_freeze() -> u64 effect(pure) {
+    // 16384B arena forces mmap path (Darwin `__raisin_macos_mmap` on macOS, `SYS_mmap` on Linux) + freeze!
+    arena big(16384u64) {
+        let mut fa: MutSlice<f32> = big.alloc_slice::<f32>(16u64);
+        let mut fb: MutSlice<f32> = big.alloc_slice::<f32>(16u64);
+        let mut fc: MutSlice<f32> = big.alloc_slice::<f32>(16u64);
+        let mut fd: MutSlice<f32> = big.alloc_slice::<f32>(16u64);
+        for i in 0..16u64 {
+            fa[i] = ((i +% 1u64) as f32) * 0.5f32;
+            fb[i] = ((16u64 - i) as f32) * 0.25f32;
+            fc[i] = 1.0f32;
+        }
+        // 32-byte `v8f32` (2x 128-bit NEON `4s` chunks!)
+        let va: v8f32 = simd::load::<v8f32>(fa, 0u64);
+        let vb: v8f32 = simd::load::<v8f32>(fb, 0u64);
+        let vc: v8f32 = simd::load::<v8f32>(fc, 0u64);
+        let vfma: v8f32 = simd::fma(va, vb, vc);
+        let vsum: v8f32 = vfma + simd::broadcast::<v8f32>(0.5f32);
+        let vmin: v8f32 = simd::fast_min(va, vb);
+        let vmax: v8f32 = simd::fast_max(va, vb);
+        let mask: u64 = va < vb;
+        let vsel: v8f32 = simd::select(mask, vmin, vmax);
+        let vsq: v8f32 = simd::sqrt(vsum);
+        simd::store(fd, 0u64, vsel + vsq);
+
+        // 32-byte `v4f64` (2x 128-bit NEON `2d` chunks!)
+        let mut da: MutSlice<f64> = big.alloc_slice::<f64>(8u64);
+        let mut db: MutSlice<f64> = big.alloc_slice::<f64>(8u64);
+        let mut dc: MutSlice<f64> = big.alloc_slice::<f64>(8u64);
+        for i in 0..8u64 {
+            da[i] = ((i +% 2u64) as f64) * 1.5;
+            db[i] = ((8u64 - i) as f64) * 0.5;
+            dc[i] = 2.0;
+        }
+        let d0: v4f64 = simd::load::<v4f64>(da, 0u64);
+        let d1: v4f64 = simd::load::<v4f64>(db, 0u64);
+        let d2: v4f64 = simd::load::<v4f64>(dc, 0u64);
+        let dfma: v4f64 = simd::fma(d0, d1, d2);
+        let dmask: u64 = d0 > d1;
+        let dmin: v4f64 = simd::fast_min(d0, d1);
+        let dsel: v4f64 = simd::select(dmask, dfma, dmin);
+        let dhsum: f64 = simd::hsum(dsel);
+
+        // Freeze the >4096B arena (calls `__raisin_macos_mprotect` on macOS, `SYS_mprotect` on Linux!)
+        big.freeze();
+        let mut out_f: f64 = dhsum;
+        for i in 0..8u64 {
+            out_f = out_f + (fd[i] as f64);
+        }
+        let chk: u64 = ((out_f * 100.0) as u64) ^ mask ^ (dmask << 16u64);
+        if chk != 927658u64 { return 2u64; }
+        return 0u64;
+    }
+}

@@ -3,6 +3,7 @@
 //! Explicit Instruction Clobber Masks, Dead-Operand Coalescing, and Cycle-Breaking Parallel Moves.
 
 use std::collections::{HashMap, HashSet};
+use raisin_core::codegen_common::{InstRegContract, PhysRegAssignment};
 use raisin_core::*;
 use raisin_prove_opt::OptLevel;
 use crate::asm_x86::{Reg, X86Asm};
@@ -69,6 +70,35 @@ pub struct RegAllocResult {
     pub blk_pos: Vec<(u32, u32)>,
     /// Per-block packed `u64` bitset `live_out[bi][v >> 6] & (1 << (v & 63))` from exact backward CFG liveness.
     pub live_out: Vec<Vec<u64>>,
+    /// Wave-26 (`X86-026`): Per-instruction clobber contracts for Rule-of-Two `codegen_common::check_alloc`.
+    pub inst_contracts: Vec<Vec<InstRegContract>>,
+}
+
+impl RegAllocResult {
+    /// Build Rule-of-Two `PhysRegAssignment` for `codegen_common::check_alloc`.
+    pub fn to_phys_reg_assignment(&self, used_callee_override: &[Reg], skip_verify: bool) -> PhysRegAssignment {
+        let mut used_cs_mask = 0u32;
+        for &r in used_callee_override {
+            used_cs_mask |= 1u32 << (r as u8);
+        }
+        let mut cs_mask = 0u32;
+        for &r in &CALLEE_SAVED_GPRS {
+            cs_mask |= 1u32 << (r as u8);
+        }
+        PhysRegAssignment {
+            gpr_map: self.gpr_map.iter().map(|o| o.map(|r| r as u8)).collect(),
+            fp_map: self.xmm_map.clone(),
+            used_callee_saved_gpr: used_cs_mask,
+            used_callee_saved_fp: 0,
+            callee_saved_gpr_mask: cs_mask,
+            callee_saved_fp_mask: 0,
+            forbidden_gpr_mask: (1u32 << (Reg::Rsp as u8)) | (1u32 << (Reg::Rbp as u8)),
+            forbidden_fp_mask: 0,
+            stack_slot_off: Vec::new(),
+            protected_save_range: None,
+            skip_verify,
+        }
+    }
 }
 
 /// Emit a sequence of parallel register-to-register moves `(dst, src)` with cycle breaking
@@ -436,12 +466,14 @@ pub fn allocate_registers(
 
     let words = (n + 63) / 64;
     if opt == OptLevel::O0 || pins.has_specialized_loop || n == 0 {
+        let inst_contracts = f.blocks.iter().map(|b| vec![InstRegContract::default(); b.insts.len()]).collect();
         return RegAllocResult {
             gpr_map,
             xmm_map,
             used_callee_saved: CALLEE_SAVED_GPRS.to_vec(),
             blk_pos,
             live_out: vec![vec![0u64; words]; nb],
+            inst_contracts,
         };
     }
 
@@ -676,7 +708,9 @@ pub fn allocate_registers(
     }
 
     let mut pos = 1u32;
+    let mut inst_contracts: Vec<Vec<InstRegContract>> = Vec::with_capacity(f.blocks.len());
     for (bi, b) in f.blocks.iter().enumerate() {
+        let mut blk_contracts: Vec<InstRegContract> = Vec::with_capacity(b.insts.len());
         let b_start = pos;
         for (wi, &word) in live_in[bi].iter().enumerate() {
             let mut m = word;
@@ -688,6 +722,7 @@ pub fn allocate_registers(
             }
         }
         for inst in &b.insts {
+            let clob_before_len = clobbers.len();
             for_each_mir_use(inst, |u| extend(&mut iv_start, &mut iv_end, u as usize, pos));
             for_each_mir_def(inst, |d| extend(&mut iv_start, &mut iv_end, d as usize, pos));
             // Record explicit instruction clobber masks
@@ -831,8 +866,19 @@ pub fn allocate_registers(
                 }
                 _ => {}
             }
+            if clobbers.len() > clob_before_len {
+                let cp = clobbers[clobbers.len() - 1];
+                blk_contracts.push(InstRegContract {
+                    clobber_gpr_after: cp.gpr_mask as u32,
+                    clobber_fp_after: cp.xmm_mask,
+                    ..InstRegContract::default()
+                });
+            } else {
+                blk_contracts.push(InstRegContract::default());
+            }
             pos += 1;
         }
+        inst_contracts.push(blk_contracts);
         match b.term {
             MirTerm::Branch { cond, .. } => extend(&mut iv_start, &mut iv_end, cond as usize, pos),
             MirTerm::Return(Some(r)) => extend(&mut iv_start, &mut iv_end, r as usize, pos),
@@ -1076,7 +1122,7 @@ pub fn allocate_registers(
         .filter(|&r| (used_cs_mask & reg_bit(r)) != 0)
         .collect();
 
-    RegAllocResult { gpr_map, xmm_map, used_callee_saved, blk_pos, live_out }
+    RegAllocResult { gpr_map, xmm_map, used_callee_saved, blk_pos, live_out, inst_contracts }
 }
 
 #[cfg(test)]

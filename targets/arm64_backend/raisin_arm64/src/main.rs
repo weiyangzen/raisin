@@ -19,10 +19,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use raisin_core::codegen_common::{emit_c_header, ArmCpuFeatures};
-use raisin_core::{compile_file_to_mir_with_stdlib, render_diagnostics};
+use raisin_core::codegen_common::{emit_c_header, ArmCpuFeatures, TargetArch};
+use raisin_core::{
+    compile_file_to_mir_with_stdlib, eval_fn, render_diagnostics, EvalHeap, MirInst, MirModule,
+    MirType, PrimType, Val,
+};
 use raisin_prove_opt::{optimize_module, optimize_module_with_config, prove_module, OptLevel, PassConfig};
 use elf64_arm64::{emit_arm64_elf64_exec, emit_arm64_elf64_obj};
+use lower_arm64::compile_module_arm64_for_target;
+#[cfg(test)]
 use lower_arm64::compile_module_arm64;
 use macho_arm64::emit_arm64_macho_obj;
 use mikrotik_pkg::build_mikrotik_arm64_tar;
@@ -41,6 +46,7 @@ fn usage() -> ! {
          Usage:\n\
            raisin-arm64 build <input.rsn> [--stdlib <dir>] [--cpu baseline|dispatch|crypto|apple-silicon]\n\
                               [--emit exec|obj|macho-obj|header] [--symbols] [--debug-info] [-o <out>]\n\
+           raisin-arm64 test <input.rsn|dir> [--stdlib <dir>] [--cpu baseline|dispatch|crypto|apple-silicon] [--diff]\n\
            raisin-arm64 mikrotik-pkg --pi <elf> --attach <elf> [--catalog <roslab>] -o <out.tar>"
     );
     process::exit(2);
@@ -53,6 +59,7 @@ fn main() {
     }
     match args[0].as_str() {
         "build" => cmd_build(&args[1..]),
+        "test" => cmd_test(&args[1..]),
         "mikrotik-pkg" => cmd_mikrotik_pkg(&args[1..]),
         _ => usage(),
     }
@@ -161,7 +168,12 @@ fn cmd_build(args: &[String]) {
         return;
     }
 
-    let mut compiled = compile_module_arm64(&mir, cpu, OptLevel::O2).unwrap_or_else(|e| {
+    let target = if emit == EmitKind::MachoObj {
+        TargetArch::Arm64MacOS
+    } else {
+        TargetArch::Arm64Linux
+    };
+    let mut compiled = compile_module_arm64_for_target(&mir, cpu, OptLevel::O2, target).unwrap_or_else(|e| {
         eprintln!("error: {}", e);
         process::exit(1);
     });
@@ -219,6 +231,395 @@ fn cmd_mikrotik_pkg(args: &[String]) {
     });
     let out = out_path.unwrap_or_else(|| Path::new("raisin-pi-mikrotik-arm64.tar").to_path_buf());
     fs::write(&out, &tar).expect("write tar");
+}
+
+fn collect_rsn_files(path: &Path, out: &mut Vec<PathBuf>) {
+    if path.is_file() {
+        if path.extension().and_then(|s| s.to_str()) == Some("rsn") {
+            out.push(path.to_path_buf());
+        }
+        return;
+    }
+    if let Ok(rd) = fs::read_dir(path) {
+        let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                collect_rsn_files(&p, out);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("rsn") {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn cone_has_os_or_extern(mir: &MirModule, root_idx: usize) -> (bool, Vec<usize>) {
+    let mut fn_map: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, f) in mir.funcs.iter().enumerate() {
+        fn_map.insert(f.name.as_str(), i);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut work = vec![root_idx];
+    let mut impure = false;
+    seen.insert(root_idx);
+    while let Some(fi) = work.pop() {
+        for blk in &mir.funcs[fi].blocks {
+            for inst in &blk.insts {
+                match inst {
+                    MirInst::OsCall { .. }
+                    | MirInst::ExtentPoolInit { .. }
+                    | MirInst::ExtentPoolDestroy { .. }
+                    | MirInst::ExtentMapRo { .. }
+                    | MirInst::ExtentUnmap { .. }
+                    | MirInst::ExtentSlice { .. } => {
+                        impure = true;
+                    }
+                    MirInst::Call { callee, is_extern, .. } => {
+                        if *is_extern {
+                            impure = true;
+                        } else if let Some(&ci) = fn_map.get(callee.as_str()) {
+                            if seen.insert(ci) {
+                                work.push(ci);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut reach: Vec<usize> = seen.into_iter().collect();
+    reach.sort_unstable();
+    (impure, reach)
+}
+
+fn cmd_test(args: &[String]) {
+    if args.is_empty() {
+        usage();
+    }
+    let mut target_path: Option<PathBuf> = None;
+    let mut stdlib: Option<PathBuf> = None;
+    let mut cpu = if cfg!(target_os = "macos") {
+        ArmCpuFeatures::apple_silicon()
+    } else {
+        ArmCpuFeatures::dispatch()
+    };
+    let mut diff_mode = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--stdlib" => {
+                i += 1;
+                stdlib = Some(PathBuf::from(args.get(i).unwrap_or_else(|| usage())));
+            }
+            "--cpu" => {
+                i += 1;
+                let s = args.get(i).unwrap_or_else(|| usage());
+                cpu = ArmCpuFeatures::from_cpu_flag(s).unwrap_or_else(|e| {
+                    eprintln!("error: {}", e);
+                    process::exit(1);
+                });
+            }
+            "--diff" => diff_mode = true,
+            tok if tok.starts_with('-') => {
+                eprintln!("error: unknown flag `{}`", tok);
+                process::exit(2);
+            }
+            tok => {
+                if target_path.is_none() {
+                    target_path = Some(PathBuf::from(tok));
+                } else {
+                    eprintln!("error: unexpected arg `{}`", tok);
+                    process::exit(2);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let root = target_path.unwrap_or_else(|| usage());
+    let mut files = Vec::new();
+    collect_rsn_files(&root, &mut files);
+    if files.is_empty() {
+        eprintln!("error: no .rsn files found at {}", root.display());
+        process::exit(1);
+    }
+
+    let mut total_ref = 0usize;
+    let mut total_native_diff = 0usize;
+    let mut total_skipped_io = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+
+    for path in &files {
+        let src = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                failures.push(format!("{}: read error: {}", path.display(), e));
+                continue;
+            }
+        };
+        if src.lines().any(|l| l.trim().starts_with("@expect_err(")) {
+            continue;
+        }
+        let (mut mir, smap) = match compile_file_to_mir_with_stdlib(path, stdlib.as_deref()) {
+            Ok(x) => x,
+            Err((errs, sm)) => {
+                failures.push(format!("{}:\n{}", path.display(), render_diagnostics(&errs, &sm)));
+                continue;
+            }
+        };
+        if let Err(errs) = prove_module(&mut mir) {
+            failures.push(format!("{}:\n{}", path.display(), render_diagnostics(&errs, &smap)));
+            continue;
+        }
+        optimize_module(&mut mir, OptLevel::O2);
+
+        // 1. Reference interpreter evaluation for every `@test` fn
+        struct TestCase {
+            fn_idx: usize,
+            name: String,
+            ret_ty: MirType,
+            expected: Val,
+            impure: bool,
+            reach: Vec<usize>,
+        }
+        let mut cases: Vec<TestCase> = Vec::new();
+        for (fi, f) in mir.funcs.iter().enumerate() {
+            if !f.is_test || !f.params.is_empty() {
+                continue;
+            }
+            let mut heap = EvalHeap::default();
+            let res = eval_fn(&mir, &f.name, &[], &mut heap);
+            if f.expect_trap {
+                if res.is_ok() {
+                    failures.push(format!("{}::{}: expected trap, got {:?}", path.display(), f.name, res));
+                } else {
+                    total_ref += 1;
+                }
+                continue;
+            }
+            match res {
+                Ok(val) => {
+                    total_ref += 1;
+                    let (impure, reach) = cone_has_os_or_extern(&mir, fi);
+                    cases.push(TestCase {
+                        fn_idx: fi,
+                        name: f.name.clone(),
+                        ret_ty: f.ret_ty.clone(),
+                        expected: val,
+                        impure,
+                        reach,
+                    });
+                }
+                Err(e) => {
+                    failures.push(format!("{}::{}: RefEval failed: {}", path.display(), f.name, e));
+                }
+            }
+        }
+
+        // 2. Native ARM64 differential execution (`--diff`) on Apple Silicon macOS (Mach-O + Darwin mmap shim)
+        if diff_mode && !cases.is_empty() {
+            let mut live_indices = std::collections::BTreeSet::new();
+            let mut runnable: Vec<&TestCase> = Vec::new();
+            for tc in &cases {
+                let scalar_ret = matches!(
+                    tc.ret_ty,
+                    MirType::Prim(
+                        PrimType::Void | PrimType::Bool | PrimType::U8 | PrimType::I32
+                        | PrimType::U32 | PrimType::I64 | PrimType::U64 | PrimType::F32 | PrimType::F64
+                    )
+                );
+                if tc.impure || !scalar_ret {
+                    total_skipped_io += 1;
+                    continue;
+                }
+                for &ri in &tc.reach {
+                    live_indices.insert(ri);
+                }
+                runnable.push(tc);
+            }
+            if runnable.is_empty() {
+                continue;
+            }
+            // Build pruned module with exported `__rsn_t{k}` symbols for every pure/arena test cone
+            let mut pruned = mir.clone();
+            let mut kept_funcs = Vec::with_capacity(live_indices.len());
+            let mut idx_remap: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+            for &old_i in &live_indices {
+                idx_remap.insert(old_i, kept_funcs.len());
+                let mut fclone = mir.funcs[old_i].clone();
+                fclone.is_test = false;
+                fclone.export_sym = None;
+                kept_funcs.push(fclone);
+            }
+            for (k, tc) in runnable.iter().enumerate() {
+                let new_i = idx_remap[&tc.fn_idx];
+                kept_funcs[new_i].export_sym = Some(format!("__rsn_t{}", k));
+            }
+            pruned.funcs = kept_funcs;
+
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                let cm = match compile_module_arm64_for_target(&pruned, cpu, OptLevel::O2, TargetArch::Arm64MacOS) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        failures.push(format!("{}: arm64 macOS codegen error: {}", path.display(), e));
+                        continue;
+                    }
+                };
+                let macho = match emit_arm64_macho_obj(&cm) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        failures.push(format!("{}: Mach-O emit/verify error: {}", path.display(), e));
+                        continue;
+                    }
+                };
+                let pid = process::id();
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("test");
+                let obj_p = env::temp_dir().join(format!("raisin_arm64_diff_{}_{}.o", pid, stem));
+                let drv_p = env::temp_dir().join(format!("raisin_arm64_diff_{}_{}.c", pid, stem));
+                let exe_p = env::temp_dir().join(format!("raisin_arm64_diff_{}_{}.bin", pid, stem));
+                if let Err(e) = fs::write(&obj_p, &macho) {
+                    failures.push(format!("{}: write obj: {}", path.display(), e));
+                    continue;
+                }
+                // Compact 25-line Darwin MAP_PRIVATE|MAP_ANON=0x1002 C shim + test harness
+                let mut csrc = String::from(
+                    "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\n#include <sys/mman.h>\n\
+                     static size_t rsn_pg(size_t n){ size_t p=(size_t)getpagesize(); if(n<p) n=p; return (n+p-1)&~(p-1); }\n\
+                     void* __raisin_macos_mmap(uint64_t n){ void* p=mmap(NULL,rsn_pg((size_t)n),PROT_READ|PROT_WRITE,0x1002,-1,0); return p==MAP_FAILED?NULL:p; }\n\
+                     void __raisin_macos_munmap(void* p,uint64_t n){ if(p) munmap(p,rsn_pg((size_t)n)); }\n\
+                     int64_t __raisin_macos_mprotect(void* p,uint64_t n){ return (int64_t)mprotect(p,rsn_pg((size_t)n),PROT_READ); }\n"
+                );
+                for (k, tc) in runnable.iter().enumerate() {
+                    let c_ret = match tc.ret_ty {
+                        MirType::Prim(PrimType::Void) => "void",
+                        MirType::Prim(PrimType::F32) => "float",
+                        MirType::Prim(PrimType::F64) => "double",
+                        _ => "uint64_t",
+                    };
+                    csrc.push_str(&format!("extern {} __rsn_t{}(void);\n", c_ret, k));
+                }
+                csrc.push_str("int main(void){\n");
+                for (k, tc) in runnable.iter().enumerate() {
+                    match tc.ret_ty {
+                        MirType::Prim(PrimType::Void) => {
+                            csrc.push_str(&format!("  __rsn_t{}(); printf(\"0\\n\");\n", k));
+                        }
+                        MirType::Prim(PrimType::F32) => {
+                            csrc.push_str(&format!(
+                                "  {{ float v=__rsn_t{}(); uint32_t b=0; memcpy(&b,&v,4); printf(\"%llu\\n\",(unsigned long long)b); }}\n",
+                                k
+                            ));
+                        }
+                        MirType::Prim(PrimType::F64) => {
+                            csrc.push_str(&format!(
+                                "  {{ double v=__rsn_t{}(); uint64_t b=0; memcpy(&b,&v,8); printf(\"%llu\\n\",(unsigned long long)b); }}\n",
+                                k
+                            ));
+                        }
+                        _ => {
+                            csrc.push_str(&format!(
+                                "  printf(\"%llu\\n\",(unsigned long long)__rsn_t{}());\n",
+                                k
+                            ));
+                        }
+                    }
+                }
+                csrc.push_str("  return 0;\n}\n");
+                let _ = fs::write(&drv_p, &csrc);
+                let link = process::Command::new("cc")
+                    .args(["-O1", "-o"])
+                    .arg(&exe_p)
+                    .arg(&drv_p)
+                    .arg(&obj_p)
+                    .output();
+                let _ = fs::remove_file(&drv_p);
+                let _ = fs::remove_file(&obj_p);
+                match link {
+                    Ok(lo) if lo.status.success() => {
+                        let run = process::Command::new(&exe_p).output();
+                        let _ = fs::remove_file(&exe_p);
+                        match run {
+                            Ok(ro) if ro.status.success() => {
+                                let stdout = String::from_utf8_lossy(&ro.stdout);
+                                let lines: Vec<&str> = stdout.lines().collect();
+                                if lines.len() != runnable.len() {
+                                    failures.push(format!(
+                                        "{}: arm64 diff output count {} != {}",
+                                        path.display(), lines.len(), runnable.len()
+                                    ));
+                                } else {
+                                    for (tc, &line) in runnable.iter().zip(lines.iter()) {
+                                        let got: u64 = line.trim().parse().unwrap_or(u64::MAX);
+                                        let ok = match &tc.expected {
+                                            Val::Void => got == 0,
+                                            Val::Bool(b) => (got & 1) == (*b as u64),
+                                            Val::Int(x) => match tc.ret_ty {
+                                                MirType::Prim(PrimType::U8) => (got & 0xFF) == (*x & 0xFF),
+                                                MirType::Prim(PrimType::I32 | PrimType::U32) => (got as u32) == (*x as u32),
+                                                _ => got == *x,
+                                            },
+                                            Val::F32(f) => {
+                                                let gf = f32::from_bits(got as u32);
+                                                (f.is_nan() && gf.is_nan()) || f.to_bits() == (got as u32)
+                                            }
+                                            Val::F64(f) => {
+                                                let gf = f64::from_bits(got);
+                                                (f.is_nan() && gf.is_nan()) || f.to_bits() == got
+                                            }
+                                            _ => false,
+                                        };
+                                        if ok {
+                                            total_native_diff += 1;
+                                        } else {
+                                            failures.push(format!(
+                                                "{}::{}: RefEval={:?} != arm64_native={:#x}",
+                                                path.display(), tc.name, tc.expected, got
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(ro) => failures.push(format!(
+                                "{}: native arm64 exit {:?}: {}",
+                                path.display(), ro.status.code(), String::from_utf8_lossy(&ro.stderr)
+                            )),
+                            Err(e) => failures.push(format!("{}: exec failed: {}", path.display(), e)),
+                        }
+                    }
+                    Ok(lo) => {
+                        let _ = fs::remove_file(&exe_p);
+                        failures.push(format!("{}: cc link failed: {}", path.display(), String::from_utf8_lossy(&lo.stderr)));
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_file(&exe_p);
+                        failures.push(format!("{}: spawn cc failed: {}", path.display(), e));
+                    }
+                }
+            }
+            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+            {
+                let _ = &pruned;
+                total_skipped_io += runnable.len();
+            }
+        }
+    }
+
+    println!(
+        "[raisin-arm64 test] files={} ref_tests={} native_diff={} skipped_io={} failures={}",
+        files.len(),
+        total_ref,
+        total_native_diff,
+        total_skipped_io,
+        failures.len()
+    );
+    for f in &failures {
+        eprintln!("FAIL: {}", f);
+    }
+    if !failures.is_empty() {
+        process::exit(1);
+    }
 }
 
 #[cfg(test)]

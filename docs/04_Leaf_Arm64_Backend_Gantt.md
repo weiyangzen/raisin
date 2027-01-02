@@ -1,9 +1,9 @@
 # 04_Leaf_Arm64_Backend — Read-Only Gantt Projection
 
-> **READ-ONLY PROJECTION** generated from `docs/04_Leaf_Arm64_Backend_Blueprint.md` (`blueprint_id: arm`, `sha256: f0329469ab5083de`).
+> **READ-ONLY PROJECTION** generated from `docs/04_Leaf_Arm64_Backend_Blueprint.md` (`blueprint_id: arm`, `sha256: 27dad32c4d8914ae`).
 > Do not edit manually or parse back as authority (b3ehive Law 1).
 
-- Items: **4** | Accepted `[x]`: **4** | Submitted `[_]`: **0** | Open `[ ]`: **0** | Total Est LOC: **5,890**
+- Items: **5** | Accepted `[x]`: **5** | Submitted `[_]`: **0** | Open `[ ]`: **0** | Total Est LOC: **6,970**
 
 | Layer | Mark | ID | Title | Est / Budget | Depends On | Oracle |
 |:---:|:---:|:---:|---|:---:|---|---|
@@ -11,6 +11,7 @@
 | `L69` | `[x]` | `ARM-002` | Wave-24 Phase 2 — 128-Bit NEON, ARMv8 Crypto (`AES`/`PMULL`/`SHA256`/`CRC32C`), `AT_HWCAP` `--cpu dispatch` & MikroTik ARM64 128 MB Flash Packaging (`targets/arm64_backend/raisin_arm64/`): emit 128-bit NEON SIMD (`simd<T,N>`, `cmeq`+`addv`/`pmull` `eq_mask_u8`, `rbit`+`clz` `ctz64`, `prfm pldl1keep`), ARMv8 Crypto (`aese`/`aesmc`/`aesd`/`aesimc`, `pmull`/`pmull2` GHASH, `sha256h`/`sha256h2`/`sha256su0`/`sha256su1`, `crc32cx`), and optional ARMv8.1 LSE (`ldaddal`/`casal`) strictly gated behind runtime `AT_HWCAP` bits in `.bss[16]` (`HWCAP_AES=1<<3`, `HWCAP_PMULL=1<<4`, `HWCAP_SHA2=1<<6`, `HWCAP_CRC32=1<<7`, `HWCAP_ATOMICS=1<<8`) with constant-time scalar fallback (`0-SIGILL` on every ARMv8.0-A MikroTik router: RB5009, CCR2004/2116/2216, hAP ax³!); add `mikrotik_pkg.rs` emitting a zero-libc `FROM scratch` RouterOS OCI/tar container bundle (`raisin-pi` static `aarch64` ELF64 **`<= 256 KiB`** [target `<= 192 KiB`, `>= 18×` smaller than `4.5 MB` Rust!], `raisin-pi-attach` **`<= 64 KiB`**, compact `catalog.roslab` with SPKI pins -> total flash footprint **`<= 512 KiB`**, **`< 0.4%` of 128 MB on-board flash!**); verify all 51 pure-`.rsn` stdlib modules + `tools/raisin_pi/` compile cleanly for `aarch64-linux` and pass `RefEval == ARM64` + binary-size/PSS budget gates via `ARM-002.sh` | `1,580 / loc<2800` | `[ARM-001]` | `verify/gates/ARM-002.sh` |
 | `L69` | `[x]` | `ARM-003` | Wave-24 Phase 3 — Native Apple Silicon `arm64` Mach-O `MH_OBJECT` `.o` FFI Emission & Live macOS Differential Execution (`targets/arm64_backend/raisin_arm64/src/macho_arm64.rs`, `tests/v130/macho/`): implement Ring-0 in-memory Mach-O 64-bit `MH_OBJECT` writer (`CPU_TYPE_ARM64=0x0100000C`, `LC_SEGMENT_64` `__TEXT,__text` + 64B `__TEXT,__const`, `LC_BUILD_VERSION` `PLATFORM_MACOS`, `LC_SYMTAB` with `_`-prefixed global C symbols, `ARM64_RELOC_BRANCH26`/`PAGE21`/`PAGEOFF12`, strictly `0` `x18` clobbers and `0` Linux `svc #0` in FFI objects); emit native Apple Silicon `raisin_slab_kernel_arm64.o` + `--emit header` `raisin_slab_kernel.h` (`<= 6` AAPCS64 GPRs/export); link with Apple `cc`/`ld` and execute natively on macOS `aarch64-apple-darwin` proving `0`-byte differential parity against `RefEval` and shared `verify/conformance/slab_abi_v1.tsv` (unlocking native macOS `--features raisin-slab` FFI in `../zenpi#ZPM-012`!) via `ARM-003.sh` | `780 / loc<1600` | `[ARM-001]` | `verify/gates/ARM-003.sh` |
 | `L72` | `[x]` | `ARM-004` | Wave-25 ARM64 Apple Silicon Mach-O `raisin_slab_kernel_arm64.o` + Linux `aarch64` `raisin_slab_kernel_linux_arm64.o` + `raisin-pi-arm64` Rebuild & Live Native macOS FFI Parity (`verify/artifacts/`, `tests/v140/macho/`): rebuild Apple Silicon Mach-O `MH_OBJECT` (`0 svc #0`, `0 x18`), Linux `aarch64` `ET_REL`, C99 header `raisin_slab_kernel_arm64.h`, and freestanding `raisin-pi-arm64` (`<= 256 KiB`) + `raisin-pi-mikrotik-arm64.tar` (`<= 512 KiB`); link & execute native Apple Silicon C FFI harness `tests/v140/macho/test_usage_ffi_arm64.c` proving `0`-byte parity on `verify/conformance/usage_ledger_pi_v3.tsv` + encode/scan round-trip + 10,000-line throughput via `verify/gates/ARM-004.sh` | `280 / loc<700` | `[plt#PLT-028]` | `verify/gates/ARM-004.sh` |
+| `L76` | `[x]` | `ARM-005` | Wave-26 `v1.5-occam` ARM64 `d8..d15` Scalar FP RA + `neon_crypto.rs` `v8..v10->v16,17,19` Fix + Value-`inout` Disjoint Slot Fix + 16B Chunk-Looped NEON `4s`/`2d` + 16B Loop Align + Intra-Block `ZBF` + `check_alloc`/`verify_emitted` + Native `raisin-arm64 test --diff` (macOS Mach-O & Linux `aarch64`): fix `emit_helper_sha256` clobbering callee-saved `v8..v10` (`neon_crypto.rs:331-351`) -> `v16,17,19`; exclude value-`inout` call args from `vreg_reg`/`fp_reg` (eliminating `[x29+16]` saved-`x19` collision), fix `visit_inst_vregs` exhaustiveness, and allocate top 8 scalar `F32`/`F64` VRegs into AAPCS64 callee-saved `d8..d15` (`stp d8, d9` 16B-aligned frame, `q0..q3` strictly for 128-bit NEON) in `regalloc_arm64.rs` + `lower_arm64.rs`; emit 16B chunk-looped NEON `4s`/`2d` `SimdBin`/`SimdFma` (`c->q0`)/bitmask `Cmp`/`fcmgt+bsl` `FastMin`/`FastMax`, 16B inner loop align, and intra-block allocated-GPR `ZBF`; wire `codegen_common::check_alloc`, `verify_emitted_elf64`, and `verify_emitted_macho_arm64`; implement native `raisin-arm64 test --diff` (lowering macOS `ArenaInit(>4096B)`/`ArenaDestroy`/`ArenaFreeze` to 25-line `__raisin_macos_mmap`/`munmap`/`mprotect` `MAP_PRIVATE|MAP_ANON=0x1002` C shim with per-test cone pruning, zero `x86 <-> arm` imports); re-verify ARM64 Wave-25 artifacts (`<= 256 KiB`, `0 svc #0`, `0 x18`) via `tests/v150/arm64_occam/` & `verify/gates/ARM-005.sh` | `1,080 / loc<1800` | `[ARM-004, plt#PLT-030]` | `verify/gates/ARM-005.sh` |
 
 ```mermaid
 flowchart LR
@@ -18,6 +19,8 @@ flowchart LR
     ARM_002["ARM-002 [x]"]
     ARM_003["ARM-003 [x]"]
     ARM_004["ARM-004 [x]"]
+    ARM_005["ARM-005 [x]"]
     ARM_001 --> ARM_002
     ARM_001 --> ARM_003
+    ARM_004 --> ARM_005
 ```

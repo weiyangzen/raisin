@@ -17,20 +17,22 @@ pub use ast::{
     TheoremDef, TheoremGoal, TheoremTactic, UnaryOp, VerifyMode,
 };
 pub use codegen_common::{
-    align_up_u64, align_vec, build_dwarf_v4_debug_line, compute_frozen_arena_exclusions,
-    emit_c_header, emit_elf64_reloc_obj, push_cstr, put_u16, put_u32, put_u64, write_elf64_ehdr,
+    a64_insn_uses_gpr18, align_up_u64, align_vec, build_dwarf_v4_debug_line, check_alloc,
+    compute_frozen_arena_exclusions, emit_c_header, emit_elf64_reloc_obj, push_cstr, put_u16,
+    put_u32, put_u64, verify_emitted_elf64, verify_emitted_macho_arm64, write_elf64_ehdr,
     write_elf64_phdr, write_elf64_shdr, ArmCpuFeatures, Elf64RelaEntry, Elf64RelocTarget,
-    ObjFuncSym, TargetArch, ARM64_HWCAP_AES, ARM64_HWCAP_ATOMICS, ARM64_HWCAP_CRC32,
-    ARM64_HWCAP_PMULL, ARM64_HWCAP_SHA2, ELF_PAGE_ARM64, ELF_PAGE_X86_64, EM_AARCH64, EM_X86_64,
-    ET_EXEC, ET_REL, PF_R, PF_W, PF_X,
+    InstRegContract, ObjFuncSym, PhysRegAssignment, TargetArch, ARM64_HWCAP_AES,
+    ARM64_HWCAP_ATOMICS, ARM64_HWCAP_CRC32, ARM64_HWCAP_PMULL, ARM64_HWCAP_SHA2, ELF_PAGE_ARM64,
+    ELF_PAGE_X86_64, EM_AARCH64, EM_X86_64, ET_EXEC, ET_REL, PF_R, PF_W, PF_X,
 };
 pub use diag::{default_fix_hint, render_diagnostics, Diagnostic, SourceFile, SourceMap, Span};
 pub use lexer::{decode_byte_char, decode_str_bytes, lex, lex_with_file, Token, TokenKind};
 pub use mir::{
-    is_value_inout_ty, lower_module, AlignProof, AliasClass, AtomicOp, BlockId, BoundsProof, ContractExpr,
-    MirBlock, MirBvExpr, MirEnumLayout, MirFn, MirInst, MirModule, MirParam, MirStructLayout,
-    MirTerm, MirTheorem, MirTheoremKind, MirType, MirVariantLayout, OsOp, PrimType, Provenance,
-    RegionId, SimdOp, SimdType, SoaLayout, VReg, MAX_CANONICAL_LEN,
+    for_each_mir_def, for_each_mir_use, is_value_inout_ty, lower_module, verify_mir, AlignProof,
+    AliasClass, AtomicOp, BlockId, BoundsProof, ContractExpr, MirBlock, MirBvExpr, MirEnumLayout,
+    MirFn, MirInst, MirModule, MirParam, MirStructLayout, MirTerm, MirTheorem, MirTheoremKind,
+    MirType, MirVariantLayout, OsOp, PrimType, Provenance, RegionId, SimdOp, SimdType, SoaLayout,
+    VReg, MAX_CANONICAL_LEN,
 };
 pub use module_loader::{
     find_stdlib_dir, load_program_from_file, load_program_virtual, resolve_stdlib_dir,

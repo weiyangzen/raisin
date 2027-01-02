@@ -6,6 +6,7 @@
 //!   - `raisin-verify regression [--id K] [--tests-dir DIR] [--json-out PATH]`
 //!   - `raisin-verify mutate [--repo-root DIR] [--json-out PATH]`
 //!   - `raisin-verify score [--repo-root DIR] [--skip-lean] [--json-out PATH]`
+//!   - `raisin-verify fuzz [--seed N] [--iters N] [--native-bin PATH] [--json-out PATH]`
 
 use std::env;
 use std::fs;
@@ -15,6 +16,7 @@ use raisin_verify::conformance::{conformance_to_json, run_conformance, run_witne
 use raisin_verify::coverage::{
     parse_json, run_coverage_check, run_coverage_self_test, summary_to_json,
 };
+use raisin_verify::fuzz_oracle::{fuzz_report_to_json, run_fuzz_oracle};
 use raisin_verify::mutate::{mutate_to_json, run_formal_score, run_pass_mutation_suite};
 use raisin_verify::regression::{regression_to_json, run_regression};
 
@@ -89,6 +91,7 @@ fn main() {
         "regression" => cmd_regression(&args[2..]),
         "mutate" => cmd_mutate(&args[2..]),
         "score" => cmd_score(&args[2..]),
+        "fuzz" => cmd_fuzz(&args[2..]),
         other => {
             eprintln!("Unknown raisin-verify subcommand: {}", other);
             std::process::exit(2);
@@ -350,4 +353,49 @@ fn cmd_coverage(args: &[String]) {
     let js = summary_to_json(&summary, &self_tests);
     write_optional_json(&json_out, &js);
     print!("{}", js);
+}
+
+fn cmd_fuzz(args: &[String]) {
+    let mut seed: u64 = 0x5253_4E5F_5632_3601;
+    let mut iters: usize = 64;
+    let mut native_bin: Option<PathBuf> = None;
+    let mut json_out: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--seed" => {
+                let v = take_val(args, &mut i, inline, flag)
+                    .unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+                seed = v.parse().unwrap_or_else(|_| { eprintln!("bad --seed: {}", v); std::process::exit(2); });
+            }
+            "--iters" => {
+                let v = take_val(args, &mut i, inline, flag)
+                    .unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+                iters = v.parse().unwrap_or_else(|_| { eprintln!("bad --iters: {}", v); std::process::exit(2); });
+            }
+            "--native-bin" => {
+                let v = take_val(args, &mut i, inline, flag)
+                    .unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+                native_bin = Some(PathBuf::from(v));
+            }
+            "--json-out" => {
+                let v = take_val(args, &mut i, inline, flag)
+                    .unwrap_or_else(|e| { eprintln!("{}", e); std::process::exit(2); });
+                json_out = Some(v.to_string());
+            }
+            _ => {
+                eprintln!("unknown flag for `fuzz`: {}", args[i]);
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+    let rep = run_fuzz_oracle(seed, iters, native_bin.as_deref());
+    let js = fuzz_report_to_json(&rep);
+    write_optional_json(&json_out, &js);
+    print!("{}", js);
+    if !rep.passed() {
+        std::process::exit(1);
+    }
 }

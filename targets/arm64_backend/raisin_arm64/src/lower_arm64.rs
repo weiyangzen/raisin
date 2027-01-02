@@ -14,8 +14,8 @@
 
 use std::collections::{HashMap, HashSet};
 use raisin_core::codegen_common::{
-    align_vec, compute_frozen_arena_exclusions, ArmCpuFeatures, ARM64_HWCAP_ATOMICS,
-    ARM64_HWCAP_CRC32,
+    align_vec, check_alloc, compute_frozen_arena_exclusions, ArmCpuFeatures, InstRegContract,
+    TargetArch, ARM64_HWCAP_ATOMICS, ARM64_HWCAP_CRC32,
 };
 use raisin_core::*;
 use raisin_prove_opt::OptLevel;
@@ -77,10 +77,20 @@ fn is_float_prim(p: PrimType) -> bool {
     matches!(p, PrimType::F32 | PrimType::F64)
 }
 
+#[allow(dead_code)]
 pub fn compile_module_arm64(
     module: &MirModule,
     features: ArmCpuFeatures,
+    opt: OptLevel,
+) -> Result<CompiledArm64Module, String> {
+    compile_module_arm64_for_target(module, features, opt, TargetArch::Arm64Linux)
+}
+
+pub fn compile_module_arm64_for_target(
+    module: &MirModule,
+    features: ArmCpuFeatures,
     _opt: OptLevel,
+    target: TargetArch,
 ) -> Result<CompiledArm64Module, String> {
     let mut asm = Arm64Asm::new();
     let mut rodata: Vec<u8> = Vec::new();
@@ -227,6 +237,7 @@ pub fn compile_module_arm64(
             &helpers,
             &ro_ids,
             features,
+            target,
             &frozen_excl[fi],
             &mut line_entries,
         )?;
@@ -276,6 +287,48 @@ pub fn compile_module_arm64(
     })
 }
 
+/// Intra-block allocated-GPR Zero-Extension Folding state (`ARM-005` ZBF):
+/// strictly intra-block, cleared at every block entry, call, or non-zero-extending def!
+#[derive(Default, Clone, Copy)]
+struct Arm64Zbf {
+    u8_clean: u32,
+    u32_clean: u32,
+}
+
+impl Arm64Zbf {
+    #[inline]
+    fn clear_all(&mut self) {
+        self.u8_clean = 0;
+        self.u32_clean = 0;
+    }
+    #[inline]
+    fn clear_reg(&mut self, r: A64Reg) {
+        let bit = 1u32 << r.enc();
+        self.u8_clean &= !bit;
+        self.u32_clean &= !bit;
+    }
+    #[inline]
+    fn mark_u8(&mut self, r: A64Reg) {
+        let bit = 1u32 << r.enc();
+        self.u8_clean |= bit;
+        self.u32_clean |= bit;
+    }
+    #[inline]
+    fn mark_u32(&mut self, r: A64Reg) {
+        let bit = 1u32 << r.enc();
+        self.u8_clean &= !bit;
+        self.u32_clean |= bit;
+    }
+    #[inline]
+    fn is_u8_clean(&self, r: A64Reg) -> bool {
+        (self.u8_clean & (1u32 << r.enc())) != 0
+    }
+    #[inline]
+    fn is_u32_clean(&self, r: A64Reg) -> bool {
+        (self.u32_clean & (1u32 << r.enc())) != 0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_fn_arm64(
     asm: &mut Arm64Asm,
@@ -286,13 +339,49 @@ fn lower_fn_arm64(
     helpers: &HelperLabels,
     ro_ids: &ModuleRoIds,
     features: ArmCpuFeatures,
+    target: TargetArch,
     frozen_excl: &HashSet<VReg>,
     line_entries: &mut Vec<(usize, u32, u32)>,
 ) -> Result<(), String> {
     let layout = Arm64FnLayout::compute(f, module, frozen_excl);
 
-    // ---- AAPCS64 Prologue: allocate 16B-aligned frame, save (x29=FP, x30=LR) at [sp+0], set x29=sp ----
-    // Positive-offset locals at `[x29 + 16 .. frame_bytes)` unlock single-instruction 4B `ldr/str` up to +32 KiB!
+    // Wave-26 (`ARM-005` / Rule-of-Two `check_alloc`): mechanically verify non-SSA liveness,
+    // callee-saved GPR (`x19..x28`) & FP (`d8..d15`) preservation, zero `x18`, and frame-region disjointness!
+    let caller_saved_gprs: u32 = 0x0003_FFFF; // x0..x17
+    let caller_saved_fps: u32 = 0xFFFF_00FF;  // v0..v7, v16..v31 (d8..d15 preserved by AAPCS64 & neon_crypto!)
+    let contracts: Vec<Vec<InstRegContract>> = f
+        .blocks
+        .iter()
+        .map(|blk| {
+            blk.insts
+                .iter()
+                .map(|inst| match inst {
+                    MirInst::Call { .. }
+                    | MirInst::OsCall { .. }
+                    | MirInst::MemCopy { .. }
+                    | MirInst::Crc32Slice { .. }
+                    | MirInst::SimdEqMaskU8 { .. }
+                    | MirInst::Sha256Compress { .. }
+                    | MirInst::ChaCha20Xor { .. }
+                    | MirInst::Poly1305Blocks { .. }
+                    | MirInst::AeadChaCha20Poly1305 { .. }
+                    | MirInst::AesEnc { .. }
+                    | MirInst::AesEncLast { .. }
+                    | MirInst::AesKeyGen { .. }
+                    | MirInst::VaesEnc4 { .. }
+                    | MirInst::GhashMul { .. } => InstRegContract {
+                        clobber_gpr_after: caller_saved_gprs,
+                        clobber_fp_after: caller_saved_fps,
+                        ..InstRegContract::default()
+                    },
+                    _ => InstRegContract::default(),
+                })
+                .collect()
+        })
+        .collect();
+    check_alloc(f, &layout.to_phys_reg_assignment(), &contracts)?;
+
+    // ---- AAPCS64 Prologue: allocate 16B-aligned 4-region frame, save (x29=FP, x30=LR), x19..x28, d8..d15 ----
     asm.sub_u64_const(A64Reg::Sp, A64Reg::Sp, layout.frame_bytes as u64, A64Reg::X16);
     asm.stp_signed(A64Reg::X29, A64Reg::X30, A64Reg::Sp, 0);
     asm.mov_rr(A64Reg::X29, A64Reg::Sp);
@@ -312,6 +401,24 @@ fn lower_fn_arm64(
         } else {
             asm.str_off(r1, A64Reg::X29, off, 3, A64Reg::X16);
             ci += 1;
+        }
+    }
+    let mut fi = 0usize;
+    while fi < layout.used_callee_fp.len() {
+        let d1 = layout.used_callee_fp[fi];
+        let off = layout.fp_save_off + (fi as i32) * 8;
+        if fi + 1 < layout.used_callee_fp.len() {
+            let d2 = layout.used_callee_fp[fi + 1];
+            if (-512..=504).contains(&off) && off % 8 == 0 {
+                asm.stp_d_signed(d1, d2, A64Reg::X29, off);
+            } else {
+                asm.str_fp_off(d1, A64Reg::X29, off, true, A64Reg::X16);
+                asm.str_fp_off(d2, A64Reg::X29, off + 8, true, A64Reg::X16);
+            }
+            fi += 2;
+        } else {
+            asm.str_fp_off(d1, A64Reg::X29, off, true, A64Reg::X16);
+            fi += 1;
         }
     }
 
@@ -336,13 +443,13 @@ fn lower_fn_arm64(
             MirType::Prim(pt) if is_float_prim(*pt) && !p.is_inout => {
                 let is64 = *pt == PrimType::F64;
                 if fp_idx < 8 {
-                    asm.fmov_fp_to_gpr(A64Reg::X9, fp_idx as u8, is64);
+                    layout.store_fp(asm, p.vreg, fp_idx as u8, is64);
                     fp_idx += 1;
                 } else {
-                    asm.ldr_off(A64Reg::X9, A64Reg::X29, stack_arg_off, 3, A64Reg::X17);
+                    asm.ldr_fp_off(0, A64Reg::X29, stack_arg_off, is64, A64Reg::X17);
                     stack_arg_off += 8;
+                    layout.store_fp(asm, p.vreg, 0, is64);
                 }
-                layout.store_gpr(asm, p.vreg, A64Reg::X9);
             }
             MirType::Prim(pt) => {
                 next_gpr(asm, &mut gpr_idx, &mut stack_arg_off, A64Reg::X9);
@@ -444,19 +551,43 @@ fn lower_fn_arm64(
         }
     }
 
-    // ---- Lower Basic Blocks ----
+    // ---- Lower Basic Blocks (with 16B inner loop-header alignment & intra-block ZBF) ----
+    let mut is_loop_header = vec![false; f.blocks.len()];
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        match blk.term {
+            MirTerm::Goto(tgt) if (tgt as usize) <= bi => {
+                if (tgt as usize) < is_loop_header.len() { is_loop_header[tgt as usize] = true; }
+            }
+            MirTerm::Branch { then_bb, else_bb, .. } => {
+                if (then_bb as usize) <= bi && (then_bb as usize) < is_loop_header.len() {
+                    is_loop_header[then_bb as usize] = true;
+                }
+                if (else_bb as usize) <= bi && (else_bb as usize) < is_loop_header.len() {
+                    is_loop_header[else_bb as usize] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
     let bb_labels: Vec<usize> = (0..f.blocks.len()).map(|_| asm.new_label()).collect();
     let epilogue_lbl = asm.new_label();
 
     for (bi, blk) in f.blocks.iter().enumerate() {
+        if is_loop_header[bi] {
+            while asm.pc() % 16 != 0 {
+                asm.nop();
+            }
+        }
         asm.bind_label(bb_labels[bi]);
+        let mut zbf = Arm64Zbf::default();
         for inst in &blk.insts {
             if let Some(sp) = inst_span(inst) {
                 if sp.line > 0 {
                     line_entries.push((asm.pc(), sp.file_id, sp.line));
                 }
             }
-            lower_inst_arm64(asm, inst, f, module, &layout, fn_map, fn_labels, helpers, ro_ids, features)?;
+            lower_inst_arm64(asm, inst, f, module, &layout, fn_map, fn_labels, helpers, ro_ids, features, target, &mut zbf)?;
         }
         let next_bi = bi + 1;
         match &blk.term {
@@ -510,8 +641,7 @@ fn lower_fn_arm64(
                     match &f.ret_ty {
                         MirType::Prim(PrimType::Void) => {}
                         MirType::Prim(pt) if is_float_prim(*pt) => {
-                            layout.load_gpr_into(asm, *v, A64Reg::X0);
-                            asm.fmov_gpr_to_fp(0, A64Reg::X0, *pt == PrimType::F64);
+                            layout.load_fp_into(asm, *v, 0, *pt == PrimType::F64);
                         }
                         MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. } => {
                             layout.load_gpr_into(asm, *v, A64Reg::X0);
@@ -552,8 +682,26 @@ fn lower_fn_arm64(
         }
     }
 
-    // ---- AAPCS64 Epilogue: restore callee-saved x19..x28, SP, FP/LR, RET ----
+    // ---- AAPCS64 Epilogue: restore callee-saved d8..d15, x19..x28, SP, FP/LR, RET ----
     asm.bind_label(epilogue_lbl);
+    let mut fi = 0usize;
+    while fi < layout.used_callee_fp.len() {
+        let d1 = layout.used_callee_fp[fi];
+        let off = layout.fp_save_off + (fi as i32) * 8;
+        if fi + 1 < layout.used_callee_fp.len() {
+            let d2 = layout.used_callee_fp[fi + 1];
+            if (-512..=504).contains(&off) && off % 8 == 0 {
+                asm.ldp_d_signed(d1, d2, A64Reg::X29, off);
+            } else {
+                asm.ldr_fp_off(d1, A64Reg::X29, off, true, A64Reg::X16);
+                asm.ldr_fp_off(d2, A64Reg::X29, off + 8, true, A64Reg::X16);
+            }
+            fi += 2;
+        } else {
+            asm.ldr_fp_off(d1, A64Reg::X29, off, true, A64Reg::X16);
+            fi += 1;
+        }
+    }
     let mut ci = 0usize;
     while ci < layout.used_callee.len() {
         let r1 = layout.used_callee[ci];
@@ -619,25 +767,52 @@ fn lower_inst_arm64(
     helpers: &HelperLabels,
     ro_ids: &ModuleRoIds,
     features: ArmCpuFeatures,
+    target: TargetArch,
+    zbf: &mut Arm64Zbf,
 ) -> Result<(), String> {
+    // Conservatively invalidate ZBF on any non-pure def of an allocated GPR (specific zero-extending ops re-mark below).
+    let invalidate_dst_zbf = |zbf: &mut Arm64Zbf, d: VReg| {
+        if let Some(r) = layout.vreg_reg[d as usize] {
+            zbf.clear_reg(r);
+        }
+    };
     match inst {
-        MirInst::ConstInt { dst, val, .. } => {
+        MirInst::ConstInt { dst, val, ty } => {
             let rd = layout.vreg_reg[*dst as usize].unwrap_or(A64Reg::X9);
             asm.mov_imm64(rd, *val);
-            if layout.vreg_reg[*dst as usize].is_none() { layout.store_gpr(asm, *dst, rd); }
+            if let Some(r) = layout.vreg_reg[*dst as usize] {
+                if *ty == PrimType::U8 && *val <= 0xFF { zbf.mark_u8(r); }
+                else if *ty == PrimType::U32 && *val <= 0xFFFF_FFFF { zbf.mark_u32(r); }
+                else { zbf.clear_reg(r); }
+            } else {
+                layout.store_gpr(asm, *dst, rd);
+            }
         }
-        MirInst::ConstFloat { dst, bits, .. } => {
-            let rd = layout.vreg_reg[*dst as usize].unwrap_or(A64Reg::X9);
-            asm.mov_imm64(rd, *bits);
-            if layout.vreg_reg[*dst as usize].is_none() { layout.store_gpr(asm, *dst, rd); }
+        MirInst::ConstFloat { dst, bits, ty } => {
+            let is64 = *ty == PrimType::F64;
+            asm.mov_imm64(A64Reg::X9, *bits);
+            if let Some(d) = layout.fp_reg[*dst as usize] {
+                asm.fmov_gpr_to_fp(d, A64Reg::X9, is64);
+            } else {
+                layout.store_gpr(asm, *dst, A64Reg::X9);
+            }
         }
         MirInst::ConstBool { dst, val } => {
             let rd = layout.vreg_reg[*dst as usize].unwrap_or(A64Reg::X9);
             asm.mov_imm64(rd, if *val { 1 } else { 0 });
-            if layout.vreg_reg[*dst as usize].is_none() { layout.store_gpr(asm, *dst, rd); }
+            if let Some(r) = layout.vreg_reg[*dst as usize] {
+                zbf.mark_u8(r);
+            } else {
+                layout.store_gpr(asm, *dst, rd);
+            }
         }
         MirInst::Copy { dst, src, ty } => {
             match ty {
+                MirType::Prim(pt) if is_float_prim(*pt) => {
+                    let is64 = *pt == PrimType::F64;
+                    let vs = layout.load_fp(asm, *src, 0, is64);
+                    layout.store_fp(asm, *dst, vs, is64);
+                }
                 MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. } => {
                     layout.load_gpr_into(asm, *src, A64Reg::X9);
                     layout.store_gpr(asm, *dst, A64Reg::X9);
@@ -680,56 +855,75 @@ fn lower_inst_arm64(
                 }
                 _ => {
                     let rs = layout.load_gpr(asm, *src, A64Reg::X9);
+                    let src_u8 = layout.vreg_reg[*src as usize].is_some_and(|r| zbf.is_u8_clean(r));
+                    let src_u32 = layout.vreg_reg[*src as usize].is_some_and(|r| zbf.is_u32_clean(r));
                     layout.store_gpr(asm, *dst, rs);
+                    if let Some(rd) = layout.vreg_reg[*dst as usize] {
+                        if src_u8 { zbf.mark_u8(rd); }
+                        else if src_u32 { zbf.mark_u32(rd); }
+                        else { zbf.clear_reg(rd); }
+                    }
                 }
             }
         }
         MirInst::Unary { dst, op, src, ty, .. } => {
-            layout.load_gpr_into(asm, *src, A64Reg::X9);
-            match op {
-                UnaryOp::Neg => {
-                    if is_float_prim(*ty) {
-                        let is64 = *ty == PrimType::F64;
-                        asm.fmov_gpr_to_fp(0, A64Reg::X9, is64);
-                        asm.fneg(0, 0, is64);
-                        asm.fmov_fp_to_gpr(A64Reg::X9, 0, is64);
-                    } else {
+            if is_float_prim(*ty) {
+                let is64 = *ty == PrimType::F64;
+                let vs = layout.load_fp(asm, *src, 0, is64);
+                let vd = layout.fp_reg[*dst as usize].unwrap_or(0);
+                match op {
+                    UnaryOp::Neg => asm.fneg(vd, vs, is64),
+                    UnaryOp::Sqrt => asm.fsqrt(vd, vs, is64),
+                    _ => return Err(format!("arm64: unsupported float UnaryOp {:?}", op)),
+                }
+                if layout.fp_reg[*dst as usize].is_none() {
+                    layout.store_fp(asm, *dst, vd, is64);
+                }
+            } else {
+                layout.load_gpr_into(asm, *src, A64Reg::X9);
+                match op {
+                    UnaryOp::Neg => {
                         asm.neg_rr(A64Reg::X9, A64Reg::X9, is_64bit_int(*ty));
                         if *ty == PrimType::I32 { asm.sxtw(A64Reg::X9, A64Reg::X9); }
                     }
+                    UnaryOp::Not => {
+                        asm.mov_imm64(A64Reg::X10, 1);
+                        asm.eor_rr(A64Reg::X9, A64Reg::X9, A64Reg::X10, true);
+                    }
+                    UnaryOp::BitNot => {
+                        asm.mvn_rr(A64Reg::X9, A64Reg::X9, is_64bit_int(*ty));
+                        if *ty == PrimType::U8 { asm.uxtb(A64Reg::X9, A64Reg::X9); }
+                    }
+                    UnaryOp::Sqrt => return Err("arm64: sqrt on non-float".into()),
                 }
-                UnaryOp::Not => {
-                    asm.mov_imm64(A64Reg::X10, 1);
-                    asm.eor_rr(A64Reg::X9, A64Reg::X9, A64Reg::X10, true);
-                }
-                UnaryOp::BitNot => {
-                    asm.mvn_rr(A64Reg::X9, A64Reg::X9, is_64bit_int(*ty));
-                    if *ty == PrimType::U8 { asm.uxtb(A64Reg::X9, A64Reg::X9); }
-                }
-                UnaryOp::Sqrt => {
-                    let is64 = *ty == PrimType::F64;
-                    asm.fmov_gpr_to_fp(0, A64Reg::X9, is64);
-                    asm.fsqrt(0, 0, is64);
-                    asm.fmov_fp_to_gpr(A64Reg::X9, 0, is64);
+                layout.store_gpr(asm, *dst, A64Reg::X9);
+                invalidate_dst_zbf(zbf, *dst);
+                if let Some(r) = layout.vreg_reg[*dst as usize] {
+                    if *ty == PrimType::U8 || *ty == PrimType::Bool { zbf.mark_u8(r); }
+                    else if *ty == PrimType::U32 { zbf.mark_u32(r); }
                 }
             }
-            layout.store_gpr(asm, *dst, A64Reg::X9);
         }
         MirInst::Binary { dst, op, lhs, rhs, ty, .. } => {
-            let rl = layout.load_gpr(asm, *lhs, A64Reg::X9);
-            let rr = layout.load_gpr(asm, *rhs, A64Reg::X10);
-            let rd = layout.vreg_reg[*dst as usize].unwrap_or(A64Reg::X9);
             if is_float_prim(*ty) {
                 let is64 = *ty == PrimType::F64;
-                asm.fmov_gpr_to_fp(0, rl, is64);
-                asm.fmov_gpr_to_fp(1, rr, is64);
+                let vl = layout.load_fp(asm, *lhs, 0, is64);
+                let vr = layout.load_fp(asm, *rhs, 1, is64);
                 match op {
-                    BinOp::Add => { asm.fp_bin(2, 0, 0, 1, is64); asm.fmov_fp_to_gpr(rd, 0, is64); }
-                    BinOp::Sub => { asm.fp_bin(3, 0, 0, 1, is64); asm.fmov_fp_to_gpr(rd, 0, is64); }
-                    BinOp::Mul => { asm.fp_bin(0, 0, 0, 1, is64); asm.fmov_fp_to_gpr(rd, 0, is64); }
-                    BinOp::Div => { asm.fp_bin(1, 0, 0, 1, is64); asm.fmov_fp_to_gpr(rd, 0, is64); }
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                        let vd = layout.fp_reg[*dst as usize].unwrap_or(0);
+                        let opc = match op {
+                            BinOp::Mul => 0, BinOp::Div => 1, BinOp::Add => 2, BinOp::Sub => 3,
+                            _ => unreachable!(),
+                        };
+                        asm.fp_bin(opc, vd, vl, vr, is64);
+                        if layout.fp_reg[*dst as usize].is_none() {
+                            layout.store_fp(asm, *dst, vd, is64);
+                        }
+                    }
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        asm.fcmp(0, 1, is64);
+                        let rd = layout.vreg_reg[*dst as usize].unwrap_or(A64Reg::X9);
+                        asm.fcmp(vl, vr, is64);
                         let cond = match op {
                             BinOp::Eq => A64Cond::Eq,
                             BinOp::Ne => A64Cond::Ne,
@@ -740,12 +934,21 @@ fn lower_inst_arm64(
                             _ => unreachable!(),
                         };
                         asm.cset(rd, cond, true);
+                        if let Some(r) = layout.vreg_reg[*dst as usize] {
+                            zbf.mark_u8(r);
+                        } else {
+                            layout.store_gpr(asm, *dst, rd);
+                        }
                     }
                     _ => return Err(format!("arm64: unsupported float BinOp {:?}", op)),
                 }
             } else {
+                let rl = layout.load_gpr(asm, *lhs, A64Reg::X9);
+                let rr = layout.load_gpr(asm, *rhs, A64Reg::X10);
+                let rd = layout.vreg_reg[*dst as usize].unwrap_or(A64Reg::X9);
                 let is64 = is_64bit_int(*ty);
                 let signed = is_signed_prim(*ty);
+                let is_cmp = matches!(op, BinOp::Eq|BinOp::Ne|BinOp::Lt|BinOp::Le|BinOp::Gt|BinOp::Ge);
                 match op {
                     BinOp::Add | BinOp::AddWrap => asm.add_rr(rd, rl, rr, is64),
                     BinOp::Sub | BinOp::SubWrap => asm.sub_rr(rd, rl, rr, is64),
@@ -777,9 +980,11 @@ fn lower_inst_arm64(
                     }
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         let (cl, cr) = if *ty == PrimType::U8 {
-                            asm.uxtb(A64Reg::X9, rl);
-                            asm.uxtb(A64Reg::X10, rr);
-                            (A64Reg::X9, A64Reg::X10)
+                            let l_clean = layout.vreg_reg[*lhs as usize].is_some_and(|r| zbf.is_u8_clean(r));
+                            let r_clean = layout.vreg_reg[*rhs as usize].is_some_and(|r| zbf.is_u8_clean(r));
+                            let cl = if l_clean { rl } else { asm.uxtb(A64Reg::X9, rl); A64Reg::X9 };
+                            let cr = if r_clean { rr } else { asm.uxtb(A64Reg::X10, rr); A64Reg::X10 };
+                            (cl, cr)
                         } else {
                             (rl, rr)
                         };
@@ -800,54 +1005,92 @@ fn lower_inst_arm64(
                         asm.cset(rd, cond, true);
                     }
                 }
-                if *ty == PrimType::U8 && !matches!(op, BinOp::Eq|BinOp::Ne|BinOp::Lt|BinOp::Le|BinOp::Gt|BinOp::Ge) {
+                if *ty == PrimType::U8 && !is_cmp {
                     asm.uxtb(rd, rd);
-                } else if *ty == PrimType::I32 && !matches!(op, BinOp::Eq|BinOp::Ne|BinOp::Lt|BinOp::Le|BinOp::Gt|BinOp::Ge) {
+                } else if *ty == PrimType::I32 && !is_cmp {
                     asm.sxtw(rd, rd);
                 }
+                if let Some(r) = layout.vreg_reg[*dst as usize] {
+                    if is_cmp || *ty == PrimType::U8 { zbf.mark_u8(r); }
+                    else if *ty == PrimType::U32 { zbf.mark_u32(r); }
+                    else { zbf.clear_reg(r); }
+                } else {
+                    layout.store_gpr(asm, *dst, rd);
+                }
             }
-            if layout.vreg_reg[*dst as usize].is_none() { layout.store_gpr(asm, *dst, rd); }
         }
         MirInst::Cast { dst, src, from, to, .. } => {
-            layout.load_gpr_into(asm, *src, A64Reg::X9);
             match (from, to) {
-                (a, b) if a == b => {}
+                (a, b) if a == b => {
+                    if is_float_prim(*a) {
+                        let is64 = *a == PrimType::F64;
+                        let vs = layout.load_fp(asm, *src, 0, is64);
+                        layout.store_fp(asm, *dst, vs, is64);
+                    } else {
+                        let rs = layout.load_gpr(asm, *src, A64Reg::X9);
+                        layout.store_gpr(asm, *dst, rs);
+                        invalidate_dst_zbf(zbf, *dst);
+                    }
+                }
                 (PrimType::F32, PrimType::F64) => {
-                    asm.fmov_gpr_to_fp(0, A64Reg::X9, false);
-                    asm.fcvt_s_to_d(0, 0);
-                    asm.fmov_fp_to_gpr(A64Reg::X9, 0, true);
+                    let vs = layout.load_fp(asm, *src, 0, false);
+                    let vd = layout.fp_reg[*dst as usize].unwrap_or(0);
+                    asm.fcvt_s_to_d(vd, vs);
+                    if layout.fp_reg[*dst as usize].is_none() { layout.store_fp(asm, *dst, vd, true); }
                 }
                 (PrimType::F64, PrimType::F32) => {
-                    asm.fmov_gpr_to_fp(0, A64Reg::X9, true);
-                    asm.fcvt_d_to_s(0, 0);
-                    asm.fmov_fp_to_gpr(A64Reg::X9, 0, false);
+                    let vs = layout.load_fp(asm, *src, 0, true);
+                    let vd = layout.fp_reg[*dst as usize].unwrap_or(0);
+                    asm.fcvt_d_to_s(vd, vs);
+                    if layout.fp_reg[*dst as usize].is_none() { layout.store_fp(asm, *dst, vd, false); }
                 }
                 (f_ty, t_ty) if !is_float_prim(*f_ty) && is_float_prim(*t_ty) => {
+                    layout.load_gpr_into(asm, *src, A64Reg::X9);
                     if *f_ty == PrimType::I32 { asm.sxtw(A64Reg::X9, A64Reg::X9); }
                     else if *f_ty == PrimType::U32 { asm.mov_rr32(A64Reg::X9, A64Reg::X9); }
                     else if *f_ty == PrimType::U8 { asm.uxtb(A64Reg::X9, A64Reg::X9); }
                     let dst64 = *t_ty == PrimType::F64;
-                    asm.int_to_fp(0, A64Reg::X9, is_signed_prim(*f_ty), dst64);
-                    asm.fmov_fp_to_gpr(A64Reg::X9, 0, dst64);
+                    let vd = layout.fp_reg[*dst as usize].unwrap_or(0);
+                    asm.int_to_fp(vd, A64Reg::X9, is_signed_prim(*f_ty), dst64);
+                    if layout.fp_reg[*dst as usize].is_none() { layout.store_fp(asm, *dst, vd, dst64); }
                 }
                 (f_ty, t_ty) if is_float_prim(*f_ty) && !is_float_prim(*t_ty) => {
                     let src64 = *f_ty == PrimType::F64;
-                    asm.fmov_gpr_to_fp(0, A64Reg::X9, src64);
-                    asm.fp_to_int(A64Reg::X9, 0, is_signed_prim(*t_ty), src64);
+                    let vs = layout.load_fp(asm, *src, 0, src64);
+                    asm.fp_to_int(A64Reg::X9, vs, is_signed_prim(*t_ty), src64);
                     if *t_ty == PrimType::U8 { asm.uxtb(A64Reg::X9, A64Reg::X9); }
                     else if *t_ty == PrimType::U32 { asm.mov_rr32(A64Reg::X9, A64Reg::X9); }
                     else if *t_ty == PrimType::I32 { asm.sxtw(A64Reg::X9, A64Reg::X9); }
+                    layout.store_gpr(asm, *dst, A64Reg::X9);
+                    if let Some(r) = layout.vreg_reg[*dst as usize] {
+                        if *t_ty == PrimType::U8 { zbf.mark_u8(r); }
+                        else if *t_ty == PrimType::U32 { zbf.mark_u32(r); }
+                        else { zbf.clear_reg(r); }
+                    }
                 }
-                (_, PrimType::U8) => asm.uxtb(A64Reg::X9, A64Reg::X9),
-                (_, PrimType::Bool) => { asm.cmp_imm12(A64Reg::X9, 0, true); asm.cset(A64Reg::X9, A64Cond::Ne, true); }
-                (_, PrimType::U32) => asm.mov_rr32(A64Reg::X9, A64Reg::X9),
-                (_, PrimType::I32) => asm.sxtw(A64Reg::X9, A64Reg::X9),
-                (PrimType::I32, PrimType::I64 | PrimType::U64) => asm.sxtw(A64Reg::X9, A64Reg::X9),
-                (PrimType::U32, PrimType::I64 | PrimType::U64) => asm.mov_rr32(A64Reg::X9, A64Reg::X9),
-                (PrimType::U8 | PrimType::Bool, PrimType::I64 | PrimType::U64) => asm.uxtb(A64Reg::X9, A64Reg::X9),
-                _ => {}
+                _ => {
+                    let src_reg = layout.vreg_reg[*src as usize];
+                    let skip_u8 = *from == PrimType::U8 && src_reg.is_some_and(|r| zbf.is_u8_clean(r));
+                    let skip_u32 = *from == PrimType::U32 && src_reg.is_some_and(|r| zbf.is_u32_clean(r));
+                    layout.load_gpr_into(asm, *src, A64Reg::X9);
+                    match (from, to) {
+                        (_, PrimType::U8) => if !skip_u8 { asm.uxtb(A64Reg::X9, A64Reg::X9); },
+                        (_, PrimType::Bool) => { asm.cmp_imm12(A64Reg::X9, 0, true); asm.cset(A64Reg::X9, A64Cond::Ne, true); }
+                        (_, PrimType::U32) => if !skip_u32 && !skip_u8 { asm.mov_rr32(A64Reg::X9, A64Reg::X9); },
+                        (_, PrimType::I32) => asm.sxtw(A64Reg::X9, A64Reg::X9),
+                        (PrimType::I32, PrimType::I64 | PrimType::U64) => asm.sxtw(A64Reg::X9, A64Reg::X9),
+                        (PrimType::U32, PrimType::I64 | PrimType::U64) => if !skip_u32 { asm.mov_rr32(A64Reg::X9, A64Reg::X9); },
+                        (PrimType::U8 | PrimType::Bool, PrimType::I64 | PrimType::U64) => if !skip_u8 { asm.uxtb(A64Reg::X9, A64Reg::X9); },
+                        _ => {}
+                    }
+                    layout.store_gpr(asm, *dst, A64Reg::X9);
+                    if let Some(r) = layout.vreg_reg[*dst as usize] {
+                        if matches!(to, PrimType::U8 | PrimType::Bool) { zbf.mark_u8(r); }
+                        else if *to == PrimType::U32 { zbf.mark_u32(r); }
+                        else { zbf.clear_reg(r); }
+                    }
+                }
             }
-            layout.store_gpr(asm, *dst, A64Reg::X9);
         }
         MirInst::BitCast { dst, src, .. } => {
             layout.load_gpr_into(asm, *src, A64Reg::X9);
@@ -882,29 +1125,51 @@ fn lower_inst_arm64(
             if *bounds == BoundsProof::Unproven {
                 return Err("F15: refusing to lower Unproven Load on arm64".into());
             }
-            layout.load_gpr_into(asm, *index, A64Reg::X10);
+            let ridx = layout.load_gpr(asm, *index, A64Reg::X10);
             if *bounds == BoundsProof::RuntimeChecked {
                 layout.load_len(asm, *base, A64Reg::X11);
-                emit_bounds_check_lt(asm, A64Reg::X10, A64Reg::X11);
+                emit_bounds_check_lt(asm, ridx, A64Reg::X11);
             }
             load_base_ptr_arm64(asm, layout, *base, *col, A64Reg::X9);
-            let l2 = prim_size_log2(*elem);
-            asm.ldr_reg(A64Reg::X11, A64Reg::X9, A64Reg::X10, l2, true);
-            if *elem == PrimType::I32 { asm.sxtw(A64Reg::X11, A64Reg::X11); }
-            layout.store_gpr(asm, *dst, A64Reg::X11);
+            if is_float_prim(*elem) {
+                let is64 = *elem == PrimType::F64;
+                let vd = layout.fp_reg[*dst as usize].unwrap_or(0);
+                asm.ldr_fp_reg(vd, A64Reg::X9, ridx, is64);
+                if layout.fp_reg[*dst as usize].is_none() {
+                    layout.store_fp(asm, *dst, vd, is64);
+                }
+            } else {
+                let l2 = prim_size_log2(*elem);
+                let rd = layout.vreg_reg[*dst as usize].unwrap_or(A64Reg::X11);
+                asm.ldr_reg(rd, A64Reg::X9, ridx, l2, true);
+                if *elem == PrimType::I32 { asm.sxtw(rd, rd); }
+                if let Some(r) = layout.vreg_reg[*dst as usize] {
+                    if *elem == PrimType::U8 || *elem == PrimType::Bool { zbf.mark_u8(r); }
+                    else if *elem == PrimType::U32 { zbf.mark_u32(r); }
+                    else { zbf.clear_reg(r); }
+                } else {
+                    layout.store_gpr(asm, *dst, rd);
+                }
+            }
         }
         MirInst::Store { base, index, val, elem, col, bounds, .. } => {
             if *bounds == BoundsProof::Unproven {
                 return Err("F15: refusing to lower Unproven Store on arm64".into());
             }
-            layout.load_gpr_into(asm, *index, A64Reg::X10);
+            let ridx = layout.load_gpr(asm, *index, A64Reg::X10);
             if *bounds == BoundsProof::RuntimeChecked {
                 layout.load_len(asm, *base, A64Reg::X11);
-                emit_bounds_check_lt(asm, A64Reg::X10, A64Reg::X11);
+                emit_bounds_check_lt(asm, ridx, A64Reg::X11);
             }
             load_base_ptr_arm64(asm, layout, *base, *col, A64Reg::X9);
-            layout.load_gpr_into(asm, *val, A64Reg::X11);
-            asm.str_reg(A64Reg::X11, A64Reg::X9, A64Reg::X10, prim_size_log2(*elem), true);
+            if is_float_prim(*elem) {
+                let is64 = *elem == PrimType::F64;
+                let vv = layout.load_fp(asm, *val, 0, is64);
+                asm.str_fp_reg(vv, A64Reg::X9, ridx, is64);
+            } else {
+                let rv = layout.load_gpr(asm, *val, A64Reg::X11);
+                asm.str_reg(rv, A64Reg::X9, ridx, prim_size_log2(*elem), true);
+            }
         }
         MirInst::ByteLoadLe { dst, base, byte_off, width, bounds, .. }
         | MirInst::ByteLoadBe { dst, base, byte_off, width, bounds, .. } => {
@@ -1169,6 +1434,39 @@ fn lower_inst_arm64(
                 asm.str_uoff(A64Reg::X11, A64Reg::X9, 16, 3);
                 asm.mov_imm64(A64Reg::X11, 0); // is_mmap = 0
                 asm.str_uoff(A64Reg::X11, A64Reg::X9, 24, 3);
+                // Zero-initialize stack-promoted arena `[base .. base + cap)` (matching `RefEval` & `mmap`!)
+                let zero_words = ((cap + 7) & !7) as u64;
+                if zero_words > 0 {
+                    asm.mov_rr(A64Reg::X12, A64Reg::X10);
+                    asm.mov_imm64(A64Reg::X13, zero_words);
+                    let zlp = asm.new_label();
+                    asm.bind_label(zlp);
+                    asm.str_uoff(A64Reg::X11, A64Reg::X12, 0, 3);
+                    asm.add_imm12(A64Reg::X12, A64Reg::X12, 8, false, true);
+                    asm.sub_imm12(A64Reg::X13, A64Reg::X13, 8, false, true);
+                    asm.cbnz(A64Reg::X13, zlp, true);
+                }
+            } else if target == TargetArch::Arm64MacOS {
+                // Wave-26 (`ARM-005`): macOS Apple Silicon Mach-O lowers non-stack arenas to C shim
+                // `__raisin_macos_mmap(cap_bytes)` (`MAP_PRIVATE | MAP_ANON = 0x1002`, 16 KiB page aligned, 0 `svc #0`!).
+                zbf.clear_all();
+                layout.load_gpr_into(asm, *cap_bytes, A64Reg::X0);
+                asm.sub_imm12(A64Reg::Sp, A64Reg::Sp, 16, false, true);
+                asm.str_uoff(A64Reg::X0, A64Reg::Sp, 0, 3);
+                asm.bl_extern("__raisin_macos_mmap");
+                asm.ldr_uoff(A64Reg::X14, A64Reg::Sp, 0, 3);
+                asm.add_imm12(A64Reg::Sp, A64Reg::Sp, 16, false, true);
+                let ok = asm.new_label();
+                asm.cbnz(A64Reg::X0, ok, true);
+                asm.brk0();
+                asm.bind_label(ok);
+                layout.slot_addr(asm, *dst, A64Reg::X9);
+                asm.str_uoff(A64Reg::X0, A64Reg::X9, 0, 3);
+                asm.mov_imm64(A64Reg::X11, 0);
+                asm.str_uoff(A64Reg::X11, A64Reg::X9, 8, 3);
+                asm.str_uoff(A64Reg::X14, A64Reg::X9, 16, 3);
+                asm.mov_imm64(A64Reg::X11, 1); // is_mmap = 1
+                asm.str_uoff(A64Reg::X11, A64Reg::X9, 24, 3);
             } else {
                 // Page-aligned Linux aarch64 `SYS_mmap` (222) using runtime `AT_PAGESZ` from `.bss[24]`
                 layout.load_gpr_into(asm, *cap_bytes, A64Reg::X1);
@@ -1273,6 +1571,16 @@ fn lower_inst_arm64(
         MirInst::ArenaDestroy { arena, .. } => {
             if layout.stack_arena_base.contains_key(arena) {
                 // Statically stack-promoted lexical arena: zero-cost no-op (zero `svc #0` for pure Mach-O FFI!)
+            } else if target == TargetArch::Arm64MacOS {
+                zbf.clear_all();
+                emit_load_arena_desc_ptr(asm, f, layout, *arena, A64Reg::X9);
+                asm.ldr_uoff(A64Reg::X10, A64Reg::X9, 24, 3);
+                let skip = asm.new_label();
+                asm.cbz(A64Reg::X10, skip, true);
+                asm.ldr_uoff(A64Reg::X0, A64Reg::X9, 0, 3);
+                asm.ldr_uoff(A64Reg::X1, A64Reg::X9, 16, 3);
+                asm.bl_extern("__raisin_macos_munmap");
+                asm.bind_label(skip);
             } else {
                 emit_load_arena_desc_ptr(asm, f, layout, *arena, A64Reg::X9);
                 asm.ldr_uoff(A64Reg::X10, A64Reg::X9, 24, 3); // is_mmap
@@ -1286,6 +1594,17 @@ fn lower_inst_arm64(
             }
         }
         MirInst::ArenaFreeze { arena, .. } => {
+            if target == TargetArch::Arm64MacOS {
+                zbf.clear_all();
+                emit_load_arena_desc_ptr(asm, f, layout, *arena, A64Reg::X9);
+                asm.ldr_uoff(A64Reg::X0, A64Reg::X9, 0, 3);
+                asm.ldr_uoff(A64Reg::X1, A64Reg::X9, 16, 3);
+                asm.bl_extern("__raisin_macos_mprotect");
+                let ok = asm.new_label();
+                asm.cbz(A64Reg::X0, ok, true);
+                asm.brk0();
+                asm.bind_label(ok);
+            } else {
             // Wave-24 Contract: align `SYS_mprotect` (`x8 = 226`, `PROT_READ = 1`) to runtime `AT_PAGESZ`
             // in `.bss[24]` (works on 4K, 16K, and 64K ARM64 kernels), ZERO `SYS_mseal`!
             emit_load_arena_desc_ptr(asm, f, layout, *arena, A64Reg::X9);
@@ -1305,6 +1624,7 @@ fn lower_inst_arm64(
             asm.svc0();
             let ok = asm.new_label();
             asm.cmn_ok_or_brk_neg(A64Reg::X0, ok);
+            }
         }
         MirInst::ExtentPoolInit { dst, max_slots, .. } => {
             layout.slot_addr(asm, *dst, A64Reg::X9);
@@ -1782,19 +2102,49 @@ fn lower_inst_arm64(
             lower_atomic_arm64(asm, layout, *dst, *op, *buf, *idx, *val, *desired, *bounds, features)?;
         }
         MirInst::Call { dst, callee, args, ret_ty, is_extern, .. } => {
+            zbf.clear_all();
             lower_call_arm64(asm, f, module, layout, fn_map, fn_labels, *dst, callee, args, ret_ty, *is_extern)?;
         }
         MirInst::OsCall { dst, op, args, .. } => {
+            zbf.clear_all();
             lower_oscall_arm64(asm, layout, *dst, *op, args)?;
         }
-        // Portable 128-bit NEON / Scalar-Lane SIMD lowering for all `Simd*` ops
+        // Wave-26 (`ARM-005`): 16-Byte Chunk-Looped 128-Bit NEON (`4s`/`2d`, strictly `q0..q3` scratch!)
         MirInst::SimdBroadcast { dst, scalar, ty } => {
-            layout.load_gpr_into(asm, *scalar, A64Reg::X9);
             layout.slot_addr(asm, *dst, A64Reg::X10);
-            let l2 = prim_size_log2(ty.elem);
-            let esz = ty.elem.byte_size() as i32;
-            for i in 0..ty.lanes {
-                asm.str_off(A64Reg::X9, A64Reg::X10, (i as i32) * esz, l2, A64Reg::X17);
+            if ty.total_bytes() >= 16 && ty.total_bytes() % 16 == 0 {
+                match ty.elem {
+                    PrimType::F32 => {
+                        let vs = layout.load_fp(asm, *scalar, 0, false);
+                        asm.dup_4s_elem0(0, vs);
+                    }
+                    PrimType::F64 => {
+                        let vs = layout.load_fp(asm, *scalar, 0, true);
+                        asm.dup_2d_elem0(0, vs);
+                    }
+                    PrimType::I32 | PrimType::U32 => {
+                        layout.load_gpr_into(asm, *scalar, A64Reg::X9);
+                        asm.dup_4s_gpr(0, A64Reg::X9);
+                    }
+                    PrimType::I64 | PrimType::U64 => {
+                        layout.load_gpr_into(asm, *scalar, A64Reg::X9);
+                        asm.dup_2d_gpr(0, A64Reg::X9);
+                    }
+                    _ => {
+                        layout.load_gpr_into(asm, *scalar, A64Reg::X9);
+                        asm.dup_16b_gpr(0, A64Reg::X9);
+                    }
+                }
+                for off in (0..ty.total_bytes()).step_by(16) {
+                    asm.str_q(0, A64Reg::X10, off);
+                }
+            } else {
+                layout.load_gpr_into(asm, *scalar, A64Reg::X9);
+                let l2 = prim_size_log2(ty.elem);
+                let esz = ty.elem.byte_size() as i32;
+                for i in 0..ty.lanes {
+                    asm.str_off(A64Reg::X9, A64Reg::X10, (i as i32) * esz, l2, A64Reg::X17);
+                }
             }
         }
         MirInst::SimdLoad { dst, base, index, col, ty, bounds, .. } => {
@@ -1844,44 +2194,33 @@ fn lower_inst_arm64(
             }
         }
         MirInst::SimdBin { dst, op, lhs, rhs, ty } => {
-            lower_simd_bin_arm64(asm, layout, *dst, *op, *lhs, *rhs, *ty)?;
+            lower_simd_bin_arm64(asm, layout, *dst, *op, *lhs, *rhs, *ty, zbf)?;
         }
         MirInst::SimdFma { dst, a, b, c, ty } => {
             let is64 = ty.elem == PrimType::F64;
-            let esz = ty.elem.byte_size() as i32;
-            let l2 = prim_size_log2(ty.elem);
             layout.slot_addr(asm, *a, A64Reg::X9);
             layout.slot_addr(asm, *b, A64Reg::X10);
             layout.slot_addr(asm, *c, A64Reg::X11);
             layout.slot_addr(asm, *dst, A64Reg::X12);
-            for i in 0..ty.lanes {
-                let off = (i as i32) * esz;
-                asm.ldr_off(A64Reg::X13, A64Reg::X9, off, l2, A64Reg::X17);
-                asm.ldr_off(A64Reg::X14, A64Reg::X10, off, l2, A64Reg::X17);
-                asm.ldr_off(A64Reg::X15, A64Reg::X11, off, l2, A64Reg::X17);
-                asm.fmov_gpr_to_fp(0, A64Reg::X13, is64);
-                asm.fmov_gpr_to_fp(1, A64Reg::X14, is64);
-                asm.fmov_gpr_to_fp(2, A64Reg::X15, is64);
-                asm.fmadd(0, 0, 1, 2, is64);
-                asm.fmov_fp_to_gpr(A64Reg::X13, 0, is64);
-                asm.str_off(A64Reg::X13, A64Reg::X12, off, l2, A64Reg::X17);
+            // Wave-26 (`ARM-005`): 16B chunk-looped NEON `FMLA v0, v1, v2` (`c -> q0`, `a -> q1`, `b -> q2`!)
+            for off in (0..ty.total_bytes()).step_by(16) {
+                asm.ldr_q(0, A64Reg::X11, off); // c -> q0 (accumulator)
+                asm.ldr_q(1, A64Reg::X9, off);  // a -> q1
+                asm.ldr_q(2, A64Reg::X10, off); // b -> q2
+                asm.fmla_vec(0, 1, 2, is64);    // q0 = q0 + q1 * q2
+                asm.str_q(0, A64Reg::X12, off);
             }
         }
         MirInst::SimdUnary { dst, op, src, ty } => {
             let is64 = ty.elem == PrimType::F64;
-            let esz = ty.elem.byte_size() as i32;
-            let l2 = prim_size_log2(ty.elem);
             layout.slot_addr(asm, *src, A64Reg::X9);
             layout.slot_addr(asm, *dst, A64Reg::X10);
-            for i in 0..ty.lanes {
-                let off = (i as i32) * esz;
-                asm.ldr_off(A64Reg::X11, A64Reg::X9, off, l2, A64Reg::X17);
+            for off in (0..ty.total_bytes()).step_by(16) {
+                asm.ldr_q(0, A64Reg::X9, off);
                 if matches!(op, SimdOp::Sqrt) {
-                    asm.fmov_gpr_to_fp(0, A64Reg::X11, is64);
-                    asm.fsqrt(0, 0, is64);
-                    asm.fmov_fp_to_gpr(A64Reg::X11, 0, is64);
+                    asm.fsqrt_vec(0, 0, is64);
                 }
-                asm.str_off(A64Reg::X11, A64Reg::X10, off, l2, A64Reg::X17);
+                asm.str_q(0, A64Reg::X10, off);
             }
         }
         MirInst::SimdReduce { dst, op, src, ty } => {
@@ -1889,32 +2228,48 @@ fn lower_inst_arm64(
             let esz = ty.elem.byte_size() as i32;
             let l2 = prim_size_log2(ty.elem);
             layout.slot_addr(asm, *src, A64Reg::X9);
-            asm.ldr_off(A64Reg::X10, A64Reg::X9, 0, l2, A64Reg::X17);
-            asm.fmov_gpr_to_fp(0, A64Reg::X10, is64);
-            for i in 1..ty.lanes {
-                asm.ldr_off(A64Reg::X10, A64Reg::X9, (i as i32) * esz, l2, A64Reg::X17);
-                asm.fmov_gpr_to_fp(1, A64Reg::X10, is64);
-                let fopc = match op { SimdOp::HMax => 4, _ => 2 }; // FMAX or FADD
-                asm.fp_bin(fopc, 0, 0, 1, is64);
+            if is_float_prim(ty.elem) {
+                // Exact pairwise reduction matching `hsum_f32_exact`/`hsum_f64_exact` & `hmax` in `ref_eval.rs`!
+                let vd = layout.fp_reg[*dst as usize].unwrap_or(0);
+                asm.ldr_fp_off(vd, A64Reg::X9, 0, is64, A64Reg::X17);
+                for i in 1..ty.lanes {
+                    asm.ldr_fp_off(1, A64Reg::X9, (i as i32) * esz, is64, A64Reg::X17);
+                    let fopc = match op { SimdOp::HMax => 4, _ => 2 };
+                    asm.fp_bin(fopc, vd, vd, 1, is64);
+                }
+                if layout.fp_reg[*dst as usize].is_none() {
+                    layout.store_fp(asm, *dst, vd, is64);
+                }
+            } else {
+                asm.ldr_off(A64Reg::X10, A64Reg::X9, 0, l2, A64Reg::X17);
+                for i in 1..ty.lanes {
+                    asm.ldr_off(A64Reg::X11, A64Reg::X9, (i as i32) * esz, l2, A64Reg::X17);
+                    asm.add_rr(A64Reg::X10, A64Reg::X10, A64Reg::X11, l2 == 3);
+                }
+                layout.store_gpr(asm, *dst, A64Reg::X10);
+                invalidate_dst_zbf(zbf, *dst);
             }
-            asm.fmov_fp_to_gpr(A64Reg::X10, 0, is64);
-            layout.store_gpr(asm, *dst, A64Reg::X10);
         }
         MirInst::SimdSelect { dst, mask, a, b, ty } => {
+            // `mask` is a scalar `u64` bitmask (bit `i` selects lane `i` from `a` else `b`, matching `ref_eval.rs`!)
             let esz = ty.elem.byte_size() as i32;
             let l2 = prim_size_log2(ty.elem);
-            layout.slot_addr(asm, *mask, A64Reg::X9);
+            layout.load_gpr_into(asm, *mask, A64Reg::X13);
             layout.slot_addr(asm, *a, A64Reg::X10);
             layout.slot_addr(asm, *b, A64Reg::X11);
             layout.slot_addr(asm, *dst, A64Reg::X12);
             for i in 0..ty.lanes {
                 let off = (i as i32) * esz;
-                asm.ldr_off(A64Reg::X13, A64Reg::X9, off, l2, A64Reg::X17);
                 asm.ldr_off(A64Reg::X14, A64Reg::X10, off, l2, A64Reg::X17);
                 asm.ldr_off(A64Reg::X15, A64Reg::X11, off, l2, A64Reg::X17);
-                asm.cmp_imm12(A64Reg::X13, 0, l2 == 3);
-                asm.csel(A64Reg::X14, A64Reg::X14, A64Reg::X15, A64Cond::Ne, l2 == 3);
+                let take_a = asm.new_label();
+                let done_lane = asm.new_label();
+                asm.tbnz(A64Reg::X13, i as u32, take_a);
+                asm.str_off(A64Reg::X15, A64Reg::X12, off, l2, A64Reg::X17);
+                asm.b(done_lane);
+                asm.bind_label(take_a);
                 asm.str_off(A64Reg::X14, A64Reg::X12, off, l2, A64Reg::X17);
+                asm.bind_label(done_lane);
             }
         }
         MirInst::LeaseEnter { .. } | MirInst::LeaseExit { .. } | MirInst::LoopHint { .. } => {}
@@ -2055,6 +2410,7 @@ fn lower_atomic_arm64(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_simd_bin_arm64(
     asm: &mut Arm64Asm,
     layout: &Arm64FnLayout,
@@ -2063,57 +2419,90 @@ fn lower_simd_bin_arm64(
     lhs: VReg,
     rhs: VReg,
     ty: SimdType,
+    zbf: &mut Arm64Zbf,
 ) -> Result<(), String> {
     let is64 = ty.elem == PrimType::F64;
     let is_fp = is_float_prim(ty.elem);
-    let esz = ty.elem.byte_size() as i32;
-    let l2 = prim_size_log2(ty.elem);
     layout.slot_addr(asm, lhs, A64Reg::X9);
     layout.slot_addr(asm, rhs, A64Reg::X10);
+
+    // `Cmp*` returns a scalar `u64` bitmask (bit `i` = lane `i` matches, matching `ref_eval.rs`!)
+    if matches!(op, SimdOp::CmpLt | SimdOp::CmpLe | SimdOp::CmpEq | SimdOp::CmpGt | SimdOp::CmpGe | SimdOp::CmpNe) {
+        let esz = ty.elem.byte_size() as i32;
+        asm.mov_imm64(A64Reg::X14, 0);
+        for i in 0..ty.lanes {
+            let off = (i as i32) * esz;
+            asm.ldr_fp_off(0, A64Reg::X9, off, is64, A64Reg::X17);
+            asm.ldr_fp_off(1, A64Reg::X10, off, is64, A64Reg::X17);
+            asm.fcmp(0, 1, is64);
+            let cond = match op {
+                SimdOp::CmpLt => A64Cond::Mi,
+                SimdOp::CmpLe => A64Cond::Ls,
+                SimdOp::CmpEq => A64Cond::Eq,
+                SimdOp::CmpGt => A64Cond::Gt,
+                SimdOp::CmpGe => A64Cond::Ge,
+                _ => A64Cond::Ne,
+            };
+            asm.cset(A64Reg::X12, cond, true);
+            if i > 0 {
+                asm.lsl_imm(A64Reg::X12, A64Reg::X12, i as u32, true);
+            }
+            asm.orr_rr(A64Reg::X14, A64Reg::X14, A64Reg::X12, true);
+        }
+        layout.store_gpr(asm, dst, A64Reg::X14);
+        if let Some(r) = layout.vreg_reg[dst as usize] {
+            zbf.clear_reg(r);
+        }
+        return Ok(());
+    }
+
+    // 16-byte chunk-looped 128-bit NEON (`4s`/`2d`, strictly `q0..q2` scratch!)
     layout.slot_addr(asm, dst, A64Reg::X11);
-    for i in 0..ty.lanes {
-        let off = (i as i32) * esz;
-        asm.ldr_off(A64Reg::X12, A64Reg::X9, off, l2, A64Reg::X17);
-        asm.ldr_off(A64Reg::X13, A64Reg::X10, off, l2, A64Reg::X17);
+    for off in (0..ty.total_bytes()).step_by(16) {
+        asm.ldr_q(0, A64Reg::X9, off);
+        asm.ldr_q(1, A64Reg::X10, off);
         if is_fp {
-            asm.fmov_gpr_to_fp(0, A64Reg::X12, is64);
-            asm.fmov_gpr_to_fp(1, A64Reg::X13, is64);
             match op {
-                SimdOp::Add => { asm.fp_bin(2, 0, 0, 1, is64); asm.fmov_fp_to_gpr(A64Reg::X12, 0, is64); }
-                SimdOp::Sub => { asm.fp_bin(3, 0, 0, 1, is64); asm.fmov_fp_to_gpr(A64Reg::X12, 0, is64); }
-                SimdOp::Mul => { asm.fp_bin(0, 0, 0, 1, is64); asm.fmov_fp_to_gpr(A64Reg::X12, 0, is64); }
-                SimdOp::Div => { asm.fp_bin(1, 0, 0, 1, is64); asm.fmov_fp_to_gpr(A64Reg::X12, 0, is64); }
-                SimdOp::FastMin | SimdOp::IeeeMin => { asm.fp_bin(5, 0, 0, 1, is64); asm.fmov_fp_to_gpr(A64Reg::X12, 0, is64); }
-                SimdOp::FastMax | SimdOp::IeeeMax => { asm.fp_bin(4, 0, 0, 1, is64); asm.fmov_fp_to_gpr(A64Reg::X12, 0, is64); }
-                SimdOp::BitAnd => asm.and_rr(A64Reg::X12, A64Reg::X12, A64Reg::X13, is64),
-                SimdOp::BitOr => asm.orr_rr(A64Reg::X12, A64Reg::X12, A64Reg::X13, is64),
-                SimdOp::BitXor => asm.eor_rr(A64Reg::X12, A64Reg::X12, A64Reg::X13, is64),
-                SimdOp::CmpLt | SimdOp::CmpLe | SimdOp::CmpEq | SimdOp::CmpGt | SimdOp::CmpGe | SimdOp::CmpNe => {
-                    asm.fcmp(0, 1, is64);
-                    let cond = match op {
-                        SimdOp::CmpLt => A64Cond::Mi, SimdOp::CmpLe => A64Cond::Ls,
-                        SimdOp::CmpEq => A64Cond::Eq, SimdOp::CmpGt => A64Cond::Gt,
-                        SimdOp::CmpGe => A64Cond::Ge, _ => A64Cond::Ne,
-                    };
-                    asm.mov_imm64(A64Reg::X14, u64::MAX);
-                    asm.mov_imm64(A64Reg::X15, 0);
-                    asm.csel(A64Reg::X12, A64Reg::X14, A64Reg::X15, cond, is64);
+                SimdOp::Add => { asm.fadd_vec(0, 0, 1, is64); asm.str_q(0, A64Reg::X11, off); }
+                SimdOp::Sub => { asm.fsub_vec(0, 0, 1, is64); asm.str_q(0, A64Reg::X11, off); }
+                SimdOp::Mul => { asm.fmul_vec(0, 0, 1, is64); asm.str_q(0, A64Reg::X11, off); }
+                SimdOp::Div => { asm.fdiv_vec(0, 0, 1, is64); asm.str_q(0, A64Reg::X11, off); }
+                // Bit-exact `if a < b { a } else { b }` via `fcmgt(b, a)` + `bsl` (handles NaN & `-0.0`!)
+                SimdOp::FastMin => {
+                    asm.fcmgt_vec(2, 1, 0, is64);
+                    asm.bsl_16b(2, 0, 1);
+                    asm.str_q(2, A64Reg::X11, off);
                 }
-                _ => {}
+                // Bit-exact `if a > b { a } else { b }` via `fcmgt(a, b)` + `bsl`!
+                SimdOp::FastMax => {
+                    asm.fcmgt_vec(2, 0, 1, is64);
+                    asm.bsl_16b(2, 0, 1);
+                    asm.str_q(2, A64Reg::X11, off);
+                }
+                SimdOp::IeeeMin => { asm.fmin_vec(0, 0, 1, is64); asm.str_q(0, A64Reg::X11, off); }
+                SimdOp::IeeeMax => { asm.fmax_vec(0, 0, 1, is64); asm.str_q(0, A64Reg::X11, off); }
+                SimdOp::BitAnd => { asm.and_16b(0, 0, 1); asm.str_q(0, A64Reg::X11, off); }
+                SimdOp::BitOr => { asm.orr_16b(0, 0, 1); asm.str_q(0, A64Reg::X11, off); }
+                SimdOp::BitXor => { asm.eor_16b(0, 0, 1); asm.str_q(0, A64Reg::X11, off); }
+                _ => return Err(format!("arm64: unsupported fp SimdOp {:?}", op)),
             }
         } else {
-            let i64b = l2 == 3;
+            let is64_int = ty.elem.byte_size() == 8;
             match op {
-                SimdOp::Add => asm.add_rr(A64Reg::X12, A64Reg::X12, A64Reg::X13, i64b),
-                SimdOp::Sub => asm.sub_rr(A64Reg::X12, A64Reg::X12, A64Reg::X13, i64b),
-                SimdOp::Mul => asm.mul(A64Reg::X12, A64Reg::X12, A64Reg::X13, i64b),
-                SimdOp::BitAnd => asm.and_rr(A64Reg::X12, A64Reg::X12, A64Reg::X13, i64b),
-                SimdOp::BitOr => asm.orr_rr(A64Reg::X12, A64Reg::X12, A64Reg::X13, i64b),
-                SimdOp::BitXor => asm.eor_rr(A64Reg::X12, A64Reg::X12, A64Reg::X13, i64b),
-                _ => {}
+                SimdOp::Add => {
+                    if is64_int { asm.add_2d(0, 0, 1); } else { asm.add_4s(0, 0, 1); }
+                }
+                SimdOp::Sub => {
+                    if is64_int { asm.sub_2d(0, 0, 1); } else { asm.sub_4s(0, 0, 1); }
+                }
+                SimdOp::Mul if !is64_int => asm.mul_4s(0, 0, 1),
+                SimdOp::BitAnd => asm.and_16b(0, 0, 1),
+                SimdOp::BitOr => asm.orr_16b(0, 0, 1),
+                SimdOp::BitXor => asm.eor_16b(0, 0, 1),
+                _ => return Err(format!("arm64: unsupported int SimdOp {:?}", op)),
             }
+            asm.str_q(0, A64Reg::X11, off);
         }
-        asm.str_off(A64Reg::X12, A64Reg::X11, off, l2, A64Reg::X17);
     }
     Ok(())
 }
@@ -2288,8 +2677,7 @@ fn lower_call_arm64(
         load_flat_arg(asm, arg, ARG_GPRS[gi]);
     }
     for (fi, &(v, is64)) in fp_args.iter().enumerate() {
-        layout.load_gpr_into(asm, v, A64Reg::X9);
-        asm.fmov_gpr_to_fp(fi as u8, A64Reg::X9, is64);
+        layout.load_fp_into(asm, v, fi as u8, is64);
     }
 
     if let Some(&lbl) = fn_labels.get(callee) {
@@ -2329,8 +2717,7 @@ fn lower_call_arm64(
         match ret_ty {
             MirType::Prim(PrimType::Void) => {}
             MirType::Prim(pt) if is_float_prim(*pt) => {
-                asm.fmov_fp_to_gpr(A64Reg::X9, 0, *pt == PrimType::F64);
-                layout.store_gpr(asm, d, A64Reg::X9);
+                layout.store_fp(asm, d, 0, *pt == PrimType::F64);
             }
             MirType::Slice { .. } | MirType::MutSlice { .. } | MirType::Table { .. } => {
                 layout.store_gpr(asm, d, A64Reg::X0);

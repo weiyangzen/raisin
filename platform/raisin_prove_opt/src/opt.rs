@@ -16,8 +16,11 @@ pub enum OptLevel {
 #[derive(Debug, Clone, Default)]
 pub struct OptStats {
     pub const_folded: usize,
+    pub float_folded: usize,
     pub strength_reduced: usize,
     pub copies_propagated: usize,
+    pub gvn_folded: usize,
+    pub local_dse_removed: usize,
     pub dce_removed: usize,
     pub inlined_calls: usize,
     pub vectorizable_loops: usize,
@@ -30,25 +33,32 @@ pub struct PassConfig {
     pub copy_prop: bool,
     pub strength_reduce: bool,
     pub copy_coalesce: bool,
+    pub gvn: bool,
+    pub local_dse: bool,
     pub dce: bool,
     pub inline: bool,
     pub vector_hints: bool,
+    pub verify_each_pass: bool,
 }
 
 impl PassConfig {
     pub fn for_level(level: OptLevel) -> Self {
+        let verify_each_pass = cfg!(debug_assertions);
         match level {
             OptLevel::O0 => Self {
                 const_fold: false, copy_prop: false, strength_reduce: false,
-                copy_coalesce: false, dce: false, inline: false, vector_hints: false,
+                copy_coalesce: false, gvn: false, local_dse: false,
+                dce: false, inline: false, vector_hints: false, verify_each_pass,
             },
             OptLevel::O2 => Self {
                 const_fold: true, copy_prop: true, strength_reduce: true,
-                copy_coalesce: true, dce: true, inline: true, vector_hints: false,
+                copy_coalesce: true, gvn: true, local_dse: true,
+                dce: true, inline: true, vector_hints: false, verify_each_pass,
             },
             OptLevel::O3 => Self {
                 const_fold: true, copy_prop: true, strength_reduce: true,
-                copy_coalesce: true, dce: true, inline: true, vector_hints: true,
+                copy_coalesce: true, gvn: true, local_dse: true,
+                dce: true, inline: true, vector_hints: true, verify_each_pass,
             },
         }
     }
@@ -61,7 +71,12 @@ pub fn optimize_module(module: &mut MirModule, level: OptLevel) -> OptStats {
 pub fn optimize_module_with_config(module: &mut MirModule, cfg: PassConfig) -> OptStats {
     let t0 = std::time::Instant::now();
     let mut stats = OptStats::default();
-    if !(cfg.const_fold || cfg.copy_prop || cfg.strength_reduce || cfg.copy_coalesce || cfg.dce || cfg.inline || cfg.vector_hints) {
+    if !(cfg.const_fold || cfg.copy_prop || cfg.strength_reduce || cfg.copy_coalesce || cfg.gvn || cfg.local_dse || cfg.dce || cfg.inline || cfg.vector_hints) {
+        if cfg.verify_each_pass {
+            if let Err(e) = verify_mir(module) {
+                panic!("MIR verification failed at O0: {}", e);
+            }
+        }
         stats.elapsed_us = t0.elapsed().as_micros() as u64;
         return stats;
     }
@@ -108,8 +123,21 @@ pub fn optimize_module_with_config(module: &mut MirModule, cfg: PassConfig) -> O
             }
         }
     }
+    if cfg.verify_each_pass {
+        if let Err(e) = verify_mir(module) {
+            panic!("MIR verification failed after optimize_module_with_config: {}", e);
+        }
+    }
     stats.elapsed_us = t0.elapsed().as_micros() as u64;
     stats
+}
+
+pub fn run_gvn(module: &mut MirModule) -> OptStats {
+    optimize_module_with_config(module, PassConfig { gvn: true, ..PassConfig::for_level(OptLevel::O0) })
+}
+
+pub fn run_local_dse(module: &mut MirModule) -> OptStats {
+    optimize_module_with_config(module, PassConfig { local_dse: true, ..PassConfig::for_level(OptLevel::O0) })
 }
 
 pub fn run_const_fold(module: &mut MirModule) -> OptStats {
@@ -155,6 +183,7 @@ fn optimize_fn(
 
     // Global single-def immutable constants & constant ArenaAllocSlice lengths (survives across block boundaries!)
     let mut global_ints: Vec<Option<(PrimType, u64)>> = vec![None; nregs];
+    let mut global_floats: Vec<Option<(PrimType, u64)>> = vec![None; nregs];
     let mut global_bools: Vec<Option<bool>> = vec![None; nregs];
     let mut global_slice_len: Vec<Option<u64>> = vec![None; nregs];
     if cfg.const_fold {
@@ -169,6 +198,9 @@ fn optimize_fn(
                             _ => val,
                         };
                         global_ints[dst as usize] = Some((ty, norm));
+                    }
+                    MirInst::ConstFloat { dst, ty, bits } if (dst as usize) < nregs && defs[dst as usize] == 1 => {
+                        global_floats[dst as usize] = Some((ty, bits));
                     }
                     MirInst::ConstBool { dst, val } if (dst as usize) < nregs && defs[dst as usize] == 1 => {
                         global_bools[dst as usize] = Some(val);
@@ -187,6 +219,10 @@ fn optimize_fn(
                         if di < nregs && si < nregs && defs[di] == 1 {
                             if global_ints[di].is_none() && global_ints[si].is_some() {
                                 global_ints[di] = global_ints[si];
+                                chg = true;
+                            }
+                            if global_floats[di].is_none() && global_floats[si].is_some() {
+                                global_floats[di] = global_floats[si];
                                 chg = true;
                             }
                             if global_bools[di].is_none() && global_bools[si].is_some() {
@@ -233,6 +269,7 @@ fn optimize_fn(
 
     // Dense per-block constant, copy & struct SROA tables (seeded with global constants, O(touched) restore!)
     let mut const_ints: Vec<Option<(PrimType, u64)>> = global_ints.clone();
+    let mut const_floats: Vec<Option<(PrimType, u64)>> = global_floats.clone();
     let mut const_bools: Vec<Option<bool>> = global_bools.clone();
     let mut copy_map: Vec<Option<VReg>> = vec![None; nregs];
     let mut agg_fields: Vec<Option<Vec<VReg>>> = vec![None; nregs];
@@ -245,6 +282,7 @@ fn optimize_fn(
     for bb in &mut f.blocks {
         for &idx in &touched {
             if idx < const_ints.len() { const_ints[idx] = global_ints.get(idx).copied().flatten(); }
+            if idx < const_floats.len() { const_floats[idx] = global_floats.get(idx).copied().flatten(); }
             if idx < const_bools.len() { const_bools[idx] = global_bools.get(idx).copied().flatten(); }
             if idx < copy_map.len() { copy_map[idx] = None; }
             if idx < agg_fields.len() { agg_fields[idx] = None; }
@@ -441,6 +479,7 @@ fn optimize_fn(
             if let Some(def_r) = opt_inst_dst(&inst) {
                 let di = def_r as usize;
                 if di < const_ints.len() { const_ints[di] = None; }
+                if di < const_floats.len() { const_floats[di] = None; }
                 if di < const_bools.len() { const_bools[di] = None; }
                 if di < copy_map.len() { copy_map[di] = None; }
                 if di < agg_fields.len() { agg_fields[di] = None; }
@@ -466,6 +505,7 @@ fn optimize_fn(
             if let Some(def_r) = extra_killed {
                 let di = def_r as usize;
                 if di < const_ints.len() { const_ints[di] = None; }
+                if di < const_floats.len() { const_floats[di] = None; }
                 if di < const_bools.len() { const_bools[di] = None; }
                 if di < copy_map.len() { copy_map[di] = None; }
                 if di < agg_fields.len() { agg_fields[di] = None; }
@@ -480,24 +520,24 @@ fn optimize_fn(
                     }
                 }
             }
-            if let MirInst::Call { callee, args, is_extern, .. } = &inst {
-                if !*is_extern {
-                    if let Some(mask) = fn_inout_masks.get(callee.as_str()) {
-                        for (idx, &a) in args.iter().enumerate() {
-                            if mask.get(idx).copied().unwrap_or(false) {
-                                let ai = a as usize;
-                                if ai < const_ints.len() { const_ints[ai] = None; }
-                                if ai < const_bools.len() { const_bools[ai] = None; }
-                                if ai < copy_map.len() { copy_map[ai] = None; }
-                                if ai < agg_fields.len() { agg_fields[ai] = None; }
-                                for &ti in &touched {
-                                    if copy_map.get(ti).copied().flatten() == Some(a) {
-                                        copy_map[ti] = None;
-                                    }
-                                    if let Some(Some(flds)) = agg_fields.get(ti) {
-                                        if flds.contains(&a) {
-                                            agg_fields[ti] = None;
-                                        }
+            // Wave-26 (`P0-TRAP-08`): Apply `fn_inout_masks` to BOTH internal AND `extern` calls!
+            if let MirInst::Call { callee, args, .. } = &inst {
+                if let Some(mask) = fn_inout_masks.get(callee.as_str()) {
+                    for (idx, &a) in args.iter().enumerate() {
+                        if mask.get(idx).copied().unwrap_or(false) {
+                            let ai = a as usize;
+                            if ai < const_ints.len() { const_ints[ai] = None; }
+                            if ai < const_floats.len() { const_floats[ai] = None; }
+                            if ai < const_bools.len() { const_bools[ai] = None; }
+                            if ai < copy_map.len() { copy_map[ai] = None; }
+                            if ai < agg_fields.len() { agg_fields[ai] = None; }
+                            for &ti in &touched {
+                                if copy_map.get(ti).copied().flatten() == Some(a) {
+                                    copy_map[ti] = None;
+                                }
+                                if let Some(Some(flds)) = agg_fields.get(ti) {
+                                    if flds.contains(&a) {
+                                        agg_fields[ti] = None;
                                     }
                                 }
                             }
@@ -515,14 +555,25 @@ fn optimize_fn(
                         _ => val,
                     };
                     const_ints[di] = Some((ty, norm_val));
+                    const_floats[di] = None;
                     const_bools[di] = None;
                     copy_map[di] = None;
                     touched.push(di);
                     out.push(MirInst::ConstInt { dst, ty, val: norm_val });
                 }
+                MirInst::ConstFloat { dst, ty, bits } => {
+                    let di = dst as usize;
+                    const_ints[di] = None;
+                    const_floats[di] = Some((ty, bits));
+                    const_bools[di] = None;
+                    copy_map[di] = None;
+                    touched.push(di);
+                    out.push(MirInst::ConstFloat { dst, ty, bits });
+                }
                 MirInst::ConstBool { dst, val } => {
                     let di = dst as usize;
                     const_ints[di] = None;
+                    const_floats[di] = None;
                     const_bools[di] = Some(val);
                     copy_map[di] = None;
                     touched.push(di);
@@ -658,6 +709,7 @@ fn optimize_fn(
                     let di = dst as usize;
                     let si = src as usize;
                     const_ints[di] = const_ints[si];
+                    const_floats[di] = const_floats[si];
                     const_bools[di] = const_bools[si];
                     if si < agg_fields.len() { agg_fields[di] = agg_fields[si].clone(); }
                     if cfg.copy_prop && dst != src && (matches!(ty, MirType::Struct(_)) || (!is_named[di] && !is_named[si] && matches!(ty, MirType::Prim(_) | MirType::Simd(_)))) {
@@ -672,6 +724,7 @@ fn optimize_fn(
                     let di = dst as usize;
                     copy_map[di] = None;
                     const_ints[di] = None;
+                    const_floats[di] = None;
                     const_bools[di] = None;
                     touched.push(di);
                     if cfg.const_fold {
@@ -691,6 +744,19 @@ fn optimize_fn(
                                 out.push(MirInst::ConstInt { dst, ty, val: folded });
                                 continue;
                             }
+                        } else if op == UnaryOp::Neg && ty.is_float() {
+                            if let Some((_, fb)) = const_floats.get(src as usize).and_then(|&x| x) {
+                                let nbits = if ty == PrimType::F32 {
+                                    (-f32::from_bits(fb as u32)).to_bits() as u64
+                                } else {
+                                    (-f64::from_bits(fb)).to_bits()
+                                };
+                                const_floats[di] = Some((ty, nbits));
+                                stats.const_folded += 1;
+                                stats.float_folded += 1;
+                                out.push(MirInst::ConstFloat { dst, ty, bits: nbits });
+                                continue;
+                            }
                         }
                     }
                     out.push(MirInst::Unary { dst, op, src, ty, span });
@@ -699,25 +765,62 @@ fn optimize_fn(
                     let di = dst as usize;
                     copy_map[di] = None;
                     const_ints[di] = None;
+                    const_floats[di] = None;
                     const_bools[di] = None;
                     touched.push(di);
-                    if cfg.const_fold && from.is_int() && to.is_int() {
-                        if let Some((_, iv)) = const_ints.get(src as usize).and_then(|&x| x) {
-                            let v64 = match from {
-                                PrimType::U8 => iv & 0xFF,
-                                PrimType::U32 => iv & 0xFFFF_FFFF,
-                                PrimType::I32 => (iv as u32 as i32) as i64 as u64,
-                                _ => iv,
-                            };
-                            let folded = match to {
-                                PrimType::U8 => v64 & 0xFF,
-                                PrimType::I32 | PrimType::U32 => v64 & 0xFFFF_FFFF,
-                                _ => v64,
-                            };
-                            const_ints[di] = Some((to, folded));
-                            stats.const_folded += 1;
-                            out.push(MirInst::ConstInt { dst, ty: to, val: folded });
-                            continue;
+                    if cfg.const_fold {
+                        if from.is_int() && to.is_int() {
+                            if let Some((_, iv)) = const_ints.get(src as usize).and_then(|&x| x) {
+                                let v64 = match from {
+                                    PrimType::U8 => iv & 0xFF,
+                                    PrimType::U32 => iv & 0xFFFF_FFFF,
+                                    PrimType::I32 => (iv as u32 as i32) as i64 as u64,
+                                    _ => iv,
+                                };
+                                let folded = match to {
+                                    PrimType::U8 => v64 & 0xFF,
+                                    PrimType::I32 | PrimType::U32 => v64 & 0xFFFF_FFFF,
+                                    _ => v64,
+                                };
+                                const_ints[di] = Some((to, folded));
+                                stats.const_folded += 1;
+                                out.push(MirInst::ConstInt { dst, ty: to, val: folded });
+                                continue;
+                            }
+                        } else if from.is_int() && to.is_float() {
+                            if let Some((_, iv)) = const_ints.get(src as usize).and_then(|&x| x) {
+                                let nbits = match (from, to) {
+                                    (PrimType::U8, PrimType::F32) => ((iv & 0xFF) as f32).to_bits() as u64,
+                                    (PrimType::U8, PrimType::F64) => ((iv & 0xFF) as f64).to_bits(),
+                                    (PrimType::U32, PrimType::F32) => ((iv as u32) as f32).to_bits() as u64,
+                                    (PrimType::U32, PrimType::F64) => ((iv as u32) as f64).to_bits(),
+                                    (PrimType::I32, PrimType::F32) => ((iv as u32 as i32) as f32).to_bits() as u64,
+                                    (PrimType::I32, PrimType::F64) => ((iv as u32 as i32) as f64).to_bits(),
+                                    (PrimType::I64, PrimType::F32) => ((iv as i64) as f32).to_bits() as u64,
+                                    (PrimType::I64, PrimType::F64) => ((iv as i64) as f64).to_bits(),
+                                    (PrimType::U64, PrimType::F32) => (iv as f32).to_bits() as u64,
+                                    (PrimType::U64, PrimType::F64) => (iv as f64).to_bits(),
+                                    _ => 0,
+                                };
+                                const_floats[di] = Some((to, nbits));
+                                stats.const_folded += 1;
+                                stats.float_folded += 1;
+                                out.push(MirInst::ConstFloat { dst, ty: to, bits: nbits });
+                                continue;
+                            }
+                        } else if from.is_float() && to.is_float() {
+                            if let Some((_, fb)) = const_floats.get(src as usize).and_then(|&x| x) {
+                                let nbits = match (from, to) {
+                                    (PrimType::F32, PrimType::F64) => (f32::from_bits(fb as u32) as f64).to_bits(),
+                                    (PrimType::F64, PrimType::F32) => (f64::from_bits(fb) as f32).to_bits() as u64,
+                                    _ => fb,
+                                };
+                                const_floats[di] = Some((to, nbits));
+                                stats.const_folded += 1;
+                                stats.float_folded += 1;
+                                out.push(MirInst::ConstFloat { dst, ty: to, bits: nbits });
+                                continue;
+                            }
                         }
                     }
                     out.push(MirInst::Cast { dst, src, from, to, span });
@@ -726,14 +829,32 @@ fn optimize_fn(
                     let di = dst as usize;
                     copy_map[di] = None;
                     const_ints[di] = None;
+                    const_floats[di] = None;
                     const_bools[di] = None;
                     touched.push(di);
 
                     let lc = const_ints.get(lhs as usize).and_then(|&x| x);
                     let rc = const_ints.get(rhs as usize).and_then(|&x| x);
+                    let lfc = const_floats.get(lhs as usize).and_then(|&x| x);
+                    let rfc = const_floats.get(rhs as usize).and_then(|&x| x);
 
                     if cfg.const_fold {
-                        if let (Some((_, lv)), Some((_, rv))) = (lc, rc) {
+                        if let (Some((lty, lfb)), Some((_, rfb))) = (lfc, rfc) {
+                            if let Some(nbits) = fold_float_bin(op, lfb, rfb, lty) {
+                                const_floats[di] = Some((lty, nbits));
+                                stats.const_folded += 1;
+                                stats.float_folded += 1;
+                                out.push(MirInst::ConstFloat { dst, ty: lty, bits: nbits });
+                                continue;
+                            }
+                            if let Some(bval) = fold_float_cmp(op, lfb, rfb, lty) {
+                                const_bools[di] = Some(bval);
+                                stats.const_folded += 1;
+                                stats.float_folded += 1;
+                                out.push(MirInst::ConstBool { dst, val: bval });
+                                continue;
+                            }
+                        } else if let (Some((_, lv)), Some((_, rv))) = (lc, rc) {
                             if let Some(folded) = fold_int_bin(op, lv, rv, ty) {
                                 const_ints[di] = Some((ty, folded));
                                 stats.const_folded += 1;
@@ -832,8 +953,10 @@ fn optimize_fn(
                                         f.vreg_types.push(MirType::Prim(PrimType::U64));
                                         is_named.push(false);
                                         const_ints.push(val_c.map(|v| (PrimType::U64, v)));
+                                        const_floats.push(None);
                                         const_bools.push(None);
                                         global_ints.push(None);
+                                        global_floats.push(None);
                                         global_bools.push(None);
                                         global_slice_len.push(None);
                                         copy_map.push(None);
@@ -881,8 +1004,10 @@ fn optimize_fn(
                                         f.vreg_types.push(MirType::Prim(PrimType::U64));
                                         is_named.push(false);
                                         const_ints.push(val_c.map(|v| (PrimType::U64, v)));
+                                        const_floats.push(None);
                                         const_bools.push(None);
                                         global_ints.push(None);
+                                        global_floats.push(None);
                                         global_bools.push(None);
                                         global_slice_len.push(None);
                                         copy_map.push(None);
@@ -1183,6 +1308,14 @@ fn optimize_fn(
         coalesce_single_def_copies(f, fn_inout_masks, nregs, &is_named, stats);
     }
 
+    // Wave-26 (`PLT-029`): Single-def pure Dominator GVN/CSE + non-SSA kill-safe intra-block Local DSE!
+    if cfg.gvn {
+        gvn_dominator_fn(f, fn_inout_masks, stats);
+    }
+    if cfg.local_dse {
+        local_dse_fn(f, stats);
+    }
+
     // Pass 3: Backward Mark-Sweep Live-Root Dead Code Elimination (F42: Pure ∧ Total only —
     // never DCE trapping Div/Rem, SliceLen, SubSlice, ByteLoad/Store, MemCopy, crypto kernels,
     // Call/OsCall, Arena/Lease ops, LoopHint, or InoutWriteBack; eliminates dead SROA/phi cycles!).
@@ -1443,6 +1576,422 @@ fn fold_int_cmp(op: BinOp, a: u64, b: u64, ty: PrimType) -> Option<bool> {
         _ => return None,
     };
     Some(r)
+}
+
+/// Wave-26 (`PLT-029`, `[MISSING-GEM-4]`): Bit-exact IEEE-754 float binary constant folding matching `ref_eval.rs`.
+fn fold_float_bin(op: BinOp, a_bits: u64, b_bits: u64, ty: PrimType) -> Option<u64> {
+    match ty {
+        PrimType::F32 => {
+            let a = f32::from_bits(a_bits as u32);
+            let b = f32::from_bits(b_bits as u32);
+            let r = match op {
+                BinOp::Add => a + b,
+                BinOp::Sub => a - b,
+                BinOp::Mul => a * b,
+                BinOp::Div => a / b,
+                _ => return None,
+            };
+            Some(r.to_bits() as u64)
+        }
+        PrimType::F64 => {
+            let a = f64::from_bits(a_bits);
+            let b = f64::from_bits(b_bits);
+            let r = match op {
+                BinOp::Add => a + b,
+                BinOp::Sub => a - b,
+                BinOp::Mul => a * b,
+                BinOp::Div => a / b,
+                _ => return None,
+            };
+            Some(r.to_bits())
+        }
+        _ => None,
+    }
+}
+
+/// Wave-26 (`PLT-029`, `[MISSING-GEM-4]`): Bit-exact IEEE-754 float comparison folding matching `ref_eval.rs`.
+fn fold_float_cmp(op: BinOp, a_bits: u64, b_bits: u64, ty: PrimType) -> Option<bool> {
+    match ty {
+        PrimType::F32 => {
+            let a = f32::from_bits(a_bits as u32);
+            let b = f32::from_bits(b_bits as u32);
+            Some(match op {
+                BinOp::Eq => a == b,
+                BinOp::Ne => a != b,
+                BinOp::Lt => a < b,
+                BinOp::Le => a <= b,
+                BinOp::Gt => a > b,
+                BinOp::Ge => a >= b,
+                _ => return None,
+            })
+        }
+        PrimType::F64 => {
+            let a = f64::from_bits(a_bits);
+            let b = f64::from_bits(b_bits);
+            Some(match op {
+                BinOp::Eq => a == b,
+                BinOp::Ne => a != b,
+                BinOp::Lt => a < b,
+                BinOp::Le => a <= b,
+                BinOp::Gt => a > b,
+                BinOp::Ge => a >= b,
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum GvnKey {
+    ConstInt(PrimType, u64),
+    ConstFloat(PrimType, u64),
+    ConstBool(bool),
+    Unary(UnaryOp, PrimType, VReg),
+    Binary(BinOp, PrimType, VReg, VReg),
+    Cast(PrimType, PrimType, VReg),
+    SimdBroadcast(SimdType, VReg),
+    SimdBin(SimdOp, SimdType, VReg, VReg),
+    SimdFma(SimdType, VReg, VReg, VReg),
+}
+
+fn is_comm_binop(op: BinOp, ty: PrimType) -> bool {
+    if ty.is_float() {
+        return matches!(op, BinOp::Add | BinOp::Mul | BinOp::Eq | BinOp::Ne);
+    }
+    matches!(
+        op,
+        BinOp::Add | BinOp::AddWrap | BinOp::Mul | BinOp::MulWrap
+            | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Eq | BinOp::Ne
+    )
+}
+
+/// Wave-26 (`PLT-029`, Carbon `P0-TRAP-01` + `P0-TRAP-08` + `P1-FIX-05`):
+/// Non-SSA-safe Single-Def Pure Dominator GVN/CSE with O(I) DFS undo stack (zero `HashMap::clone`).
+fn gvn_dominator_fn(
+    f: &mut MirFn,
+    fn_inout_masks: &HashMap<String, Vec<bool>>,
+    stats: &mut OptStats,
+) {
+    let n_blocks = f.blocks.len();
+    let nregs = f.vreg_types.len();
+    if n_blocks == 0 || nregs == 0 {
+        return;
+    }
+    let mut defs = vec![0u32; nregs];
+    for p in &f.params {
+        if (p.vreg as usize) < nregs { defs[p.vreg as usize] = defs[p.vreg as usize].saturating_add(1); }
+        if let Some(lv) = p.len_vreg {
+            if (lv as usize) < nregs { defs[lv as usize] = defs[lv as usize].saturating_add(1); }
+        }
+    }
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            for_each_mir_def(inst, |d| {
+                if (d as usize) < nregs { defs[d as usize] = defs[d as usize].saturating_add(1); }
+            });
+            match inst {
+                MirInst::ArrayStore { base, .. } => {
+                    if (*base as usize) < nregs { defs[*base as usize] = defs[*base as usize].saturating_add(2); }
+                }
+                MirInst::Call { callee, args, .. } => {
+                    if let Some(mask) = fn_inout_masks.get(callee.as_str()) {
+                        for (idx, &a) in args.iter().enumerate() {
+                            if mask.get(idx).copied().unwrap_or(false) && (a as usize) < nregs {
+                                defs[a as usize] = defs[a as usize].saturating_add(2);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let is_sdef = |v: VReg| (v as usize) < nregs && defs[v as usize] == 1;
+
+    let mut id_to_idx: HashMap<BlockId, usize> = HashMap::with_capacity(n_blocks);
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        id_to_idx.insert(blk.id, bi);
+    }
+    let mut reach = vec![false; n_blocks];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+    let mut q = std::collections::VecDeque::new();
+    reach[0] = true;
+    q.push_back(0usize);
+    while let Some(bi) = q.pop_front() {
+        let mut add = |tid: BlockId| {
+            if let Some(&ti) = id_to_idx.get(&tid) {
+                preds[ti].push(bi);
+                if !reach[ti] {
+                    reach[ti] = true;
+                    q.push_back(ti);
+                }
+            }
+        };
+        match f.blocks[bi].term {
+            MirTerm::Goto(t) => add(t),
+            MirTerm::Branch { then_bb, else_bb, .. } => { add(then_bb); add(else_bb); }
+            MirTerm::Return(_) | MirTerm::Trap(_) => {}
+        }
+    }
+
+    let words = (n_blocks + 63) / 64;
+    let mut all_reach = vec![0u64; words];
+    for (i, &r) in reach.iter().enumerate() {
+        if r { all_reach[i >> 6] |= 1u64 << (i & 63); }
+    }
+    let mut doms: Vec<Vec<u64>> = vec![all_reach.clone(); n_blocks];
+    doms[0] = vec![0u64; words];
+    doms[0][0] = 1u64;
+    for i in 1..n_blocks {
+        if !reach[i] { doms[i] = vec![0u64; words]; }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in 1..n_blocks {
+            if !reach[bi] { continue; }
+            let mut cur = all_reach.clone();
+            let mut had_p = false;
+            for &pi in &preds[bi] {
+                if !reach[pi] { continue; }
+                had_p = true;
+                for w in 0..words { cur[w] &= doms[pi][w]; }
+            }
+            if !had_p { continue; }
+            cur[bi >> 6] |= 1u64 << (bi & 63);
+            if cur != doms[bi] {
+                doms[bi] = cur;
+                changed = true;
+            }
+        }
+    }
+    let dom_cnt: Vec<u32> = doms.iter().map(|d| d.iter().map(|w| w.count_ones()).sum()).collect();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+    for bi in 1..n_blocks {
+        if !reach[bi] { continue; }
+        let mut best_idom: Option<usize> = None;
+        let mut best_cnt = 0u32;
+        for (w, &bits) in doms[bi].iter().enumerate() {
+            let mut m = bits;
+            while m != 0 {
+                let tz = m.trailing_zeros() as usize;
+                let cand = (w << 6) + tz;
+                m &= m - 1;
+                if cand != bi && dom_cnt[cand] > best_cnt {
+                    best_cnt = dom_cnt[cand];
+                    best_idom = Some(cand);
+                }
+            }
+        }
+        if let Some(p) = best_idom {
+            children[p].push(bi);
+        }
+    }
+
+    let mut table: HashMap<GvnKey, VReg> = HashMap::new();
+    let mut undo: Vec<(GvnKey, Option<VReg>)> = Vec::new();
+    let mut stack: Vec<(usize, bool, usize)> = Vec::with_capacity(n_blocks * 2);
+    stack.push((0usize, false, 0usize));
+
+    while let Some((bi, exiting, mark)) = stack.pop() {
+        if exiting {
+            while undo.len() > mark {
+                let (k, prev) = undo.pop().unwrap();
+                match prev {
+                    Some(v) => { table.insert(k, v); }
+                    None => { table.remove(&k); }
+                }
+            }
+            continue;
+        }
+        let undo_mark = undo.len();
+        stack.push((bi, true, undo_mark));
+
+        for inst in &mut f.blocks[bi].insts {
+            let (dst_opt, key_opt, dst_ty): (Option<VReg>, Option<GvnKey>, Option<MirType>) = match *inst {
+                MirInst::ConstInt { dst, ty, val } if is_sdef(dst) => {
+                    (Some(dst), Some(GvnKey::ConstInt(ty, val)), Some(MirType::Prim(ty)))
+                }
+                MirInst::ConstFloat { dst, ty, bits } if is_sdef(dst) => {
+                    (Some(dst), Some(GvnKey::ConstFloat(ty, bits)), Some(MirType::Prim(ty)))
+                }
+                MirInst::ConstBool { dst, val } if is_sdef(dst) => {
+                    (Some(dst), Some(GvnKey::ConstBool(val)), Some(MirType::Prim(PrimType::Bool)))
+                }
+                MirInst::Unary { dst, op, src, ty, .. } if is_sdef(dst) && is_sdef(src) => {
+                    (Some(dst), Some(GvnKey::Unary(op, ty, src)), Some(MirType::Prim(ty)))
+                }
+                MirInst::Binary { dst, op, lhs, rhs, ty, no_overflow_proven, .. }
+                    if is_sdef(dst) && is_sdef(lhs) && is_sdef(rhs)
+                        && !matches!(op, BinOp::Div | BinOp::Rem)
+                        && (no_overflow_proven
+                            || ty.is_float()
+                            || matches!(
+                                op,
+                                BinOp::AddWrap | BinOp::SubWrap | BinOp::MulWrap
+                                    | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
+                                    | BinOp::Shl | BinOp::Shr
+                                    | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                                    | BinOp::And | BinOp::Or
+                            )) =>
+                {
+                    let (a, b) = if is_comm_binop(op, ty) && lhs > rhs { (rhs, lhs) } else { (lhs, rhs) };
+                    let rty = if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or) {
+                        MirType::Prim(PrimType::Bool)
+                    } else {
+                        MirType::Prim(ty)
+                    };
+                    (Some(dst), Some(GvnKey::Binary(op, ty, a, b)), Some(rty))
+                }
+                MirInst::Cast { dst, src, from, to, .. } if is_sdef(dst) && is_sdef(src) => {
+                    (Some(dst), Some(GvnKey::Cast(from, to, src)), Some(MirType::Prim(to)))
+                }
+                MirInst::SimdBroadcast { dst, scalar, ty } if is_sdef(dst) && is_sdef(scalar) => {
+                    (Some(dst), Some(GvnKey::SimdBroadcast(ty, scalar)), Some(MirType::Simd(ty)))
+                }
+                MirInst::SimdBin { dst, op, lhs, rhs, ty } if is_sdef(dst) && is_sdef(lhs) && is_sdef(rhs) => {
+                    let (a, b) = if matches!(op, SimdOp::Add | SimdOp::Mul) && lhs > rhs { (rhs, lhs) } else { (lhs, rhs) };
+                    let rty = if matches!(op, SimdOp::CmpLt | SimdOp::CmpLe | SimdOp::CmpGt | SimdOp::CmpGe | SimdOp::CmpEq) {
+                        MirType::Prim(PrimType::U64)
+                    } else {
+                        MirType::Simd(ty)
+                    };
+                    (Some(dst), Some(GvnKey::SimdBin(op, ty, a, b)), Some(rty))
+                }
+                MirInst::SimdFma { dst, a, b, c, ty } if is_sdef(dst) && is_sdef(a) && is_sdef(b) && is_sdef(c) => {
+                    (Some(dst), Some(GvnKey::SimdFma(ty, a, b, c)), Some(MirType::Simd(ty)))
+                }
+                _ => (None, None, None),
+            };
+            if let (Some(dst), Some(key), Some(rty)) = (dst_opt, key_opt, dst_ty) {
+                if let Some(&leader) = table.get(&key) {
+                    if leader != dst {
+                        if !matches!(key, GvnKey::ConstInt(..) | GvnKey::ConstFloat(..) | GvnKey::ConstBool(_)) {
+                            *inst = MirInst::Copy { dst, src: leader, ty: rty };
+                            stats.gvn_folded += 1;
+                        }
+                    }
+                } else {
+                    let prev = table.insert(key, dst);
+                    undo.push((key, prev));
+                }
+            }
+        }
+
+        for &ch in children[bi].iter().rev() {
+            stack.push((ch, false, 0));
+        }
+    }
+}
+
+/// Wave-26 (`PLT-029`, Carbon `P0-TRAP-04` + `P0-TRAP-07`):
+/// Non-SSA kill-safe intra-block Local DSE.
+fn local_dse_fn(f: &mut MirFn, stats: &mut OptStats) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum StoreKey {
+        Slice { base: VReg, col: Option<u32>, index: VReg },
+        Array { base: VReg, index: VReg },
+    }
+    impl StoreKey {
+        fn mentions(&self, v: VReg) -> bool {
+            match *self {
+                StoreKey::Slice { base, index, .. } | StoreKey::Array { base, index } => base == v || index == v,
+            }
+        }
+    }
+    fn is_pure_reg_barrier_free(inst: &MirInst) -> bool {
+        match inst {
+            MirInst::ConstInt { .. }
+            | MirInst::ConstFloat { .. }
+            | MirInst::ConstBool { .. }
+            | MirInst::Copy { .. }
+            | MirInst::Unary { .. }
+            | MirInst::Cast { .. }
+            | MirInst::SliceLen { .. }
+            | MirInst::SimdBroadcast { .. }
+            | MirInst::SimdBin { .. }
+            | MirInst::SimdFma { .. }
+            | MirInst::SimdUnary { .. }
+            | MirInst::SimdReduce { .. }
+            | MirInst::SimdSelect { .. }
+            | MirInst::Crc32c { .. }
+            | MirInst::AggregateMake { .. }
+            | MirInst::AggregateGet { .. }
+            | MirInst::BitRot { .. }
+            | MirInst::MulHiU64 { .. }
+            | MirInst::BitCtz64 { .. }
+            | MirInst::BitCast { .. }
+            | MirInst::CpuCaps { .. }
+            | MirInst::Prefetch { .. }
+            | MirInst::LoopHint { .. } => true,
+            MirInst::Binary { op, no_overflow_proven, .. } => {
+                !(matches!(op, BinOp::Div | BinOp::Rem) && !*no_overflow_proven)
+            }
+            _ => false,
+        }
+    }
+
+    for bb in &mut f.blocks {
+        if bb.insts.len() < 2 { continue; }
+        let mut dead = vec![false; bb.insts.len()];
+        let mut pending: Option<(StoreKey, usize)> = None;
+        let mut killed_any = false;
+
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            match *inst {
+                MirInst::Store { base, index, col, bounds, .. } => {
+                    let key = StoreKey::Slice { base, col, index };
+                    if let Some((pkey, pidx)) = pending {
+                        if pkey == key
+                            && matches!(bb.insts[pidx], MirInst::Store { bounds: BoundsProof::StaticProven, .. })
+                        {
+                            dead[pidx] = true;
+                            killed_any = true;
+                            stats.local_dse_removed += 1;
+                        }
+                    }
+                    pending = if bounds == BoundsProof::StaticProven { Some((key, ii)) } else { None };
+                }
+                MirInst::ArrayStore { base, index, bounds, .. } => {
+                    let key = StoreKey::Array { base, index };
+                    if let Some((pkey, pidx)) = pending {
+                        if pkey == key
+                            && matches!(bb.insts[pidx], MirInst::ArrayStore { bounds: BoundsProof::StaticProven, .. })
+                        {
+                            dead[pidx] = true;
+                            killed_any = true;
+                            stats.local_dse_removed += 1;
+                        }
+                    }
+                    pending = if bounds == BoundsProof::StaticProven { Some((key, ii)) } else { None };
+                }
+                _ => {
+                    if let Some((pkey, _)) = pending {
+                        if !is_pure_reg_barrier_free(inst) {
+                            pending = None;
+                        } else {
+                            let mut redefined = false;
+                            for_each_mir_def(inst, |d| {
+                                if pkey.mentions(d) { redefined = true; }
+                            });
+                            if redefined {
+                                pending = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if killed_any {
+            let mut idx = 0usize;
+            bb.insts.retain(|_| {
+                let keep = !dead[idx];
+                idx += 1;
+                keep
+            });
+        }
+    }
 }
 
 fn count_defs_and_uses_exhaustive(

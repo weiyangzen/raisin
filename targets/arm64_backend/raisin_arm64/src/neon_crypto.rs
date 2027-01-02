@@ -330,20 +330,20 @@ fn emit_helper_sha256(asm: &mut Arm64Asm, lbl: usize, features: ArmCpuFeatures) 
         asm.rev32_16b(5, 5);
         asm.rev32_16b(6, 6);
         asm.rev32_16b(7, 7);
-        // Save H0, H1 in v2, v3
-        asm.eor_16b(10, 10, 10);
-        asm.add_4s(2, 0, 10);
-        asm.add_4s(3, 1, 10);
+        // Save H0, H1 in v2, v3 (use caller-saved v16, v17, v19 — NEVER callee-saved v8..v15!)
+        asm.eor_16b(19, 19, 19);
+        asm.add_4s(2, 0, 19);
+        asm.add_4s(3, 1, 19);
         for q in 0..16usize {
             let m0 = (4 + (q & 3)) as u8;
             let m1 = (4 + ((q + 1) & 3)) as u8;
             let m2 = (4 + ((q + 2) & 3)) as u8;
             let m3 = (4 + ((q + 3) & 3)) as u8;
-            asm.ldr_q(8, A64Reg::X3, (q as u32) * 16);
-            asm.add_4s(8, 8, m0);
-            asm.add_4s(9, 0, 10); // save old v0 before sha256h overwrites it
-            asm.sha256h(0, 1, 8);
-            asm.sha256h2(1, 9, 8);
+            asm.ldr_q(16, A64Reg::X3, (q as u32) * 16);
+            asm.add_4s(16, 16, m0);
+            asm.add_4s(17, 0, 19); // save old v0 before sha256h overwrites it
+            asm.sha256h(0, 1, 16);
+            asm.sha256h2(1, 17, 16);
             if q < 12 {
                 asm.sha256su0(m0, m1);
                 asm.sha256su1(m0, m2, m3);

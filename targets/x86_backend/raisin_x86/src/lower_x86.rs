@@ -1088,13 +1088,19 @@ impl FnLayout {
             has_specialized_loop,
         };
         let alloc = allocate_registers(f, opt, &loop_blocks, &const_imm, &slice_const_len, cpu == CpuTarget::Avx512, &pins);
-        let reg_map = alloc.gpr_map;
-        let xmm_map = alloc.xmm_map;
         let used_callee_saved = if has_specialized_loop {
             CALLEE_SAVED_GPRS.to_vec()
         } else {
-            alloc.used_callee_saved
+            alloc.used_callee_saved.clone()
         };
+        // Wave-26 (`X86-026` / Rule-of-Two `check_alloc`): mechanically verify backward non-SSA liveness,
+        // clobber safety, and callee-saved prologue preservation on every x86-64 function!
+        let phys_assign = alloc.to_phys_reg_assignment(&used_callee_saved, has_specialized_loop);
+        if let Err(e) = raisin_core::codegen_common::check_alloc(f, &phys_assign, &alloc.inst_contracts) {
+            debug_assert!(false, "x86 check_alloc failed: {}", e);
+        }
+        let reg_map = alloc.gpr_map;
+        let xmm_map = alloc.xmm_map;
 
         let mut hoisted_consts = vec![false; n];
         let mut hoisted_at_bb: HashMap<BlockId, Vec<(Reg, u64)>> = HashMap::new();
@@ -1863,9 +1869,10 @@ fn lower_fn(
         }
 
         // Check if this block ends with a fused pure total CMOV diamond chain!
+        let mut zbf = X86Zbf::default();
         if let Some(chain) = cmov_chains.get(&bid) {
             for inst in &blk.insts[..chain.prefix_len] {
-                lower_inst(asm, inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                lower_inst(asm, inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx, &mut zbf)?;
             }
             emit_branchless_cmov_chain(asm, &layout, chain);
             let m = thread_target(chain.merge_bb);
@@ -1878,7 +1885,7 @@ fn lower_fn(
         // Inverted bottom-tested loop preheader (63a Cycle 3 #4 & #5!)
         if let Some(inv) = inv_by_preheader.get(&bid) {
             for inst in &blk.insts {
-                lower_inst(asm, inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                lower_inst(asm, inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx, &mut zbf)?;
             }
             if let Some(consts) = hoisted_at_bb.get(&bid) {
                 for &(r, val) in consts {
@@ -1899,7 +1906,7 @@ fn lower_fn(
         if let Some(inv) = inv_by_latch.get(&bid) {
             let lim = blk.insts.len().saturating_sub(inv.strip_tail_insts);
             for inst in &blk.insts[..lim] {
-                lower_inst(asm, inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                lower_inst(asm, inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx, &mut zbf)?;
             }
             if next_bid == Some(inv.body_bb) {
                 // Rotated latch immediately preceding `body_bb`: `add iv, 1; cmp iv, end; jae exit` (falls into body!)
@@ -2072,6 +2079,7 @@ fn lower_fn(
                                         _ => unreachable!(),
                                     }
                                     ii = next_ops_idx[2] + 1;
+                                    zbf.clear_all();
                                     continue;
                                 }
                             }
@@ -2101,7 +2109,7 @@ fn lower_fn(
                                 no_overflow_proven: *no_overflow_proven,
                                 span: *span,
                             };
-                            lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                            lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx, &mut zbf)?;
                             ii = next_ops_idx[1] + 1;
                             continue;
                         }
@@ -2117,7 +2125,7 @@ fn lower_fn(
                         && f.vreg_types[*t as usize] == f.vreg_types[*x as usize]
                     {
                         let fused_inst = MirInst::SimdFma { dst: *x, a: *a, b: *b, c: *c, ty: *ty };
-                        lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                        lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx, &mut zbf)?;
                         ii = next_ops_idx[1] + 1;
                         continue;
                     }
@@ -2133,7 +2141,7 @@ fn lower_fn(
                         && f.vreg_types[*t as usize] == f.vreg_types[*x as usize]
                     {
                         let fused_inst = MirInst::SimdBin { dst: *x, op: *op, lhs: *lhs, rhs: *rhs, ty: *ty };
-                        lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                        lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx, &mut zbf)?;
                         ii = next_ops_idx[1] + 1;
                         continue;
                     }
@@ -2152,7 +2160,7 @@ fn lower_fn(
                             dst: *x, base: *base, index: *index, col: *col, ty: *ty,
                             bounds: *bounds, align: *align, alias: *alias, span: *span,
                         };
-                        lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                        lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx, &mut zbf)?;
                         ii = next_ops_idx[1] + 1;
                         continue;
                     }
@@ -2167,7 +2175,7 @@ fn lower_fn(
                         && f.vreg_types[*t as usize] == f.vreg_types[*x as usize]
                     {
                         let fused_inst = MirInst::SimdBroadcast { dst: *x, scalar: *scalar, ty: *ty };
-                        lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                        lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx, &mut zbf)?;
                         ii = next_ops_idx[1] + 1;
                         continue;
                     }
@@ -2182,7 +2190,7 @@ fn lower_fn(
                         && f.vreg_types[*t as usize] == f.vreg_types[*x as usize]
                     {
                         let fused_inst = MirInst::SimdUnary { dst: *x, op: *op, src: *u_src, ty: *ty };
-                        lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                        lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx, &mut zbf)?;
                         ii = next_ops_idx[1] + 1;
                         continue;
                     }
@@ -2200,7 +2208,7 @@ fn lower_fn(
                         let fused_inst = MirInst::BitRot {
                             dst: *x, val: *val, count: *count, is_left: *is_left, is_u64: *is_u64,
                         };
-                        lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+                        lower_inst(asm, &fused_inst, f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx, &mut zbf)?;
                         ii = next_ops_idx[1] + 1;
                         continue;
                     }
@@ -2209,7 +2217,7 @@ fn lower_fn(
             if let Some(sp) = inst_source_span(&blk.insts[ii]) {
                 record_line(asm, sp);
             }
-            lower_inst(asm, &blk.insts[ii], f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx)?;
+            lower_inst(asm, &blk.insts[ii], f, module, fn_map, &layout, fn_labels, crypto_ro, cpu, features, &mut used_avx, &mut zbf)?;
             ii += 1;
         }
         // Emit LICM constants hoisted into a non-inverted preheader
@@ -2399,6 +2407,49 @@ fn simd_use_zmm(cpu: CpuTarget, features: CpuFeatures, st: SimdType, op_name: &s
     }
 }
 
+/// Wave-26 (`X86-026`): Strictly intra-block allocated-GPR Zero-Extension Folding (`ZBF`).
+/// Reset at every basic block start, cleared on any call/syscall/helper/non-zero-extending def,
+/// and NEVER marked on `I32` or `extern` returns!
+#[derive(Default, Clone, Copy)]
+struct X86Zbf {
+    u8_clean: u16,
+    u32_clean: u16,
+}
+
+impl X86Zbf {
+    #[inline]
+    fn clear_all(&mut self) {
+        self.u8_clean = 0;
+        self.u32_clean = 0;
+    }
+    #[inline]
+    fn clear_reg(&mut self, r: Reg) {
+        let bit = 1u16 << (r as u8);
+        self.u8_clean &= !bit;
+        self.u32_clean &= !bit;
+    }
+    #[inline]
+    fn mark_u8(&mut self, r: Reg) {
+        let bit = 1u16 << (r as u8);
+        self.u8_clean |= bit;
+        self.u32_clean |= bit;
+    }
+    #[inline]
+    fn mark_u32(&mut self, r: Reg) {
+        let bit = 1u16 << (r as u8);
+        self.u8_clean &= !bit;
+        self.u32_clean |= bit;
+    }
+    #[inline]
+    fn is_u8_clean(&self, r: Reg) -> bool {
+        (self.u8_clean & (1u16 << (r as u8))) != 0
+    }
+    #[inline]
+    fn is_u32_clean(&self, r: Reg) -> bool {
+        (self.u32_clean & (1u16 << (r as u8))) != 0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_inst(
     asm: &mut X86Asm,
@@ -2412,9 +2463,26 @@ fn lower_inst(
     cpu: CpuTarget,
     features: CpuFeatures,
     used_avx: &mut bool,
+    zbf: &mut X86Zbf,
 ) -> Result<(), String> {
     match inst {
-        MirInst::ConstInt { dst, val, .. } => {
+        MirInst::Call { .. } | MirInst::OsCall { .. } | MirInst::Atomic { .. }
+        | MirInst::MemCopy { .. } | MirInst::Sha256Compress { .. } | MirInst::ChaCha20Xor { .. }
+        | MirInst::Poly1305Blocks { .. } | MirInst::Crc32Slice { .. } | MirInst::AeadChaCha20Poly1305 { .. }
+        | MirInst::AesEnc { .. } | MirInst::AesEncLast { .. } | MirInst::AesKeyGen { .. }
+        | MirInst::VaesEnc4 { .. } | MirInst::GhashMul { .. } => {
+            zbf.clear_all();
+        }
+        other => {
+            for_each_mir_def(other, |d| {
+                if let Some(r) = layout.reg_map[d as usize] {
+                    zbf.clear_reg(r);
+                }
+            });
+        }
+    }
+    match inst {
+        MirInst::ConstInt { dst, val, ty } => {
             if layout.hoisted_consts[*dst as usize] {
                 return Ok(()); // LICM-hoisted once in unique loop preheader (63a #4!)
             }
@@ -2423,6 +2491,8 @@ fn lower_inst(
             }
             if let Some(dreg) = layout.reg_map[*dst as usize] {
                 asm.mov_ri64(dreg, *val);
+                if *ty == PrimType::U8 && *val <= 0xFF { zbf.mark_u8(dreg); }
+                else if *ty == PrimType::U32 && *val <= 0xFFFF_FFFF { zbf.mark_u32(dreg); }
             } else {
                 asm.mov_ri64(Reg::Rax, *val);
                 asm.mov_store64(Reg::Rbp, layout.slot_off[*dst as usize], Reg::Rax);
@@ -2655,9 +2725,9 @@ fn lower_inst(
                 BinOp::Mul | BinOp::MulWrap => asm.imul_rr(target, rreg, w64),
                 BinOp::Div => asm.div_r(rreg, ty.is_signed(), w64),
                 BinOp::Rem => { asm.div_r(rreg, ty.is_signed(), w64); asm.mov_rr(Reg::Rax, Reg::Rdx); }
-                BinOp::BitAnd | BinOp::And => asm.and_rr(target, rreg),
-                BinOp::BitOr | BinOp::Or => asm.or_rr(target, rreg),
-                BinOp::BitXor => asm.xor_rr(target, rreg),
+                BinOp::BitAnd | BinOp::And => if w64 { asm.and_rr(target, rreg); } else { asm.and_rr32(target, rreg); },
+                BinOp::BitOr | BinOp::Or => if w64 { asm.or_rr(target, rreg); } else { asm.or_rr32(target, rreg); },
+                BinOp::BitXor => if w64 { asm.xor_rr(target, rreg); } else { asm.xor_rr32(target, rreg); },
                 BinOp::Shl => {
                     asm.mov_rr(Reg::Rcx, rreg);
                     if *ty == PrimType::U8 { asm.and_ri32(Reg::Rcx, 7); }
@@ -2684,6 +2754,15 @@ fn lower_inst(
             }
             if *ty == PrimType::U8 { asm.and_ri32(target, 0xFF); }
             layout.write_gpr(asm, *dst, target);
+            if let Some(dreg) = layout.reg_map[*dst as usize] {
+                if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+                    || *ty == PrimType::U8
+                {
+                    zbf.mark_u8(dreg);
+                } else if *ty == PrimType::U32 {
+                    zbf.mark_u32(dreg);
+                }
+            }
         }
         MirInst::Cast { dst, src, from, to, .. } => {
             // R3-5 + P0-4/F03: Validate primitive endpoints AND exact scalar conversion lowering!
@@ -2692,6 +2771,24 @@ fn lower_inst(
                 || f.vreg_types[*dst as usize] != MirType::Prim(*to)
             {
                 return Err(format!("F03: invalid Cast {:?} -> {:?} (src={:?}, dst={:?})", from, to, f.vreg_types[*src as usize], f.vreg_types[*dst as usize]));
+            }
+            // Wave-26 (`X86-026` ZBF): Elide redundant `mov_rr32`/`and_ri32` when allocated GPR is already proven zero-extended!
+            if let Some(sreg) = layout.reg_map[*src as usize] {
+                let zbf_u32_ok = *from == PrimType::U32
+                    && matches!(to, PrimType::I64 | PrimType::U64 | PrimType::U32)
+                    && zbf.is_u32_clean(sreg);
+                let zbf_u8_ok = *from == PrimType::U8
+                    && matches!(to, PrimType::I64 | PrimType::U64 | PrimType::I32 | PrimType::U32 | PrimType::U8)
+                    && zbf.is_u8_clean(sreg);
+                if zbf_u32_ok || zbf_u8_ok {
+                    if let Some(dreg) = layout.reg_map[*dst as usize] {
+                        if dreg != sreg { asm.mov_rr(dreg, sreg); }
+                        if zbf_u8_ok { zbf.mark_u8(dreg); } else { zbf.mark_u32(dreg); }
+                    } else {
+                        layout.write_gpr(asm, *dst, sreg);
+                    }
+                    return Ok(());
+                }
             }
             // Fast-path: Bool -> int directly in destination register (zero Rax bounce!)
             if *from == PrimType::Bool && to.is_int() {

@@ -1,9 +1,9 @@
 # 00_Master — Read-Only Gantt Projection
 
-> **READ-ONLY PROJECTION** generated from `docs/00_Master_Blueprint.md` (`blueprint_id: top`, `sha256: 2e04683558651a5a`).
+> **READ-ONLY PROJECTION** generated from `docs/00_Master_Blueprint.md` (`blueprint_id: top`, `sha256: 99373165d6baf558`).
 > Do not edit manually or parse back as authority (b3ehive Law 1).
 
-- Items: **26** | Accepted `[x]`: **26** | Submitted `[_]`: **0** | Open `[ ]`: **0** | Total Est LOC: **22,460**
+- Items: **28** | Accepted `[x]`: **28** | Submitted `[_]`: **0** | Open `[ ]`: **0** | Total Est LOC: **23,760**
 
 | Layer | Mark | ID | Title | Est / Budget | Depends On | Oracle |
 |:---:|:---:|:---:|---|:---:|---|---|
@@ -33,6 +33,8 @@
 | `L70` | `[x]` | `M-027` | Wave-24 `v1.3-arm64` MikroTik ARM64 (128 MB Flash `<= 256 KiB` Static ELF64 vs `4.5 MB` Rust) + Apple Silicon Mach-O Closure (`#24` Honestly Closed -> `12/13` Open Issues Closed!), Multi-Arch Medal Grand Table, Frozen `well-v1` Rubric Score & Final Safe-Merge Audit (`zenpi -> main`): Execute Full Wave-24 Stack (`plt#PLT-027` + `arm#ARM-001..003` + `ver#VER-025`), Verify MikroTik RouterOS `FROM scratch` Container Bundle (`<= 512 KiB`, `< 0.4%` of 128 MB flash) & Native Apple Silicon `raisin_slab_kernel_arm64.o` FFI Parity for `../zenpi#ZPM-012`, Render & Mechanically Lint Unified Multi-Arch Per-Column Medal `verify/GRAND_TABLE_V130_ARM64.md` (`🏅 🥈 🥉` comparing `raisin-pi arm64` vs `raisin-pi x86-64` vs `zenpi Rust 4.5 MB` vs `agy`), Score Against Frozen `../zenpi/verify/rubrics/v6_rubric.json` (`--expected-sha bac169ce01037d4ba83c5b1c995e3bb9aa62de59df421dc3605aed6e1795b452`, `21` criteria / `17` vetoes, `target >= 94.0`, `0` vetoes), Certify `verify_lean.py self-check` + `verify_lean.py stack`, Record `verify/waves/wave24_v130_arm64_mikrotik.json`, Update `README.md` & `docs/OPEN_ISSUES_SUMMARY.md` (ONLY `#9 ET_DYN` Deferred), and Pass Full Safe-Merge Audit (`M-001..027.sh`, `ARM-001..003.sh`, `VER-007..025.sh`, `0` `x86 <-> arm` Imports, `0` `.py`, `0` Crates, `0` `IoUring`, `0` `sorry`, `SPDX` Clean, `main` Untouched Until Explicit Merge) | `860 / loc<1800` | `[arm#ARM-002, arm#ARM-003, ver#VER-025]` | `verify/gates/M-027.sh` |
 | `L71` | `[x]` | `M-028` | Freeze Wave-25 `v1.4-usage` Zero-Arena Pi-v3 Usage Ledger Canon, Read-Only Lean 4 Contract & Conformance Vectors (`docs/V14_USAGE_LEDGER_PI_V3_BLUEPRINT.md`, `formal/Specs/Contracts/V25UsageLedgerContracts.lean`, `verify/conformance/usage_ledger_pi_v3.tsv`): freeze exact `<= 5`-GPR C-ABI signatures (`raisin_usage_normalize` 2 GPRs, `raisin_usage_encode_turn` 5 GPRs, `raisin_usage_scan_jsonl` 3 GPRs using fixed `[u64; N]` arrays, zero `MirType::Struct`, zero `arena` blocks for `0 svc #0` Mach-O safety), exact Pi-v3 `cacheRead`+`cacheWrite` conservation law (eliminating Anthropic `cacheWrite` double-count), and shared TSV conformance vectors consumed by both `raisin` and `../zenpi#ZPP-024`; enforce `0` `.py`, `SPDX`, fresh Gantts, and `verify_lean.py stack` via `verify/gates/M-028.sh` | `340 / loc<700` | `[M-027]` | `verify/gates/M-028.sh` |
 | `L73` | `[x]` | `M-029` | Wave-25 `v1.4-usage` Multi-Arch Pi-v3 Usage Ledger Kernel Closure, Unified Medal Grand Table & Cross-Repo Parity (`verify/waves/wave25_v140_usage_ledger.json`, `verify/GRAND_TABLE_V140_USAGE.md`, `README.md`): verify `plt#PLT-028`, `x86#X86-025`, `arm#ARM-004`, and `ver#VER-026` all pass; confirm multi-arch `raisin_slab_kernel_{x86_64,linux_arm64,arm64}.o` + `raisin-pi-{x86_64,arm64}` (still `<= 256 KiB` / `<= 512 KiB` MikroTik tar) export and execute all 3 usage C-ABI functions with `0` `svc #0`, `0` `x18`, `0`-byte TSV/encode/scan parity, and Lean 4 `V25UsageLedgerSoundness` certified (`0` `sorry`); emit unified per-column medal `verify/GRAND_TABLE_V140_USAGE.md` comparing Raisin Native FFI vs Pure Rust vs Node/JS parser throughput & heap allocations; pass `verify/gates/M-029.sh` | `420 / loc<900` | `[x86#X86-025, arm#ARM-004, ver#VER-026]` | `verify/gates/M-029.sh` |
+| `L74` | `[x]` | `M-030` | Freeze Wave-26 `v1.5-occam` 1:1 Blood-Learn Refactor Architecture, 3-Round Carbon Grill Record, Read-Only Lean 4.29 Contracts (`V26OccamContracts.lean`) & Local Harbor Pin (`docs/V15_OCCAM_BLOOD_LEARN_REFACTOR_BLUEPRINT.md`, `docs/grills/carbon_grill_v15_occam_3rounds.md`, `formal/Specs/Contracts/V26OccamContracts.lean`): freeze all 18 Carbon Round-1/2/3 P0/P1 invariants (wrap-safe `#59` `SubRel` vs runtime wrapped guard, native `f32`/`f64` 4-corner `#58` `PrvFpBound` + `#57` `stdlib/random.rsn`, non-SSA bitset `verify_mir` + single-def GVN + kill-safe local DSE + `ConstFloat`, Rule-of-Two `check_alloc` + vaddr/A64-`x18` `verify_emitted`, ARM64 `d8..d15` + `neon_crypto` `v8..v10` fix + value-`inout` slot fix + 16B NEON `4s`/`2d`, 8-field `TestConeSpec` + `8*(N+1)`-byte sentinel batched `@test`), verify `lake build V26OccamContracts && lake env leanchecker Specs.Contracts.V26OccamContracts`, `0` `.py`, `SPDX`, fresh Gantts, `b3ehive validate stack|boundaries`, `verify-lean stack`, and standalone Local Harbor (`B3_HARBOR=on`, `--storage local`) via `verify/gates/M-030.sh` | `780 / loc<1200` | `[M-029]` | `verify/gates/M-030.sh` |
+| `L77` | `[x]` | `M-031` | Wave-26 `v1.5-occam` Multi-Host Silicon Roofline (`50.228` Zen 4 + `50.55` EPYC 7B12 + Apple Silicon `aarch64`), OFAT Single Unified Medal Grand Table (`verify/GRAND_TABLE_V150_OCCAM.md`), Open Issue Closure (`#57`, `#58`, `#59`), Harbor 1.0 Seal (`--strict-posttrain` + `export-sft`) & `b3ehive v3.5.1` Certification: verify `plt#PLT-029`, `plt#PLT-030`, `x86#X86-026`, `arm#ARM-005`, and `ver#VER-027` all pass with zero regression on Wave-25 (`M-029.sh`, `raisin-pi-arm64 <= 256 KiB`, `0 svc #0`, `0 x18`); render and mechanically lint `verify/GRAND_TABLE_V150_OCCAM.md` (`raisin table --lint-file`, 1 unified 16-col OFAT table with per-column `🏅 🥈 🥉` medals); update `docs/OPEN_ISSUES_SUMMARY.md` & `README.md`; materialize & seal Local Harbor (`SHA256SUMS` + `harbor validate`) and enforce `0` `.py` / `0` crates / `0` `sorry` / `110` `b3elean` nodes via `verify/gates/M-031.sh` | `520 / loc<1000` | `[M-030, x86#X86-026, arm#ARM-005, ver#VER-027]` | `verify/gates/M-031.sh` |
 
 ```mermaid
 flowchart LR
@@ -62,6 +64,8 @@ flowchart LR
     M_027["M-027 [x]"]
     M_028["M-028 [x]"]
     M_029["M-029 [x]"]
+    M_030["M-030 [x]"]
+    M_031["M-031 [x]"]
     M_003 --> M_004
     M_004 --> M_005
     M_005 --> M_006
@@ -80,4 +84,6 @@ flowchart LR
     M_021 --> M_022
     M_025 --> M_026
     M_027 --> M_028
+    M_029 --> M_030
+    M_030 --> M_031
 ```

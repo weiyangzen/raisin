@@ -5,7 +5,7 @@ blueprint_id: plt
 role: platform
 same_name_gantt: docs/01_Platform_Gantt.md
 stable_id_pattern: ^PLT-\d{3}$
-revision: v3.3
+revision: v3.5.1
 budget_enforcement: empirical
 ```
 
@@ -324,3 +324,27 @@ budget_enforcement: empirical
   - estimate_basis: stdlib/usage_ledger.rsn (~390) + stdlib/slab_kernel.rsn exports (~50) + tools/raisin_pi/main.rsn (~45) + tests/v140/usage_ledger/ (~120) + PLT-028.sh (~75)
   - capability: raisin_v140_usage_ledger_pi_v3
   - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [PLT-029] Wave-26 `v1.5-occam` Prover Precision & Soundness (`#57`, `#58`, `#59`) + Non-SSA Mid-End (`verify_mir`, Single-Def Dominator GVN, Kill-Safe Local DSE, Bit-Exact `ConstFloat`): add `ContractExpr::Float { ty, bits }` + `lower_contract` float/const lowering & flat `Vec<u64>` bitset non-SSA `verify_mir` in `mir.rs`/`lib.rs`/`diag.rs`; implement wrap-safe ternary `SubRel` (`FLAG_SUB_REL=1<<7`, distinguishing mathematical `requires(off+len<=buf.len)` from runtime wrapped `if`, `!fits` lower-bound override for `integers_u64`, all 6 `ProofEnv` lifecycle hooks, call-site entailment), native `f32`/`f64` 4-corner IEEE-754 `PrvFpBound` (`else` retains `can_be_nan=true`, `-0.0` distinct, `fp_le` partial order, `Cast(U64->F64)` exact `[0, 2^53]`), and disjunct pruning in `prover.rs`; implement single-def pure Dominator GVN (counting `f.params`+`len_vreg`+secondary `len_dst`+`extern` `inout`, `(PrimType, u64)` float bits, O(I) DFS undo stack), non-SSA kill-safe intra-block DSE, and bit-exact `ConstFloat` folding in `opt.rs`/`lib.rs`; clamp `shuffle_u64` & add `ensures` contracts in `stdlib/random.rsn`; verify via `tests/v150/prover_midend/` & `verify/gates/PLT-029.sh`
+  - layer: L74
+  - depends_on: [PLT-028, top#M-030]
+  - owned_paths: platform/raisin_core/src/mir.rs, platform/raisin_core/src/lib.rs, platform/raisin_core/src/diag.rs, platform/raisin_prove_opt/src/prover.rs, platform/raisin_prove_opt/src/opt.rs, platform/raisin_prove_opt/src/lib.rs, stdlib/random.rsn, tests/v150/prover_midend/, verify/gates/PLT-029.sh
+  - oracle: verify/gates/PLT-029.sh
+  - tier: T2
+  - budget: loc<2800
+  - est_loc: 2090
+  - estimate_basis: mir.rs/lib.rs/diag.rs ContractExpr::Float + lower_contract + bitset non-SSA verify_mir (~440) + prover.rs wrap-safe SubRel (FLAG_SUB_REL=1<<7, !fits override, 6 ProofEnv lifecycle hooks, call-site entailment) + native f32/f64 4-corner PrvFpBound + fp_le + U64->F64 cast + disjunct pruning (~860) + opt.rs/lib.rs single-def GVN (params/len_dst/extern inout, u64 raw float bits, O(I) undo stack) + non-SSA kill-safe local DSE + bit-exact ConstFloat (~500) + stdlib/random.rsn shuffle_u64 clamp & ensures (~70) + tests/v150/prover_midend/ & PLT-029.sh (~220)
+  - capability: raisin_v150_occam_prover_midend
+  - canon: [C-VURO-CORE, C-LEARN-OPT, C-NGP-EXP, C-RATTLE-GAP]
+
+- [x] [PLT-030] Wave-26 Rule-of-Two Codegen Verification (`check_alloc`, `verify_emitted_elf64`, `verify_emitted_macho_arm64` w/ Exact A64 GPR `x18` Decoder) & Hardened 8-Field `TestConeSpec` Canonical Cone Hasher: promote shared `InstRegContract` + independent backward non-SSA `check_alloc` RA validator and always-on `verify_emitted_elf64` (vaddr-page disjointness, `p_offset % p_align == p_vaddr % p_align`, `p_filesz==0` `.bss` safe, `!(PF_W && PF_X)`) + `verify_emitted_macho_arm64` (`MH_OBJECT` section flags, `0 svc #0`, exact A64 GPR-class `x18` decoder covering `Rd`/`Rt`/`Rn`/`Rt2`/`Ra`/`Rs`/`Rm` incl. `CBZ`/`ADR`/`LDR q`) into `platform/raisin_core/src/codegen_common.rs` & `lib.rs` (zero `x86 <-> arm` imports); implement `OnceLock` `sha256(current_exe())` fingerprint, env-toggle hashing (`RAISIN_NO_INLINE`/`RAISIN_LEGACY_PROVER`), 8-field `TestConeSpec`, and canonical SHA-256 cone hasher (inlining `rodata[rodata_id]` bytes, struct/enum/SoA layouts, contracts, and `has_os_call || has_extern` purity gate) in `platform/raisin_prove_opt/src/cache.rs` & `lib.rs`; verify via `tests/v150/codegen_verify/` & `verify/gates/PLT-030.sh`
+  - layer: L75
+  - depends_on: [PLT-029]
+  - owned_paths: platform/raisin_core/src/codegen_common.rs, platform/raisin_core/src/lib.rs, platform/raisin_prove_opt/src/cache.rs, platform/raisin_prove_opt/src/lib.rs, tests/v150/codegen_verify/, verify/gates/PLT-030.sh
+  - oracle: verify/gates/PLT-030.sh
+  - tier: T2
+  - budget: loc<1800
+  - est_loc: 1120
+  - estimate_basis: codegen_common.rs/lib.rs InstRegContract + backward non-SSA check_alloc + vaddr-page/p_filesz=0 verify_emitted_elf64 + MH_OBJECT/A64 GPR-class x18 decoder verify_emitted_macho_arm64 (~680) + cache.rs/lib.rs OnceLock current_exe() fingerprint + 8-field TestConeSpec + inlined rodata/layout/contract canonical SHA-256 cone hasher + pure-cone IO/extern gate (~240) + tests/v150/codegen_verify/ & PLT-030.sh (~200)
+  - capability: raisin_v150_occam_codegen_verify_rule_of_two
+  - canon: [C-VURO-CORE, C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP]

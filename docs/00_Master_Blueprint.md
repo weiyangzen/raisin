@@ -5,7 +5,7 @@ blueprint_id: top
 role: master
 same_name_gantt: docs/00_Master_Gantt.md
 stable_id_pattern: ^M-\d{3}$
-revision: v3.3
+revision: v3.5.1
 budget_enforcement: empirical
 ```
 
@@ -31,6 +31,7 @@ DECIDE v010_minimalist_core=single_point_invariants_plus_six_pareto_cuts because
 DECIDE v011_blas_and_ac_occam=jedec_contiguous_blas_simd_regalloc_f64_cpuid_dwarf_plus_20_issues because unifying all 6 P0 fixes (#47/#43/#32/#48/#37/#46), 13 Prover/Contract P1s (#23/#26/#27/#29/#30/#31/#33/#34/#35/#36/#40/#41/#42/#44), #7 runtime --cpu dispatch, #9 minimal DWARF .debug_line, YMM/ZMM vector regalloc, and f64 SIMD parity directly powers a complete JEDEC-aware OpenBLAS/MKL/cuBLAS superset + 1:1 NumPy/SciPy/Pandas pure-.rsn stack while cleanly keeping strictly non-BLAS work (#7 AES-NI, #8 [T;N]/threads, #9 ET_DYN, #24 ARM64, #25 daemon syscalls, #39) OPEN
 DECIDE zenpi_branch_occam_shared_mem=extent_pool_freeze_arena_plus_11_of_13_honest_closure_carbon_locked because locking all 19 Carbon audit findings (read-only formal/Specs/Contracts/V20_22Contracts.lean + shared slab_abi_v1.tsv, 1-pivot FM DBM splice, finite slice_len_intervals, MirType::Array runtime+SoA, non-stack-promoted ArenaFreeze with F02 sibling-alias check and 0 SYS_mseal, complete #25 UDP GSO/GRO + rt_sigprocmask + recvmsg_scm_rights, complete #7 AES-NI + 4-block VAES + 16B-key TLS 1.3 + tls13_seal_gather + SPKI pins + post-fork FD/entropy isolation) honestly closes 11/13 issues while delivering Lean-4-certified raisin_slab_kernel.o FFI and freestanding Zygote raisin-pi (<=450 KiB PSS) on branch zenpi leaving main untouched and #9/#24 cleanly deferred
 DECIDE arm64_mikrotik_128mb_flash_and_apple_macho=promote_issue_24_wave24_leaf_arm_with_rule_of_two_platform because MikroTik ARM64 routers only carry 128 MB on-board flash where a 4.5 MB Rust binary plus rootfs/dirty RSS is prohibitive; adding isolated leaf blueprint arm (targets/arm64_backend/, zero x86<->arm imports, reusing promoted platform/raisin_core/src/codegen_common.rs) delivers a <=256 KiB (target <=192 KiB, >=18x smaller) freestanding ARMv8.0-A LL/SC static aarch64 ELF64 raisin-pi + <=512 KiB FROM-scratch RouterOS container tar AND native Apple Silicon Mach-O raisin_slab_kernel_arm64.o FFI, honestly closing 12/13 open issues (leaving only #9 ET_DYN deferred)
+DECIDE v15_occam_blood_learn_refactor=keep_mir_zero_llvm_and_extract_pareto_1pct_from_blood_792k_after_3round_carbon_grill because 1:1 primary-source audit of anomalyco/blood (0349e79, 792,060 LOC backend+linker: 50.9% tests, 145K C11/LLVM-IR parity, 62K dynamic system linker, 30K dual RA+TPDE) proves Raisin should keep its 73.7K zero-crate compiler + Lean 4.29 soundness moat, cut Pillar G (own_lite/view/5-effects = 0 LOC) and already-shipped #9 .symtab/x86 FoldPlan, and extract only the high-ROI ~5.3K-LOC Occam core (wrap-safe #59 SubRel + native f32/f64 4-corner #58 PrvFpBound + #57 random ensures, non-SSA bitset verify_mir + single-def GVN + kill-safe local DSE + ConstFloat, Rule-of-Two check_alloc + vaddr/A64-x18 verify_emitted, ARM64 d8..d15 FP RA + neon_crypto v8..v10 fix + value-inout slot fix + 16B NEON 4s/2d + native raisin-arm64 test --diff, 8-field TestConeSpec + 8*(N+1)-byte sentinel batched @test, exhaustive U8/I32/I64/FP rewrite oracle + non-SSA pass-diff fuzzer + Lean 4.29 V26OccamSoundness) under b3ehive v3.5.1 with standalone Local Harbor 1.0
 ```
 
 ## Checklist
@@ -320,4 +321,27 @@ DECIDE arm64_mikrotik_128mb_flash_and_apple_macho=promote_issue_24_wave24_leaf_a
   - est_loc: 420
   - estimate_basis: wave25_v140_usage_ledger.json (~120) + GRAND_TABLE_V140_USAGE.md (~90) + README.md (~60) + M-029.sh (~150)
   - capability: raisin_v140_usage_ledger_pi_v3
+  - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]
+
+- [x] [M-030] Freeze Wave-26 `v1.5-occam` 1:1 Blood-Learn Refactor Architecture, 3-Round Carbon Grill Record, Read-Only Lean 4.29 Contracts (`V26OccamContracts.lean`) & Local Harbor Pin (`docs/V15_OCCAM_BLOOD_LEARN_REFACTOR_BLUEPRINT.md`, `docs/grills/carbon_grill_v15_occam_3rounds.md`, `formal/Specs/Contracts/V26OccamContracts.lean`): freeze all 18 Carbon Round-1/2/3 P0/P1 invariants (wrap-safe `#59` `SubRel` vs runtime wrapped guard, native `f32`/`f64` 4-corner `#58` `PrvFpBound` + `#57` `stdlib/random.rsn`, non-SSA bitset `verify_mir` + single-def GVN + kill-safe local DSE + `ConstFloat`, Rule-of-Two `check_alloc` + vaddr/A64-`x18` `verify_emitted`, ARM64 `d8..d15` + `neon_crypto` `v8..v10` fix + value-`inout` slot fix + 16B NEON `4s`/`2d`, 8-field `TestConeSpec` + `8*(N+1)`-byte sentinel batched `@test`), verify `lake build V26OccamContracts && lake env leanchecker Specs.Contracts.V26OccamContracts`, `0` `.py`, `SPDX`, fresh Gantts, `b3ehive validate stack|boundaries`, `verify-lean stack`, and standalone Local Harbor (`B3_HARBOR=on`, `--storage local`) via `verify/gates/M-030.sh`
+  - layer: L74
+  - depends_on: [M-029]
+  - owned_paths: blueprint_stack.json, docs/V15_OCCAM_BLOOD_LEARN_REFACTOR_BLUEPRINT.md, docs/grills/carbon_grill_v15_occam_3rounds.md, formal/Specs/Contracts/V26OccamContracts.lean, formal/lakefile.toml, verify/gates/M-030.sh
+  - oracle: verify/gates/M-030.sh
+  - tier: T1
+  - budget: loc<1200
+  - est_loc: 780
+  - estimate_basis: V15_OCCAM_BLOOD_LEARN_REFACTOR_BLUEPRINT.md (~210) + carbon_grill_v15_occam_3rounds.md (~190) + V26OccamContracts.lean (~250) + blueprint_stack.json & lakefile.toml (~25) + M-030.sh (~105)
+  - canon: [C-VURO-CORE, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-NGP-EXP]
+
+- [x] [M-031] Wave-26 `v1.5-occam` Multi-Host Silicon Roofline (`50.228` Zen 4 + `50.55` EPYC 7B12 + Apple Silicon `aarch64`), OFAT Single Unified Medal Grand Table (`verify/GRAND_TABLE_V150_OCCAM.md`), Open Issue Closure (`#57`, `#58`, `#59`), Harbor 1.0 Seal (`--strict-posttrain` + `export-sft`) & `b3ehive v3.5.1` Certification: verify `plt#PLT-029`, `plt#PLT-030`, `x86#X86-026`, `arm#ARM-005`, and `ver#VER-027` all pass with zero regression on Wave-25 (`M-029.sh`, `raisin-pi-arm64 <= 256 KiB`, `0 svc #0`, `0 x18`); render and mechanically lint `verify/GRAND_TABLE_V150_OCCAM.md` (`raisin table --lint-file`, 1 unified 16-col OFAT table with per-column `🏅 🥈 🥉` medals); update `docs/OPEN_ISSUES_SUMMARY.md` & `README.md`; materialize & seal Local Harbor (`SHA256SUMS` + `harbor validate`) and enforce `0` `.py` / `0` crates / `0` `sorry` / `110` `b3elean` nodes via `verify/gates/M-031.sh`
+  - layer: L77
+  - depends_on: [M-030, x86#X86-026, arm#ARM-005, ver#VER-027]
+  - owned_paths: verify/waves/wave26_v150_occam.json, verify/GRAND_TABLE_V150_OCCAM.md, docs/OPEN_ISSUES_SUMMARY.md, README.md, verify/gates/M-031.sh
+  - oracle: verify/gates/M-031.sh
+  - tier: T3
+  - budget: loc<1000
+  - est_loc: 520
+  - estimate_basis: wave26_v150_occam.json multi-host + Apple Silicon receipts (~160) + verified 1-table 16-col OFAT GRAND_TABLE_V150_OCCAM.md (~120) + docs/OPEN_ISSUES_SUMMARY.md & README.md (~80) + M-031.sh zero-.py/zero-crate/zero-sorry/Harbor/stack gate (~160)
+  - capability: raisin_v150_occam_formal_fuzz_closure
   - canon: [C-NGP-EXP, C-RATTLE-GAP, C-LEARN-ELF, C-LEARN-OPT, C-VURO-CORE]

@@ -319,6 +319,8 @@ pub enum SimdOp {
 pub enum ContractExpr {
     Bool(bool),
     Int(i128),
+    /// Wave-26 (#58): IEEE-754 finite/special float constant (`F32` stored as `f32::to_bits() as u64`, `F64` as `f64::to_bits()`).
+    Float { ty: PrimType, bits: u64 },
     Var(String),
     Len(String),
     /// v0.9 (#21): Struct parameter field reference (`self.w`).
@@ -2244,10 +2246,18 @@ impl<'a> FnLower<'a> {
                 let v = self.validate_contract_int_lit(*value, suffix.as_deref(), false, sp);
                 ContractExpr::Int(v)
             }
+            ExprKind::FloatLit { value, is_f32 } => {
+                if *is_f32 {
+                    ContractExpr::Float { ty: PrimType::F32, bits: (*value as f32).to_bits() as u64 }
+                } else {
+                    ContractExpr::Float { ty: PrimType::F64, bits: value.to_bits() }
+                }
+            }
             ExprKind::Ident(s) => {
                 if let Some(cv) = self.const_vals.get(s.as_str()) {
                     match cv {
                         ConstVal::Int(p, v) => ContractExpr::Int(const_int_to_i128(*p, *v)),
+                        ConstVal::Float(p, bits) => ContractExpr::Float { ty: *p, bits: *bits },
                         ConstVal::Bool(b) => ContractExpr::Bool(*b),
                         _ => ContractExpr::Var(s.clone()),
                     }
@@ -2368,13 +2378,26 @@ impl<'a> FnLower<'a> {
                 if let ExprKind::IntLit { value, suffix } = &self.ast.expr(*expr).kind {
                     let v = self.validate_contract_int_lit(*value, suffix.as_deref(), true, sp);
                     ContractExpr::Int(v)
+                } else if let ExprKind::FloatLit { value, is_f32 } = &self.ast.expr(*expr).kind {
+                    if *is_f32 {
+                        ContractExpr::Float { ty: PrimType::F32, bits: (-(*value as f32)).to_bits() as u64 }
+                    } else {
+                        ContractExpr::Float { ty: PrimType::F64, bits: (-*value).to_bits() }
+                    }
                 } else {
                     let inner = self.lower_contract(*expr);
-                    if let ContractExpr::Int(v) = inner {
-                        ContractExpr::Int(-v)
-                    } else {
-                        self.errs.push(Diagnostic::err("E_CONTRACT_UNSUPPORTED", "only negated constant integers are supported in contracts", sp));
-                        ContractExpr::Bool(false)
+                    match inner {
+                        ContractExpr::Int(v) => ContractExpr::Int(-v),
+                        ContractExpr::Float { ty: PrimType::F32, bits } => {
+                            ContractExpr::Float { ty: PrimType::F32, bits: (-f32::from_bits(bits as u32)).to_bits() as u64 }
+                        }
+                        ContractExpr::Float { ty: PrimType::F64, bits } => {
+                            ContractExpr::Float { ty: PrimType::F64, bits: (-f64::from_bits(bits)).to_bits() }
+                        }
+                        _ => {
+                            self.errs.push(Diagnostic::err("E_CONTRACT_UNSUPPORTED", "only negated constant integers or floats are supported in contracts", sp));
+                            ContractExpr::Bool(false)
+                        }
                     }
                 }
             }
@@ -6871,4 +6894,440 @@ fn prov_to_alias(p: Provenance) -> AliasClass {
         Provenance::Owned(id) => AliasClass::NoAlias(id),
         Provenance::ExternMayAlias => AliasClass::MayAlias,
     }
+}
+
+/// Wave-26 (`PLT-029`): Exhaustive visitor for all VRegs read (used) by a `MirInst`.
+pub fn for_each_mir_use(inst: &MirInst, mut f: impl FnMut(VReg)) {
+    match inst {
+        MirInst::ConstInt { .. }
+        | MirInst::ConstFloat { .. }
+        | MirInst::ConstBool { .. }
+        | MirInst::RodataSlice { .. }
+        | MirInst::CpuCaps { .. } => {}
+        MirInst::Copy { src, .. }
+        | MirInst::Unary { src, .. }
+        | MirInst::Cast { src, .. }
+        | MirInst::SimdUnary { src, .. }
+        | MirInst::SimdReduce { src, .. }
+        | MirInst::BitCtz64 { src, .. }
+        | MirInst::BitCast { src, .. } => f(*src),
+        MirInst::SliceLen { slice, .. } => f(*slice),
+        MirInst::Binary { lhs, rhs, .. }
+        | MirInst::SimdBin { lhs, rhs, .. }
+        | MirInst::MulHiU64 { lhs, rhs, .. } => { f(*lhs); f(*rhs); }
+        MirInst::Load { base, index, .. }
+        | MirInst::SimdLoad { base, index, .. }
+        | MirInst::ArrayLoad { base, index, .. } => { f(*base); f(*index); }
+        MirInst::Store { base, index, val, .. }
+        | MirInst::SimdStore { base, index, val, .. }
+        | MirInst::ArrayStore { base, index, val, .. } => { f(*base); f(*index); f(*val); }
+        MirInst::TableArrayLoad { base, row, index, .. } => { f(*base); f(*row); f(*index); }
+        MirInst::TableArrayStore { base, row, index, val, .. } => { f(*base); f(*row); f(*index); f(*val); }
+        MirInst::SimdBroadcast { scalar, .. } => f(*scalar),
+        MirInst::SimdFma { a, b, c, .. } => { f(*a); f(*b); f(*c); }
+        MirInst::SimdSelect { mask, a, b, .. } => { f(*mask); f(*a); f(*b); }
+        MirInst::Crc32c { acc, val, .. } => { f(*acc); f(*val); }
+        MirInst::ArenaInit { cap_bytes, .. } => f(*cap_bytes),
+        MirInst::ArenaAllocSlice { arena, len, .. }
+        | MirInst::ArenaAllocTable { arena, len, .. } => { f(*arena); f(*len); }
+        MirInst::ArenaReset { arena, .. }
+        | MirInst::ArenaDestroy { arena, .. }
+        | MirInst::ArenaFreeze { arena, .. } => f(*arena),
+        MirInst::ExtentPoolInit { max_slots, .. } => f(*max_slots),
+        MirInst::ExtentPoolDestroy { pool, .. } => f(*pool),
+        MirInst::ExtentMapRo { pool, slot, fd, len, .. } => { f(*pool); f(*slot); f(*fd); f(*len); }
+        MirInst::ExtentUnmap { pool, slot, .. } => { f(*pool); f(*slot); }
+        MirInst::ExtentSlice { pool, slot, off, len, .. } => { f(*pool); f(*slot); f(*off); f(*len); }
+        MirInst::ArrayInit { elems, .. } => { for &e in elems { f(e); } }
+        MirInst::DisjointCheck { a, b, .. } => { f(*a); f(*b); }
+        MirInst::LeaseEnter { targets, .. } | MirInst::LeaseExit { targets, .. } => {
+            for &t in targets { f(t); }
+        }
+        MirInst::Call { args, .. } | MirInst::OsCall { args, .. } => {
+            for &a in args { f(a); }
+        }
+        MirInst::LoopHint { iv, start, end, .. } => { f(*iv); f(*start); f(*end); }
+        MirInst::SubSlice { base, lo, hi, .. } => { f(*base); f(*lo); f(*hi); }
+        MirInst::AggregateMake { fields, .. } => { for &fld in fields { f(fld); } }
+        MirInst::AggregateGet { agg, .. } => f(*agg),
+        MirInst::InoutWriteBack { param, val, .. } => { f(*param); f(*val); }
+        MirInst::ByteLoadLe { base, byte_off, .. }
+        | MirInst::ByteLoadBe { base, byte_off, .. }
+        | MirInst::Prefetch { base, byte_off } => { f(*base); f(*byte_off); }
+        MirInst::ByteStoreLe { base, byte_off, val, .. }
+        | MirInst::ByteStoreBe { base, byte_off, val, .. } => { f(*base); f(*byte_off); f(*val); }
+        MirInst::BitRot { val, count, .. } => { f(*val); f(*count); }
+        MirInst::SimdEqMaskU8 { base, byte_off, needle, .. } => { f(*base); f(*byte_off); f(*needle); }
+        MirInst::MemCopy { dst_buf, dst_off, src_buf, src_off, len, .. } => {
+            f(*dst_buf); f(*dst_off); f(*src_buf); f(*src_off); f(*len);
+        }
+        MirInst::Sha256Compress { st, data, off, blocks, .. } => {
+            f(*st); f(*data); f(*off); f(*blocks);
+        }
+        MirInst::ChaCha20Xor { key, nonce, counter, inp, in_off, out, out_off, len, .. } => {
+            f(*key); f(*nonce); f(*counter); f(*inp); f(*in_off); f(*out); f(*out_off); f(*len);
+        }
+        MirInst::Poly1305Blocks { st, data, off, blocks, hibit, .. } => {
+            f(*st); f(*data); f(*off); f(*blocks); f(*hibit);
+        }
+        MirInst::Crc32Slice { seed, data, off, len, .. } => {
+            f(*seed); f(*data); f(*off); f(*len);
+        }
+        MirInst::AeadChaCha20Poly1305 {
+            key, key_off, nonce, nonce_off, aad, aad_off, aad_len,
+            inp, in_off, len, out, out_off, tag, tag_off, ..
+        } => {
+            f(*key); f(*key_off); f(*nonce); f(*nonce_off);
+            f(*aad); f(*aad_off); f(*aad_len);
+            f(*inp); f(*in_off); f(*len); f(*out); f(*out_off); f(*tag); f(*tag_off);
+        }
+        MirInst::AesEnc { state, state_off, rkey, rkey_off, .. }
+        | MirInst::AesEncLast { state, state_off, rkey, rkey_off, .. } => {
+            f(*state); f(*state_off); f(*rkey); f(*rkey_off);
+        }
+        MirInst::AesKeyGen { prev_key, prev_off, out_key, out_off, rcon, .. } => {
+            f(*prev_key); f(*prev_off); f(*out_key); f(*out_off); f(*rcon);
+        }
+        MirInst::VaesEnc4 { blocks, blocks_off, rkey, rkey_off, .. } => {
+            f(*blocks); f(*blocks_off); f(*rkey); f(*rkey_off);
+        }
+        MirInst::GhashMul { acc, acc_off, h, h_off, .. } => {
+            f(*acc); f(*acc_off); f(*h); f(*h_off);
+        }
+        MirInst::Atomic { buf, idx, val, desired, .. } => {
+            if let Some(v) = buf { f(*v); }
+            if let Some(v) = idx { f(*v); }
+            if let Some(v) = val { f(*v); }
+            if let Some(v) = desired { f(*v); }
+        }
+    }
+}
+
+/// Wave-26 (`PLT-029`): Exhaustive visitor for all VRegs written (defined), including secondary `len_dst`s.
+pub fn for_each_mir_def(inst: &MirInst, mut f: impl FnMut(VReg)) {
+    match inst {
+        MirInst::ConstInt { dst, .. }
+        | MirInst::ConstFloat { dst, .. }
+        | MirInst::ConstBool { dst, .. }
+        | MirInst::Copy { dst, .. }
+        | MirInst::Unary { dst, .. }
+        | MirInst::Binary { dst, .. }
+        | MirInst::Cast { dst, .. }
+        | MirInst::SliceLen { dst, .. }
+        | MirInst::Load { dst, .. }
+        | MirInst::SimdBroadcast { dst, .. }
+        | MirInst::SimdLoad { dst, .. }
+        | MirInst::SimdBin { dst, .. }
+        | MirInst::SimdFma { dst, .. }
+        | MirInst::SimdUnary { dst, .. }
+        | MirInst::SimdReduce { dst, .. }
+        | MirInst::SimdSelect { dst, .. }
+        | MirInst::Crc32c { dst, .. }
+        | MirInst::ArenaInit { dst, .. }
+        | MirInst::ArenaAllocSlice { dst, .. }
+        | MirInst::ArenaAllocTable { dst, .. }
+        | MirInst::ExtentPoolInit { dst, .. }
+        | MirInst::ExtentMapRo { dst, .. }
+        | MirInst::ExtentUnmap { dst, .. }
+        | MirInst::ArrayInit { dst, .. }
+        | MirInst::ArrayLoad { dst, .. }
+        | MirInst::TableArrayLoad { dst, .. }
+        | MirInst::AggregateMake { dst, .. }
+        | MirInst::AggregateGet { dst, .. }
+        | MirInst::ByteLoadLe { dst, .. }
+        | MirInst::ByteLoadBe { dst, .. }
+        | MirInst::BitRot { dst, .. }
+        | MirInst::MulHiU64 { dst, .. }
+        | MirInst::BitCtz64 { dst, .. }
+        | MirInst::BitCast { dst, .. }
+        | MirInst::SimdEqMaskU8 { dst, .. }
+        | MirInst::MemCopy { dst, .. }
+        | MirInst::Sha256Compress { dst, .. }
+        | MirInst::ChaCha20Xor { dst, .. }
+        | MirInst::Poly1305Blocks { dst, .. }
+        | MirInst::Crc32Slice { dst, .. }
+        | MirInst::AeadChaCha20Poly1305 { dst, .. }
+        | MirInst::CpuCaps { dst }
+        | MirInst::AesEnc { dst, .. }
+        | MirInst::AesEncLast { dst, .. }
+        | MirInst::AesKeyGen { dst, .. }
+        | MirInst::VaesEnc4 { dst, .. }
+        | MirInst::GhashMul { dst, .. } => f(*dst),
+        MirInst::RodataSlice { dst, len_dst, .. }
+        | MirInst::SubSlice { dst, len_dst, .. }
+        | MirInst::ExtentSlice { dst, len_dst, .. } => { f(*dst); f(*len_dst); }
+        MirInst::Call { dst, .. }
+        | MirInst::OsCall { dst, .. }
+        | MirInst::Atomic { dst, .. } => {
+            if let Some(d) = dst { f(*d); }
+        }
+        MirInst::Store { .. }
+        | MirInst::SimdStore { .. }
+        | MirInst::ArenaReset { .. }
+        | MirInst::ArenaDestroy { .. }
+        | MirInst::ArenaFreeze { .. }
+        | MirInst::ExtentPoolDestroy { .. }
+        | MirInst::ArrayStore { .. }
+        | MirInst::TableArrayStore { .. }
+        | MirInst::DisjointCheck { .. }
+        | MirInst::LeaseEnter { .. }
+        | MirInst::LeaseExit { .. }
+        | MirInst::LoopHint { .. }
+        | MirInst::InoutWriteBack { .. }
+        | MirInst::ByteStoreLe { .. }
+        | MirInst::ByteStoreBe { .. }
+        | MirInst::Prefetch { .. } => {}
+    }
+}
+
+/// Wave-26 (`PLT-029`, Carbon `P0-TRAP-06` + `P1-FIX-05`):
+/// Non-SSA structural MIR verifier using O(I) flat `Vec<u64>` bitset forward must-init dataflow.
+/// Verifies:
+/// 1. All VReg uses, defs, secondary `len_dst`, and terminator operands are `< vreg_types.len()`.
+/// 2. All CFG edge targets (`Goto`/`Branch`) and `LoopHint.header` refer to existing `BlockId`s.
+/// 3. Forward must-init dataflow (`init_in[b] = ⋂_{p ∈ reachable_preds(b)} init_out[p]`): every VReg
+///    read in a reachable block is initialized on all paths from entry (without false SSA single-def checks!).
+/// 4. `Return(Some(v))` / `Return(None)` matches `f.ret_ty`; `Branch.cond` is `PrimType::Bool`.
+/// 5. Balanced LIFO `LeaseEnter` / `LeaseExit` depths across reachable blocks and returns.
+pub fn verify_mir(module: &MirModule) -> Result<(), String> {
+    for f in &module.funcs {
+        if f.blocks.is_empty() {
+            continue;
+        }
+        let n_vregs = f.vreg_types.len();
+        let n_blocks = f.blocks.len();
+        let mut id_to_idx: FastMap<BlockId, usize> = HashMap::with_capacity_and_hasher(n_blocks, BuildHasherDefault::default());
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            if id_to_idx.insert(blk.id, bi).is_some() {
+                return Err(format!("verify_mir[{}]: duplicate BlockId {}", f.name, blk.id));
+            }
+        }
+        // Check all parameter VRegs in bounds
+        for p in &f.params {
+            if (p.vreg as usize) >= n_vregs {
+                return Err(format!("verify_mir[{}]: param '{}' vreg {} >= {}", f.name, p.name, p.vreg, n_vregs));
+            }
+            if let Some(lv) = p.len_vreg {
+                if (lv as usize) >= n_vregs {
+                    return Err(format!("verify_mir[{}]: param '{}' len_vreg {} >= {}", f.name, p.name, lv, n_vregs));
+                }
+            }
+        }
+
+        // BFS reachability from bb0 + predecessor lists + CFG target validation
+        let mut reachable = vec![false; n_blocks];
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+        let mut queue = std::collections::VecDeque::new();
+        reachable[0] = true;
+        queue.push_back(0usize);
+        while let Some(bi) = queue.pop_front() {
+            let blk = &f.blocks[bi];
+            for inst in &blk.insts {
+                if let MirInst::LoopHint { header, .. } = inst {
+                    if !id_to_idx.contains_key(header) {
+                        return Err(format!("verify_mir[{}]: LoopHint header bb{} does not exist", f.name, header));
+                    }
+                }
+                if let MirInst::RodataSlice { rodata_id, .. } = inst {
+                    if (*rodata_id as usize) >= module.rodata.len() {
+                        return Err(format!("verify_mir[{}]: rodata_id {} >= {}", f.name, rodata_id, module.rodata.len()));
+                    }
+                }
+                let mut oob: Option<VReg> = None;
+                for_each_mir_use(inst, |v| { if (v as usize) >= n_vregs { oob = Some(v); } });
+                for_each_mir_def(inst, |v| { if (v as usize) >= n_vregs { oob = Some(v); } });
+                if let Some(v) = oob {
+                    return Err(format!("verify_mir[{}]: bb{} vreg {} >= {}", f.name, blk.id, v, n_vregs));
+                }
+            }
+            let mut add_edge = |tid: BlockId| -> Result<(), String> {
+                let &ti = id_to_idx.get(&tid).ok_or_else(|| {
+                    format!("verify_mir[{}]: bb{} references missing target bb{}", f.name, blk.id, tid)
+                })?;
+                preds[ti].push(bi);
+                if !reachable[ti] {
+                    reachable[ti] = true;
+                    queue.push_back(ti);
+                }
+                Ok(())
+            };
+            match blk.term {
+                MirTerm::Goto(t) => add_edge(t)?,
+                MirTerm::Branch { cond, then_bb, else_bb } => {
+                    if (cond as usize) >= n_vregs {
+                        return Err(format!("verify_mir[{}]: bb{} branch cond vreg {} >= {}", f.name, blk.id, cond, n_vregs));
+                    }
+                    if f.vreg_types[cond as usize] != MirType::Prim(PrimType::Bool) {
+                        return Err(format!("verify_mir[{}]: bb{} branch cond vreg {} has non-Bool type {:?}", f.name, blk.id, cond, f.vreg_types[cond as usize]));
+                    }
+                    add_edge(then_bb)?;
+                    add_edge(else_bb)?;
+                }
+                MirTerm::Return(Some(rv)) => {
+                    if (rv as usize) >= n_vregs {
+                        return Err(format!("verify_mir[{}]: bb{} return vreg {} >= {}", f.name, blk.id, rv, n_vregs));
+                    }
+                    if f.ret_ty == MirType::Prim(PrimType::Void) {
+                        return Err(format!("verify_mir[{}]: bb{} void function returns vreg {}", f.name, blk.id, rv));
+                    }
+                }
+                MirTerm::Return(None) => {
+                    if f.ret_ty != MirType::Prim(PrimType::Void) {
+                        return Err(format!("verify_mir[{}]: bb{} non-void function ({:?}) has empty Return", f.name, blk.id, f.ret_ty));
+                    }
+                }
+                MirTerm::Trap(_) => {}
+            }
+        }
+
+        // Flat Vec<u64> bitset forward must-init dataflow across reachable blocks
+        let words = (n_vregs + 63) / 64;
+        let all_ones = vec![!0u64; words];
+        let mut entry_init = vec![0u64; words];
+        for p in &f.params {
+            let vi = p.vreg as usize;
+            entry_init[vi >> 6] |= 1u64 << (vi & 63);
+            if let Some(lv) = p.len_vreg {
+                let li = lv as usize;
+                entry_init[li >> 6] |= 1u64 << (li & 63);
+            }
+        }
+        // Per-block gen bitset (all defs within block)
+        let mut blk_gen: Vec<Vec<u64>> = vec![vec![0u64; words]; n_blocks];
+        for (bi, blk) in f.blocks.iter().enumerate() {
+            if !reachable[bi] { continue; }
+            for inst in &blk.insts {
+                for_each_mir_def(inst, |d| {
+                    let di = d as usize;
+                    blk_gen[bi][di >> 6] |= 1u64 << (di & 63);
+                });
+            }
+        }
+        let mut init_in: Vec<Vec<u64>> = vec![all_ones.clone(); n_blocks];
+        let mut init_out: Vec<Vec<u64>> = vec![all_ones.clone(); n_blocks];
+        init_in[0] = entry_init.clone();
+        for w in 0..words {
+            init_out[0][w] = init_in[0][w] | blk_gen[0][w];
+        }
+        let mut changed = true;
+        let mut iters = 0usize;
+        while changed && iters < n_blocks.saturating_mul(8).max(16) {
+            changed = false;
+            iters += 1;
+            for bi in 0..n_blocks {
+                if !reachable[bi] { continue; }
+                let mut cur_in = if bi == 0 {
+                    entry_init.clone()
+                } else {
+                    let mut acc = all_ones.clone();
+                    let mut had_pred = false;
+                    for &pi in &preds[bi] {
+                        if !reachable[pi] { continue; }
+                        had_pred = true;
+                        for w in 0..words {
+                            acc[w] &= init_out[pi][w];
+                        }
+                    }
+                    if !had_pred { vec![0u64; words] } else { acc }
+                };
+                if cur_in != init_in[bi] {
+                    init_in[bi] = cur_in.clone();
+                    changed = true;
+                }
+                for w in 0..words {
+                    cur_in[w] |= blk_gen[bi][w];
+                }
+                if cur_in != init_out[bi] {
+                    init_out[bi] = cur_in;
+                    changed = true;
+                }
+            }
+        }
+        // Verify every use in every reachable block is initialized + balanced LIFO lease depth
+        let mut lease_in: Vec<Option<usize>> = vec![None; n_blocks];
+        lease_in[0] = Some(0);
+        let mut lq = std::collections::VecDeque::new();
+        lq.push_back(0usize);
+        while let Some(bi) = lq.pop_front() {
+            let mut cur = init_in[bi].clone();
+            let mut ldepth = lease_in[bi].unwrap_or(0);
+            let blk = &f.blocks[bi];
+            for (ii, inst) in blk.insts.iter().enumerate() {
+                // LoopHint may mention loop-header iv before/at init; skip iv check on LoopHint marker
+                if !matches!(inst, MirInst::LoopHint { .. }) {
+                    let mut uninit: Option<VReg> = None;
+                    for_each_mir_use(inst, |u| {
+                        let ui = u as usize;
+                        if (cur[ui >> 6] & (1u64 << (ui & 63))) == 0 {
+                            uninit = Some(u);
+                        }
+                    });
+                    if let Some(u) = uninit {
+                        return Err(format!(
+                            "verify_mir[{}]: bb{} inst #{} reads uninitialized vreg {}",
+                            f.name, blk.id, ii, u
+                        ));
+                    }
+                }
+                match inst {
+                    MirInst::LeaseEnter { targets, .. } => ldepth = ldepth.saturating_add(targets.len()),
+                    MirInst::LeaseExit { targets, .. } => {
+                        if ldepth < targets.len() {
+                            return Err(format!("verify_mir[{}]: bb{} LeaseExit underflow", f.name, blk.id));
+                        }
+                        ldepth -= targets.len();
+                    }
+                    _ => {}
+                }
+                for_each_mir_def(inst, |d| {
+                    let di = d as usize;
+                    cur[di >> 6] |= 1u64 << (di & 63);
+                });
+            }
+            match blk.term {
+                MirTerm::Branch { cond, then_bb, else_bb } => {
+                    let ci = cond as usize;
+                    if (cur[ci >> 6] & (1u64 << (ci & 63))) == 0 {
+                        return Err(format!("verify_mir[{}]: bb{} branch reads uninitialized cond vreg {}", f.name, blk.id, cond));
+                    }
+                    for tid in [then_bb, else_bb] {
+                        let ti = id_to_idx[&tid];
+                        match lease_in[ti] {
+                            None => { lease_in[ti] = Some(ldepth); lq.push_back(ti); }
+                            Some(prev) if prev != ldepth => {
+                                return Err(format!("verify_mir[{}]: bb{} lease depth mismatch ({} vs {})", f.name, tid, prev, ldepth));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                MirTerm::Goto(t) => {
+                    let ti = id_to_idx[&t];
+                    match lease_in[ti] {
+                        None => { lease_in[ti] = Some(ldepth); lq.push_back(ti); }
+                        Some(prev) if prev != ldepth => {
+                            return Err(format!("verify_mir[{}]: bb{} lease depth mismatch ({} vs {})", f.name, t, prev, ldepth));
+                        }
+                        _ => {}
+                    }
+                }
+                MirTerm::Return(Some(rv)) => {
+                    let ri = rv as usize;
+                    if (cur[ri >> 6] & (1u64 << (ri & 63))) == 0 {
+                        return Err(format!("verify_mir[{}]: bb{} return reads uninitialized vreg {}", f.name, blk.id, rv));
+                    }
+                    if ldepth != 0 {
+                        return Err(format!("verify_mir[{}]: bb{} return with active lease depth {}", f.name, blk.id, ldepth));
+                    }
+                }
+                MirTerm::Return(None) => {
+                    if ldepth != 0 {
+                        return Err(format!("verify_mir[{}]: bb{} void return with active lease depth {}", f.name, blk.id, ldepth));
+                    }
+                }
+                MirTerm::Trap(_) => {}
+            }
+        }
+    }
+    Ok(())
 }

@@ -3,6 +3,7 @@
 
 pub mod conformance;
 pub mod coverage;
+pub mod fuzz_oracle;
 pub mod mutate;
 pub mod regression;
 

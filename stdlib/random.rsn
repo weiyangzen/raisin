@@ -197,18 +197,32 @@ fn philox4x32_10(rng: inout Philox4x32, out4: inout MutSlice<u32>) -> void effec
 // ============================================================================
 
 @verify(strict)
-fn uniform01(rng: inout Pcg64) -> f64 effect(pure) {
+fn uniform01(rng: inout Pcg64) -> f64 effect(pure)
+    ensures(result >= 0.0 && result < 1.0)
+{
     return ((pcg64_next_u64(rng) >> 11u64) as f64) * INV_2POW53;
 }
 
 @verify(strict)
-fn uniform_range(rng: inout Pcg64, lo: f64, hi: f64) -> f64 effect(pure) {
-    return lo + (hi - lo) * uniform01(rng);
+fn uniform_range(rng: inout Pcg64, lo: f64, hi: f64) -> f64 effect(pure)
+    requires(lo < hi && lo >= -1.0e300 && hi <= 1.0e300)
+    ensures(result >= lo && result <= hi)
+{
+    let r: f64 = lo + (hi - lo) * uniform01(rng);
+    if r >= lo {
+        if r <= hi {
+            return r;
+        }
+        return hi;
+    }
+    return lo;
 }
 
 /// Unbiased Lemire rejection sampling for uniform integer in `[lo, hi)`.
 @verify(strict)
-fn integers_u64(rng: inout Pcg64, lo: u64, hi: u64) -> u64 effect(pure) {
+fn integers_u64(rng: inout Pcg64, lo: u64, hi: u64) -> u64 effect(pure)
+    ensures((hi <= lo && result == lo) || (result >= lo && result < hi))
+{
     if hi <= lo { return lo; }
     let span: u64 = hi -% lo;
     if span == 0u64 { return lo; }
@@ -407,8 +421,10 @@ fn multivariate_normal(rng: inout Pcg64, d: u64, mean: Slice<f64>, cov: Slice<f6
 /// Fisher-Yates unbiased in-place shuffle.
 @verify(strict)
 fn shuffle_u64(rng: inout Pcg64, arr: inout MutSlice<u64>, n: u64) -> void effect(pure) {
-    if n <= 1u64 { return; }
-    let mut i: u64 = n -% 1u64;
+    let mut lim: u64 = n;
+    if lim > arr.len { lim = arr.len; }
+    if lim <= 1u64 { return; }
+    let mut i: u64 = lim -% 1u64;
     while i > 0u64 {
         let j: u64 = integers_u64(rng, 0u64, i +% 1u64);
         let tmp: u64 = uget(arr, i);

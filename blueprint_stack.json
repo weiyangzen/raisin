@@ -79,7 +79,11 @@
     "L70",
     "L71",
     "L72",
-    "L73"
+    "L73",
+    "L74",
+    "L75",
+    "L76",
+    "L77"
   ],
   "blueprints": [
     {
@@ -155,7 +159,12 @@
     "raisin_v130_arm64_mikrotik_linux_elf64",
     "raisin_v130_arm64_neon_crypto_dispatch",
     "raisin_v130_arm64_macos_macho_ffi",
-    "raisin_v140_usage_ledger_pi_v3"
+    "raisin_v140_usage_ledger_pi_v3",
+    "raisin_v150_occam_prover_midend",
+    "raisin_v150_occam_codegen_verify_rule_of_two",
+    "raisin_v150_occam_x86_cone_batch_zbf",
+    "raisin_v150_occam_arm64_fp_neon_diff",
+    "raisin_v150_occam_formal_fuzz_closure"
   ],
   "boundaries": {
     "platform_root": "platform",

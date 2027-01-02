@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Wave-26 (`PLT-029`, Carbon `P0-TRAP-03`): Negative twin proving `else`-branch of `if x >= 0.0`
+// MUST retain `can_be_nan = true` and reject `ensures(result <= 0.0)`!
+@expect_err("E_POSTCONDITION_UNPROVEN")
+module neg_v150_fp_else_nan;
+
+@verify(strict)
+fn bad_else_nan(x: f64) -> f64 effect(pure)
+    ensures(result <= 0.0)
+{
+    if x >= 0.0 {
+        return 0.0;
+    } else {
+        return x;
+    }
+}
